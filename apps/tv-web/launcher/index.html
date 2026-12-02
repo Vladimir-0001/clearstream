@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1920, user-scalable=no">
+  <title>Clearstream</title>
+  <link rel="stylesheet" href="launcher.css">
+</head>
+<body>
+  <div id="app">
+    <img class="wordmark" src="wordmark.svg" alt="Clearstream">
+    <div id="status" class="status">Starting…</div>
+    <div id="form" class="form hidden">
+      <h1>Connect to your Clearstream server</h1>
+      <p>The address of the computer that runs Clearstream on your home network, for example
+        <b>192.168.1.20:8000</b>. Type digits with the remote’s number keys.</p>
+      <div id="field" class="field"><span class="label">Server address</span><span id="value" class="value"></span></div>
+      <div id="keys" class="keys"></div>
+      <div class="actions"><div id="exit" class="btn primary f hidden">Exit</div><div id="connect" class="btn primary f">Connect</div><div id="retry" class="btn f hidden">Try again</div></div>
+      <div id="error" class="error"></div>
+    </div>
+  </div>
+  <script src="launcher.js"></script>
+</body>
+</html>

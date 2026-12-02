@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Netflix-like home: a hero for the focused title, then rows (Continue watching, My List, New in your library,
+     For you, Something different). Up from the first row reaches Search / Refresh / Sign out. -->
+<component name="HomeScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="HomeScreen.brs" />
+  <children>
+    <Poster id="backdrop" translation="[640,0]" width="1280" height="720" loadDisplayMode="scaleToZoom" opacity="0.9" />
+    <Poster id="scrimLeft" uri="pkg:/images/scrim_left.png" translation="[640,0]" width="900" height="720" />
+    <Poster id="scrimBottom" uri="pkg:/images/scrim_bottom.png" translation="[0,420]" width="1920" height="300" />
+    <Rectangle id="lower" translation="[0,716]" width="1920" height="364" color="0x0b0b0fFF" />
+    <Poster id="wordmark" uri="pkg:/images/wordmark.png" translation="[96,56]" width="304" height="40" />
+    <Group id="menu" translation="[1400,52]" />
+    <Label id="heroTitle" translation="[96,190]" width="1000" height="80" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" wrap="false" />
+    <Label id="heroMeta" translation="[96,272]" width="1000" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
+    <Label id="heroText" translation="[96,320]" width="860" height="160" color="0xD0D0D8FF" font="font:SmallSystemFont" wrap="true" maxLines="4" />
+    <Label id="status" translation="[96,620]" width="1500" color="0xB0B0BAFF" font="font:MediumSystemFont" wrap="true" />
+    <RowList id="rows" translation="[96,520]" itemComponentName="PosterItem" numRows="2"
+             itemSize="[1824,460]" rowItemSpacing="[[28,0]]" itemSpacing="[0,24]" showRowLabel="[true]"
+             rowLabelColor="0xE6E6EAFF" rowLabelFont="font:SmallBoldSystemFont" rowLabelOffset="[[0,14]]"
+             rowFocusAnimationStyle="floatingFocus" vertFocusAnimationStyle="fixedFocus" drawFocusFeedback="false" />
+  </children>
+</component>

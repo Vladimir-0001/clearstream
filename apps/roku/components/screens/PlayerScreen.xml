@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Plays the server's full-timeline VOD HLS session in Roku's native Video node (built-in trickplay bar,
+     FF/RW, instant replay). Options (*) or Up opens audio and subtitle choices. Saves progress every 10 s,
+     reconnects after a dropped session, and offers the next episode before the credits end. -->
+<component name="PlayerScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <field id="metrics" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="PlayerScreen.brs" />
+  <children>
+    <Rectangle width="1920" height="1080" color="0x000000FF" />
+    <Video id="video" width="1920" height="1080" enableUI="true" enableTrickPlay="true" />
+    <Group id="loading">
+      <Poster id="loadingArt" width="1920" height="1080" loadDisplayMode="scaleToZoom" opacity="0.25" />
+      <Label id="loadingTitle" translation="[0,430]" width="1920" horizAlign="center" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
+      <Label id="loadingSub" translation="[0,520]" width="1920" horizAlign="center" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
+      <BusySpinner id="spinner" translation="[912,600]" spinInterval="1" />
+      <Label id="loadingStatus" translation="[260,720]" width="1400" horizAlign="center" color="0xC0C0CAFF" font="font:SmallSystemFont" wrap="true" />
+    </Group>
+    <Group id="tracks" visible="false">
+      <Rectangle translation="[1260,0]" width="660" height="1080" color="0x0b0b0fE6" />
+      <Label translation="[1320,90]" text="Audio and subtitles" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" />
+      <LabelList id="trackList" translation="[1320,170]" itemSize="[540,64]" numRows="12" color="0xD0D0D8FF"
+                 focusedColor="0x0b0b0fFF" focusBitmapBlendColor="0x5eead4FF" font="font:SmallSystemFont" focusedFont="font:SmallBoldSystemFont" />
+    </Group>
+    <Group id="next" visible="false" translation="[1180,760]">
+      <Rectangle width="680" height="230" color="0x0b0b0fE6" />
+      <Rectangle width="680" height="6" color="0x5eead4FF" />
+      <Label id="nextTitle" translation="[32,30]" width="616" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" />
+      <Label id="nextName" translation="[32,82]" width="616" color="0xC0C0CAFF" font="font:SmallSystemFont" />
+      <Label id="nextHint" translation="[32,150]" width="616" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
+    </Group>
+    <!-- This start stopped another screen of the account (day 3): the server's words for 12 s once it plays. Day 6:
+         also "This copy's sound couldn't be read" (or another soundtrack plays) for 10 s (soundDue). -->
+    <Group id="notice" visible="false" translation="[260,60]">
+      <Rectangle id="noticeBack" width="1400" height="110" color="0x0b0b0fE6" />
+      <Label id="noticeText" translation="[32,18]" width="1336" height="74" vertAlign="center" color="0xFFFFFFFF" font="font:SmallSystemFont" wrap="true" />
+    </Group>
+    <Timer id="retryTimer" duration="2" />
+    <!-- Day-4 review: a /stats check after a video error that gets no answer reconnects anyway (onErrcheckTimeout).
+         Day 23: a backstop past the probe's own 4 s limit (csRequestWithin), so its answer comes first. -->
+    <Timer id="errcheckTimer" duration="5" />
+    <Timer id="noticeTimer" duration="12" />
+    <Timer id="nextTimer" duration="1" repeat="true" />
+    <!-- Day 11: a progress save the server didn't take is sent again after this wait (csSaveAnswered's backoff). -->
+    <Timer id="saveTimer" duration="2" />
+    <!-- Day 14: the screens card asks /screens/taken again this long after it shows or last asked (onTakenAgain). -->
+    <Timer id="takenTimer" duration="12" />
+    <!-- Day 23: the next /stats probe while the NAS doesn't answer; probes start 2 s apart (csDropWait). -->
+    <Timer id="dropTimer" duration="2" />
+  </children>
+</component>

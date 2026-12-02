@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Day 22: Add a person, the code sign-in approved on that person's own phone (clearstream-nas/docs/PLAY-NOW.md
+     "Day 22: Who's watching? on Android TV and Roku"). Back or Cancel returns to Who's watching?. -->
+<component name="AddPersonScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Http.brs" />
+  <script type="text/brightscript" uri="AddPersonScreen.brs" />
+  <children>
+    <Poster uri="pkg:/images/wordmark.png" translation="[808,150]" width="304" height="40" />
+    <Label translation="[0,240]" width="1920" horizAlign="center" text="Add a person" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
+    <Label translation="[360,340]" width="1200" horizAlign="center" wrap="true" color="0xA1A1AAFF" font="font:SmallSystemFont"
+           text="Each person links this TV once, with their own phone. This TV then shows them their own Continue watching, and nobody else’s." />
+    <Label id="words" translation="[260,470]" width="1400" horizAlign="center" wrap="true" color="0xF4F4F5FF" font="font:MediumSystemFont" />
+    <Label id="code" translation="[0,600]" width="1920" horizAlign="center" color="0x5eead4FF" font="font:LargeBoldSystemFont" />
+    <Label id="note" translation="[260,720]" width="1400" horizAlign="center" wrap="true" color="0xA1A1AAFF" font="font:SmallSystemFont" />
+    <Rectangle id="cancel" translation="[810,820]" width="300" height="72" color="0xF4F4F5FF" />
+    <Label translation="[810,820]" width="300" height="72" horizAlign="center" vertAlign="center" text="Cancel" color="0x0b0b0fFF" font="font:SmallBoldSystemFont" />
+    <Timer id="poll" repeat="false" />
+  </children>
+</component>

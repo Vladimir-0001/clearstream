@@ -1,0 +1,17 @@
+{
+  "id": "com.clearstream.tv",
+  "version": "0.1.0",
+  "vendor": "Clearstream",
+  "type": "web",
+  "main": "index.html",
+  "title": "Clearstream",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "splashBackground": "splash.png",
+  "bgColor": "#0b0b0f",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "transparent": false,
+  "requiredMemory": 400,
+  "requiredACG": []
+}

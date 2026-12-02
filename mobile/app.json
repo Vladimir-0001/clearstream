@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "Clearstream",
+    "slug": "clear-view",
+    "version": "1.0.0",
+    "orientation": "default",
+    "userInterfaceStyle": "dark",
+    "icon": "./assets/icon.png",
+    "backgroundColor": "#000000",
+    "splash": {
+      "image": "./assets/icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0b0b0f"
+    },
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "local.clearview.mobile"
+    },
+    "plugins": ["expo-status-bar", "expo-font"]
+  }
+}

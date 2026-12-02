@@ -1,0 +1,325 @@
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import functools
+import logging
+import mimetypes
+import weakref
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException
+
+from app import (
+    __version__,
+    follow,
+    greedy,
+    health,
+    readyahead,
+    saves,
+    subfinder,
+    transcode,
+    trickplay,
+    vod,
+    warmup,
+    watch,
+)
+from app.assets import Assets, FreshFiles, Shell, ShellWorker
+from app.config import Settings, get_settings
+from app.db import Database
+from app.deps import AppState
+from app.engine import DeadlineEngine, EngineRouter
+from app.entertainment import ART_HOSTS, EntertainmentCatalog, TitleNotFound
+from app.indexer import MediaIndexer
+from app.logging_setup import configure_logging, flush_logging, request_id_var
+from app.middleware import (
+    AppGZipMiddleware,
+    BodyLimitMiddleware,
+    RateLimitMiddleware,
+    RequestContextMiddleware,
+    SiteGuardMiddleware,
+    build_csp,
+)
+from app.providers import ProviderError, build_registry
+from app.qbit import QbitAuthError, QbitClient, QbitRequestError, QbitUnavailable
+from app.ratelimit import RateLimiter
+from app.routers import admin, auth, entertainment, library, media, playback, search, system, torrents
+from app.routers import follow as follow_routes
+from app.routers import health as health_routes
+from app.routers import readyahead as readyahead_routes
+from app.security import AuthService
+from app.watch import ReleaseFinder
+
+STATIC_DIR = Path(__file__).parent / "static"
+# The LG/Samsung TV app (apps/tv-web): served from this origin so the session cookie, CSRF header and HLS tokens
+# work as in the web app; the packaged launcher on the TV only opens SERVER/tv/.
+TV_DIR = Path(__file__).parent.parent / "apps" / "tv-web" / "www"
+# Slim images lack a MIME table; serve the bundled web font with its proper type.
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("application/manifest+json", ".webmanifest")  # day 17: the Home Screen app's manifest
+log = logging.getLogger("clearstream")
+
+
+def build_state(
+    settings: Settings,
+    *,
+    qbit_transport: httpx.AsyncBaseTransport | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+    engine_transport: httpx.AsyncBaseTransport | None = None,
+) -> AppState:
+    db = Database(settings.db_path)
+    qbit = QbitClient(
+        settings.qbit_url,
+        settings.qbit_username,
+        settings.qbit_password.get_secret_value(),
+        timeout=settings.qbit_timeout_seconds,
+        transport=qbit_transport,
+        readonly=settings.qbit_readonly,
+        readonly_accounts=settings.qbit_readonly_accounts,
+    )
+    # Day 27 (app/greedy.py): copies warmed before the press are in no answer, the flag on or off (one turned off after
+    # it was on leaves its warms until start-up's sweep; beta reads production's qBittorrent and never sees them).
+    qbit.hidden_tag = greedy.TAG
+    # CLEARSTREAM_DEADLINE_ENGINE (docs/TORRENT-ENGINES.md): off, state.qbit is qBittorrent's client as before.
+    torrents_engine: QbitClient | EngineRouter = qbit
+    if settings.deadline_engine and not settings.deadline_engine_token.get_secret_value():
+        # Merge desk item 4: on with no token, every engine call is refused; qBittorrent alone, said once here.
+        log.error("CLEARSTREAM_DEADLINE_ENGINE is on without a token (CLEARSTREAM_DEADLINE_ENGINE_TOKEN_FILE); "
+                  "Get & play uses qBittorrent alone")
+    elif settings.deadline_engine:
+        torrents_engine = EngineRouter(qbit, DeadlineEngine(
+            settings.deadline_engine_token.get_secret_value(),
+            socket=settings.deadline_engine_socket,
+            timeout=settings.qbit_timeout_seconds,
+            transport=engine_transport,
+            readonly=settings.qbit_readonly,
+            readonly_accounts=settings.qbit_readonly_accounts,
+        ))
+    http = httpx.AsyncClient(
+        transport=http_transport,
+        timeout=settings.provider_timeout_seconds,
+        headers={"User-Agent": f"ClearstreamNAS/{__version__} (+self-hosted; authorized sources only)"},
+    )
+    registry = build_registry(settings, http)
+    catalog = EntertainmentCatalog(http, db)
+    state = AppState(
+        settings=settings,
+        db=db,
+        auth=AuthService(settings, db),
+        qbit=torrents_engine,
+        http=http,
+        registry=registry,
+        entertainment=catalog,
+        releases=ReleaseFinder(registry, catalog),
+        indexer=MediaIndexer(db, settings.media_roots),
+        limiter=RateLimiter(),
+    )
+    if isinstance(torrents_engine, EngineRouter):
+        # Round 3 (TORRENT-ENGINES.md): the router follows the app's own ownership rules for what it does on its own.
+        torrents_engine.claimed = functools.partial(torrents.claimed_since, state)
+        torrents_engine.journal = settings.data_dir / "engine-pending"  # round 4: Play adds kept for a restart
+        torrents_engine.shares_files = lambda row, others, files: torrents.shares_files(state, row, others,
+                                                                                         library=True, files=files)
+    return state
+
+
+def _error(request: Request, status_code: int, detail: object, headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse(
+        {"detail": detail, "request_id": getattr(request.state, "request_id", request_id_var.get())},
+        status_code=status_code,
+        headers=headers,
+    )
+
+
+async def _recover_engine(state: AppState) -> None:
+    """Round 4 (TORRENT-ENGINES.md): the opening engine router's safety state, rebuilt at start-up (round 5: asked
+    again while qBittorrent doesn't answer, ``recover_soon``). Never stops the app: an error is logged, and the router
+    runs on as it did before round 4."""
+    from app import engine
+
+    try:
+        await engine.recover_soon(state)
+    except Exception:  # start-up goes on; the router's own rules still hold for what happens next
+        log.exception("opening engine recovery failed")
+
+
+def create_app(
+    settings: Settings | None = None,
+    state: AppState | None = None,
+    *,
+    start_background: bool = True,
+    warm_catalog: bool = False,  # tests: only Browse's startup warm-up of the background tasks
+) -> FastAPI:
+    settings = settings or (state.settings if state else get_settings())
+    configure_logging(settings.log_level, settings.log_json)
+    app_state = state or build_state(settings)
+    subfinder.configure(settings.data_dir)  # day 28: the writable folder found subtitles are kept in
+    # Day-22 review (SHOULD-1): every full list qBittorrent answers is the last one a stall decides by (PT-75).
+    app_state.qbit.on_torrents = functools.partial(media.remember_coming, weakref.proxy(app_state))  # no cycle
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        for d in (settings.config_dir, settings.data_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        app_state.db.initialize(owner=app_state.settings.admin_username)
+        app_state.auth.ensure_bootstrap_token()
+        app_state.auth.sync_admin_credential()  # a changed admin password signs the admin out everywhere
+        app_state.auth.record_host_cookie_switch()  # day 10, PT-30: the __Host- switch is this deploy, if not marked
+        transcode.clear_hls_cache(settings.hls_cache_dir)
+        playback.replay_saves(app_state)  # day 23: resume points answered before a restart but not written then
+        tasks: list[asyncio.Task[None]] = []
+        if start_background or warm_catalog:
+            # Browse's first page of films and shows, after startup (docs/CATALOG.md "Round 5"): never awaited here.
+            tasks.append(asyncio.create_task(app_state.entertainment.warm()))
+        if start_background:
+            tasks.append(
+                asyncio.create_task(
+                    app_state.indexer.run_forever(settings.index_interval_seconds, settings.index_on_startup)
+                )
+            )
+            if settings.qbit_automation:
+                tasks.append(asyncio.create_task(readyahead.service(app_state).run_forever()))
+                tasks.append(asyncio.create_task(follow.service(app_state).run_forever()))
+                tasks.append(asyncio.create_task(watch.keep_sweeper(app_state)))  # copies Play kept on close
+                tasks.append(asyncio.create_task(torrents.rewatch_metadata(app_state)))  # day 19: PT-60's guards again
+                # Day 27: warms left from before go at start-up whatever the flag; then, flag on, the layer's rounds
+                tasks.append(asyncio.create_task(greedy.service(app_state)))
+                if isinstance(app_state.qbit, EngineRouter):  # round 4: what the router knew before the restart
+                    tasks.append(asyncio.create_task(_recover_engine(app_state)))
+            else:  # beta: these change qBittorrent on their own (docs/OPERATIONS.md "Release channels")
+                log.info("qbittorrent automation off: ready-ahead, follow, kept-copy sweep and guard restarts not run")
+            if settings.warmup_enabled:
+                tasks.append(asyncio.create_task(warmup.run_forever(app_state)))
+            monitor = health.service(app_state)
+            app_state.indexer.listeners.append(monitor.poke)
+            tasks.append(asyncio.create_task(monitor.run_forever()))
+            if settings.trickplay_enabled:
+                tasks.append(asyncio.create_task(trickplay.service(app_state).run_forever()))
+        log.info("clearstream started", extra={"version": __version__, "providers": app_state.registry.enabled})
+        try:
+            yield
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await transcode.stop_all_hls()
+            await vod.stop_all()
+            await media.drain_background()  # day 27 review n1: a player's resume ends before qBittorrent closes
+            await watch.drain_background()  # day 27 speed review m2: first/last-piece raises and force-start calls
+            gate = getattr(app_state, "_partial_gate", None)
+            if gate is not None:
+                await gate.close()
+            await app_state.qbit.aclose()
+            await library.drain_lookups()  # the desk's review: no lookup meets the closed client and stores a miss
+            await app_state.entertainment.aclose()
+            await app_state.http.aclose()
+            # Day-22 review (NIT-4): resume points still waiting for the disk are written before the pool closes.
+            writer = getattr(app_state, "_saves", None)  # (only a server that saved has one)
+            if writer is not None:
+                await asyncio.to_thread(writer.flush, saves.EXIT_FLUSH)
+            app_state.db.close()  # last: the steps above may still write
+            flush_logging()
+
+    app = FastAPI(
+        title="Clearstream NAS",
+        version=__version__,
+        description="Lawful torrent discovery, qBittorrent download management and media streaming.",
+        lifespan=lifespan,
+        # No public schema or API explorer (audit 2026-11-17: /openapi.json listed every route to anyone).
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.cs = app_state
+    app.state.csp = build_csp(app_state.registry.image_hosts | ART_HOSTS)
+
+    # Order matters: the last added middleware is outermost, so request IDs wrap rate limiting, and an
+    # oversized body is refused before any route reads it.
+    app.add_middleware(AppGZipMiddleware, minimum_size=1000)
+    app.add_middleware(BodyLimitMiddleware)
+    app.add_middleware(RateLimitMiddleware)
+    # PT-20/PT-22 (day 8): outside the rate limiter, so another site's refused requests spend no account's budget.
+    app.add_middleware(SiteGuardMiddleware)
+    app.add_middleware(RequestContextMiddleware)
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        if exc.status_code == 503:  # day 26: which refusal, for the access line (middleware.refusal)
+            request.state.refusal = type(exc.__cause__ or exc).__name__
+        return _error(request, exc.status_code, exc.detail, dict(exc.headers or {}))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = [{"loc": e.get("loc"), "msg": e.get("msg")} for e in exc.errors()]
+        return _error(request, 422, errors)
+
+    @app.exception_handler(QbitUnavailable)
+    async def qbit_unavailable(request: Request, exc: QbitUnavailable) -> JSONResponse:
+        log.warning("qbittorrent unavailable", extra={"error": str(exc)})
+        request.state.refusal = type(exc).__name__
+        return _error(request, 503, "qBittorrent is unavailable. Check that the container is running.")
+
+    @app.exception_handler(QbitAuthError)
+    async def qbit_auth(request: Request, exc: QbitAuthError) -> JSONResponse:
+        log.error("qbittorrent auth failed", extra={"error": str(exc)})
+        return _error(request, 502, "qBittorrent rejected Clearstream's credentials. Check QBIT settings.")
+
+    @app.exception_handler(QbitRequestError)
+    async def qbit_request(request: Request, exc: QbitRequestError) -> JSONResponse:
+        return _error(request, 422, str(exc))
+
+    @app.exception_handler(ProviderError)
+    async def provider_error(request: Request, exc: ProviderError) -> JSONResponse:
+        return _error(request, 502, str(exc))
+
+    @app.exception_handler(TitleNotFound)
+    async def title_not_found(request: Request, exc: TitleNotFound) -> JSONResponse:
+        return _error(request, 404, str(exc))
+
+    for router in (
+        system.router,
+        auth.router,
+        admin.router,
+        entertainment.router,
+        playback.router,
+        search.router,
+        torrents.router,
+        readyahead_routes.router,
+        follow_routes.router,
+        health_routes.router,
+        media.router,
+        library.router,
+    ):
+        app.include_router(router)
+
+    assets = Assets(STATIC_DIR)
+    app.mount("/static", assets, name="static")
+    shell = Shell(assets.version_urls((STATIC_DIR / "index.html").read_text()))
+    worker = ShellWorker((STATIC_DIR / "sw.js").read_text(), shell, assets)
+
+    if TV_DIR.is_dir():
+        app.mount("/tv", FreshFiles(directory=TV_DIR, html=True), name="tv")
+
+    @app.get("/", include_in_schema=False)
+    async def index(request: Request) -> Response:
+        # Pre-compressed once, with an ETag: a revisit gets a 304 instead of the 39 KB shell.
+        return shell.response(request.scope)
+
+    @app.get("/sw.js", include_in_schema=False)
+    async def shell_worker(request: Request) -> Response:
+        # Day 17: the app-shell service worker, at the root so its scope covers "/" (app/static/sw.js).
+        return worker.response(request.scope)
+
+    return app
+
+
+def app_factory() -> FastAPI:
+    """Entry point for ``uvicorn --factory app.main:app_factory``."""
+    return create_app()

@@ -1,0 +1,5471 @@
+/* Clearstream layout and components. Tokens and primitives live in base.css.
+   Sections: shell · hero · shelves & cards · pages & toolbars · panels · title sheet ·
+   releases · downloads · dialogs · toasts · auth · responsive. */
+
+/* ---------- Shell ---------- */
+
+html:has(dialog[open]) {
+  overflow:hidden;
+}
+
+#main {
+  min-height:100dvh;
+  padding-top:var(--appbar-h);
+  padding-bottom:calc(var(--tabbar-h) + env(safe-area-inset-bottom));
+}
+
+#main:focus {
+  outline:none;
+}
+
+body[data-view="home"] #main,
+body[data-auth="out"] #main {
+  padding-top:0;
+}
+
+.appbar {
+  position:fixed;
+  inset:0 0 auto;
+  z-index:40;
+  height:var(--appbar-h);
+  /* Near-opaque instead of a blur: backdrop-filter cost 2.6x compositor time on every scrolled frame (frontend-perf). */
+  background:rgb(10 10 12 / 0.96);
+  border-bottom:1px solid var(--line);
+  transition:
+    background-color var(--base) var(--ease),
+    border-color var(--base) var(--ease);
+}
+
+
+.appbar-inner {
+  position:relative;
+  display:flex;
+  align-items:center;
+  gap:clamp(16px, 2.5vw, 36px);
+  height:100%;
+  max-width:var(--content-max);
+  margin:0 auto;
+  padding:0 var(--gutter);
+}
+
+.brand {
+  display:inline-flex;
+  align-items:center;
+  gap:10px;
+  flex:none;
+  font-size:1.0625rem;
+  font-weight:700;
+  letter-spacing:-0.02em;
+}
+
+.brand-wordmark {
+  display:block;
+  width:152px;
+  height:20px;
+  transition:opacity var(--fast) var(--ease);
+}
+
+.brand:hover .brand-wordmark {
+  opacity:0.85;
+}
+
+.primary-nav {
+  display:flex;
+  gap:4px;
+}
+
+.primary-nav a {
+  position:relative;
+  display:inline-flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  min-height:40px;
+  padding:0 12px;
+  border-radius:var(--radius-sm);
+  color:var(--text-2);
+  font-size:var(--fs-base);
+  font-weight:550;
+  transition:color var(--fast) var(--ease);
+}
+
+/* An invisible bold copy of the label holds the link at its bold width, so the current page doesn't shift the nav. */
+.primary-nav a::before {
+  content:attr(data-label);
+  height:0;
+  overflow:hidden;
+  visibility:hidden;
+  font-weight:650;
+  pointer-events:none;
+}
+
+.primary-nav a:hover {
+  color:var(--text);
+}
+
+.primary-nav a[aria-current="page"] {
+  color:var(--text);
+  font-weight:650;
+}
+
+.primary-nav a[aria-current="page"]::after {
+  content:"";
+  position:absolute;
+  left:12px;
+  right:12px;
+  bottom:2px;
+  height:2px;
+  border-radius:2px;
+  background:var(--brand-gradient);
+}
+
+.search {
+  position:relative;
+  display:flex;
+  align-items:center;
+  width:min(300px, 26vw);
+  margin-left:auto;
+}
+
+.search .icon {
+  position:absolute;
+  left:13px;
+  width:18px;
+  height:18px;
+  color:var(--text-3);
+  pointer-events:none;
+}
+
+.search input:not([type="checkbox"]) {
+  min-height:40px;
+  padding-left:40px;
+  border-color:transparent;
+  border-radius:999px;
+  background:rgb(255 255 255 / 0.08);
+  font-size:var(--fs-sm);
+}
+
+.search input:not([type="checkbox"]):hover {
+  background:rgb(255 255 255 / 0.11);
+}
+
+/* Typeahead suggestions under either search box. */
+.search-suggest {
+  position:absolute;
+  top:calc(100% + 6px);
+  right:0;
+  z-index:45;
+  width:max(100%, min(380px, calc(100vw - 2 * var(--gutter))));
+  max-height:min(70vh, 520px);
+  overflow-y:auto;
+  padding:6px;
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius-lg);
+  background:var(--surface);
+  box-shadow:var(--shadow-lg);
+}
+
+.suggest-head {
+  padding:10px 10px 4px;
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-weight:650;
+  letter-spacing:0.04em;
+  text-transform:uppercase;
+}
+
+.suggest-option {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  min-height:44px;
+  padding:6px 10px;
+  border-radius:var(--radius-sm);
+  cursor:pointer;
+}
+
+.suggest-option[aria-selected="true"] {
+  background:var(--surface-3);
+}
+
+.suggest-option img,
+.suggest-thumb {
+  flex:none;
+  width:28px;
+  height:42px;
+  border-radius:4px;
+  object-fit:cover;
+  background:var(--surface-2);
+}
+
+.suggest-thumb {
+  display:grid;
+  place-items:center;
+  color:var(--text-3);
+}
+
+.suggest-thumb .icon {
+  width:16px;
+  height:16px;
+}
+
+.suggest-all .suggest-thumb {
+  height:28px;
+  background:none;
+}
+
+.suggest-text {
+  display:grid;
+  min-width:0;
+  font-size:var(--fs-sm);
+}
+
+.suggest-text > span {
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.suggest-text small {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+/* The search page's own box: only where the app bar's box is collapsed to an icon. */
+.search-page-form {
+  position:relative;
+  display:none;
+  align-items:center;
+  margin-bottom:24px;
+}
+
+.search-page-form > .icon {
+  position:absolute;
+  left:14px;
+  width:18px;
+  height:18px;
+  color:var(--text-3);
+  pointer-events:none;
+}
+
+.search-page-form input:not([type="checkbox"]) {
+  min-height:48px;
+  padding-left:42px;
+  border-radius:999px;
+  background:var(--surface-2);
+}
+
+.search-page-form .search-suggest {
+  left:0;
+  width:auto;
+}
+
+.search-results {
+  display:grid;
+  gap:40px;
+}
+
+.search-group .grid > .search-none {
+  grid-column:1 / -1;
+  margin:0;
+}
+
+.appbar-actions {
+  display:flex;
+  align-items:center;
+  gap:4px;
+  flex:none;
+}
+
+.avatar-btn {
+  display:grid;
+  place-items:center;
+  width:44px;
+  height:44px;
+  padding:0;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+}
+
+.avatar-btn .icon {
+  box-sizing:content-box;
+  width:18px;
+  height:18px;
+  padding:7px;
+  border-radius:999px;
+  background:var(--surface-3);
+  color:var(--text);
+  transition:background-color var(--fast) var(--ease);
+}
+
+.avatar-btn:hover .icon {
+  background:#3a3a45;
+}
+
+.menu {
+  position:fixed;
+  inset:calc(var(--appbar-h) - 6px) var(--gutter) auto auto;
+  width:264px;
+  margin:0;
+  padding:6px;
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius-lg);
+  background:var(--surface);
+  color:var(--text);
+  box-shadow:var(--shadow-lg);
+}
+
+.menu:popover-open {
+  display:grid;
+  gap:2px;
+  animation:pop-in var(--base) var(--ease);
+}
+
+.menu-identity {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:10px 12px 4px;
+  min-width:0;
+}
+
+#account-close { margin-left: auto; flex: none; }
+
+.menu-identity > div {
+  display:grid;
+  min-width:0;
+}
+
+.menu-identity strong {
+  overflow:hidden;
+  font-size:var(--fs-sm);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.menu-identity small {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+.menu-avatar {
+  display:grid;
+  place-items:center;
+  flex:none;
+  width:36px;
+  height:36px;
+  border-radius:50%;
+  background:var(--accent-soft);
+  color:var(--accent);
+  font-weight:700;
+  text-transform:uppercase;
+}
+
+/* The status line lines up with the menu items below it (dot in the 18 px icon column, text with their labels),
+   instead of floating at its own 60 px indent (live audit round 2). */
+.menu-identity + .menu-status {
+  padding-top:6px;
+}
+
+.menu-status > .status-dot {
+  flex:none;
+  margin-inline:5px;
+}
+
+.menu-status {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  margin-bottom:4px;
+  padding:12px 12px 14px;
+  border-bottom:1px solid var(--line);
+}
+
+.menu-status strong {
+  display:block;
+  font-size:var(--fs-sm);
+}
+
+.menu-status small {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+.menu-item {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  width:100%;
+  min-height:44px;
+  padding:0 12px;
+  border:0;
+  border-radius:var(--radius-sm);
+  background:transparent;
+  color:var(--text-2);
+  font-size:var(--fs-base);
+  font-weight:550;
+  text-align:left;
+}
+
+.menu-item:hover,
+.menu-item:focus-visible {
+  background:rgb(255 255 255 / 0.07);
+  color:var(--text);
+}
+
+.menu-item .icon {
+  width:18px;
+  height:18px;
+}
+
+.status-dot {
+  display:inline-block;
+  width:8px;
+  height:8px;
+  flex:none;
+  border-radius:999px;
+  background:var(--text-3);
+}
+
+.status-dot.is-ok {
+  background:var(--success);
+  box-shadow:0 0 0 3px rgb(74 222 128 / 0.18);
+}
+
+.status-dot.is-bad {
+  background:var(--danger);
+  box-shadow:0 0 0 3px rgb(248 113 113 / 0.18);
+}
+
+.status-dot.is-warn {
+  background:var(--warning);
+  box-shadow:0 0 0 3px rgb(251 191 36 / 0.18);
+}
+
+/* Shown in the header only while a service people depend on is down; opens the account menu's status. */
+.health-badge {
+  color:var(--warning);
+}
+
+.health-badge:hover {
+  background:rgb(251 191 36 / 0.1);
+}
+
+.tabbar {
+  display:none;
+}
+
+/* ---------- Hero ---------- */
+
+.hero {
+  position:relative;
+  display:flex;
+  align-items:flex-end;
+  min-height:min(62vh, 560px);
+  padding:calc(var(--appbar-h) + 32px) var(--gutter) 32px;
+  overflow:hidden;
+  background:radial-gradient(ellipse at 70% 20%, #10202a 0%, var(--bg) 70%);
+}
+
+.hero-art {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  max-width:none;
+  object-fit:cover;
+  object-position:center 25%;
+  opacity:0;
+  /* Short: the 700 ms fade held the Home LCP back by 0.7–1.3 s on phones (live audit round 2). */
+  transition:opacity 200ms var(--ease);
+}
+
+.hero-art.is-loaded {
+  opacity:1;
+}
+
+.hero-scrim {
+  position:absolute;
+  inset:0;
+  background:
+    linear-gradient(90deg, rgb(10 10 12 / 0.92) 0%, rgb(10 10 12 / 0.62) 35%, rgb(10 10 12 / 0) 72%),
+    linear-gradient(0deg, var(--bg) 0%, rgb(10 10 12 / 0) 42%);
+}
+
+.hero-content {
+  position:relative;
+  display:grid;
+  gap:16px;
+  width:min(620px, 100%);
+  max-width:var(--content-max);
+}
+
+.hero.is-loading .hero-content {
+  gap:14px;
+}
+
+/* Phones: a real hero is as tall as its content (about 480 px), taller than min(56vh, 480px) on most phones, so the
+   placeholder reserves that much and the rows below don't drop 72–108 px when the picks arrive (CLS 0.054). */
+@media (max-width: 767px) {
+  .hero.is-loading {
+    min-height:300px;
+  }
+}
+
+.hero-title {
+  font-size:var(--fs-hero);
+  font-weight:750;
+  letter-spacing:-0.035em;
+  line-height:1;
+}
+
+.hero-desc {
+  display:-webkit-box;
+  max-width:54ch;
+  overflow:hidden;
+  color:var(--text-2);
+  font-size:var(--fs-md);
+  line-height:1.55;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:3;
+  line-clamp:3;
+}
+
+.hero-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:10px;
+  margin-top:6px;
+}
+
+.meta-row {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px 14px;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-weight:500;
+  font-variant-numeric:tabular-nums;
+}
+
+.meta-sm {
+  gap:4px 12px;
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+.rating {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  color:var(--text);
+  font-weight:600;
+}
+
+.rating .icon {
+  width:14px;
+  height:14px;
+  color:var(--gold);
+}
+
+.tag {
+  padding:2px 7px;
+  border:1px solid var(--line-strong);
+  border-radius:4px;
+  color:var(--text-2);
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:0.04em;
+  text-transform:uppercase;
+}
+
+/* ---------- Shelves and cards ---------- */
+
+.page.home-rows {
+  position:relative;
+  z-index:1;
+  margin-top:0;
+  padding-top:12px;
+}
+
+.shelf {
+  margin-bottom:clamp(28px, 3.6vw, 44px);
+}
+
+.shelf-head {
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:16px;
+  margin-bottom:12px;
+}
+
+.shelf-head h2 {
+  font-size:clamp(1.0625rem, 0.95rem + 0.4vw, 1.3125rem);
+  font-weight:650;
+}
+
+.shelf-link {
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  min-height:32px;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-weight:600;
+  transition:color var(--fast) var(--ease);
+}
+
+.shelf-link:hover {
+  color:var(--text);
+}
+
+.shelf-link .icon {
+  width:16px;
+  height:16px;
+}
+
+.rail-wrap {
+  position:relative;
+  margin-inline:calc(-1 * var(--gutter));
+}
+
+.rail {
+  --card-w:clamp(128px, 12.5vw, 184px);
+  display:grid;
+  grid-auto-columns:var(--card-w);
+  grid-auto-flow:column;
+  gap:clamp(10px, 1vw, 16px);
+  padding:6px var(--gutter) 10px;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scroll-padding-inline:var(--gutter);
+  scroll-snap-type:x mandatory;
+  scrollbar-width:none;
+}
+
+.rail::-webkit-scrollbar {
+  display:none;
+}
+
+.rail > * {
+  /* Contain absolutely positioned children (e.g. visually-hidden labels); otherwise they escape the
+     rail's scroll clipping and make the whole page scroll sideways on phones. */
+  position:relative;
+  scroll-snap-align:start;
+}
+
+.rail-wide {
+  --card-w:clamp(240px, 22vw, 340px);
+}
+
+.rail-nav {
+  position:absolute;
+  top:6px;
+  bottom:56px;
+  z-index:2;
+  display:grid;
+  place-items:center;
+  width:max(var(--gutter), 44px);
+  padding:0;
+  border:0;
+  color:var(--text);
+  opacity:0;
+  transition:opacity var(--base) var(--ease);
+}
+
+.rail-nav .icon {
+  width:28px;
+  height:28px;
+  stroke-width:2.25;
+}
+
+.rail-nav.prev {
+  left:0;
+  background:linear-gradient(90deg, rgb(10 10 12 / 0.9), rgb(10 10 12 / 0));
+}
+
+.rail-nav.next {
+  right:0;
+  background:linear-gradient(270deg, rgb(10 10 12 / 0.9), rgb(10 10 12 / 0));
+}
+
+@media (hover: hover) {
+  .rail-wrap:hover .rail-nav {
+    opacity:1;
+  }
+}
+
+@media (hover: none) {
+  .rail-nav {
+    display:none;
+  }
+}
+
+.card {
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  min-width:0;
+  padding:0;
+  border:0;
+  background:transparent;
+  text-align:left;
+}
+
+.card:focus-visible {
+  outline:none;
+}
+
+.poster {
+  position:relative;
+  aspect-ratio:2 / 3;
+  overflow:hidden;
+  border-radius:var(--radius);
+  background:var(--surface);
+  box-shadow:inset 0 0 0 1px var(--line);
+  transition:
+    transform var(--base) var(--ease),
+    box-shadow var(--base) var(--ease);
+}
+
+.card-wide .poster {
+  aspect-ratio:16 / 9;
+}
+
+.poster .card-preview {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  pointer-events:none;
+  opacity:0;
+}
+.poster.is-previewing .card-preview {
+  opacity:1;
+}
+.card .poster.is-previewing .play-overlay {
+  opacity:0;
+}
+.poster img {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  opacity:0;
+  transition:opacity 320ms var(--ease);
+}
+
+.poster img.is-loaded {
+  opacity:1;
+}
+
+@media (hover: hover) {
+  .card:hover .poster {
+    transform:translateY(-4px);
+    box-shadow:
+      0 0 0 1px var(--line-strong),
+      0 14px 32px rgb(0 0 0 / 0.5);
+  }
+}
+
+.card:focus-visible .poster {
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent);
+}
+
+.poster-fallback {
+  position:absolute;
+  inset:0;
+  display:grid;
+  place-content:center;
+  justify-items:center;
+  gap:10px;
+  padding:16px;
+  background:linear-gradient(160deg, hsl(var(--hue, 230) 32% 22%), hsl(calc(var(--hue, 230) + 40) 28% 11%));
+  color:rgb(255 255 255 / 0.86);
+  font-size:var(--fs-sm);
+  font-weight:600;
+  line-height:1.3;
+  text-align:center;
+  overflow-wrap:anywhere;
+}
+
+.poster-fallback .icon {
+  width:26px;
+  height:26px;
+  opacity:0.6;
+}
+
+.poster-badge {
+  position:absolute;
+  top:8px;
+  left:8px;
+  padding:3px 7px;
+  border-radius:4px;
+  /* Solid, not a backdrop blur: blurring under every badge was most of the compositor's work while scrolling. */
+  background:rgb(10 10 12 / 0.84);
+  color:var(--text);
+  font-size:10px;
+  font-weight:700;
+  letter-spacing:0.06em;
+  text-transform:uppercase;
+}
+
+.play-overlay {
+  position:absolute;
+  inset:0;
+  display:grid;
+  place-items:center;
+  background:rgb(10 10 12 / 0.35);
+  opacity:0;
+  transition:opacity var(--base) var(--ease);
+}
+
+.play-overlay .icon {
+  box-sizing:content-box;
+  width:20px;
+  height:20px;
+  padding:14px;
+  border-radius:999px;
+  background:rgb(255 255 255 / 0.94);
+  color:#0a0a0c;
+}
+
+.card:hover .play-overlay,
+.card:focus-visible .play-overlay {
+  opacity:1;
+}
+
+.resume-bar {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  height:4px;
+  background:rgb(255 255 255 / 0.22);
+}
+
+.resume-bar span {
+  display:block;
+  height:100%;
+  background:var(--brand-gradient);
+}
+
+.card-body {
+  display:grid;
+  gap:3px;
+  min-width:0;
+  padding:0 2px;
+}
+
+.card-title {
+  overflow:hidden;
+  color:var(--text);
+  font-size:var(--fs-sm);
+  font-weight:600;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.card-meta {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-variant-numeric:tabular-nums;
+}
+
+.card-meta .rating {
+  color:var(--text-2);
+  font-weight:550;
+}
+
+.card-meta .rating .icon {
+  width:12px;
+  height:12px;
+}
+
+.card.is-skeleton .card-body {
+  gap:8px;
+  padding-top:2px;
+}
+
+.card.is-skeleton .sk-line {
+  height:10px;
+}
+
+/* ---------- Pages and toolbars ---------- */
+
+.page {
+  max-width:var(--content-max);
+  margin:0 auto;
+  padding:clamp(24px, 3vw, 40px) var(--gutter) 72px;
+}
+
+.page-header {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:16px 24px;
+  margin-bottom:24px;
+}
+
+.page-header h1 {
+  font-size:var(--fs-xl);
+  font-weight:700;
+  letter-spacing:-0.03em;
+}
+
+.page-header .count {
+  margin-left:6px;
+  color:var(--text-3);
+  font-weight:500;
+}
+
+.page-sub {
+  max-width:62ch;
+  margin-top:6px;
+  color:var(--text-2);
+}
+
+.page-sub:empty {
+  display:none;
+}
+
+.toolbar {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  margin-bottom:20px;
+}
+
+.toolbar-fields {
+  flex-wrap:wrap;
+}
+
+.chips {
+  display:flex;
+  flex:1;
+  gap:8px;
+  min-width:0;
+  padding:2px;
+  overflow-x:auto;
+  scrollbar-width:none;
+}
+
+.chips::-webkit-scrollbar {
+  display:none;
+}
+
+.chip {
+  flex:none;
+  min-height:36px;
+  padding:0 14px;
+  border:1px solid var(--line-strong);
+  border-radius:999px;
+  background:transparent;
+  color:var(--text-2);
+  font-size:var(--fs-base);
+  font-weight:550;
+  transition:
+    background-color var(--fast) var(--ease),
+    color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease);
+}
+
+.chip:hover {
+  border-color:rgb(255 255 255 / 0.3);
+  color:var(--text);
+}
+
+.chip[aria-pressed="true"] {
+  border-color:var(--text);
+  background:var(--text);
+  color:#0a0a0c;
+}
+
+.select-wrap {
+  flex:none;
+  display:block;
+}
+
+.select-wrap select {
+  width:auto;
+  min-width:156px;
+}
+
+.select-sm select {
+  min-height:36px;
+  min-width:130px;
+  padding-block:6px;
+  font-size:var(--fs-sm);
+}
+
+.input-icon {
+  position:relative;
+  display:block;
+  flex:1 1 240px;
+  min-width:0;
+}
+
+.input-icon .icon {
+  position:absolute;
+  top:50%;
+  left:14px;
+  width:18px;
+  height:18px;
+  color:var(--text-3);
+  transform:translateY(-50%);
+  pointer-events:none;
+}
+
+.input-icon input:not([type="checkbox"]) {
+  padding-left:42px;
+}
+
+.segmented {
+  display:inline-flex;
+  padding:4px;
+  border-radius:999px;
+  background:var(--surface);
+  border:1px solid var(--line);
+}
+
+.segmented a {
+  display:inline-flex;
+  align-items:center;
+  min-height:36px;
+  padding:0 16px;
+  border-radius:999px;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-weight:600;
+}
+
+.segmented a[aria-current] {
+  background:var(--surface-3);
+  color:var(--text);
+}
+
+.status-line {
+  margin:-6px 0 18px;
+  color:var(--text-3);
+  font-size:var(--fs-sm);
+}
+
+.status-line:empty {
+  display:none;
+}
+
+/* Library: "Download status is unavailable…" sat on top of the count, which is pulled up by its negative margin. */
+#library-notice:empty {
+  display:none;
+}
+
+#library-notice:not(:empty) {
+  margin:0 0 8px;
+}
+
+#library-notice:not(:empty) + .status-line {
+  margin-top:0;
+}
+
+.grid {
+  display:grid;
+  grid-template-columns:repeat(auto-fill, minmax(152px, 1fr));
+  gap:28px 16px;
+}
+
+.grid > .empty {
+  grid-column:1 / -1;
+}
+
+/* A load that outlives its skeleton says so (see escalateWhenSlow in app.js). */
+.slow-load {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px 14px;
+  grid-column:1 / -1;
+  flex:0 0 auto;
+  align-self:center;
+  padding:14px 16px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+}
+
+.pager {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:16px;
+  margin-top:36px;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-variant-numeric:tabular-nums;
+}
+
+.empty {
+  display:grid;
+  justify-items:center;
+  gap:10px;
+  padding:clamp(40px, 7vw, 72px) 24px;
+  text-align:center;
+}
+
+.empty-icon {
+  display:grid;
+  place-items:center;
+  width:56px;
+  height:56px;
+  margin-bottom:6px;
+  border-radius:999px;
+  background:var(--surface-2);
+  color:var(--text-2);
+}
+
+.empty-icon .icon {
+  width:24px;
+  height:24px;
+}
+
+.empty h2 {
+  font-size:var(--fs-md);
+  font-weight:650;
+}
+
+.empty p {
+  max-width:46ch;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+}
+
+.empty .btn {
+  margin-top:10px;
+}
+
+.empty.is-error .empty-icon {
+  background:var(--danger-soft);
+  color:var(--danger);
+}
+
+.row-skeleton {
+  display:grid;
+  gap:10px;
+  padding:16px;
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.row-skeleton .sk-line {
+  height:10px;
+}
+
+/* ---------- Panels ---------- */
+
+.panel {
+  display:grid;
+  align-content:start;
+  gap:16px;
+  padding:clamp(18px, 2vw, 24px);
+  border:1px solid var(--line);
+  border-radius:var(--radius-lg);
+  background:var(--bg-elevated);
+}
+
+.panel h2 {
+  font-size:var(--fs-md);
+  font-weight:650;
+}
+
+.panel-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  margin:-8px -8px 0 0;
+}
+
+.panel-title {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.panel-icon {
+  display:grid;
+  place-items:center;
+  width:34px;
+  height:34px;
+  border-radius:var(--radius-sm);
+  background:var(--surface-2);
+  color:var(--text-2);
+}
+
+.panel-icon .icon {
+  width:18px;
+  height:18px;
+}
+
+.panel .empty {
+  padding:28px 12px;
+}
+
+.stack {
+  display:grid;
+  gap:16px;
+}
+
+.two-col {
+  display:grid;
+  grid-template-columns:minmax(0, 1fr) minmax(0, 1fr);
+  gap:20px;
+  margin-bottom:20px;
+}
+
+.cards {
+  display:grid;
+  grid-template-columns:repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap:20px;
+}
+
+.panel.is-skeleton {
+  gap:14px;
+  min-height:180px;
+}
+
+.note {
+  display:flex;
+  align-items:flex-start;
+  gap:10px;
+  padding:12px 14px;
+  border-radius:var(--radius);
+  background:var(--surface);
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+}
+
+.note .icon {
+  width:18px;
+  height:18px;
+  margin-top:1px;
+  color:var(--text-3);
+}
+
+.note-warn {
+  background:rgb(251 191 36 / 0.08);
+  color:#fcd98a;
+}
+
+.note-warn .icon {
+  color:var(--warning);
+}
+
+.note-live {
+  background:rgb(56 189 248 / 0.08);
+}
+
+.note-live .spinner {
+  flex:none;
+  width:14px;
+  height:14px;
+  margin-top:2px;
+  border:2px solid var(--text-3);
+  border-top-color:transparent;
+  border-radius:50%;
+  animation:player-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .note-live .spinner {
+    animation:none;
+    border-top-color:var(--text-3);
+  }
+}
+
+.kv {
+  display:grid;
+  grid-template-columns:max-content minmax(0, 1fr);
+  gap:12px 24px;
+  margin:0;
+  font-size:var(--fs-sm);
+}
+
+.kv dt {
+  color:var(--text-3);
+}
+
+.kv dd {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin:0;
+  font-weight:500;
+  overflow-wrap:anywhere;
+}
+
+.volume {
+  display:grid;
+  gap:8px;
+}
+
+.volume-head {
+  display:flex;
+  justify-content:space-between;
+  gap:12px;
+  font-size:var(--fs-base);
+  font-weight:550;
+}
+
+.volume-head small {
+  color:var(--text-3);
+  font-weight:450;
+  font-variant-numeric:tabular-nums;
+}
+
+/* Day 21 (U21-8, layout shift 0.052): the footer waits, unseen, while Settings' panels are placeholders, so it doesn't
+   jump down when they come in (app.js loadSystem sets aria-busy). */
+#system-cards[aria-busy="true"] + .system-foot {
+  visibility:hidden;
+}
+
+.system-foot {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  margin-top:28px;
+  padding-top:20px;
+  border-top:1px solid var(--line);
+}
+
+.system-foot a,
+.player-note a {
+  color:var(--text);
+  text-decoration:underline;
+  text-decoration-color:var(--line-strong);
+  text-underline-offset:3px;
+}
+
+.source-list {
+  display:grid;
+  gap:8px;
+}
+
+.source {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:10px 10px 10px 12px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.source-icon {
+  display:grid;
+  place-items:center;
+  width:36px;
+  height:36px;
+  flex:none;
+  border-radius:var(--radius-sm);
+  background:var(--surface-3);
+  color:var(--text-2);
+}
+
+.source-icon .icon {
+  width:18px;
+  height:18px;
+}
+
+.source-text {
+  flex:1;
+  min-width:0;
+}
+
+.source-text h3 {
+  overflow:hidden;
+  font-size:var(--fs-sm);
+  font-weight:600;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.source-text p {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+/* ---------- Progress ---------- */
+
+.progress {
+  height:6px;
+  overflow:hidden;
+  border-radius:999px;
+  background:rgb(255 255 255 / 0.08);
+}
+
+.progress-fill {
+  height:100%;
+  border-radius:inherit;
+  background:var(--brand-gradient);
+  transition:width 500ms var(--ease);
+}
+
+.progress.is-done .progress-fill {
+  background:var(--success);
+}
+
+.progress.is-paused .progress-fill {
+  background:var(--text-3);
+}
+
+.progress.is-error .progress-fill {
+  background:var(--danger);
+}
+
+/* ---------- Title sheet ---------- */
+
+dialog {
+  padding:0;
+  border:1px solid var(--line);
+  color:var(--text);
+  background:var(--bg-elevated);
+  box-shadow:var(--shadow-lg);
+}
+
+dialog[open] {
+  animation:sheet-in 260ms var(--ease);
+}
+
+/* A plain dim, not a blur: re-blurring the whole page behind an open sheet cost 40-85% of compositor work. */
+dialog::backdrop {
+  background:rgb(0 0 0 / 0.78);
+}
+
+.title-sheet {
+  --sheet-bar-h:72px;
+  scroll-padding-top:calc(var(--sheet-bar-h) + 120px);
+  width:min(1000px, calc(100vw - 32px));
+  max-width:none;
+  max-height:calc(100dvh - 48px);
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  border-radius:var(--radius-lg);
+}
+
+/* Under the player (coverSheet in app.js): kept open for Back, but neither it nor its dim is painted or drawn.
+   Not display: none, which would lose its scroll position and replay the open animation on the way back. Not
+   content-visibility:hidden either: on this open modal dialog it crashed Chrome 142's renderer (round-4 tests). */
+.title-sheet.is-covered {
+  visibility:hidden;
+}
+
+.title-sheet.is-covered::backdrop {
+  display:none;
+}
+
+/* The close button rides a bar that stays clear over the hero and turns solid, with the title, once the
+   headline scrolls beneath it. Content then passes under the bar instead of under a floating ×. */
+.title-sheet > .sheet-bar {
+  position:sticky;
+  top:0;
+  z-index:5;
+  display:flex;
+  align-items:center;
+  gap:12px;
+  height:72px;
+  padding:14px 14px 14px clamp(20px, 4vw, 40px);
+  border-bottom:1px solid transparent;
+  pointer-events:none;
+  transition:
+    background-color var(--base) var(--ease),
+    border-color var(--base) var(--ease);
+}
+
+.sheet-bar .dialog-close {
+  display:grid;
+  margin-left:auto;
+  pointer-events:auto;
+}
+
+.sheet-bar-title {
+  overflow:hidden;
+  min-width:0;
+  font-weight:650;
+  white-space:nowrap;
+  text-overflow:ellipsis;
+  opacity:0;
+  transition:opacity var(--base) var(--ease);
+}
+
+.title-sheet.is-scrolled > .sheet-bar {
+  border-bottom-color:var(--line);
+  background:rgb(18 18 22 / 0.95);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  pointer-events:auto;
+}
+
+.title-sheet.is-scrolled .sheet-bar-title {
+  opacity:1;
+}
+
+#title-content {
+  margin-top:-72px;
+}
+
+/* The synopsis's first sentence under the name: one line on desktop, two on a phone. */
+.title-tagline {
+  display:-webkit-box;
+  max-width:72ch;
+  margin:0;
+  overflow:hidden;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:3; /* the sentence is at most 220 characters: whole on desktop */
+  line-clamp:3;
+}
+
+/* A film whose one-sentence synopsis is in the header has an empty main column: on one-column (phone) layouts it
+   would leave an empty band above the credits (the body is one column at 900 px and below). */
+@media (max-width: 900px) {
+  .title-main:not(:has(> :not([hidden]))) {
+    display:none;
+  }
+}
+
+.title-tagline.is-whole {
+  display:block;
+  -webkit-line-clamp:unset;
+  line-clamp:none;
+}
+
+/* Under "Get & play": it downloads first, and about how long that takes. */
+.play-hint {
+  margin:-4px 0 0;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+}
+
+.play-hint[hidden] {
+  display:none;
+}
+
+/* Holds Play's place until the library has answered: a button-shaped shimmer, never a guess. */
+.btn-skeleton {
+  display:inline-block;
+  width:132px;
+  height:44px;
+  border-radius:var(--radius);
+}
+
+.btn-spinner {
+  flex:none;
+  width:16px;
+  height:16px;
+  border:2px solid currentColor;
+  border-top-color:transparent;
+  border-radius:50%;
+  animation:player-spin 0.9s linear infinite;
+}
+
+.btn[aria-busy="true"] {
+  cursor:progress;
+}
+
+.season-completion.is-checking::before {
+  content:"";
+  display:inline-block;
+  width:10px;
+  height:10px;
+  margin-right:8px;
+  border:2px solid var(--text-3);
+  border-top-color:transparent;
+  border-radius:50%;
+  vertical-align:-1px;
+  animation:player-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-spinner,
+  .season-completion.is-checking::before {
+    animation:none;
+    border-top-color:currentColor;
+  }
+}
+
+.title-hero {
+  position:relative;
+  display:flex;
+  align-items:flex-end;
+  min-height:clamp(340px, 44vw, 480px);
+  padding:96px clamp(20px, 4vw, 40px) 28px;
+  overflow:hidden;
+}
+
+.title-art,
+.title-art-fallback {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  max-width:none;
+  object-fit:cover;
+  object-position:center 20%;
+}
+
+.title-art {
+  opacity:0;
+  transition:opacity 400ms var(--ease);
+}
+
+.title-art.is-loaded {
+  opacity:1;
+}
+
+.title-art-fallback {
+  background:radial-gradient(ellipse at 70% 0%, #182c38 0%, var(--bg-elevated) 70%);
+}
+
+.title-scrim {
+  position:absolute;
+  inset:0 0 -1px;
+  background:
+    linear-gradient(0deg, var(--bg-elevated) 0%, rgb(18 18 22 / 0.7) 40%, rgb(18 18 22 / 0) 75%),
+    linear-gradient(90deg, rgb(18 18 22 / 0.7) 0%, rgb(18 18 22 / 0) 60%);
+}
+
+.title-hero-content {
+  position:relative;
+  display:flex;
+  align-items:flex-end;
+  gap:28px;
+  width:100%;
+}
+
+/* Day 20: a poster standing in for a missing backdrop (no poster card over the display image any more) */
+.title-art.is-poster {
+  object-position:center 15%;
+}
+
+.title-headline {
+  display:grid;
+  gap:14px;
+  min-width:0;
+}
+
+.title-headline h2 {
+  font-size:clamp(1.75rem, 1.2rem + 2vw, 2.75rem);
+  font-weight:750;
+  letter-spacing:-0.03em;
+}
+
+.title-body {
+  display:grid;
+  grid-template-columns:minmax(0, 1fr) 260px;
+  gap:40px;
+  padding:12px clamp(20px, 4vw, 40px) 40px;
+}
+
+.title-main {
+  display:grid;
+  align-content:start;
+  gap:32px;
+  min-width:0;
+}
+
+.synopsis {
+  max-width:68ch;
+  color:var(--text-2);
+  font-size:var(--fs-md);
+  line-height:1.65;
+}
+
+.title-section {
+  display:grid;
+  gap:14px;
+  scroll-margin-top:72px;
+}
+
+.title-section[hidden] {
+  display:none;
+}
+
+.title-section h3 {
+  font-size:var(--fs-md);
+  font-weight:650;
+}
+
+.section-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+}
+
+.title-aside {
+  display:grid;
+  align-content:start;
+  gap:28px;
+}
+
+/* Day 28 round 2 (docs/UI.md): a show's episodes take the sheet's width (credits go under them), and the season
+   picker stays in reach under the bar while the list scrolls */
+.title-body:has(.collection-episodes) {
+  grid-template-columns:minmax(0, 1fr);
+}
+
+.collection-episodes .episode-toolbar {
+  position:sticky;
+  top:var(--sheet-bar-h, 72px);
+  z-index:4;
+  padding:8px 0;
+  background:var(--bg-elevated);
+}
+
+.credits {
+  display:grid;
+  gap:4px;
+  margin:0;
+  font-size:var(--fs-sm);
+}
+
+.credits dt {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-weight:600;
+}
+
+.credits dd {
+  margin:0 0 12px;
+  color:var(--text-2);
+}
+
+.aside-block {
+  display:grid;
+  gap:10px;
+}
+
+.aside-block h3 {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-weight:600;
+}
+
+/* Day 28: a lone "Choose a version" sits under its heading, not centred in the column */
+.aside-block[hidden] {
+  display:none;
+}
+
+.aside-block > .btn-quiet {
+  justify-self:start;
+  padding-inline:0;
+}
+
+.local-match {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:10px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.local-match strong {
+  display:block;
+  font-size:var(--fs-sm);
+  font-weight:600;
+  overflow-wrap:anywhere;
+}
+
+.local-match small {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+/* Day 20 (U20-9): "Added by you" on its own line under the copy's quality. */
+.local-match small.local-added {
+  display:block;
+  margin-top:2px;
+}
+
+/* Day 6: the administrator's "Copy again for Apple" under a library copy (app.js copyAgainControl). */
+.copy-again {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px 10px;
+  margin-top:6px;
+  font-size:var(--fs-xs);
+}
+
+.copy-again[hidden] {
+  display:none;
+}
+
+.icon-btn-solid {
+  background:var(--text);
+  color:#0a0a0c;
+}
+
+.icon-btn-solid:hover {
+  background:#dcdce2;
+  color:#0a0a0c;
+}
+
+.icon-btn-solid .icon {
+  width:18px;
+  height:18px;
+}
+
+.episode-list {
+  display:grid;
+  margin:0;
+  padding:0;
+  list-style:none;
+}
+
+.episode {
+  display:grid;
+  grid-template-columns:44px 160px minmax(0,1fr) auto;
+  align-items:center;
+  gap:16px;
+  min-height:60px;
+  padding:10px 0;
+  border-bottom:1px solid var(--line);
+  scroll-margin-top:200px; /* day 28: clear of the sheet bar and the sticky season picker */
+}
+
+
+.episode-text { min-width:0; }
+
+.episode-text h4 {
+  font-size:var(--fs-base);
+  font-weight:600;
+}
+
+.episode-text small {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+/* Day 28 round 2 (docs/UI.md): a frame, two lines of synopsis, and an icon button (its name says Play S1 E2 …) */
+
+
+.episode-thumb {
+  grid-row:1 / 3;
+  aspect-ratio:16 / 9;
+  overflow:hidden;
+  border-radius:6px;
+  background:var(--surface-2);
+}
+
+.episode-thumb img {
+  width:100%;
+  height:100%;
+  object-fit:cover;
+}
+
+.episode-overview {
+  color:var(--text-2);
+  font-size:var(--fs-base);
+  line-height:1.5;
+}
+
+.episode .btn-sm {
+  width:44px;
+  min-height:44px;
+  padding:0;
+  gap:0;
+  font-size:0;
+}
+
+/* The desk's review: a press in progress says so ("Starting…", "Still working…", "Waiting for your answer"). */
+.episode .btn-sm[aria-busy="true"] {
+  width:auto;
+  padding-inline:12px;
+  gap:6px;
+  font-size:inherit;
+}
+
+.episode .btn.btn-sm[aria-busy="true"] > span {
+  display:inline;
+}
+
+/* Recovery actions need words; an unlabelled refresh/search icon is not a choice. */
+.episode-actions .btn-sm,
+.episode .episode-replace {
+  width:auto;
+  padding-inline:10px;
+  gap:6px;
+  font-size:var(--fs-sm);
+}
+
+
+.episode-index, .episode-placeholder { display:none; }
+@media (min-width:641px) {
+  .episode { min-height:122px; padding:16px 0; border-color:var(--line-strong); }
+  .episode-index, .episode-placeholder { display:block; grid-row:1 / 3; color:var(--text-2); }
+  .episode-text { grid-column:3; grid-row:1; }
+  .episode-text h4 { font-size:var(--fs-md); }
+  .episode-code, .episode-no-file .episode-state { display:none; }
+  .episode-thumb, .episode-placeholder { grid-column:2; }
+  .episode-overview { grid-column:3; grid-row:2; font-size:16px; max-width:68ch; }
+  .episode > :is(.btn, .episode-actions, [data-ep-action]) { grid-column:4; grid-row:1 / 3; justify-self:end; }
+}
+
+/* ---------- Releases ---------- */
+
+.release-list {
+  display:grid;
+  gap:8px;
+}
+
+.release-list:empty {
+  display:none;
+}
+
+.release {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding:12px 12px 12px 16px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.release-text {
+  display:grid;
+  gap:6px;
+  min-width:0;
+}
+
+.release-text h4 {
+  display:-webkit-box;
+  overflow:hidden;
+  font-size:var(--fs-base);
+  font-weight:550;
+  letter-spacing:0;
+  line-height:1.4;
+  overflow-wrap:anywhere;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+  line-clamp:2;
+}
+
+.seeds {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+}
+
+.seeds .icon {
+  width:13px;
+  height:13px;
+}
+
+.seeds.is-good {
+  color:var(--success);
+}
+
+.seeds.is-low {
+  color:var(--warning);
+}
+
+/* ---------- Version chooser and watch readiness ---------- */
+
+.primary-slot {
+  display:contents;
+}
+
+.chooser-title {
+  display:grid;
+  gap:2px;
+}
+
+.chooser,
+.chooser-status {
+  display:grid;
+  gap:12px;
+}
+
+.chooser-status:empty {
+  display:none;
+}
+
+.choice-list {
+  display:grid;
+  gap:8px;
+  margin:0;
+  padding:0;
+  list-style:none;
+}
+
+.choice {
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.choice.is-recommended {
+  border-color:rgb(56 189 248 / 0.45);
+  background:linear-gradient(180deg, rgb(94 234 212 / 0.07), rgb(56 189 248 / 0.02)), var(--surface);
+}
+
+.choice.is-unavailable .choice-main {
+  opacity:0.6;
+}
+
+.choice-row {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding:14px 14px 12px 16px;
+}
+
+.choice-main {
+  display:grid;
+  gap:6px;
+  min-width:0;
+}
+
+.choice-head {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+}
+
+.choice-head strong {
+  font-size:var(--fs-base);
+  font-weight:650;
+  letter-spacing:-0.01em;
+}
+
+.choice-meta {
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-variant-numeric:tabular-nums;
+}
+
+.choice-tags {
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+}
+
+.choice-tags .tag,
+.choice-head .tag {
+  font-size:var(--fs-xs);
+  font-weight:550;
+  letter-spacing:0;
+  text-transform:none;
+}
+
+.tag.is-good {
+  border-color:rgb(74 222 128 / 0.35);
+  color:var(--success);
+}
+
+.tag.is-warn {
+  border-color:rgb(251 191 36 / 0.35);
+  color:#fcd98a;
+}
+
+.tag.is-accent {
+  border-color:transparent;
+  background:var(--accent-soft);
+  color:var(--accent);
+}
+
+.choice-more,
+.diagnostics {
+  font-size:var(--fs-sm);
+}
+
+.choice-more {
+  border-top:1px solid var(--line);
+}
+
+.choice-more summary,
+.diagnostics summary {
+  padding:10px 16px;
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-weight:600;
+  cursor:pointer;
+  list-style-position:inside;
+}
+
+.choice-more summary:hover,
+.diagnostics summary:hover {
+  color:var(--text-2);
+}
+
+.alt {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:10px 16px;
+  border-top:1px solid var(--line);
+}
+
+.alt-text {
+  display:grid;
+  gap:4px;
+  min-width:0;
+}
+
+.alt-name,
+.release-file {
+  color:var(--text-2);
+  font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size:var(--fs-xs);
+  overflow-wrap:anywhere;
+}
+
+.alt small {
+  font-size:var(--fs-xs);
+}
+
+/* A member's row names the version in words, not a monospace release name. */
+.alt-label {
+  color:var(--text);
+  font-size:var(--fs-sm);
+  font-weight:600;
+}
+
+.pack-group {
+  display:grid;
+  gap:8px;
+  margin-top:8px;
+}
+
+.pack-group h4 {
+  font-size:var(--fs-sm);
+  font-weight:650;
+}
+
+.diagnostics {
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+}
+
+.diagnostics[open] {
+  display:grid;
+  gap:12px;
+  padding-bottom:14px;
+}
+
+.diagnostics > :not(summary) {
+  margin:0 16px;
+}
+
+.diag-list,
+.diag-examples ul {
+  display:grid;
+  gap:4px;
+  padding-left:18px;
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+}
+
+.diag-examples {
+  display:grid;
+  gap:4px;
+}
+
+.diag-examples strong,
+.manual-search > strong {
+  font-size:var(--fs-xs);
+  font-weight:650;
+}
+
+.diag-examples code {
+  color:var(--text-2);
+  overflow-wrap:anywhere;
+}
+
+.manual-search {
+  display:grid;
+  gap:8px;
+  padding-top:12px;
+  border-top:1px solid var(--line);
+}
+
+.empty.empty-inline {
+  padding:28px 16px;
+  border:1px dashed var(--line-strong);
+  border-radius:var(--radius);
+}
+
+.dl-strip {
+  display:grid;
+  gap:10px;
+  padding:12px 14px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface-2);
+}
+
+.dl-strip-head {
+  display:flex;
+  align-items:center;
+  gap:12px;
+}
+
+.dl-strip-head > .icon {
+  flex:none;
+  width:18px;
+  height:18px;
+  color:var(--accent);
+}
+
+.dl-strip.is-ready .dl-strip-head > .icon {
+  color:var(--success);
+}
+
+.dl-strip.is-stalled .dl-strip-head > .icon,
+.dl-strip.is-error .dl-strip-head > .icon {
+  color:var(--warning);
+}
+
+.dl-strip-text {
+  display:grid;
+  flex:1;
+  gap:2px;
+  min-width:0;
+}
+
+.dl-strip-text strong {
+  font-size:var(--fs-sm);
+  font-weight:650;
+}
+
+.dl-strip-text small {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+
+.release-meta {
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+}
+
+@media (max-width: 600px) {
+  .choice-row,
+  .alt {
+    flex-direction:column;
+    align-items:stretch;
+  }
+
+  .choice-row .btn,
+  .alt .btn {
+    justify-content:center;
+  }
+}
+
+/* ---------- Downloads ---------- */
+
+.stats {
+  display:flex;
+  gap:8px;
+}
+
+.stats[hidden] {
+  display:none;
+}
+
+.stat {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-height:36px;
+  padding:0 14px;
+  border:1px solid var(--line);
+  border-radius:999px;
+  background:var(--surface);
+  font-size:var(--fs-sm);
+}
+
+.stat .icon {
+  width:16px;
+  height:16px;
+  color:var(--text-3);
+}
+
+.stat strong {
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+}
+
+.disclosure {
+  gap:0;
+  margin-bottom:20px;
+  padding:0;
+}
+
+.disclosure summary {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  min-height:56px;
+  padding:0 20px;
+  border-radius:var(--radius-lg);
+  font-weight:600;
+  list-style:none;
+  cursor:pointer;
+}
+
+.disclosure summary::-webkit-details-marker {
+  display:none;
+}
+
+.disclosure summary:hover {
+  background:rgb(255 255 255 / 0.03);
+}
+
+.disclosure .chevron {
+  margin-left:auto;
+  color:var(--text-3);
+  transition:transform var(--base) var(--ease);
+}
+
+.disclosure[open] .chevron {
+  transform:rotate(180deg);
+}
+
+.disclosure-body {
+  display:grid;
+  gap:16px;
+  padding:4px 20px 20px;
+}
+
+.disclosure-body .btn {
+  justify-self:start;
+}
+
+.add-grid {
+  display:grid;
+  grid-template-columns:minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items:center;
+  gap:16px;
+}
+
+.or {
+  color:var(--text-3);
+  font-size:var(--fs-sm);
+}
+
+.torrent-list {
+  display:grid;
+  gap:12px;
+  margin:0;
+  padding:0;
+  list-style:none;
+}
+
+.torrent {
+  display:grid;
+  gap:12px;
+  padding:16px 18px;
+  border:1px solid var(--line);
+  border-radius:var(--radius-lg);
+  background:var(--bg-elevated);
+}
+
+.torrent.is-skeleton {
+  gap:12px;
+}
+
+.torrent-head {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:12px;
+}
+
+.torrent-name {
+  padding-top:2px;
+  font-size:var(--fs-base);
+  font-weight:600;
+  letter-spacing:-0.01em;
+  line-height:1.4;
+  overflow-wrap:anywhere;
+}
+
+.torrent-title {
+  min-width:0;
+}
+
+/* The release name: an admin detail under the title. */
+.torrent-release {
+  margin-top:2px;
+  color:var(--text-3);
+  font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size:var(--fs-xs);
+  overflow-wrap:anywhere;
+}
+
+.torrent-actions {
+  display:flex;
+  flex-shrink:0;
+  align-items:center;
+  gap:2px 6px;
+  margin:-8px -10px 0 0;
+}
+
+.torrent-actions[hidden] {
+  display:none;
+}
+
+.torrent-actions .icon {
+  width:18px;
+  height:18px;
+}
+
+/* Active / Finished headings inside the list (only when both kinds are present). */
+.torrent-section h2 {
+  margin:12px 0 -2px;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-weight:600;
+}
+
+.torrent-section:first-child h2 {
+  margin-top:0;
+}
+
+.torrent-section-count {
+  color:var(--text-3);
+  font-weight:500;
+  font-variant-numeric:tabular-nums;
+}
+
+.torrent-meta > [hidden],
+.torrent-stuck[hidden],
+.torrent-menu[hidden],
+.torrent-more [hidden] {
+  display:none;
+}
+
+/* "⋯" holds the admin's seeding choice. */
+.torrent-more {
+  position:relative;
+}
+
+.torrent-menu {
+  position:absolute;
+  top:calc(100% + 4px);
+  right:0;
+  z-index:5;
+  display:grid;
+  min-width:190px;
+  padding:6px;
+  border:1px solid var(--line);
+  border-radius:var(--radius-sm);
+  background:var(--surface-2);
+  box-shadow:var(--shadow-lg);
+}
+
+.torrent-menu button {
+  min-height:44px;
+  padding:0 12px;
+  border-radius:var(--radius-sm);
+  color:var(--text);
+  font-size:var(--fs-sm);
+  text-align:left;
+}
+
+.torrent-menu button:hover,
+.torrent-menu button:focus-visible {
+  background:var(--surface-3);
+}
+
+/* Nobody is sharing this copy: say so, and offer the way out. */
+.torrent-stuck {
+  display:grid;
+  gap:8px;
+  padding:10px 12px;
+  border-radius:var(--radius-sm);
+  background:var(--surface-2);
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+}
+
+.torrent-stuck-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+}
+
+/* Phones: the title gets the full width and the actions take their own row (round-2 audit: Play, a text
+   button and the trash icon crushed titles to about 50 px at 390 px). */
+@media (max-width: 599px) {
+  .torrent-head {
+    flex-wrap:wrap;
+    gap:4px;
+  }
+
+  .torrent-title {
+    flex:1 1 100%;
+  }
+
+  .torrent-actions {
+    flex:1 1 100%;
+    justify-content:flex-end;
+    margin:0 -10px 0 0;
+  }
+
+  /* Day 20 (U20-7): pause and remove are two icons: they stay beside the title (the title wraps, never crushed). */
+  .torrent[data-icon-actions="true"] .torrent-head {
+    flex-wrap:nowrap;
+  }
+
+  .torrent[data-icon-actions="true"] .torrent-title {
+    flex:1 1 auto;
+  }
+
+  .torrent[data-icon-actions="true"] .torrent-actions {
+    flex:none;
+    margin:-8px -10px 0 0;
+  }
+
+  /* Day 21 (U21-8): a finished row's Play (or Open in Library) and remove sit on its status line, beside "In your
+     library", not on a row of their own under the title (the phone rows were three lines tall for two lines of words).
+     Only finished rows show Play, and they have no bar and no stuck note. */
+  .torrent[data-icon-actions="false"] {
+    grid-template-columns:minmax(0, 1fr) auto;
+    align-items:center;
+  }
+
+  .torrent[data-icon-actions="false"] .torrent-head {
+    display:contents;
+  }
+
+  .torrent[data-icon-actions="false"] > :not(.torrent-head):not(.torrent-meta),
+  .torrent[data-icon-actions="false"] .torrent-title {
+    grid-column:1 / -1;
+  }
+
+  .torrent[data-icon-actions="false"] .torrent-meta {
+    grid-row:2;
+    grid-column:1;
+  }
+
+  .torrent[data-icon-actions="false"] .torrent-actions {
+    grid-row:2;
+    grid-column:2;
+    margin:0 -10px 0 0;
+  }
+}
+
+/* Day 21 (PT-71): a magnet the NAS removed because it never found its details: one quiet line, not a card. */
+.downloads-removed {
+  display:grid;
+  gap:4px;
+  margin:0 0 12px;
+  padding:0;
+  list-style:none;
+}
+
+.downloads-removed[hidden] {
+  display:none;
+}
+
+.removed-row {
+  display:flex;
+  align-items:center;
+  gap:4px 8px;
+  color:var(--text-3);
+  font-size:var(--fs-sm);
+}
+
+.removed-row p {
+  flex:1 1 auto;
+  min-width:0;
+  margin:0;
+}
+
+.removed-row strong {
+  color:var(--text-2);
+  font-weight:600;
+}
+
+@media (max-width: 599px) {
+  .removed-row {
+    flex-wrap:wrap;
+  }
+
+  .removed-row p {
+    flex-basis:calc(100% - 52px);
+  }
+
+  .removed-row .btn {
+    order:1;
+  }
+}
+
+/* Day 20: a finished row's chip says "In your library"; a full green bar under it said it twice. */
+.torrent[data-done="true"] .progress {
+  display:none;
+}
+
+.torrent-meta {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px 16px;
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-variant-numeric:tabular-nums;
+}
+
+.status-chip {
+  padding:2px 8px;
+  border-radius:999px;
+  font-weight:600;
+}
+
+.status-chip.is-active {
+  background:var(--accent-soft);
+  color:var(--accent);
+}
+
+.status-chip.is-done {
+  background:rgb(74 222 128 / 0.12);
+  color:var(--success);
+}
+
+.status-chip.is-paused {
+  background:var(--surface-3);
+  color:var(--text-2);
+}
+
+.status-chip.is-error {
+  background:var(--danger-soft);
+  color:var(--danger);
+}
+
+/* ---------- Dialogs ---------- */
+
+.modal {
+  width:min(480px, calc(100vw - 32px));
+  border-radius:var(--radius-lg);
+}
+
+.modal-body {
+  position:relative;
+  display:grid;
+  gap:14px;
+  padding:24px;
+}
+
+.modal-body h2 {
+  padding-right:40px;
+  font-size:var(--fs-lg);
+  font-weight:650;
+  overflow-wrap:anywhere;
+}
+
+.modal .dialog-close {
+  position:absolute;
+  top:12px;
+  right:12px;
+}
+
+.modal-actions {
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+  gap:10px;
+  margin-top:6px;
+}
+
+/* A dialog never grows past its box: on a 390 px phone "Cancel" beside "I have the right: Get & play" was 4 px wider
+   than the dialog, which pushed every line past its right edge and clipped the button (user team day 2). The column
+   may shrink below its widest line, and a long action wraps onto its own row, then within itself. */
+.modal-body {
+  grid-template-columns:minmax(0, 1fr);
+}
+
+.modal-actions .btn {
+  max-width:100%;
+  white-space:normal;
+  text-align:center;
+  line-height:1.2;
+}
+
+/* Full-bleed player: black page, chrome overlaid on the picture and hidden while it plays. */
+.player,
+.player:modal {
+  position:fixed;
+  inset:0;
+  width:100%;
+  height:100%;
+  height:100dvh; /* follows the visible area through rotations */
+  max-width:none;
+  max-height:none;
+  margin:0;
+  overflow:hidden;
+  border:0;
+  border-radius:0;
+  background:#000;
+  color:#fff;
+  box-shadow:none;
+}
+
+.player[open] {
+  animation:player-in 200ms var(--ease);
+}
+
+/* In the iPhone app (Expo shell or Home Screen app) nothing is selectable, as in a native app; typing still works.
+   In a browser tab, text stays selectable. */
+html.in-app body {
+  -webkit-user-select:none;
+  user-select:none;
+  -webkit-touch-callout:none;
+  -webkit-tap-highlight-color:transparent;
+}
+
+html.in-app :is(input, textarea, select, [contenteditable="true"]) {
+  -webkit-user-select:text;
+  user-select:text;
+}
+
+/* Nothing in the player is text to copy. A long-press or double-tap on iPhone otherwise selected the whole
+   player and tinted the picture with the blue selection highlight (seen live, 2026-11-16). */
+.player {
+  -webkit-user-select:none;
+  user-select:none;
+  -webkit-touch-callout:none;
+  -webkit-tap-highlight-color:transparent;
+}
+
+.player::backdrop {
+  background:#000;
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+}
+
+@keyframes player-in {
+  from {
+    opacity:0;
+  }
+}
+
+.player-frame,
+.player-slot {
+  position:absolute;
+  inset:0;
+}
+
+.player-frame {
+  overflow:hidden;
+  background:#000;
+}
+
+/* Chrome (top bar, controls) is visible unless a stage is playing untouched
+   (not paused, loading, preparing or audio) and no control has keyboard focus. */
+.player-head,
+.player-controls,
+.player-center,
+.player-note {
+  transition:opacity var(--base) var(--ease);
+}
+
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady)) {
+  opacity:0;
+}
+
+/* Hidden chrome must not take taps: the first tap wakes it instead. */
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady), .player-head *, .player-controls *, .player-center *, .player-note:not(.is-steady) *) {
+  pointer-events:none;
+}
+
+/* Screen lock: nothing but the unlock pill responds. */
+.player.is-locked :is(.player-head, .player-controls, .player-center, .player-upnext, .player-note) {
+  display:none;
+}
+
+.player.is-locked .player-stage {
+  pointer-events:none;
+}
+
+.player-lock {
+  display:none;
+  margin-left:auto;
+}
+
+.player-lock, .player-back {
+  place-items:center;
+  width:44px;
+  height:44px;
+  padding:0;
+  border:0;
+  border-radius:50%;
+  background:transparent;
+  color:#fff;
+}
+
+.player-lock .icon {
+  width:26px;
+  height:26px;
+}
+
+.player-unlock {
+  position:absolute;
+  top:calc(max(16px, env(safe-area-inset-top)) + 8px);
+  left:50%;
+  z-index:5;
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  min-height:48px;
+  padding:0 20px;
+  border:1px solid rgb(255 255 255 / 0.25);
+  border-radius:999px;
+  background:rgb(18 18 22 / 0.88);
+  font-weight:600;
+  transform:translateX(-50%);
+}
+
+
+@media (pointer: coarse) {
+  .player-lock {
+    display:inline-grid;
+  }
+}
+
+.player-head {
+  position:absolute;
+  inset:0 0 auto;
+  z-index:3;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  padding:max(12px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) 48px max(8px, env(safe-area-inset-left));
+  background:linear-gradient(rgb(0 0 0 / 0.78), rgb(0 0 0 / 0.35) 60%, transparent);
+  pointer-events:none;
+}
+
+.player-head > * {
+  pointer-events:auto;
+}
+
+.player-back {
+  display:inline-grid;
+  flex:none;
+  transition:transform var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+
+/* Hover effects only where hover exists: iOS keeps :hover on the last tapped button. */
+@media (hover: hover) {
+  .player-back:hover {
+    background:rgb(255 255 255 / 0.12);
+    transform:scale(1.06);
+  }
+}
+
+.player-back .icon {
+  width:28px;
+  height:28px;
+  stroke-width:2.25;
+}
+
+.player-heading {
+  min-width:0;
+}
+
+.player-head h2 {
+  overflow:hidden;
+  font-size:clamp(1rem, 0.9rem + 0.5vw, 1.25rem);
+  font-weight:700;
+  letter-spacing:-0.01em;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.player-sub {
+  overflow:hidden;
+  color:rgb(255 255 255 / 0.72);
+  font-size:clamp(var(--fs-sm), 0.8rem + 0.3vw, 1rem);
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.player-sub:empty {
+  display:none;
+}
+
+.player-stage {
+  --player-center-y:min(50%, calc(100% - var(--player-controls-h, 180px) - 50px));
+  position:absolute;
+  inset:0;
+  display:grid;
+  place-items:center;
+  background:#000;
+  outline:none;
+}
+
+.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error) {
+  cursor:none;
+}
+
+/* Absolutely pinned: Safari can resolve percentage heights in a grid cell differently and
+   push the picture to the bottom of the screen. */
+.player-stage video,
+.player-stage .player-still {
+  position:absolute;
+  inset:0;
+  display:block;
+  width:100%;
+  height:100%;
+  object-fit:contain;
+  background:#000;
+}
+
+/* The held video-shaped frame shares the video's contain fit through rotation (holdStill). */
+.player-stage .player-still {
+  pointer-events:none;
+}
+
+
+/* Day 12, player 2: a reload elsewhere hides the picture until it shows the spot (landCheck), so the new stream's
+   keyframe a fragment before it never flashes. Opacity, not visibility or display: the element goes on decoding. */
+.player-stage video.is-landing {
+  opacity:0;
+}
+
+.player-stage.is-audio audio {
+  display:none;
+}
+
+.player-controls {
+  position:absolute;
+  inset:auto 0 0;
+  z-index:2;
+  display:grid;
+  gap:2px;
+  padding:64px max(20px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  background:linear-gradient(transparent, rgb(0 0 0 / 0.55) 45%, rgb(0 0 0 / 0.85));
+}
+
+.player-scrub { display:flex; align-items:center; gap:14px; min-width:0; }
+
+.player-buttons { display:grid; grid-template-columns:repeat(auto-fit,minmax(68px,1fr)); align-items:end; gap:6px; }
+.player-transport, .player-options { display:contents; }
+.player-sound { display:flex; flex-direction:column-reverse; }
+.player-buttons .icon-btn[data-label]::after { content:attr(data-label); }
+
+.player-controls .icon-btn,
+.player-center .icon-btn {
+  color:#fff;
+  background:transparent;
+  transition:transform var(--fast) var(--ease);
+}
+
+/* Hover effects only where hover exists: iOS keeps :hover on the last tapped button. */
+@media (hover: hover) {
+  .player-controls .icon-btn:hover,
+  .player-center .icon-btn:hover {
+    transform:scale(1.12);
+    background:transparent;
+  }
+}
+
+.player-controls .icon { width:24px; height:24px; stroke-width:1.75; }
+
+/* A button (time left / elapsed); the negative margins give it a 44 px target without growing the row. */
+.player-controls .player-time {
+  flex:none;
+  min-height:44px;
+  margin:-10px -6px;
+  padding:0 6px;
+  border:0;
+  border-radius:var(--radius-sm);
+  background:transparent;
+  font-size:clamp(var(--fs-sm), 0.78rem + 0.25vw, 1rem);
+  font-weight:500;
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}
+
+@media (hover: hover) {
+  .player-controls .player-time:hover {
+    background:rgb(255 255 255 / 0.1);
+  }
+}
+
+/* Scoped under .player-controls to beat the global form-field input/select styles in base.css. */
+.player-controls input[type="range"] {
+  --pct:0%;
+  --cached:none; /* greedy cache: downloaded ranges, set by the player */
+  /* Day 21: a film still downloading, how far its start has downloaded (set by the player; 0% otherwise). A quiet
+     sky tint under the played fill, lighter than it, so the played part still reads first (PRODUCT.md P5). */
+  --downloaded:0%;
+  /* Day 21 review fix 7: --brand-sky (#38bdf8) at 42% as plain rgb(), not color-mix(): a custom property takes any
+     value, so on an engine without color-mix() the whole track's background was invalid at use (no track at all). */
+  /* Day 22 (U22-7): --brand-sky mixed 1:3 with white, at 70%: paler than the played fill. The 42% sky all but vanished
+     over a bright picture (against the empty track under the controls' shade: 2.0:1 over black, 1.5:1 over magenta,
+     1.2:1 over yellow; now 5.0:1, 3.6:1 and 2.1:1). */
+  --downloaded-fill:linear-gradient(rgb(205 238 253 / 0.7), rgb(205 238 253 / 0.7)) 0 / var(--downloaded) 100% no-repeat;
+  width:auto;
+  min-height:0;
+  height:24px;
+  margin:0;
+  padding:0;
+  border:0;
+  border-radius:0;
+  background:transparent;
+  box-shadow:none;
+  cursor:pointer;
+  appearance:none;
+  -webkit-appearance:none;
+}
+
+.player-controls input[type="range"]::-webkit-slider-runnable-track {
+  height:4px;
+  border-radius:2px;
+  background:linear-gradient(90deg, #5eead4, #38bdf8) 0 / var(--pct) 100% no-repeat, var(--cached) no-repeat,
+    var(--downloaded-fill), rgb(255 255 255 / 0.26);
+  transition:height var(--fast) var(--ease);
+}
+
+.player-controls input[type="range"]::-webkit-slider-thumb {
+  width:14px;
+  height:14px;
+  margin-top:-5px;
+  border:0;
+  border-radius:50%;
+  background:#fff;
+  box-shadow:0 0 0 4px rgb(56 189 248 / 0.25);
+  appearance:none;
+  -webkit-appearance:none;
+  transition:transform var(--fast) var(--ease);
+}
+
+/* Hover effects only where hover exists: iOS keeps :hover on the last tapped button. */
+@media (hover: hover) {
+  .player-controls input[type="range"]:hover::-webkit-slider-runnable-track {
+    height:6px;
+  }
+
+  .player-controls input[type="range"]:hover::-webkit-slider-thumb {
+    margin-top:-4px;
+    transform:scale(1.25);
+  }
+}
+
+.player-controls input[type="range"]::-moz-range-track {
+  height:4px;
+  border-radius:2px;
+  background:var(--cached) no-repeat, var(--downloaded-fill), rgb(255 255 255 / 0.26);
+}
+
+.player-controls input[type="range"]::-moz-range-progress {
+  height:4px;
+  border-radius:2px;
+  background:linear-gradient(90deg, #5eead4, #38bdf8);
+}
+
+.player-controls input[type="range"]::-moz-range-thumb {
+  width:14px;
+  height:14px;
+  border:0;
+  border-radius:50%;
+  background:#fff;
+}
+
+.player-controls .player-seek {
+  flex:1 1 auto;
+  min-width:80px;
+}
+
+/* The seek target has its own row, clear of the transport targets below it. */
+.player-controls input[type="range"].player-seek {
+  height:44px;
+  margin:0;
+}
+
+.player-controls input.player-volume {
+  display:none; width:90px; height:44px;
+}
+
+/* Keyboard focus on Seek and Volume (user team day 3, U7: no ring at all; the reset above drops the form fields'
+   focus shadow). The thumb gets the accent ring and the track thickens, as on hover. */
+.player-controls input[type="range"]:focus-visible {
+  outline:none;
+}
+
+.player-controls input[type="range"]:focus-visible::-webkit-slider-runnable-track {
+  height:6px;
+}
+
+.player-controls input[type="range"]:focus-visible::-webkit-slider-thumb {
+  margin-top:-4px;
+  box-shadow:0 0 0 2px #0a0a0c, 0 0 0 4px var(--accent);
+  transform:scale(1.25);
+}
+
+.player-controls input[type="range"]:focus-visible::-moz-range-thumb {
+  box-shadow:0 0 0 2px #0a0a0c, 0 0 0 4px var(--accent);
+  transform:scale(1.25);
+}
+
+/* Subtitles (day 28, owner: "subtitles that don't look as gross"; docs/PLAY-NOW.md "Day 28: how subtitles look"):
+   white Inter at medium weight with a thin crisp edge and a soft shadow (readable on white walls and in the dark
+   without a box), sized to the screen's height (to its width on a portrait phone, where the picture is a strip),
+   a little up from the bottom edge as TV services do, and above the controls while they show. */
+.player-subs {
+  position:absolute;
+  bottom:calc(max(20px, 6vh) + env(safe-area-inset-bottom));
+  left:50%;
+  z-index:3; /* over the controls' gradient, which dimmed the words where they met; menus stay above (4) */
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  gap:0.08em;
+  width:min(88%, 30em);
+  color:#fff;
+  font-size:clamp(15px, min(4.6vh, 3.2vw + 0.5rem), 54px);
+  font-weight:500;
+  letter-spacing:0.01em;
+  line-height:1.2;
+  text-align:center;
+  text-shadow:0 0 1px #000, 0 0 2px #000, 0 1px 2px rgb(0 0 0 / 0.9), 0 0 10px rgb(0 0 0 / 0.5);
+  text-wrap:balance;
+  white-space:pre-line;
+  transform:translateX(-50%);
+  transition:bottom var(--base) var(--ease);
+  pointer-events:none;
+}
+
+.player-stage:is(.is-active, .is-paused:not(.is-dismissed)) .player-subs {
+  bottom:var(--player-controls-h, calc(150px + env(safe-area-inset-bottom)));
+}
+
+/* Round 2 (the desk's review): an open menu or the scrub preview lives in the controls' own layer, under the words;
+   the words step aside while one is open. */
+.player-stage:has(.player-menu:not([hidden]), .scrub-tip:not([hidden])) .player-subs {
+  visibility:hidden;
+}
+
+/* "Loading English subtitles…" where the captions will appear, quieter than a caption. */
+.player-subs .player-subs-status {
+  color:rgb(255 255 255 / 0.72);
+  font-size:var(--fs-sm);
+}
+
+/* Day 28: a portrait phone shows the picture as a strip in the middle (16:9 is 56.25vw tall); the words sat at the
+   foot of the screen, on the controls, far from it. Now at the strip's foot, controls showing or not. */
+@media (orientation: portrait) {
+  .player-stage .player-subs,
+  .player-stage:is(.is-active, .is-paused:not(.is-dismissed)) .player-subs {
+    bottom:max(50vh - 26.125vw, var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))));
+  }
+}
+
+.player-menu {
+  position:absolute;
+  right:max(20px, env(safe-area-inset-right));
+  bottom:calc(100% - 40px);
+  z-index:4;
+  display:grid;
+  min-width:220px;
+  max-height:min(50vh,calc(100dvh - var(--player-controls-h,180px) + 28px));
+  overflow-y:auto;
+  padding:6px;
+  border:1px solid rgb(255 255 255 / 0.14);
+  border-radius:12px;
+  background:rgb(20 20 24 / 0.96);
+}
+
+
+.player-menu-item {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-height:44px;
+  padding:0 14px 0 10px;
+  border:0;
+  border-radius:8px;
+  background:transparent;
+  text-align:left;
+}
+
+.player-advanced .player-menu-item[data-view]::after { content:attr(aria-label); }
+
+.player-menu-item[aria-checked]::before {
+  content:"";
+  width:18px;
+  flex:none;
+  color:#5eead4;
+  font-weight:700;
+}
+
+.player-menu-item[aria-checked="true"]::before {
+  content:"\2713";
+}
+
+/* Picture subtitles (PGS, VobSub) are listed but can't be chosen: greyed, no pointer, no hover. */
+.player-menu-item:disabled {
+  color:rgb(255 255 255 / 0.5);
+  cursor:default;
+}
+
+/* Day 10: why the greyed-out choices above can't be picked (the audio tracks of a file the NAS can't convert). */
+.player-menu-note {
+  max-width:260px;
+  margin:4px 0 2px;
+  padding:6px 14px 4px 38px;
+  border-top:1px solid rgb(255 255 255 / 0.14);
+  color:rgb(255 255 255 / 0.7);
+  font-size:0.8125rem;
+  line-height:1.35;
+}
+
+.player-action.is-on, .player-menu-item.is-on { color:#5eead4; }
+
+@media (hover: hover) {
+  .player-menu-item:not(:disabled):hover {
+    background:rgb(255 255 255 / 0.1);
+  }
+}
+
+/* Every tool keeps a visible name; the responsive grid owns wrapping. */
+.player-action, .player-buttons .icon-btn[data-label] {
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px;
+  width:100%; min-height:64px; padding:4px; border:0; border-radius:var(--radius-sm);
+  background:transparent; font-size:12px; font-weight:600;
+  line-height:1.2; white-space:normal; text-align:center;
+}
+
+
+
+/* Hover effects only where hover exists: iOS keeps :hover on the last tapped button. */
+@media (hover: hover) {
+  .player-action:hover {
+    background:rgb(255 255 255 / 0.1);
+  }
+}
+
+
+/* End of an episode: an "Up next" card (docs/CREDITS.md). Glass over the picture, the brand gradient on the
+   countdown ring. It sits above the controls while they show and drops to the corner when they hide. */
+.player-upnext, .player-end {
+  border:1px solid rgb(255 255 255 / 0.14);
+  border-radius:16px;
+  background:rgb(14 16 22 / 0.42);
+  -webkit-backdrop-filter:blur(18px) saturate(150%);
+  backdrop-filter:blur(18px) saturate(150%);
+  box-shadow:0 12px 32px rgb(0 0 0 / 0.35);
+  padding:12px;
+  animation:upnext-in 280ms var(--ease);
+  width:max-content;
+}
+
+.player-upnext {
+  position:absolute;
+  right:max(24px, env(safe-area-inset-right));
+  bottom:calc(var(--player-controls-h, 168px) - 40px);
+  z-index:3;
+  display:grid;
+  gap:10px;
+  max-width:calc(100% - 48px);
+  transition:bottom var(--base) var(--ease);
+}
+
+@keyframes upnext-in {
+  from {
+    opacity:0;
+    translate:0 8px;
+  }
+}
+
+
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) .player-upnext {
+  bottom:calc(24px + env(safe-area-inset-bottom));
+}
+
+/* The "Resumed at… · Start over" notice belongs to the controls: it fades out with them, where it stands,
+   instead of sliding down through them as they fade (round-2 audit). */
+
+.player-stage:has(.player-upnext:not([hidden])) .player-center {
+  display:none;
+}
+
+/* Day 11 follow-up (U11-6): the end of a film. Watch again and Close in the middle of the picture, glass like the
+   Up next card. It is the screen's state, so it stays while the controls hide; the centre buttons give way to it. */
+.player-end {
+  position:absolute;
+  inset:50% auto auto 50%;
+  z-index:3;
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:center;
+  gap:10px;
+  /* Its own width: placed at 50% of the stage, it would otherwise get only the half to the right and wrap. */
+  max-width:calc(100% - 32px);
+  transform:translate(-50%, -50%);
+}
+
+.player.is-locked .player-end,
+.player-stage.is-error .player-end {
+  display:none;
+}
+
+.player-stage:has(.player-end:not([hidden])) .player-center {
+  display:none;
+}
+
+.player-end > button {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  min-height:44px;
+  padding:0 18px;
+  border:1px solid rgb(255 255 255 / 0.22);
+  border-radius:999px;
+  background:transparent;
+  font-size:0.92rem;
+  font-weight:650;
+  white-space:nowrap;
+}
+
+.player-end > .player-end-again {
+  border-color:transparent;
+  background:rgb(255 255 255 / 0.16);
+}
+
+/* Day 15 (docs/IOS-PLAYBACK.md "Day 15: player", item 2): where the next episode is, on its own line above the
+   buttons ("S1 E4 is still downloading to your library…"). */
+.player-end > .player-end-next {
+  order:-1;
+  flex-basis:100%;
+  max-width:32em;
+  margin:0 auto 2px;
+  color:rgb(255 255 255 / 0.86);
+  font-size:0.92rem;
+  text-align:center;
+}
+
+
+/* Day 16, web 2 (U16-5): a missing next episode's "Get & play S1 E4" on the end card, first and filled. */
+
+.player-end > .player-end-go {
+  border-color:transparent;
+  background:#fff;
+  color:#111;
+}
+
+@media (hover: hover) {
+  .player-end > .player-end-go:hover {
+    background:rgb(255 255 255 / 0.86);
+  }
+}
+
+/* The Up next card with words instead of an episode to play: they wrap rather than being cut off. */
+.player-upnext.is-waiting {
+  max-width:min(26em, calc(100% - 48px));
+}
+
+.player-upnext.is-waiting .upnext-info {
+  flex-direction:column;
+  gap:4px;
+}
+
+.player-upnext.is-waiting .upnext-title {
+  font-weight:600;
+  white-space:normal;
+}
+
+
+.player-end > button .icon {
+  width:18px;
+  height:18px;
+}
+
+@media (hover: hover) {
+  .player-end > button:hover {
+    background:rgb(255 255 255 / 0.24);
+  }
+}
+
+.upnext-info {
+  display:flex;
+  align-items:baseline;
+  gap:8px;
+  min-width:0;
+  padding:0 4px;
+}
+
+.upnext-label {
+  color:rgb(255 255 255 / 0.62);
+  font-size:0.72rem;
+  font-weight:600;
+  letter-spacing:0.08em;
+  text-transform:uppercase;
+}
+
+.upnext-title {
+  overflow:hidden;
+  font-size:0.95rem;
+  font-weight:700;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.upnext-actions {
+  display:flex;
+  justify-content:flex-end;
+  gap:8px;
+}
+
+.upnext-stay,
+.upnext-go {
+  display:inline-flex;
+  align-items:center;
+  gap:10px;
+  min-height:44px;
+  padding:0 16px;
+  border-radius:999px;
+  font-size:0.92rem;
+  font-weight:650;
+  white-space:nowrap;
+}
+
+.upnext-stay {
+  border:1px solid rgb(255 255 255 / 0.22);
+  background:transparent;
+}
+
+.upnext-go {
+  padding-left:5px;
+  border:0;
+  background:rgb(255 255 255 / 0.14);
+  color:#fff;
+}
+
+.upnext-stay:hover,
+.upnext-go:hover {
+  background:rgb(255 255 255 / 0.2);
+}
+
+/* The countdown: a ring that fills with the brand gradient around the play icon. */
+.upnext-ring {
+  position:relative;
+  display:grid;
+  place-items:center;
+  width:34px;
+  height:34px;
+  border-radius:50%;
+  background:conic-gradient(#5eead4 0, #38bdf8 var(--fill, 0%), rgb(255 255 255 / 0.22) 0);
+}
+
+.upnext-ring::before {
+  position:absolute;
+  inset:3px;
+  border-radius:50%;
+  background:rgb(14 16 22 / 0.9);
+  content:"";
+}
+
+.upnext-ring .icon {
+  position:relative;
+  width:14px;
+  height:14px;
+}
+
+/* Tapped: the ring spins until the next episode opens. */
+.player-upnext.is-starting .upnext-ring {
+  background:conic-gradient(transparent 0 55%, #5eead4, #38bdf8);
+  animation:player-spin 0.9s linear infinite;
+}
+
+.player-upnext.is-starting .upnext-ring .icon {
+  opacity:0;
+}
+
+@media (max-width:640px) {
+  .player-buttons { grid-template-columns:1fr; }
+  .player-transport { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; }
+  .player-options { display:flex; flex-wrap:wrap; gap:6px; }
+  .player-options > * { flex:1 0 30%; min-width:0; align-self:end; }
+}
+
+/* Video: the same primary playback anchor for mouse and touch. Gaps remain picture hit areas. */
+.player-center {
+  position:absolute;
+  inset:var(--player-center-y) auto auto 50%;
+  z-index:2;
+  display:flex;
+  align-items:center;
+  gap:clamp(28px, 12vw, 72px);
+  transform:translate(-50%, -50%);
+  pointer-events:none;
+}
+.player-center .icon-btn {
+  pointer-events:auto;
+  width:56px;
+  height:56px;
+  filter:drop-shadow(0 1px 8px rgb(0 0 0 / 0.55));
+}
+.player-stage:not(.is-audio)::after {
+  content:"";
+  position:absolute;
+  inset:0;
+  z-index:1;
+  background:rgb(0 0 0 / 0.34);
+  opacity:0;
+  pointer-events:none;
+  transition:opacity var(--base) var(--ease);
+}
+.player-stage:is(.is-active, .is-paused):not(.is-audio)::after { opacity: 1; }
+.player-center .icon-btn .icon { width:36px; height:36px; stroke-width:1.75; }
+.player-center .player-big { width:76px; height:76px; }
+.player-center .player-big .icon { width:52px; height:52px; }
+.player-stage:not(.is-audio) .player-touch-hide { display:none; }
+@media (pointer:fine) { .player-sound:is(:hover,:focus-within) .player-volume { display:block; } }
+
+.player-spinner {
+  position:absolute;
+  top:var(--player-center-y);
+  left:50%;
+  z-index:1;
+  width:92px;
+  height:92px;
+  margin:-46px 0 0 -46px;
+  border:3px solid rgb(255 255 255 / 0.2);
+  border-top-color:#5eead4;
+  border-radius:50%;
+  opacity:0;
+  pointer-events:none;
+  /* Spins only while shown (frontend-perf, round 4): at opacity 0 it kept a compositor animation running for the
+     whole film, so the page never stopped producing frames, even paused. Paused, not removed: it fades out
+     where it stopped instead of jumping back to the start. */
+  animation:player-spin 0.9s linear infinite paused;
+  transition:opacity var(--fast);
+}
+
+.player-stage.is-loading .player-spinner {
+  opacity:1;
+  animation-play-state:running;
+}
+
+.player-stage.is-audio .player-spinner {
+  display:none;
+}
+
+/* Press Play on a title that isn't on the NAS yet: artwork and one plain line until it starts. */
+.player-stage.is-preparing {
+  overflow:hidden;
+}
+
+.prep-art {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  opacity:0.35;
+}
+
+.prep-body {
+  position:relative;
+  display:grid;
+  justify-items:center;
+  gap:16px;
+  padding:24px;
+  text-align:center;
+}
+
+.prep-body .player-spinner {
+  position:static;
+  margin:0;
+}
+
+.prep-caption {
+  margin:0;
+  color:#fff;
+  font-size:1.05rem;
+  text-shadow:0 1px 8px rgb(0 0 0 / 0.6);
+}
+
+/* How much of the opening is here (pressPlay prepStatus): a thin native bar and one quiet line under the status. */
+.prep-meter {
+  width:min(240px, 60vw);
+  height:4px;
+  border:0;
+  border-radius:999px;
+  overflow:hidden;
+  appearance:none;
+  background:rgb(255 255 255 / 0.18);
+  accent-color:var(--accent);
+}
+
+.prep-meter::-webkit-progress-bar {
+  background:rgb(255 255 255 / 0.18);
+}
+
+.prep-meter::-webkit-progress-value {
+  background:var(--brand-gradient);
+  transition:width 400ms var(--ease);
+}
+
+.prep-meter::-moz-progress-bar {
+  background:var(--brand-gradient);
+}
+
+.prep-meter[hidden],
+.prep-detail[hidden] {
+  display:none;
+}
+
+.prep-detail {
+  margin:-8px 0 0;
+  color:rgb(255 255 255 / 0.8);
+  font-size:var(--fs-sm);
+  font-variant-numeric:tabular-nums;
+  text-shadow:0 1px 8px rgb(0 0 0 / 0.6);
+}
+
+@keyframes player-spin {
+  to {
+    transform:rotate(360deg);
+  }
+}
+
+@media (max-height:500px) {
+  .player-controls { padding-top:12px; }
+}
+@media (max-width: 640px) {
+  .player-controls {
+    padding-top:16px;
+    padding-right:max(12px, env(safe-area-inset-right));
+    padding-left:max(12px, env(safe-area-inset-left));
+  }
+
+  .player-scrub {
+    gap:10px;
+    padding:0 4px;
+  }
+
+  .player-controls .player-time {
+    font-size:0.75rem;
+  }
+
+
+  .player-upnext {
+    right:max(12px, env(safe-area-inset-right));
+    left:max(12px, env(safe-area-inset-left));
+    width:auto;
+    max-width:none;
+  }
+
+  .upnext-actions > * {
+    flex:1;
+    justify-content:center;
+  }
+}
+
+.player-note:empty {
+  display:none;
+}
+
+/* Status line: a pill above the controls, or centred when there is nothing to play. */
+.player-note {
+  position:absolute;
+  bottom:calc(118px + env(safe-area-inset-bottom));
+  left:50%;
+  z-index:3;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:center;
+  gap:4px 8px;
+  width:max-content;
+  max-width:calc(100% - 32px);
+  padding:8px 16px;
+  border-radius:999px;
+  /* No backdrop-filter (frontend-perf, round 4): this pill sits over the first frames of every start, and a blur
+     over a playing video is recomputed for every video frame. Near-opaque reads the same. */
+  background:rgb(18 18 22 / 0.9);
+  color:rgb(255 255 255 / 0.86);
+  font-size:var(--fs-sm);
+  text-align:center;
+  transform:translateX(-50%);
+}
+
+.player:not(:has(.player-stage)) .player-note,
+.player:has(.player-stage.is-loading:not(.is-preparing)) .player-note {
+  bottom:auto;
+  top:calc(50% + 48px);
+}
+
+.player:not(:has(.player-stage)) .player-note {
+  top:50%;
+  transform:translate(-50%, -50%);
+}
+
+.player-note .icon {
+  width:18px;
+  height:18px;
+  color:var(--warning);
+}
+
+/* A damaged stretch coming up (docs/IOS-PLAYBACK.md, "Phone player start (2026-11-21)"): a small note under the top
+   bar, away from the captions, readable while the film plays with the controls hidden. */
+.player-note.is-steady {
+  top:calc(64px + env(safe-area-inset-top));
+  bottom:auto;
+  padding:4px 6px 4px 12px;
+  font-size:var(--fs-xs);
+}
+
+.player-note-dismiss {
+  display:inline-grid;
+  place-items:center;
+  width:32px;
+  height:32px;
+  margin:-4px -2px -4px 0;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:rgb(255 255 255 / 0.7);
+}
+
+.player-note-dismiss:hover,
+.player-note-dismiss:focus-visible {
+  background:rgb(255 255 255 / 0.12);
+  color:#fff;
+}
+
+.player-note .player-note-dismiss .icon {
+  width:14px;
+  height:14px;
+  color:currentColor;
+}
+
+/* Faint marks on the timeline where the health check found this copy damaged. */
+.player-health-marks {
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+}
+
+.player-health-mark {
+  position:absolute;
+  top:50%;
+  width:3px;
+  height:9px;
+  border-radius:2px;
+  background:var(--warning);
+  opacity:0.7;
+  transform:translate(-50%, -50%);
+}
+
+/* "Subtitles loading…" on the button while the first cues of a chosen track are on their way. */
+.player-action[aria-busy="true"] span {
+  opacity:0.72;
+}
+
+/* Playback failed: a centred panel with Try again / Close; the transport behind it is dimmed and inert. */
+.player-error,
+.player-help {
+  position:absolute;
+  top:50%;
+  left:50%;
+  z-index:5;
+  max-height:calc(100% - 32px);
+  overflow-y:auto;
+  border:1px solid rgb(255 255 255 / 0.14);
+  border-radius:16px;
+  background:rgb(20 20 24 / 0.94);
+  transform:translate(-50%, -50%);
+}
+
+.player-error {
+  display:grid;
+  justify-items:center;
+  gap:10px;
+  width:min(440px, calc(100% - 32px));
+  padding:28px 24px 24px;
+  text-align:center;
+}
+
+.player-error > .icon {
+  width:32px;
+  height:32px;
+  color:var(--warning);
+}
+
+.player-error h3 {
+  font-size:1.15rem;
+}
+
+.player-error p {
+  color:rgb(255 255 255 / 0.78);
+  font-size:var(--fs-sm);
+  line-height:1.5;
+}
+
+.player-error-actions {
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:center;
+  gap:10px;
+  margin-top:8px;
+}
+
+/* Day-7 review: why "Play here instead" didn't work, on its own line under the card's words. */
+.player-error-said:not(:empty) {
+  display:block;
+  margin-top:8px;
+  color:#fff;
+}
+
+.player-error .btn[aria-busy="true"] {
+  cursor:progress;
+}
+
+.player-stage.is-error :is(.player-center, .player-spinner, .player-upnext, .player-resumed, .player-help, .player-subs) {
+  display:none;
+}
+
+.player-stage.is-error .player-controls {
+  opacity:0.35;
+  pointer-events:none;
+}
+
+/* "Resumed at 12:34 · Start over", for a few seconds after a resumed start. It sits above the controls and
+   fades with the controls; a seek elsewhere or 8 s removes it. */
+.player-resumed {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px;
+}
+
+.player-resumed .btn { color:#5eead4; }
+
+/* The ? keyboard shortcuts overlay. */
+.player-help {
+  width:min(440px, calc(100% - 32px));
+  padding:14px 16px 20px 20px;
+}
+
+/* Playback stats ("stats for nerds"): Ctrl+Alt+Shift+D, I, or a long press on the time (docs/PLAYBACK-STATS.md). */
+/* Below the title and back button, above the controls. */
+.player-stats {
+  position:absolute;
+  top:80px;
+  left:12px;
+  z-index:5;
+  width:min(380px, calc(100% - 24px));
+  max-height:calc(100% - 200px);
+  overflow-y:auto;
+  padding:10px 12px 12px 14px;
+  border:1px solid rgb(255 255 255 / 0.14);
+  border-radius:12px;
+  background:rgb(10 10 12 / 0.86);
+  font-size:0.75rem;
+  line-height:1.35;
+  font-variant-numeric:tabular-nums;
+  -webkit-user-select:text;
+  user-select:text;
+}
+
+.player-stats-head, .player-help-head {
+  display:flex; align-items:center; margin-bottom:6px;
+}
+.player-stats-head { gap:8px; }
+
+.player-stats-head h3 {
+  flex:1;
+  font-size:0.8125rem;
+}
+
+.player-stats-head .icon-btn {
+  width:32px;
+  height:32px;
+  margin:-4px -6px -4px 0;
+}
+
+.player-stats-list {
+  display:grid;
+  grid-template-columns:auto 1fr;
+  gap:3px 12px;
+  margin:0;
+}
+
+.player-stats-list dt {
+  color:rgb(255 255 255 / 0.6);
+  white-space:nowrap;
+}
+
+.player-stats-list dd {
+  margin:0;
+  overflow-wrap:anywhere;
+}
+
+.player-help-head { justify-content:space-between; gap:12px; }
+
+.player-help-head h3 {
+  font-size:1.05rem;
+}
+
+.player-help-head .icon-btn { color:#fff; }
+
+.player-help dl {
+  display:grid;
+  grid-template-columns:auto 1fr;
+  align-items:center;
+  gap:10px 18px;
+  margin:0;
+}
+
+.player-help dt {
+  color:rgb(255 255 255 / 0.6);
+  white-space:nowrap;
+}
+
+.player-help dd {
+  margin:0;
+  color:rgb(255 255 255 / 0.86);
+  font-size:var(--fs-sm);
+}
+
+.player-help kbd {
+  display:inline-block;
+  min-width:28px;
+  padding:3px 7px;
+  border:1px solid rgb(255 255 255 / 0.25);
+  border-bottom-width:2px;
+  border-radius:6px;
+  color:#fff;
+  font-family:inherit;
+  font-size:0.8rem;
+  font-weight:600;
+  text-align:center;
+}
+
+/* ---------- Toasts ---------- */
+
+.toasts {
+  position:fixed;
+  inset:auto 24px 24px auto;
+  z-index:200;
+  width:auto;
+  height:auto;
+  margin:0;
+  padding:0;
+  overflow:visible;
+  border:0;
+  background:transparent;
+  color:inherit;
+  display:grid;
+  justify-items:end;
+  gap:8px;
+  pointer-events:none;
+}
+
+/* A popover host is display: none until shown; the class rule above must not reveal an empty, closed host. */
+.toasts[popover]:not(:popover-open) {
+  display:none;
+}
+
+.toast {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  max-width:420px;
+  padding:12px 16px;
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius);
+  background:var(--surface-2);
+  box-shadow:var(--shadow);
+  font-size:var(--fs-sm);
+  font-weight:500;
+  pointer-events:auto;
+  animation:toast-in var(--base) var(--ease);
+  transition:
+    opacity var(--base) var(--ease),
+    transform var(--base) var(--ease);
+}
+
+.toast .icon {
+  width:18px;
+  height:18px;
+  color:var(--success);
+}
+
+.toast.is-error .icon {
+  color:var(--danger);
+}
+
+.toast-close {
+  display:grid;
+  place-items:center;
+  flex:none;
+  width:28px;
+  height:28px;
+  margin:-4px -8px -4px 0;
+  padding:0;
+  border:0;
+  border-radius:var(--radius-sm);
+  background:transparent;
+  color:var(--text-3);
+  cursor:pointer;
+}
+
+.toast-close:hover,
+.toast-close:focus-visible {
+  background:rgb(255 255 255 / 0.08);
+  color:var(--text);
+}
+
+.toast .toast-close .icon {
+  width:16px;
+  height:16px;
+  color:inherit;
+}
+
+.toast.is-leaving {
+  opacity:0;
+  transform:translateY(6px);
+}
+
+/* Touch: Dismiss and Undo get at least a 44 px hit area (both were 28 px) without making the toast taller; the
+   invisible ::before extends the button, so the pill and the × look the same. */
+@media (pointer: coarse) {
+  .toast-close,
+  .toast-action {
+    position:relative;
+  }
+
+  .toast-close::before,
+  .toast-action::before {
+    content:"";
+    position:absolute;
+    inset:-8px;
+  }
+
+  .toast-action::before {
+    inset:-8px -6px;
+  }
+
+  .toast-action + .toast-close {
+    margin-left:4px;
+  }
+}
+
+/* ---------- Auth ---------- */
+
+.auth-view {
+  display:grid;
+  place-items:center;
+  min-height:100dvh;
+  padding:24px;
+  background:
+    radial-gradient(ellipse 70% 50% at 50% 0%, rgb(56 189 248 / 0.12), transparent),
+    radial-gradient(ellipse 50% 40% at 100% 100%, rgb(94 234 212 / 0.08), transparent),
+    var(--bg);
+}
+
+.auth-card {
+  display:grid;
+  gap:18px;
+  width:min(400px, 100%);
+  padding:clamp(28px, 5vw, 40px) clamp(22px, 5vw, 36px);
+  border:1px solid var(--line);
+  border-radius:20px;
+  background:rgb(23 23 28 / 0.82);
+  box-shadow:var(--shadow-lg);
+  backdrop-filter:blur(20px);
+  -webkit-backdrop-filter:blur(20px);
+}
+
+.auth-wordmark {
+  display:block;
+  width:198px;
+  height:26px;
+  margin-bottom:4px;
+}
+
+.auth-card h1 {
+  font-size:var(--fs-lg);
+  font-weight:700;
+}
+
+.auth-card .muted {
+  margin-top:-10px;
+  font-size:var(--fs-sm);
+}
+
+.auth-card .btn {
+  margin-top:4px;
+}
+
+/* The error line keeps its space, so the card doesn't jump when a message appears. */
+.auth-card .form-error,
+.auth-card .form-error:empty {
+  display:block;
+  min-height:1.45em;
+  margin:-8px 0 -10px;
+}
+
+.auth-card input[aria-invalid="true"] {
+  border-color:var(--danger);
+}
+
+/* Busy (spinner) or rate limited (countdown): the button keeps focus but takes no presses. */
+.auth-card .btn[aria-disabled="true"] {
+  cursor:progress;
+}
+
+.auth-card .btn[aria-disabled="true"]:not([aria-busy]) {
+  opacity:0.6;
+  cursor:not-allowed;
+}
+
+.auth-card .btn .spinner {
+  flex:none;
+  width:16px;
+  height:16px;
+  border:2px solid currentColor;
+  border-top-color:transparent;
+  border-radius:50%;
+  animation:player-spin 0.9s linear infinite;
+}
+
+/* ---------- Boot ---------- */
+
+/* Static splash (index.html) for the session check, so a load or reload is never a black screen. */
+.boot {
+  position:fixed;
+  inset:0;
+  z-index:1;
+  display:grid;
+  place-content:center;
+  justify-items:center;
+  gap:22px;
+  background:
+    radial-gradient(ellipse 70% 50% at 50% 0%, rgb(56 189 248 / 0.09), transparent),
+    var(--bg);
+}
+
+.boot-wordmark {
+  display:block;
+  width:198px;
+  height:26px;
+}
+
+.boot-bar {
+  position:relative;
+  width:120px;
+  height:2px;
+  overflow:hidden;
+  border-radius:2px;
+  background:rgb(255 255 255 / 0.08);
+}
+
+/* The bar appears only if the check takes a moment, so a fast load shows just the wordmark. */
+.boot-bar::after {
+  content:"";
+  position:absolute;
+  inset:0;
+  width:40%;
+  border-radius:inherit;
+  background:var(--brand-gradient);
+  animation:boot-slide 1.1s var(--ease) 400ms infinite backwards;
+}
+
+@keyframes boot-slide {
+  from {
+    transform:translateX(-100%);
+  }
+  to {
+    transform:translateX(250%);
+  }
+}
+
+/* ---------- Motion ---------- */
+
+@keyframes sheet-in {
+  from {
+    transform:translateY(12px) scale(0.99);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity:0;
+    transform:translateY(-4px) scale(0.98);
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity:0;
+    transform:translateY(8px);
+  }
+}
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 1100px) {
+  .primary-nav a {
+    padding:0 9px;
+  }
+
+  .search {
+    width:min(240px, 24vw);
+  }
+}
+
+@media (max-width: 900px) {
+  .two-col,
+  .title-body {
+    grid-template-columns:1fr;
+  }
+
+  .title-body {
+    gap:32px;
+  }
+}
+
+/* Tablets (768 px and up) keep the desktop bar with its nav; only the search box folds away. */
+@media (max-width: 960px) {
+  .brand-wordmark {
+    width:122px;
+    height:16px;
+  }
+
+  /* Search collapses to an icon and expands across the bar while focused. */
+  .search {
+    width:44px;
+    height:44px;
+  }
+
+  .search .icon {
+    left:13px;
+    color:var(--text-2);
+  }
+
+  .search input:not([type="checkbox"]) {
+    height:44px;
+    padding-right:8px;
+    background:transparent;
+    cursor:pointer;
+  }
+
+  .search:not(:focus-within) input:not([type="checkbox"]) {
+    color:transparent;
+  }
+
+  .search:not(:focus-within) input::placeholder {
+    color:transparent;
+  }
+
+  .search:not(:focus-within) input::-webkit-search-cancel-button {
+    display:none;
+  }
+
+  .search:focus-within {
+    position:absolute;
+    inset:6px var(--gutter);
+    z-index:3;
+    width:auto;
+    height:auto;
+  }
+
+  .search:focus-within input:not([type="checkbox"]) {
+    background:var(--surface-2);
+    cursor:text;
+  }
+
+  /* …so the search page shows the query in a box of its own. */
+  .search-page-form {
+    display:flex;
+  }
+}
+
+@media (max-width: 767px) {
+  :root {
+    --appbar-h:56px;
+    --tabbar-h:64px;
+  }
+
+  .primary-nav {
+    display:none;
+  }
+
+  .appbar-inner {
+    gap:8px;
+  }
+
+  .tabbar {
+    position:fixed;
+    inset:auto 0 0;
+    z-index:40;
+    display:grid;
+    grid-template-columns:repeat(5, 1fr);
+    height:calc(var(--tabbar-h) + env(safe-area-inset-bottom));
+    padding:0 4px env(safe-area-inset-bottom);
+    border-top:1px solid var(--line);
+    background:rgb(10 10 12 / 0.97); /* no backdrop-filter: see .appbar */
+  }
+
+  .tabbar a {
+    display:grid;
+    align-content:center;
+    justify-items:center;
+    gap:4px;
+    color:var(--text-3);
+    font-size:11px;
+    font-weight:600;
+    transition:color var(--fast) var(--ease);
+  }
+
+  .tabbar a .icon {
+    width:22px;
+    height:22px;
+  }
+
+  .tabbar a[aria-current="page"] {
+    color:var(--text);
+  }
+
+  .tabbar a[aria-current="page"] .icon {
+    stroke-width:2.1;
+  }
+
+  .toasts {
+    inset:auto 12px calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 12px);
+    justify-items:stretch;
+  }
+
+  .toast {
+    max-width:none;
+  }
+
+  /* A compact feature leaves the first shelf in view; its name stays visible even when artwork has no lettering. */
+  .hero {
+    min-height:300px;
+    height:min(40vh, 340px);
+    margin:calc(var(--appbar-h) + 12px) 12px 12px;
+    padding:20px;
+    border-radius:var(--radius-lg);
+  }
+
+  .hero-desc {
+    display:none;
+  }
+
+  .hero-art {
+    object-position:65% center;
+    height:140%;
+    top:-40%;
+  }
+
+  .hero-scrim {
+    background:
+      linear-gradient(0deg, var(--bg) 4%, rgb(10 10 12 / 0.7) 45%, rgb(10 10 12 / 0.15) 75%),
+      linear-gradient(180deg, rgb(10 10 12 / 0.6), rgb(10 10 12 / 0) 25%);
+  }
+
+  .menu {
+    inset:auto 8px max(8px, env(safe-area-inset-bottom));
+    width:auto;
+    max-height:calc(100dvh - 80px);
+    overflow-y:auto;
+    padding:16px 8px;
+    border-radius:24px;
+  }
+
+  .menu::backdrop { background: rgb(0 0 0 / 0.6); }
+  .menu .menu-item { min-height: 52px; font-size: var(--fs-base); }
+  .menu-avatar { width: 56px; height: 56px; background: var(--brand-gradient); color: var(--bg); font-size: 24px; }
+  .menu-status:has(.is-ok) { display: none; }
+  .menu-identity { padding-bottom: 18px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .hero .hero-actions .btn { flex: 1; }
+  .hero .hero-dismiss { display: none; }
+}
+
+@media (max-width: 700px) {
+  .title-sheet {
+    width:100vw;
+    height:100dvh;
+    max-height:100dvh;
+    border:0;
+    border-radius:0;
+  }
+
+  .title-hero {
+    min-height:0;
+    padding-top:42vw;
+  }
+
+  .title-scrim {
+    background:linear-gradient(0deg, var(--bg-elevated) 12%, rgb(18 18 22 / 0.6) 55%, rgb(18 18 22 / 0) 85%);
+  }
+}
+
+/* Phone landscape (about 390 px tall): the centred sheet with a 340 px+ hero put Play below the fold (live audit
+   round 2). Full screen, a slimmer bar, and a hero only as tall as its headline, so the action row is in view. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .title-sheet {
+    --sheet-bar-h:52px;
+    width:100vw;
+    height:100dvh;
+    max-height:100dvh;
+    border:0;
+    border-radius:0;
+  }
+
+  .title-sheet > .sheet-bar {
+    height:52px;
+    padding-block:4px;
+    padding-right:max(14px, env(safe-area-inset-right));
+  }
+
+  #title-content {
+    margin-top:-52px;
+  }
+
+  .title-hero {
+    min-height:0;
+    padding:52px max(24px, env(safe-area-inset-right)) 16px max(24px, env(safe-area-inset-left));
+  }
+
+  .title-hero-content {
+    gap:18px;
+  }
+
+  .title-headline {
+    gap:8px;
+  }
+
+  .title-headline h2 {
+    font-size:1.5rem;
+  }
+
+  .title-tagline {
+    -webkit-line-clamp:2;
+    line-clamp:2;
+  }
+
+  .title-body {
+    padding-inline:max(24px, env(safe-area-inset-left)) max(24px, env(safe-area-inset-right));
+  }
+}
+
+@media (max-width: 600px) {
+  .grid {
+    grid-template-columns:repeat(auto-fill, minmax(104px, 1fr));
+    gap:20px 10px;
+  }
+
+  /* Narrow grid cards wrap their title to two lines: cut to one, every "The Lord of the Rings: …" read the same. */
+  .grid .card-title {
+    display:-webkit-box;
+    white-space:normal;
+    overflow-wrap:anywhere;
+    -webkit-box-orient:vertical;
+    -webkit-line-clamp:2;
+    line-clamp:2;
+  }
+
+  /* Results for one word share long prefixes ("The Lord of the Rings: The …"); a third line tells them apart. */
+  .search-results .grid .card-title {
+    -webkit-line-clamp:3;
+    line-clamp:3;
+  }
+
+  .toolbar:not(.toolbar-fields) {
+    flex-direction:column;
+    align-items:stretch;
+  }
+
+  .chips {
+    margin-inline:calc(-1 * var(--gutter));
+    padding-inline:var(--gutter);
+  }
+
+  .toolbar .select-wrap select {
+    width:100%;
+  }
+
+  .toolbar-fields .select-wrap,
+  .toolbar-fields .btn {
+    flex:1 1 auto;
+  }
+
+  .hero-actions .btn {
+    flex:1;
+  }
+
+  /* Day 28 (docs/UI.md): one wide primary on a title page, the rest on one row under it */
+  #title-dialog .hero-actions .btn-primary {
+    flex-basis:100%;
+  }
+
+  /* The desk's review: no min-width: 0, so a button never shrinks below its words ("Following" at 320 px, a fourth
+     button such as Start over); the row wraps instead of the words spilling out. */
+  #title-dialog .hero-actions .btn-secondary {
+    padding-inline:8px;
+  }
+
+  .add-grid {
+    grid-template-columns:1fr;
+  }
+
+  .label-wide {
+    display:none;
+  }
+
+  .release .btn-sm {
+    width:40px;
+    min-height:40px;
+    padding:0;
+  }
+
+  .episode { grid-template-columns:112px minmax(0,1fr) auto; gap:12px; padding:16px 0; }
+  .episode:not(:has(.episode-thumb)) { grid-template-columns:minmax(0,1fr) auto; }
+  .episode-thumb { width:100%; grid-row:auto; }
+  .episode-overview { grid-column:1 / -1; }
+
+  .episode:has(.episode-actions, [aria-busy="true"]) > :is(.episode-actions, [aria-busy="true"]) { grid-column:1 / -1; justify-self:end; }
+
+  .page-header .stats,
+  .page-header > .btn {
+    width:100%;
+  }
+
+  /* On a phone the actions stack full width, main action on top: side by side, "I have the right: Get & play" got
+     147 px and wrapped onto three lines (user team day 5). */
+  .modal-actions {
+    flex-direction:column-reverse;
+  }
+
+  .modal-actions .btn {
+    flex:none;
+    width:100%;
+  }
+
+  .kv {
+    grid-template-columns:1fr;
+    gap:2px;
+  }
+
+  .kv dd {
+    margin-bottom:10px;
+  }
+}
+
+@media (max-width: 380px) {
+  .brand-wordmark {
+    width:107px;
+    height:14px;
+  }
+}
+
+/* Collection: shows live together; films keep their familiar cover art. */
+/* Day 20 (U20-7): the heading's one quiet line, "2 shows · 7 films", as Downloads' "1 downloading" sits under its own. */
+.library-overview { margin:-14px 0 24px; }
+.library-summary { min-height:1.5em; margin:0; color:var(--text-2); font-size:var(--fs-md); line-height:1.5; }
+/* With no "4 titles match" line (no filters), the shelf keeps the space that line gave it under the toolbar. */
+#library-status:empty + .library-collection { margin-top:12px; }
+.library-collection { display:flex; flex-direction:column; gap:48px; }
+.collection-section-head { display:flex; justify-content:space-between; gap:20px; align-items:center; margin-bottom:22px; }
+.collection-section-head h2 { margin:0 0 7px; font-size:1.5rem; letter-spacing:-.03em; }
+.collection-section-head p { margin:0; }
+.collection-shows { display:flex; flex-direction:column; }
+.collection-show { display:flex; gap:26px; padding:26px 0; border-top:1px solid var(--line); }
+.collection-show:first-child { padding-top:0; border-top:0; }
+.collection-art { width:132px; flex:none; border:0; padding:0; background:none; align-self:flex-start; border-radius:var(--radius); }
+.collection-art .poster { width:100%; }
+.collection-show-body { flex:1; min-width:0; padding:3px 0; }
+.collection-show-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.collection-name { padding:0; border:0; background:none; color:var(--text); font:inherit; font-size:clamp(1.3rem,2vw,1.8rem); font-weight:650; letter-spacing:-.04em; text-align:left; }
+.collection-name:hover { color:var(--accent); }
+.collection-show-body > p { margin:10px 0 20px; }
+.collection-completeness { max-width:780px; }
+.collection-counts { display:flex; justify-content:space-between; align-items:center; gap:16px; font-size:var(--fs-sm); margin-bottom:10px; }
+.collection-counts strong { font-weight:550; }
+.collection-counts > span { color:var(--text-3); text-align:right; }
+.collection-meter { height:4px; overflow:hidden; border-radius:10px; background:var(--surface-3); }
+.collection-meter > span { display:block; height:100%; border-radius:inherit; background:var(--brand-gradient); min-width:0; }
+.collection-seasons { display:flex; gap:7px; flex-wrap:wrap; margin-top:13px; }
+.season-pill { display:flex; align-items:center; gap:9px; padding:7px 10px; border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--text-2); font-size:11px; }
+.season-pill span { color:var(--text-3); font-variant-numeric:tabular-nums; }
+.season-pill:hover { border-color:var(--accent); }
+.season-pill.is-complete strong { color:var(--success); }
+.season-pill.has-missing strong { color:var(--text-2); }
+.collection-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:22px; }
+.collection-films { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:26px; }
+.collection-file-list { display:grid; gap:8px; max-height:45vh; overflow:auto; }
+.collection-file-list .local-match > span { min-width:0; overflow-wrap:anywhere; }
+.library-filters-toggle { display:none; }
+/* Open, Filters looks pressed, so it reads as a toggle. */
+.library-filters-toggle[aria-expanded="true"] { border-color:var(--accent); background:var(--accent-soft); color:var(--text); }
+.filters-count:not(:empty) { display:inline-grid; place-items:center; min-width:18px; height:18px; margin-left:6px; padding:0 5px; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-size:11px; }
+@media (pointer: coarse) { .season-pill { min-height:44px; padding-inline:12px; } }
+/* Day 21 (U21-8, layout shift 0.091 on a cold Library): "Added by" came in with the first answer and pushed the other
+   filters along. Its place is held, unseen, until that answer says whether it shows (app.js loadLibrary `is-known`),
+   at the width "Added by anyone" takes. A library nobody else adds to gives the place back then. */
+@media (min-width:768px) {
+  #library-form:not(.is-known) #library-owner-wrap[hidden] { display:block !important; visibility:hidden; }
+  #library-owner { min-width:11.5em; }
+}
+@media (max-width:767px) {
+  /* The first screen shows titles: type, status, owner and sort fold behind "Filters". */
+  #library-form { flex-wrap:wrap; }
+  #library-form .input-icon { flex:1 1 0; }
+  #library-form .library-filters-toggle { display:inline-flex; flex:none; }
+  #library-form:not(.filters-open) .select-wrap { display:none; }
+  /* Open, the search box and Filters keep their own row (the zero-height ::before breaks the line), so the selects
+     no longer squeeze the box to an icon. Short ones pair up; the long ones get a row each, so no value is cut off. */
+  #library-form.filters-open { row-gap:0; }
+  #library-form.filters-open::before { content:""; order:1; flex-basis:100%; }
+  #library-form.filters-open .select-wrap { order:2; flex:1 1 calc(50% - 6px); min-width:0; margin-top:12px; }
+  #library-form.filters-open .select-wrap:has(#library-completion),
+  #library-form.filters-open #library-owner-wrap { order:3; flex-basis:100%; }
+}
+.collection-film .card-meta { display:block; font-size:11px; }
+.collection-film .poster { width:100%; }
+.collection-series-summary { font-size:var(--fs-sm); margin:0 0 20px; }
+.episode-toolbar { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.episode-toolbar .season-completion { grid-column:1 / -1; margin:0; }
+.season-completion { color:var(--text-3); font-size:var(--fs-sm); padding:0 0 14px; border-bottom:1px solid var(--line); }
+.episode-state { display:block; font-size:var(--fs-sm); margin-top:5px; color:var(--text-3); }
+.episode-state.is-missing { color:var(--warning); }
+.episode-state.is-downloading { color:var(--accent); }
+.episode-empty { padding:20px 0; }
+/* A row with nothing Play would fetch: Check again (and Choose a version) side by side (PLAY-NOW.md "Day 3"). */
+.episode-actions { display:flex; flex:none; align-items:center; gap:6px; }
+.episode-state.is-unavailable { color:var(--text-3); }
+/* Day 16, web 2 (U16-7): a copy the health check found damaged, with that episode's Find another copy under it. */
+.episode-state.is-damaged { color:var(--warning); overflow-wrap:anywhere; }
+.episode-text > .episode-replace { margin-top:6px; }
+/* The row's buttons are icon squares (day 28: on every screen); this one keeps its words: a bare magnifier said nothing. */
+.episode .episode-text > .btn.btn-sm.episode-replace { width:auto; min-height:36px; padding:0 12px; gap:6px; font-size:12px; }
+.episode .episode-text > .btn.btn-sm.episode-replace > span { display:inline; }
+.completion-dialog { width:min(720px,calc(100vw - 32px)); }
+.completion-dialog .btn-primary:disabled { opacity:1; background:var(--surface-2); color:var(--text-3); border-color:var(--line); }
+.completion-releases { display:flex; flex-direction:column; max-height:40vh; overflow:auto; border-top:1px solid var(--line); }
+.completion-release { display:flex; align-items:flex-start; gap:12px; padding:16px 0; border-bottom:1px solid var(--line); }
+.completion-release input { margin-top:4px; }
+.completion-release > div { min-width:0; flex:1; }
+.completion-release strong { display:block; font-size:var(--fs-sm); }
+.completion-release small { display:block; margin-top:7px; }
+.completion-release code { display:block; overflow-wrap:anywhere; color:var(--text-3); font-size:11px; margin-top:7px; }
+.completion-unresolved { font-size:var(--fs-sm); }
+.completion-release .completion-warning { display:flex; align-items:center; gap:6px; color:var(--warning); }
+.completion-release .completion-warning .icon { width:14px; height:14px; flex:none; }
+@media(max-width:700px) {
+  .collection-show { gap:14px; padding:22px 0; }
+  .collection-art { width:85px; }
+  .collection-show-heading { align-items:flex-start; flex-direction:column; gap:8px; }
+  .collection-show-body > p { margin:8px 0 14px; font-size:11px; }
+  .collection-counts { align-items:flex-start; flex-direction:column; gap:5px; font-size:11px; }
+  .collection-counts > span { text-align:left; }
+  .collection-actions { gap:8px; margin-top:15px; }
+  .collection-actions .btn { font-size:11px; padding:8px 10px; }
+  .collection-films { grid-template-columns:repeat(auto-fill,minmax(115px,1fr)); gap:18px; }
+  .collection-episodes .section-head { align-items:flex-start; flex-wrap:wrap; }
+}
+
+/* ---------- Removable cards (My List, Continue watching) ---------- */
+.card-wrap { position: relative; min-width: 0; }
+.card-wrap > .card { width: 100%; }
+.card-remove {
+  position:absolute; top: 6px; right: 6px; z-index: 1;
+  display:grid; place-items: center; width: 30px; height: 30px; padding: 0;
+  border:1px solid var(--line-strong); border-radius: 50%;
+  background:rgb(10 10 12 / 0.78); color: var(--text);
+  opacity:0; transition: opacity var(--base) var(--ease), background var(--base) var(--ease);
+}
+.card-remove .icon { width: 16px; height: 16px; }
+.card-remove:hover:not(:disabled) { background: var(--danger); border-color: transparent; }
+.card-wrap:hover .card-remove, .card-remove:focus-visible, .card-wrap:has(> .card:focus-visible) .card-remove { opacity: 1; }
+@media (hover: none) { .card-remove { opacity: 1; } }
+/* Continue watching: × on hover/focus with a pointer; a small ⋯ menu on touch (see continueCard). */
+.card-more { display: none; }
+.card-menu {
+  position:absolute; top: 40px; right: 6px; z-index: 2;
+  min-width:220px; padding: 6px;
+  border:1px solid var(--line-strong); border-radius: var(--radius);
+  background:var(--surface); box-shadow: var(--shadow-lg);
+}
+.card-menu .menu-item .icon { width: 16px; height: 16px; }
+/* Recommendation posters too: on touch their "Not interested" lives behind ⋯, not a permanent 30 px ×. */
+.has-menu:not(.continue-wrap) .card-menu { left: 6px; min-width: 0; padding: 4px; }
+.has-menu:not(.continue-wrap) .card-menu .menu-item { justify-content: center; padding: 0 6px; white-space: nowrap; }
+.has-menu:not(.continue-wrap) .card-menu .menu-item .icon { display: none; }
+@media (hover: none) {
+  .has-menu .card-remove { display: none; }
+  .has-menu .card-more {
+    position:absolute; top: 0; right: 0; z-index: 1;
+    display:grid; place-items: center; width: 44px; height: 44px; padding: 0;
+    border:0; background: none; color: var(--text);
+  }
+  /* A 26 px chip inside a 44 px tap target. */
+  .has-menu .card-more .icon {
+    box-sizing:content-box; width: 16px; height: 16px; padding: 5px;
+    border-radius:999px; background: rgb(10 10 12 / 0.72);
+  }
+}
+.continue-wrap.is-hidden .card-remove,
+.continue-wrap.is-hidden .card-more { display: none; }
+.continue-wrap.is-hidden > .card { opacity: 0.18; }
+.continue-hidden {
+  position:absolute; inset: 0 0 auto; aspect-ratio: 16 / 9; z-index: 1;
+  display:grid; place-content: center; justify-items: center; gap: 10px; padding: 12px;
+  color:var(--text-2); font-size: var(--fs-sm); text-align: center;
+}
+.continue-wrap { transition: opacity var(--base) var(--ease); }
+.continue-wrap.is-folding { opacity: 0; }
+/* My List shows remove controls only while editing. Edit and Done are the same width, so switching never re-wraps
+   the toolbar and moves the grid under the pointer. */
+#watchlist-edit { min-width: 5.5em; justify-content: center; }
+#watchlist-grid:not(.is-editing) .card-remove { display: none; }
+#watchlist-grid.is-editing .card-remove { opacity: 1; }
+.toast-action {
+  margin-left:auto; padding: 4px 10px; border: 0; border-radius: var(--radius-sm);
+  background:var(--accent-soft); color: var(--accent); font-weight: 600;
+}
+
+/* ---------- Attribution ---------- */
+.added-by { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.added-by .icon { width: 12px; height: 12px; }
+p .added-by, small .added-by { margin-left: 8px; }
+.card-meta + .added-by { margin-top: 2px; }
+
+/* ---------- Accounts ---------- */
+.account-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; margin-bottom: 24px; }
+.account { display: grid; gap: 16px; }
+.account.is-disabled { opacity: 0.7; }
+.account-head { display: flex; align-items: center; gap: 12px; }
+.account-avatar {
+  display:grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 50%;
+  background:var(--accent-soft); color: var(--accent); font-weight: 700;
+}
+.account-name { display: grid; flex: 1; min-width: 0; }
+.account-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-name small { color: var(--text-3); font-size: var(--fs-xs); }
+.account-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 8px; }
+.account-stat { display: grid; }
+.account-stat strong { font-size: var(--fs-lg); font-variant-numeric: tabular-nums; }
+.account-stat span { color: var(--text-3); font-size: var(--fs-xs); }
+/* Equal-width cells, so a wrapped row lines up with the one above instead of leaving a ragged edge. */
+.account-actions { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; }
+/* One label per button, centred, so a row of cells reads evenly instead of some labels wrapping to two lines. */
+.account-actions > .btn { justify-content: center; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Touch: every web-owned control at least 44 px (live audit round 2: 32-40 px hero, shelf, nav, logo, account
+   buttons). Selectors carry an extra class so they win over the base rules that come later in this file. */
+@media (pointer: coarse) {
+  .appbar .primary-nav a, .appbar .brand { min-height: 44px; }
+  .shelf-head .shelf-link { min-height: 44px; padding-inline: 8px; margin-right: -8px; }
+  .shelf-head .picks-refresh.icon-btn { width: 44px; height: 44px; }
+  .hero .hero-dismiss { min-height: 44px; }
+  .account .account-actions > .btn, .account .btn-sm { min-height: 44px; }
+}
+.btn-ghost-danger { border-color: transparent; background: transparent; color: var(--danger); }
+.btn-ghost-danger:hover:not(:disabled) { background: var(--danger-soft); }
+#accounts-notice:not(:empty) { margin-bottom: 12px; }
+.activity-list { display: grid; gap: 0; margin: 12px 0 0; padding: 0; list-style: none; }
+.activity-list li { display: grid; grid-template-columns: 96px 1fr; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
+.activity-list li:first-child { border-top: 0; }
+.activity-list time { color: var(--text-3); font-size: var(--fs-xs); padding-top: 2px; }
+.activity-target { color: var(--text-2); overflow-wrap: anywhere; }
+.modal-wide { width: min(640px, calc(100vw - 32px)); }
+/* Day 28: the trailer, as wide as fits with its 16:9 picture whole (a phone held sideways too). */
+.trailer { width: min(960px, calc(100vw - 32px), (100dvh - 150px) * 16 / 9); }
+.trailer iframe { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: var(--radius); background: #000; }
+.account-detail h3 { margin: 6px 0 8px; font-size: var(--fs-sm); color: var(--text-2); text-transform: uppercase; letter-spacing: 0.06em; }
+.account-rows { display: grid; margin: 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto; }
+.account-rows li { display: grid; gap: 2px; padding: 8px 0; border-top: 1px solid var(--line); }
+.account-rows li:first-child { border-top: 0; }
+.account-rows span { overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.account-rows small { color: var(--text-3); font-size: var(--fs-xs); }
+@media (max-width: 640px) {
+  .account-list { grid-template-columns: 1fr; }
+  .activity-list li { grid-template-columns: 1fr; gap: 2px; }
+}
+.activity-more { justify-self: start; margin-top: 12px; }
+.field-error { color: var(--danger); font-size: var(--fs-xs); }
+.field-error:empty { display: none; }
+input[aria-invalid="true"] { border-color: var(--danger); }
+
+/* ---------- Admin: sources, settings groups, file picker ---------- */
+.source-status { display: flex; align-items: baseline; gap: 6px; }
+.source-status .status-dot { width: 6px; height: 6px; box-shadow: none; transform: translateY(-1px); }
+.settings-groups { display: grid; gap: 32px; }
+.settings-group { display: grid; gap: 14px; }
+.settings-group-title { color: var(--text-3); font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.device-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+/* A native file input, dressed as the app's button plus the chosen name; the input itself covers it, invisible. */
+.file-pick { position: relative; display: flex; align-items: center; gap: 12px; min-height: 44px; min-width: 0; }
+.file-pick input[type="file"] { position: absolute; inset: 0; width: 100%; min-height: 0; opacity: 0; cursor: pointer; }
+.file-pick .btn { flex: none; pointer-events: none; }
+.file-pick:hover .btn { background: var(--surface-3); }
+.file-pick:has(input:focus-visible) .btn { outline: 2px solid var(--accent); outline-offset: 2px; }
+.file-name { overflow: hidden; color: var(--text-2); font-size: var(--fs-sm); text-overflow: ellipsis; white-space: nowrap; }
+
+.discovery-empty {padding:12px var(--gutter)}
+/* "New picks" is a quiet icon button beside the "For you" heading; it spins while picks refresh. */
+.shelf-head .picks-title {display:flex;align-items:center;gap:4px;min-width:0}
+.shelf-head .picks-refresh {width:36px;height:36px;color:var(--text-3)}
+.shelf-head .picks-refresh:hover:not(:disabled), .shelf-head .picks-refresh:focus-visible {color:var(--text)}
+.shelf-head .picks-refresh .icon {width:16px;height:16px}
+.shelf-head .picks-refresh[aria-busy="true"] .icon {animation:player-spin 0.9s linear infinite}
+.shelf-head .picks-note {color:var(--text-3);font-size:var(--fs-xs)}
+/* Day 17: a relaunch's remembered Home (app.js paintSnapshot), until the server answers. Continue watching says
+   "Updating…" and its times are dimmed: they are the last ones this device saw, not the server's yet. The hero's
+   buttons wait for the server too (whether the title is on My List isn't known yet). */
+.shelf-head .snapshot-note {margin-right:auto;color:var(--text-3);font-size:var(--fs-xs)}
+#continue-shelf.is-stale .card-meta, #continue-shelf.is-stale .resume-bar {opacity:.45}
+.view-home.is-snapshot .hero-actions, .view-home.is-snapshot .hero-dismiss {visibility:hidden}
+/* Day 17 review fixes: the session check got no answer (app.js cantReach), over the remembered Home or the splash. */
+.reach-note {position:fixed;inset:auto 16px calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 16px);z-index:150;display:flex;align-items:center;justify-content:space-between;gap:12px;max-width:420px;margin:0 auto;padding:8px 8px 8px 16px;border:1px solid var(--line-strong);border-radius:var(--radius);background:var(--surface-2);box-shadow:var(--shadow);font-size:var(--fs-sm);font-weight:500}
+/* Day 18 (U18-9): "Try again" keeps its width while a check is out: after 250 ms a spinner covers the label instead
+   of the words changing ("Trying…" moved the note on every retry), and a quick failed check shows nothing at all. */
+.reach-note .btn {position:relative;flex:none}
+.reach-note .reach-busy {position:absolute;inset:0;margin:auto;visibility:hidden}
+.reach-note .btn[aria-busy="true"] .reach-label {visibility:hidden;transition:visibility 0s .25s}
+.reach-note .btn[aria-busy="true"] .reach-busy {visibility:visible;transition:visibility 0s .25s}
+/* No pick and nothing in the library to feature: a short, quiet band instead of an empty stage. */
+.hero.is-empty {min-height:calc(var(--appbar-h) + 24px);padding:0}
+.hero.is-empty + .home-rows {margin-top:0}
+.hero-dismiss {justify-self:start;order:4;background:none;border:0;color:var(--text-2);font:inherit;font-size:12px;padding:6px 0;min-height:32px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.hero-dismiss:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+#home-hero[data-art="poster"] .hero-art {object-position:50% 35%!important}
+
+/* Library health: a damaged copy on its title page and in Settings. */
+.health-note,
+.health-row {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:10px 12px;
+  border:1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  border-radius:var(--radius);
+  background:color-mix(in srgb, var(--warning) 8%, var(--surface));
+}
+
+.health-note + .health-note,
+.local-match + .health-note {
+  margin-top:8px;
+}
+
+.health-note > .icon,
+.health-row > .icon {
+  flex:none;
+  color:var(--warning);
+}
+
+.health-note > div,
+.health-row > div:not(.health-actions) {
+  display:grid;
+  flex:1;
+  gap:2px;
+  min-width:0;
+}
+
+.health-note strong,
+.health-row strong {
+  font-size:var(--fs-sm);
+  font-weight:600;
+  overflow-wrap:anywhere;
+}
+
+.health-note small,
+.health-row small {
+  color:var(--text-2);
+  font-size:var(--fs-xs);
+}
+
+.health-list {
+  display:grid;
+  gap:8px;
+}
+
+/* Settings panels are narrow: the actions sit under the text, aligned with it. */
+.health-row {
+  flex-wrap:wrap;
+}
+
+.health-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  width:100%;
+  padding-left:36px;
+}
+
+/* The administrator's list of spots players reported (docs/LIBRARY-HEALTH.md "Day 5"). */
+.health-spots {
+  display:grid;
+  gap:6px;
+  width:100%;
+  margin:0;
+  padding:0 0 0 36px;
+  list-style:none;
+}
+
+.health-spot {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:4px 12px;
+  padding:8px 10px;
+  border-left:3px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.health-spot.is-confirmed {
+  border-left-color:var(--warning);
+}
+
+.health-spot > div:not(.health-actions) {
+  display:grid;
+  flex:1;
+  gap:2px;
+  min-width:12em;
+}
+
+.health-spot > .health-actions {
+  width:auto;
+  padding-left:0;
+}
+
+/* Day 16: a Check again under way says what it is doing and for how long, under the file's buttons. */
+.health-progress {
+  width:100%;
+  margin:0;
+  padding-left:36px;
+  color:var(--text-2);
+  font-size:var(--fs-xs);
+}
+
+.health-progress-time {
+  font-variant-numeric:tabular-nums;
+}
+
+@media (max-width: 560px) {
+  .health-note,
+  .health-row {
+    flex-wrap:wrap;
+  }
+
+  .health-note > .btn {
+    width:100%;
+  }
+}
+
+/* ---------- Followed shows (app/follow.py) ---------- */
+.btn-follow[aria-pressed="true"] .icon {
+  fill:currentColor;
+  color:#5eead4;
+}
+
+.poster-badge.is-new {
+  background:linear-gradient(90deg, #5eead4, #38bdf8);
+  color:#0a0a0c;
+}
+
+/* Browse: a title you already have. Bottom left, clear of the "Series" badge at the top. */
+.poster-badge.is-owned {
+  top:auto;
+  bottom:8px;
+  display:inline-flex;
+  padding:4px;
+  border-radius:50%;
+  color:var(--accent);
+}
+
+.poster-badge.is-owned .icon {
+  width:12px;
+  height:12px;
+  stroke-width:3;
+}
+
+/* Browse appends pages as you scroll (round 4): the pager is a single "Show more" under the grid. */
+#browse-pager {
+  justify-content:center;
+}
+
+/* Title sheet, admins only: "Wrong artwork?" (docs/CATALOG.md "Round 4"). */
+.artwork-mark summary {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-weight:600;
+  cursor:pointer;
+}
+
+.artwork-mark-body {
+  display:grid;
+  gap:8px;
+  margin-top:8px;
+}
+
+.artwork-mark-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+}
+
+.episode-state.is-new {
+  color:#5eead4;
+  font-weight:650;
+}
+
+.episode-state.is-queued {
+  color:var(--accent);
+}
+
+.episode-state.is-waiting {
+  color:var(--text-3);
+}
+
+.episode-new .episode-num {
+  color:#5eead4;
+}
+
+.follow-sheet .follow-field {
+  display:grid;
+  gap:8px;
+}
+
+.follow-field > span {
+  color:var(--text-3);
+  font-size:var(--fs-xs);
+  font-weight:650;
+  letter-spacing:0.06em;
+  text-transform:uppercase;
+}
+
+.follow-quality {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+}
+
+.follow-actions {
+  justify-content:space-between;
+  flex-wrap:wrap;
+}
+
+.follow-actions .follow-stop {
+  color:var(--danger);
+}
+
+.follow-list {
+  display:grid;
+  gap:4px;
+}
+
+.follow-row {
+  display:grid;
+  grid-template-columns:40px minmax(0, 1fr);
+  align-items:center;
+  gap:4px 12px;
+  padding:10px 0;
+  border-top:1px solid var(--line);
+}
+
+.follow-row:first-child {
+  border-top:0;
+}
+
+.follow-row > .poster {
+  width:40px;
+  border-radius:var(--radius-sm);
+}
+
+/* Day 22 (U22-8): a Library show's name is beside its art; on a phone the tile broke it mid-word ("Sandbo/x Show"). */
+.follow-row > .poster .poster-fallback span,
+.collection-art .poster-fallback span {
+  display:none;
+}
+
+.follow-row-text {
+  display:grid;
+  gap:2px;
+  min-width:0;
+}
+
+.follow-name {
+  padding:0;
+  border:0;
+  background:none;
+  color:var(--text);
+  font:inherit;
+  font-weight:600;
+  text-align:left;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.follow-name:hover {
+  text-decoration:underline;
+}
+
+.follow-row-actions {
+  grid-column:2;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+}
+
+.follow-row-actions .chip {
+  min-height:32px;
+  padding:0 12px;
+}
+
+.follow-row-actions .select-sm select {
+  min-width:0;
+}
+
+.follow-row-actions .icon-btn {
+  width:36px;
+  height:36px;
+  margin-left:auto;
+}
+
+/* Scrub bubble: the frame and time under the pointer or the dragged thumb (docs/TRICKPLAY.md). */
+.player-seek-wrap {
+  position:relative;
+  display:flex;
+  flex:1 1 auto;
+  min-width:80px;
+}
+
+.player-seek-wrap .player-seek {
+  flex:1 1 auto;
+}
+
+.scrub-tip {
+  --tip-w:192px;
+  position:absolute;
+  bottom:calc(100% + 10px);
+  left:0;
+  display:grid;
+  justify-items:center;
+  gap:6px;
+  width:var(--tip-w);
+  transform:translateX(-50%);
+  pointer-events:none;
+  will-change:left;
+}
+
+.scrub-tip[hidden] {
+  display:none;
+}
+
+.scrub-thumb {
+  width:100%;
+  aspect-ratio:16 / 9;
+  border:2px solid rgb(255 255 255 / 0.9);
+  border-radius:6px;
+  background-color:#000;
+  background-repeat:no-repeat;
+  box-shadow:0 8px 24px rgb(0 0 0 / 0.55);
+}
+
+.scrub-time {
+  padding:2px 8px;
+  border-radius:999px;
+  background:rgb(0 0 0 / 0.7);
+  color:#fff;
+  font-size:var(--fs-sm);
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .scrub-tip {
+    --tip-w:144px;
+  }
+}
+
+/* Link a TV (device-code sign-in) and the Devices list in Settings. */
+.link-wrap {
+  display:grid;
+  justify-items:center;
+  padding:clamp(16px, 6vh, 64px) 0;
+}
+
+.link-card {
+  width:min(440px, 100%);
+  justify-items:start;
+}
+
+.link-card h1 {
+  font-size:var(--fs-xl, 1.5rem);
+}
+
+.link-card .field,
+.link-card .btn-block,
+.link-card .modal-actions {
+  width:100%;
+}
+
+.link-icon {
+  display:grid;
+  place-items:center;
+  width:44px;
+  height:44px;
+  border-radius:14px;
+  background:linear-gradient(135deg, #5eead4, #38bdf8);
+  color:#0b0b0f;
+}
+
+.link-icon .icon {
+  width:26px;
+  height:26px;
+}
+
+.link-code {
+  font-size:1.6rem;
+  font-weight:650;
+  font-variant-numeric:tabular-nums;
+  letter-spacing:0.18em;
+  text-align:center;
+  text-transform:uppercase;
+}
+
+.link-device {
+  font-size:var(--fs-lg, 1.2rem);
+  overflow-wrap:anywhere;
+}
+
+.link-warning {
+  display:flex;
+  align-items:flex-start;
+  gap:8px;
+  padding:10px 12px;
+  border:1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  border-radius:var(--radius);
+  background:color-mix(in srgb, var(--warning) 8%, var(--surface));
+  font-size:var(--fs-sm);
+}
+
+.link-warning .icon {
+  flex:none;
+  color:var(--warning);
+}
+
+.device-list {
+  display:grid;
+  gap:8px;
+}
+
+/* Day 22 (U22-5): the name keeps 160 px and the buttons wrap under it; on a phone they squeezed it to one word a
+   line ("Clearstr/eam app") and ran off the card's edge. */
+.device-row {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:4px 12px;
+  padding:10px 12px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--surface);
+}
+
+.device-row > .icon {
+  flex:none;
+  color:var(--text-2);
+}
+
+.device-row > div {
+  display:grid;
+  flex:1 1 160px;
+  gap:2px;
+  min-width:0;
+}
+
+.device-row strong {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+  font-size:var(--fs-sm);
+  font-weight:600;
+  overflow-wrap:break-word;
+}
+
+.device-row small {
+  color:var(--text-2);
+  font-size:var(--fs-xs);
+}
+
+/* Day 21 (U21-8): "4 sign-ins" stays whole; a phone broke it at its hyphen. */
+.device-count {
+  white-space:nowrap;
+}
+
+.device-this {
+  padding:1px 8px;
+  border-radius:999px;
+  background:color-mix(in srgb, #38bdf8 20%, transparent);
+  color:#7dd3fc;
+  font-size:var(--fs-xs);
+  font-weight:600;
+}
+
+.device-link {
+  justify-self:start;
+}
+
+/* Get & play's one confirm names the version it fetches, with another one a click away (docs/LOCAL-INDEX.md). */
+.rights-offer .btn-link {
+  padding:0;
+  border:0;
+  background:none;
+  color:var(--accent);
+  font:inherit;
+  text-decoration:underline;
+  cursor:pointer;
+}
+@media (pointer: coarse) {
+  .rights-offer .btn-link {
+    min-height:44px;
+  }
+}
+
+/* Day 15 (docs/IOS-PLAYBACK.md "Day 15: gapless switch"): a quality switch's re-attach, under the held frame
+   (`is-switching`, set by warmSwitch's go for at most GAPLESS_SPIN_MS). `is-loading` made it look like a wait: the
+   hidden controls faded in and out, the status pill jumped to the middle and back, and the spinner flashed, over
+   0.1-0.2 s of the same picture. While it lasts the chrome follows the rules of a playing film, the pill stays where it
+   was, and the spinner waits. These come after the `is-loading` rules on purpose (same specificity). */
+.player:has(.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady)) {
+  opacity:0;
+}
+
+.player:has(.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady), .player-head *, .player-controls *, .player-center *, .player-note:not(.is-steady) *) {
+  pointer-events:none;
+}
+
+
+.player:has(.player-stage.is-switching:not(.is-preparing)) .player-note:not(.is-steady) {
+  top:auto;
+  bottom:calc(118px + env(safe-area-inset-bottom));
+}
+
+.player:has(.player-stage.is-switching:not(.is-preparing)) .player-note.is-steady {
+  top:calc(64px + env(safe-area-inset-top));
+  bottom:auto;
+}
+
+.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error) {
+  cursor:none;
+}
+
+.player-stage.is-switching .player-spinner {
+  opacity:0;
+}
+
+/* Day 20, Pick up here (docs/EPISODES.md "Day 20: Pick up here"): the laptop's Home hero as the film another screen
+   played:"Playing on your iPhone · 4 min ago" in the brand's aqua, how far, Continue here and Not now. */
+#home-hero.is-pickup .pickup-where {
+  display:flex;
+  align-items:center;
+  gap:0.35em;
+  color:var(--brand-aqua);
+  font-weight:650;
+  letter-spacing:0.12em;
+  text-transform:uppercase;
+}
+.hero.is-pickup .pickup-episode {
+  margin-top:-6px;
+  color:var(--text-2);
+  font-size:var(--fs-md);
+}
+.hero.is-pickup .pickup-progress {
+  display:flex;
+  align-items:center;
+  gap:14px;
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  font-variant-numeric:tabular-nums;
+}
+.hero.is-pickup .pickup-bar {
+  flex:0 0 auto;
+  width:min(260px, 45%);
+  height:4px;
+  border-radius:2px;
+  overflow:hidden;
+  background:rgb(255 255 255 / 0.22);
+}
+.hero.is-pickup .pickup-bar span {
+  display:block;
+  height:100%;
+  background:var(--brand-gradient);
+}
+/* Day 21 (U21-5): a pick-up that comes while the normal hero is up fades in, never a jump (app.js PICKUP_SETTLE_MS). */
+.hero.is-pickup.is-arriving .hero-content {
+  animation:pickup-arrive 480ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+@keyframes pickup-arrive {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hero.is-pickup.is-arriving .hero-content { animation-name: pickup-arrive-still; }
+  @keyframes pickup-arrive-still { from { opacity: 0; } to { opacity: 1; } }
+}
+
+/* Day 20, feels bought, not built (docs/BRAND.md "Day 20: feels bought, not built"). */
+/* A film whose whole synopsis is in the header has an empty main column: on desktop it left a dark empty block beside
+   the credits (U20-9, The Matrix). The body is then one column: credits on the left, availability on the right. */
+@media (min-width: 901px) {
+  /* (:has() can't nest: "a body with no main column child that shows something".) */
+  .title-body:not(:has(> .title-main > :not([hidden]))) {
+    grid-template-columns:minmax(0, 1fr);
+  }
+
+  .title-body:not(:has(> .title-main > :not([hidden]))) > .title-main {
+    display:none;
+  }
+
+  .title-body:not(:has(> .title-main > :not([hidden]))) > .title-aside > * {
+    align-self:start;
+  }
+
+  .title-body:not(:has(> .title-main > :not([hidden]))) > .title-aside {
+    grid-template-columns:minmax(0, 1fr) minmax(260px, 340px);
+    column-gap:40px;
+  }
+}
+
+/* Settings read as one column of panels, each as tall as what it says (U20-7: three equal-height cards with large
+   empty areas under short ones). */
+#system-cards .settings-group > .cards {
+  grid-template-columns:minmax(0, 1fr);
+  max-width:760px;
+}

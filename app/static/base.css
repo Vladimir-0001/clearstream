@@ -1,0 +1,582 @@
+/* Clearstream design system: tokens, reset and primitives (buttons, fields, icons, skeletons).
+   Page and component layout lives in styles.css. */
+
+/* Inter as four faces with disjoint ranges, each listing only characters its file has: a page fetches only the
+   files its text needs, and text Inter lacks (emoji, CJK) fetches nothing. Checked by tests/test_frontend_fonts.py;
+   see docs/FRONTEND-PERFORMANCE.md, round 5. First the full font, for the rare rest (Greek, Cyrillic, IPA…). */
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/InterVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+180-1C3, U+1C5-217, U+21C-254, U+256-27B, U+27E-284, U+286-290, U+292-2A4, U+2A6-304,
+    U+306-30A, U+30C, U+30F, U+313, U+315, U+31B, U+323, U+326-328, U+32C, U+337-338, U+342-343, U+346-36F,
+    U+374-376, U+37A-37F, U+384-38A, U+38C, U+38E-3A1, U+3A3-3D7, U+3DC-3DD, U+3F0-3F6, U+3F9-3FA, U+3FC-479,
+    U+480-49D, U+4A0-4FF, U+52F, U+E3F, U+1D00, U+1D0D, U+1D1B, U+1D43, U+1D47-1D49, U+1D4D, U+1D4F-1D50,
+    U+1D52, U+1D56-1D58, U+1D5B, U+1D62-1D65, U+1D9C, U+1DA0, U+1DBB, U+1DBF-1DF5, U+1DFC-1E9B, U+1E9D-1F15,
+    U+1F18-1F1D, U+1F20-1F45, U+1F48-1F4D, U+1F50-1F57, U+1F59, U+1F5B, U+1F5D, U+1F5F-1F7D, U+1F80-1FB4,
+    U+1FB6-1FC4, U+1FC6-1FD3, U+1FD6-1FDB, U+1FDD-1FEF, U+1FF2-1FF4, U+1FF6-1FFE, U+2070-2071, U+2074-208E,
+    U+2090-209C, U+20DB-20DE, U+20E8, U+20F0, U+2100-2101, U+2103, U+2105-2106, U+2109, U+2113, U+2116-2117,
+    U+211E-2121, U+2126, U+212A-212B, U+212E, U+2132, U+213B, U+214D, U+2150-217F, U+2183-2186, U+2189,
+    U+2194-2199, U+21A9-21AA, U+21B0-21B1, U+21B3-21B5, U+21BA-21BB, U+21D0, U+21D2, U+21D4, U+21DE-21DF,
+    U+21E4-21E5, U+21E7, U+21EA, U+2202, U+2205-2206, U+220F, U+2211, U+221A, U+222B, U+2236, U+2248, U+2260,
+    U+2264-2265, U+2295-2298, U+2303-2305, U+2318, U+2325-2327, U+232B, U+2380, U+2387, U+238B, U+23CE-23CF,
+    U+2423, U+2460-2468, U+24B6-24CF, U+24EA, U+25A0-25A2, U+25AA, U+25B2-25B3, U+25B6-25B7, U+25BA-25BD,
+    U+25C0-25C1, U+25C4-25C7, U+25CA-25CB, U+25CF, U+25E6, U+25EF, U+2600, U+2605-2606, U+263C, U+2661, U+2665,
+    U+266A-266B, U+26A0, U+2717, U+2756, U+2764, U+2780-2788, U+27EF, U+27F5-27FA, U+2913, U+2A38, U+2B06,
+    U+2B12-2B13, U+2B1C, U+2B24, U+2C7C, U+2C7F, U+2DFF, U+2E18, U+A69F, U+A7FF, U+A92E, U+1F12F-1F149,
+    U+1F16A-1F16B, U+1F850, U+1F852;
+}
+
+/* Latin, preloaded. */
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/InterLatin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F, U+20A0-20CF;
+}
+
+/* The UI's own symbols (clock −, arrows, ∞, ✓): 7 KB, loaded at idle by app.js. */
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/InterSymbols.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+2190-2193, U+2212, U+221E, U+2713;
+}
+
+/* Latin Extended-A, Romanian, ™ (titles, cast names: Shōgun, Kieślowski): 32 KB on demand. */
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/InterLatinExt.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-0148, U+014A-017F, U+0218-021B, U+2122;
+}
+
+:root {
+  /* Surfaces */
+  --bg: #0a0a0c;
+  --bg-elevated: #121216;
+  --surface: #17171c;
+  --surface-2: #1f1f26;
+  --surface-3: #2a2a33;
+  --overlay: rgb(10 10 12 / 0.72);
+  --line: rgb(255 255 255 / 0.08);
+  --line-strong: rgb(255 255 255 / 0.16);
+
+  /* Text */
+  --text: #f5f5f7;
+  --text-2: #b4b4be;
+  --text-3: #85858f;
+
+  /* Brand: one accent everywhere, the wordmark's aqua-to-sky (docs/BRAND.md "Accent: one everywhere"). The gradient
+     goes on fills big enough to carry it (progress, the selected tab); small things (focus rings, links, chips,
+     icons) take the solid sky stop, 6.6:1 or better on every surface. Checked by tests/d20_accent.cjs. */
+  --brand-aqua: #5eead4;
+  --brand-sky: #38bdf8;
+  --brand-gradient: linear-gradient(90deg, #5eead4, #38bdf8);
+
+  /* Accent + semantic */
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --accent-soft: rgb(56 189 248 / 0.14);
+  --gold: #f5c451;
+  --success: #4ade80;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --danger-soft: rgb(248 113 113 / 0.12);
+
+  /* Type */
+  --font: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --fs-xs: 0.75rem;
+  --fs-sm: 0.8125rem;
+  --fs-base: 0.9375rem;
+  --fs-md: 1.0625rem;
+  --fs-lg: 1.375rem;
+  --fs-xl: clamp(1.625rem, 1.2rem + 1.5vw, 2.25rem);
+  --fs-hero: clamp(2.25rem, 1.4rem + 3.6vw, 4.25rem);
+
+  /* Space, shape, depth */
+  --gutter: clamp(1rem, 0.4rem + 2.6vw, 3.5rem);
+  --content-max: 1680px;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px rgb(0 0 0 / 0.35);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 0.55);
+  --appbar-h: 64px;
+  --tabbar-h: 0px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --fast: 140ms;
+  --base: 220ms;
+
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* An app, not a document: no double-tap zoom (index.html also locks pinch zoom). */
+  touch-action: manipulation;
+  scroll-padding-top: calc(var(--appbar-h) + 16px);
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--fs-base);
+  line-height: 1.5;
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+img,
+svg,
+video {
+  display: block;
+  max-width: 100%;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* ---------- Utilities ---------- */
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+.skip-link {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 100;
+  padding: 10px 16px;
+  border-radius: var(--radius);
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+  transform: translateY(-200%);
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
+.muted {
+  color: var(--text-2);
+}
+
+.small {
+  font-size: var(--fs-sm);
+}
+
+.overline {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.hint {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 450;
+}
+
+.icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---------- Buttons ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  font-size: var(--fs-base);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease),
+    color var(--fast) var(--ease),
+    transform var(--fast) var(--ease);
+}
+
+.btn .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--text);
+  color: #0a0a0c;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #dcdce2;
+}
+
+.btn-secondary {
+  background: rgb(255 255 255 / 0.1);
+  border-color: rgb(255 255 255 / 0.06);
+  color: var(--text);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.16);
+}
+
+.btn-secondary[aria-pressed="true"] {
+  border-color: var(--line-strong);
+}
+
+.btn-danger {
+  background: #dc4c4c;
+  color: #fff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #c43d3d;
+}
+
+.btn-quiet {
+  background: transparent;
+  color: var(--text-2);
+  padding: 0 12px;
+}
+
+.btn-quiet:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.07);
+  color: var(--text);
+}
+
+.btn-sm {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: var(--fs-sm);
+  border-radius: var(--radius-sm);
+}
+
+.btn-block {
+  width: 100%;
+}
+
+.icon-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  transition:
+    background-color var(--fast) var(--ease),
+    color var(--fast) var(--ease);
+}
+
+.icon-btn:hover,
+.icon-btn[aria-current="page"] {
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text);
+}
+
+.icon-btn-float {
+  background: rgb(10 10 12 / 0.6);
+  color: var(--text);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.icon-btn-float:hover {
+  background: rgb(10 10 12 / 0.85);
+}
+
+.badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #0a0a0c;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.icon-btn .badge {
+  position: absolute;
+  top: 4px;
+  right: 2px;
+}
+
+/* ---------- Fields ---------- */
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+label,
+.label {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+}
+
+input:not([type="checkbox"], [type="file"]),
+select,
+textarea {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-base);
+  transition:
+    border-color var(--fast) var(--ease),
+    box-shadow var(--fast) var(--ease);
+}
+
+textarea {
+  resize: vertical;
+  line-height: 1.45;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+}
+
+input:not([type="checkbox"], [type="file"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+select {
+  appearance: none;
+  padding-right: 38px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23b4b4be' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px;
+}
+
+input[type="file"] {
+  width: 100%;
+  min-height: 44px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+
+input[type="file"]::file-selector-button {
+  margin-right: 12px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: rgb(255 255 255 / 0.1);
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+input[type="search"]::-webkit-search-cancel-button {
+  filter: grayscale(1) brightness(1.6);
+}
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 450;
+  cursor: pointer;
+}
+
+.check input {
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.form-error {
+  color: var(--danger);
+  font-size: var(--fs-sm);
+}
+
+.form-error:empty {
+  display: none;
+}
+
+/* ---------- Skeletons ---------- */
+
+/* The sheen is a pseudo-element moved with transform, which the compositor animates on its own; animating
+   background-position repainted every skeleton on every frame. */
+.sk {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.sk::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, var(--surface-2) 50%, transparent 100%);
+  transform: translateX(-100%);
+  animation: shimmer 1.6s linear infinite;
+}
+
+.sk-line {
+  height: 12px;
+  width: 100%;
+}
+
+.sk-short {
+  width: 40%;
+}
+
+.sk-mid {
+  width: 70%;
+}
+
+.sk-title {
+  height: clamp(36px, 5vw, 56px);
+  width: 60%;
+}
+
+@keyframes shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "sources": [
+    {
+      "id": "archlinux_releases",
+      "name": "Arch Linux releases",
+      "description": "Official Arch Linux installation images from archlinux.org's release feed (torrent and magnet).",
+      "homepage": "https://archlinux.org",
+      "endpoint": "https://archlinux.org/releng/releases/json/",
+      "allowed_hosts": ["archlinux.org"],
+      "rights": {
+        "license_name": "GPL and other free/open-source licenses",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "statement": "Official installation image published by the Arch Linux project for free redistribution via BitTorrent. Arch Linux and its logo are trademarks of their owners. Verify the signature/checksum from archlinux.org/download before installing.",
+        "evidence_url": "https://archlinux.org/download/",
+        "reviewed_by": "Clearstream maintainers (bundled default)",
+        "reviewed_on": "2026-09-30"
+      },
+      "media_types": ["software"],
+      "default_media_type": "software",
+      "allow_magnets": true,
+      "query": {"param": null},
+      "pagination": {"style": "none", "max_page_size": 50},
+      "results_path": "releases",
+      "item_filter": {"path": "available", "equals": true},
+      "fields": {
+        "id": {"path": "version", "pattern": "[0-9][0-9.]{3,19}"},
+        "title": {"template": "Arch Linux {version}"},
+        "description": {"template": "Official Arch Linux x86_64 installation image, release {version}."},
+        "published": {"path": "release_date", "transform": "date"},
+        "torrent_url": "torrent_url",
+        "magnet_url": "magnet_uri",
+        "details_url": {"template": "https://archlinux.org/releng/releases/{version}/"}
+      },
+      "timeout_seconds": 12,
+      "cache_ttl_seconds": 3600,
+      "max_response_bytes": 2097152,
+      "max_items": 100
+    }
+  ]
+}

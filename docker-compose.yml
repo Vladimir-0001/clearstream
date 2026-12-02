@@ -1,0 +1,238 @@
+name: clearstream
+x-logging: &id001
+  driver: json-file
+  # non-blocking: a log write that stalls on the disk must never stall the service (live audit 2026-11-17).
+  # Lines beyond the 4 MB buffer are dropped while the disk is stuck.
+  options:
+    mode: non-blocking
+    max-buffer-size: 4m
+    max-size: 10m
+    max-file: '3'
+services:
+  app:
+    build:
+      context: .
+    image: clearstream-nas:rackett-compat-20261028
+    container_name: clearstream-app
+    restart: unless-stopped
+    user: ${PUID:-1000}:${PGID:-1000}
+    env_file:
+    - path: .env
+      required: false
+    environment:
+      CLEARSTREAM_CONFIG_DIR: /config
+      CLEARSTREAM_DATA_DIR: /data
+      CLEARSTREAM_DOWNLOADS_DIR: /downloads
+      CLEARSTREAM_QBIT_URL: http://qbittorrent:8080
+      CLEARSTREAM_QBIT_SAVE_PATH: /downloads
+      # Bitmagnet shares Gluetun's VPN namespace. Use '-' so an explicit empty value still disables the index.
+      CLEARSTREAM_LOCAL_INDEX_URL: ${CLEARSTREAM_LOCAL_INDEX_URL-http://gluetun:3333/torznab/api}
+      CLEARSTREAM_CACHE_DIR: /cache
+      # Stream segments in RAM: on the NAS drive each converted stream wrote and re-read them through the same
+      # disk driver as the films. Old segments are pruned, so 3 GB holds a dozen viewers (docs/CONTINUITY.md).
+      CLEARSTREAM_HLS_DIR: /hls
+      # The container port of the LAN listener above (forwarded headers never trusted there).
+      CLEARSTREAM_DIRECT_PORT: '8001'
+      # Secrets from files instead of the environment (docs/SECURITY.md "Secrets"): create the files (mode 0600),
+      # uncomment the app's `secrets:` below and the matching top-level entries, and empty the plain variables.
+      # CLEARSTREAM_QBIT_PASSWORD_FILE: /run/secrets/clearstream_qbit_password
+      # CLEARSTREAM_ADMIN_PASSWORD_HASH_FILE: /run/secrets/clearstream_admin_password_hash
+    # secrets:
+    # - clearstream_qbit_password
+    # - clearstream_admin_password_hash
+    ports:
+    # Loopback by default: the host's HTTPS proxies (Tailscale Serve/Funnel, cloudflared) connect here. Published on
+    # 0.0.0.0, docker-proxy re-originated local and container connections from the trusted gateway, so anything
+    # on the host or in a container could forge X-Forwarded-For (audit round 2). TVs: docs/SECURITY.md.
+    - ${CLEARSTREAM_BIND:-127.0.0.1}:${CLEARSTREAM_PORT:-8000}:8000
+    # Optional direct listener for TVs on the LAN (set CLEARSTREAM_LAN_BIND to the server's LAN address). It never
+    # honours X-Forwarded-* (app/serve.py), so nothing arriving through it can claim another client address.
+    - ${CLEARSTREAM_LAN_BIND:-127.0.0.1}:${CLEARSTREAM_LAN_PORT:-8001}:8001
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}/clearstream:/config
+    - ${DATA_ROOT:-./volumes/data}:/data
+    - ${CACHE_ROOT:-./volumes/cache}/clearstream:/cache
+    - type: bind
+      source: ${DOWNLOADS_ROOT:-./volumes/downloads}
+      target: /downloads
+      read_only: true
+      bind:
+        create_host_path: false
+    read_only: true
+    tmpfs:
+    - /tmp:size=64m
+    - /hls:size=3g,mode=1777
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    depends_on:
+      qbittorrent:
+        condition: service_healthy
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -m
+      - app.cli
+      - healthcheck
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *id001
+    networks:
+    - backend
+  qbittorrent:
+    image: qbittorrentofficial/qbittorrent-nox:5.1.0-1
+    container_name: clearstream-qbittorrent
+    restart: unless-stopped
+    environment:
+      QBT_LEGAL_NOTICE: confirm
+      QBT_WEBUI_PORT: '8080'
+      QBT_TORRENTING_PORT: ${QBT_TORRENTING_PORT:-6881}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      UMASK: '002'
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}/qbittorrent:/config
+    - type: bind
+      source: ${DOWNLOADS_ROOT:-./volumes/downloads}
+      target: /downloads
+      read_only: false
+      bind:
+        create_host_path: false
+    - ${VPN_CONFIG_DIR:-./volumes/vpn}/resolv.conf:/etc/resolv.conf:ro
+    - ${VPN_CONFIG_DIR:-./volumes/vpn}/qbit-vpn-entrypoint.sh:/vpn-entrypoint.sh:ro
+    tmpfs:
+    - /tmp:size=64m
+    security_opt:
+    - no-new-privileges:true
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - wget -q -O /dev/null --server-response http://127.0.0.1:8080/api/v2/app/version
+        2>&1 | grep -qE 'HTTP/1.1 (200|403)'
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    stop_grace_period: 30s
+    logging: *id001
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    entrypoint:
+    - /sbin/tini
+    - -g
+    - --
+    - /bin/sh
+    - /vpn-entrypoint.sh
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767
+    container_name: clearstream-flaresolverr
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+      LOG_HTML: 'false'
+      CAPTCHA_SOLVER: none
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}/flaresolverr:/config
+    tmpfs:
+    - /tmp:size=256m,mode=1777
+    shm_size: 256m
+    security_opt:
+    - no-new-privileges:true
+    healthcheck:
+      test:
+      - CMD
+      - curl
+      - -fsS
+      - http://127.0.0.1:8191/
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging: *id001
+    networks:
+    - backend
+  jellyfin:
+    image: jellyfin/jellyfin:10.10.7
+    container_name: clearstream-jellyfin
+    profiles:
+    - jellyfin
+    restart: unless-stopped
+    user: ${PUID:-1000}:${PGID:-1000}
+    ports:
+    - ${JELLYFIN_PORT:-8096}:8096
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}/jellyfin:/config
+    - ${CACHE_ROOT:-./volumes/cache}/jellyfin:/cache
+    - type: bind
+      source: ${DOWNLOADS_ROOT:-./volumes/downloads}
+      target: /media/downloads
+      read_only: true
+      bind:
+        create_host_path: false
+    security_opt:
+    - no-new-privileges:true
+    healthcheck:
+      test:
+      - CMD
+      - curl
+      - -fsS
+      - http://127.0.0.1:8096/health
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging: *id001
+    networks:
+    - backend
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    container_name: clearstream-gluetun
+    restart: unless-stopped
+    cap_add:
+    - NET_ADMIN
+    devices:
+    - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: '1'
+      net.ipv6.conf.default.disable_ipv6: '1'
+    environment:
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-custom}
+      VPN_TYPE: wireguard
+      # SERVER_CITIES: <optional, your provider's server city>
+      WIREGUARD_ALLOWED_IPS: 0.0.0.0/0
+      FIREWALL: 'on'
+      FIREWALL_INPUT_PORTS: '8080'
+      DNS_UPSTREAM_RESOLVER_TYPE: dot
+      DNS_UPSTREAM_RESOLVERS: cloudflare
+      DNS_UPSTREAM_IPV6: 'off'
+      HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+    secrets:
+    - wireguard_private_key
+    - wireguard_addresses
+    networks:
+      backend:
+        aliases:
+        - qbittorrent
+    volumes:
+    - ${VPN_CONFIG_DIR:-./volumes/vpn}/post-rules.txt:/iptables/post-rules.txt:ro
+networks:
+  backend:
+    driver: bridge
+secrets:
+  # clearstream_qbit_password:
+  #   file: ${CONFIG_ROOT:-./volumes/config}/secrets/qbit_password
+  # clearstream_admin_password_hash:
+  #   file: ${CONFIG_ROOT:-./volumes/config}/secrets/admin_password_hash
+  wireguard_private_key:
+    file: ${VPN_CONFIG_DIR:-./volumes/vpn}/wireguard_private_key
+  wireguard_addresses:
+    file: ${VPN_CONFIG_DIR:-./volumes/vpn}/wireguard_addresses

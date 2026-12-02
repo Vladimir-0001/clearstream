@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<title>Clearstream</title>
+<link rel="stylesheet" href="connect.css">
+</head>
+<body>
+<main class="stage">
+  <section class="card" id="connect" hidden>
+    <img class="wordmark" src="wordmark.svg" width="152" height="20" alt="Clearstream">
+    <h1>Connect to your server</h1>
+    <p class="muted">Enter the address you use for Clearstream in a browser. The app remembers it.</p>
+    <form id="connect-form" novalidate>
+      <label class="field" for="address"><span>Server address</span>
+        <input id="address" name="address" type="text" inputmode="url" autocomplete="url" spellcheck="false"
+               autocapitalize="off" placeholder="https://nas.example.ts.net" required>
+      </label>
+      <p class="error" id="connect-error" role="alert" hidden></p>
+      <div class="actions">
+        <button class="btn primary" id="connect-btn" type="submit">Connect</button>
+        <button class="btn ghost" id="cancel-btn" type="button" hidden>Cancel</button>
+      </div>
+    </form>
+  </section>
+  <section class="card" id="offline" hidden>
+    <img class="wordmark" src="wordmark.svg" width="152" height="20" alt="Clearstream">
+    <h1>Can’t reach your server</h1>
+    <p class="muted" id="offline-text">Clearstream didn’t answer.</p>
+    <p class="hint">Check that the server is on and that this computer is connected to the same network or to Tailscale. Trying again <span id="countdown">in 10 s</span>.</p>
+    <div class="actions">
+      <button class="btn primary" id="retry-btn" type="button">Try again</button>
+      <button class="btn ghost" id="change-btn" type="button">Change server</button>
+    </div>
+  </section>
+</main>
+<script src="connect.js"></script>
+</body>
+</html>

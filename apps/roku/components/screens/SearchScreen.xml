@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Search as you type: your library first, then films and shows from the catalog. -->
+<component name="SearchScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="SearchScreen.brs" />
+  <children>
+    <Poster uri="pkg:/images/wordmark.png" translation="[96,56]" width="228" height="30" />
+    <Label translation="[96,120]" text="Search" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
+    <MiniKeyboard id="keyboard" translation="[80,220]" />
+    <Label id="status" translation="[760,240]" width="1060" color="0xB0B0BAFF" font="font:SmallSystemFont" wrap="true"
+           text="Type a title. Results from your library come first." />
+    <RowList id="results" translation="[760,220]" itemComponentName="PosterItem" numRows="2"
+             itemSize="[1100,430]" rowItemSize="[[180,334]]" rowItemSpacing="[[24,0]]" itemSpacing="[0,20]" showRowLabel="[true]"
+             rowLabelColor="0xE6E6EAFF" rowLabelFont="font:SmallBoldSystemFont" rowLabelOffset="[[0,12]]"
+             rowFocusAnimationStyle="floatingFocus" vertFocusAnimationStyle="fixedFocus" drawFocusFeedback="false" visible="false" />
+    <Timer id="debounce" duration="0.6" />
+  </children>
+</component>

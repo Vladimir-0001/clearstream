@@ -1,0 +1,278 @@
+"""End credits: black-background closing credits are found; dark scenes are not mistaken for them."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from app import credits, health, transcode, warmup
+
+CREDITS = bytes([0] * 2070 + [235] * 234)  # 64x36: near-pure black with ~10% bright text
+DARK_SCENE = bytes([8] * 1500 + [28] * 600 + [70] * 204)  # mostly black too, but full of dim shadows
+SCENE = bytes(range(0, 256, 1)) * 9
+
+
+def test_a_credits_frame_is_black_with_bright_text_not_a_dark_scene():
+    assert credits.is_credits_frame(CREDITS)
+    assert not credits.is_credits_frame(DARK_SCENE), "dim pixels mean a dark scene, not credits"
+    assert not credits.is_credits_frame(SCENE)
+    assert not credits.is_credits_frame(b"")
+
+
+def test_the_credits_are_the_black_run_that_lasts_to_the_end():
+    duration = 600.0
+    first = duration - 100 * credits.STEP
+    run = [False] * 60 + [True] * 38 + [False] * 2  # 76 s of credits, then 4 s of distributor logo
+    assert credits.find_start(run, first, duration) == first + 60 * credits.STEP
+    # A title card inside the credits (one sample) does not split them.
+    split = [False] * 60 + [True] * 15 + [False] + [True] * 24
+    assert credits.find_start(split, first, duration) == first + 60 * credits.STEP
+    # The story runs to the end: no credits.
+    assert credits.find_start([False] * 100, first, duration) is None
+    # A fade to black is too short to be credits.
+    assert credits.find_start([False] * 95 + [True] * 5, first, duration) is None
+    # Black that ends long before the end (a dark scene, then more story) is not the credits.
+    assert credits.find_start([False] * 40 + [True] * 30 + [False] * 30, first, duration) is None
+
+
+# Day 29 (owner P0: "the auto play next card never shows up on s1 ep 1 of brannock"): that file's keyframe samples
+# (sandbox-free: read from the production file, 2026-12-02), from TAIL before its 3243.563 s end. Its credits start at
+# 3063.6 s; at 3173.6 s comes the Paramount logo (7 samples), then a dubbing card, and the crew cards whose lettering
+# reads as dim split the rest into runs. Before, only the last run counted: the keyframe pass found none (its last
+# sample stands alone) and the dense pass found 3179.6 s, after the logo, so the card came 2 minutes into the credits.
+BRANNOCK_S1E1 = ("." * 45 + "###" + "." * 72  # the story, a fade at 2913.6 s
+                + "#########################..##...##.##...###..###..###.......##....#####..##.#####.###....#")
+
+
+def test_the_credits_start_before_a_studio_logo_and_busy_crew_cards():
+    duration = 3243.563
+    first = duration - credits.TAIL
+    flags = [c == "#" for c in BRANNOCK_S1E1]
+    assert len(flags) == 210
+    assert credits.find_start(flags, first, duration) == pytest.approx(3063.563), "the credits' first card"
+    # Guards: more than END_LOGO of something else (22 s) is not inside the credits; the credits are what follows.
+    logo = [False] * 60 + [True] * 21 + [False] * 11 + [True] * 8
+    assert credits.find_start(logo, duration - 100 * credits.STEP, duration) is None, "16 s after it: a fade"
+    long = [False] * 50 + [True] * 15 + [False] * 11 + [True] * 24
+    assert credits.find_start(long, duration - 100 * credits.STEP, duration) == pytest.approx(
+        duration - 100 * credits.STEP + 76 * credits.STEP)
+    # Guard: a fade to black within END_LOGO of the credits is not their start (only a run of MIN_RUN is).
+    fade = [False] * 50 + [True] * 3 + [False] * 8 + [True] * 39
+    assert credits.find_start(fade, duration - 100 * credits.STEP, duration) == pytest.approx(
+        duration - 100 * credits.STEP + 61 * credits.STEP)
+
+
+@pytest.mark.skipif(not transcode.available(), reason="real FFmpeg not installed")
+def test_real_file_credits_are_found_within_a_sample(tmp_path: Path):
+    clip = tmp_path / "Show.S01E01.mkv"
+    picture = "testsrc2=size=320x180:rate=10:duration=60"
+    roll = "color=black:size=320x180:rate=10:duration=30,drawbox=x=100:y=80:w=120:h=12:color=white:t=fill"
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", picture, "-f", "lavfi",
+            "-i", roll, "-filter_complex", "[0][1]concat=n=2:v=1:a=0", "-c:v", "libx264", "-g", "10",
+            "-pix_fmt", "yuv420p", str(clip)]
+    subprocess.run(args, check=True, timeout=120)  # noqa: S603
+    start = credits.detect(clip, 90.0)
+    assert start is not None and abs(start - 60.0) <= credits.STEP
+
+
+def _episode(authed, name: str = "Show.S01E02.mkv") -> int:
+    state = authed.app.state.cs
+    (Path(state.settings.downloads_dir) / name).write_bytes(b"\x1a\x45\xdf\xa3" + b"\0" * 4000)
+    state.indexer.scan()
+    return next(i["id"] for i in authed.get("/api/media", params={"q": "Show"}).json()["items"])
+
+
+def _probe(monkeypatch, duration: str = "1800"):
+    monkeypatch.setattr(transcode, "_run_ffprobe", lambda _path: {
+        "streams": [{"codec_type": "video", "codec_name": "h264", "profile": "High", "pix_fmt": "yuv420p"}],
+        "format": {"format_name": "matroska,webm", "duration": duration}})
+
+
+def test_the_player_asks_once_and_the_answer_is_kept(authed, monkeypatch):
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    credits._memory.clear()
+    calls = []
+    def fake_detect(_path, duration, _prefix=()):
+        calls.append(duration)
+        return duration - 75.0
+    monkeypatch.setattr(credits, "detect", fake_detect)
+    body = authed.get(f"/api/media/{mid}/credits").json()
+    assert body == {"start": 1725.0, "duration": 1800.0}
+    credits._memory.clear()  # a restart: the answer comes from SQLite
+    assert authed.get(f"/api/media/{mid}/credits").json()["start"] == 1725.0
+    assert calls == [1800.0]
+
+
+def test_a_failed_read_is_not_remembered_as_no_credits(authed, monkeypatch):
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    credits._memory.clear()
+    def broken(*_args):
+        raise subprocess.CalledProcessError(1, "ffmpeg")
+    monkeypatch.setattr(credits, "detect", broken)
+    assert authed.get(f"/api/media/{mid}/credits").json()["start"] is None
+    monkeypatch.setattr(credits, "detect", lambda *_args: 1700.0)
+    assert authed.get(f"/api/media/{mid}/credits").json()["start"] == 1700.0
+
+
+def test_episodes_are_looked_at_ahead_only_while_nobody_watches(authed, monkeypatch):
+    state = authed.app.state.cs
+    _episode(authed)
+    _probe(monkeypatch)
+    monkeypatch.setattr(warmup, "PROBE_PAUSE", 0)
+    authed.portal.call(warmup.probe_library, state)
+    credits._memory.clear()
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda path, _d, _p=(): calls.append(path.name) or None)
+    monkeypatch.setattr(health, "busy", lambda _state: "someone is watching")
+    assert authed.portal.call(warmup.credits_library, state) == 0 and calls == []
+    monkeypatch.setattr(health, "busy", lambda _state: None)
+    assert authed.portal.call(warmup.credits_library, state) == 1
+    assert calls == ["Show.S01E02.mkv"], "films are not episodes: only the episode is looked at"
+    credits._memory.clear()
+    assert authed.portal.call(warmup.credits_library, state) == 0, "no credits found is remembered too"
+
+
+# Day 24 (owner's P0; docs/EPISODES.md "Day 24: credits on 10-bit and dark endings"). Mr Halfway's endings, as measured
+# at 64x36 from its 10-bit HEVC files (full range): a few seconds of white lettering on black, then credits over dim
+# coloured stills, then ~12 s of company logos. The run-to-the-end rule found none of them.
+CARD = bytes([1] * 2300 + [68] * 4)  # "Directed by Nash Edgerton": black 0.99, a few lettering pixels at 68
+FADE = bytes([1] * 2304)  # a fade to black: no lettering
+STILL = bytes([8] * 230 + [28] * 1150 + [60] * 700 + [140] * 224)  # credits over rain and bokeh: black 0.1, dim 0.5
+
+
+def _ending(card_at: int, card_len: int, frame: bytes = CARD) -> tuple[list[bool], list[bool]]:
+    frames = [SCENE] * card_at + [frame] * card_len + [STILL] * (88 - card_at - card_len) + [SCENE] * 12
+    return [credits.is_credits_frame(f) for f in frames], [credits.has_text(f) for f in frames]
+
+
+def test_an_opening_card_on_black_then_credits_over_a_picture_is_found():
+    duration, first = 1497.0, 1397.0  # S1 E2: dense samples, one a second, over the last 100 s
+    flags, texts = _ending(36, 6)
+    assert credits.find_start(flags, first, duration, 1) is None, "before day 24: no black run lasts to the end"
+    assert credits.find_card(flags, texts, first, duration) == first + 36  # 64 s before the end
+    # Not a card: a fade to black (no lettering), a card under CARD_RUN, one too long before the end or too near it.
+    assert credits.find_card(*_ending(36, 6, FADE), first, duration) is None
+    assert credits.find_card(*_ending(36, 4), first, duration) is None
+    assert credits.find_card(*_ending(5, 6), first, duration) is None, "95 s before the end: story, not the credits"
+    flags, texts = [False] * 85 + [True] * 6 + [False] * 9, [True] * 100
+    assert credits.find_card(flags, texts, first, duration) is None, "15 s before the end: an end logo"
+
+
+def _fake_frames(keyframes: list[bytes], dense: list[bytes], calls: list):
+    def frames(path: Path, start: float, step: int, is_dense: bool, prefix: tuple[str, ...]) -> list[bytes]:
+        calls.append((start, step, is_dense))
+        return dense if is_dense else keyframes
+    return frames
+
+
+def test_the_dense_pass_runs_only_when_the_keyframes_find_nothing(monkeypatch):
+    calls: list = []
+    # x265 keyframes ~10 s apart: no keyframe falls on S1 E2's 6 s card, every sample shows a stale picture.
+    monkeypatch.setattr(credits, "_frames", _fake_frames([SCENE] * 175 + [STILL] * 35, [SCENE] * 36 + [CARD] * 6
+                                                         + [STILL] * 46 + [SCENE] * 12, calls))
+    assert credits.detect(Path("S01E02.mkv"), 1497.0) == 1433.0
+    assert calls == [(1077.0, credits.STEP, False), (1397.0, credits.DENSE_STEP, True)]
+    # Black credits found by the keyframes (Larkspur, Hallowmark): the same answer as before, and no second read.
+    calls.clear()
+    monkeypatch.setattr(credits, "_frames", _fake_frames([SCENE] * 170 + [CREDITS] * 40, [], calls))
+    assert credits.detect(Path("S01E01.mkv"), 1497.0) == 1077.0 + 170 * credits.STEP
+    assert [c[2] for c in calls] == [False]
+
+
+def test_the_dense_sampler_decodes_more_than_keyframes():
+    keys = credits._args(Path("a.mkv"), 10.0)
+    assert keys[keys.index("-skip_frame") + 1] == "nokey" and "fps=fps=1/2" in keys[keys.index("-vf") + 1]
+    dense = credits._args(Path("a.mkv"), 10.0, credits.DENSE_STEP, True)
+    assert dense[dense.index("-skip_frame") + 1] == "noref" and "fps=fps=1/1" in dense[dense.index("-vf") + 1]
+
+
+def _x265() -> bool:
+    if not transcode.available():
+        return False
+    found = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True,  # noqa: S603, S607
+                           check=False, timeout=30)
+    return "libx265" in found.stdout
+
+
+@pytest.mark.skipif(not _x265(), reason="real FFmpeg with libx265 not installed")
+def test_a_10bit_hevc_ending_with_an_opening_card_is_found(tmp_path: Path):
+    clip = tmp_path / "Show.S01E02.mkv"
+    picture = "testsrc2=size=320x180:rate=10:duration=60"
+    card = "color=black:size=320x180:rate=10:duration=6,drawbox=x=110:y=86:w=100:h=6:color=white:t=fill"
+    stills = "testsrc2=size=320x180:rate=10:duration=40,eq=brightness=-0.3"
+    logo = "testsrc2=size=320x180:rate=10:duration=10"
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    for source in (picture, card, stills, logo):
+        args += ["-f", "lavfi", "-i", source]
+    # 10-bit limited range, keyframes 25 s apart and none at the cuts: the samples of the keyframe pass are stale.
+    args += ["-filter_complex", "[0][1][2][3]concat=n=4:v=1:a=0,format=yuv420p10le", "-c:v", "libx265",
+             "-x265-params", "keyint=250:min-keyint=250:scenecut=0:log-level=error", str(clip)]
+    subprocess.run(args, check=True, timeout=180)  # noqa: S603
+    start = credits.detect(clip, 116.0)
+    assert start is not None and abs(start - 60.0) <= credits.DENSE_STEP
+
+
+def _stamp(state, media_id: int):
+    from app.routers.media import _resolve
+    path, row = _resolve(state, media_id)
+    return path, (int(row["size"]), float(row["mtime"]))
+
+
+def _remember(state, path: Path, stamp, version: int, start: float | None) -> None:
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,0)",
+                     (credits._key(path, stamp, version), json.dumps({"start": start})))
+
+
+def test_a_version_1_start_stands_and_a_version_1_none_is_looked_at_again_on_play(authed, monkeypatch):
+    state = authed.app.state.cs
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    path, stamp = _stamp(state, mid)
+    credits._memory.clear()
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda _p, duration, _x=(): calls.append(duration) or duration - 64.0)
+    _remember(state, path, stamp, 1, 1725.0)
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1725.0, "duration": 1800.0}
+    assert calls == [], "a start found by version 1 is the same under version 2: no read of the film drive"
+    with state.db.connect() as conn:
+        conn.execute("DELETE FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'")
+    credits._memory.clear()
+    _remember(state, path, stamp, 1, None)  # S1 E2 under version 1: nothing found
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1736.0, "duration": 1800.0}
+    assert calls == [1800.0], "the owner's next ask (mid-episode too) gets the new answer"
+
+
+def test_no_credits_comes_with_a_guess_and_a_failed_read_without(authed, monkeypatch):
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    credits._memory.clear()
+    def broken(*_args):
+        raise subprocess.CalledProcessError(1, "ffmpeg")
+    monkeypatch.setattr(credits, "detect", broken)
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": None, "duration": 1800.0}
+    monkeypatch.setattr(credits, "detect", lambda *_args: None)
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": None, "duration": 1800.0, "guess": 1722.0}
+    assert credits.guess(120.0) is None, "a short clip keeps the last 20 s"
+
+
+def test_the_background_pass_leaves_older_answers_to_play(authed, monkeypatch):
+    state = authed.app.state.cs
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    monkeypatch.setattr(warmup, "PROBE_PAUSE", 0)
+    monkeypatch.setattr(health, "busy", lambda _state: None)
+    authed.portal.call(warmup.probe_library, state)
+    path, stamp = _stamp(state, mid)
+    credits._memory.clear()
+    _remember(state, path, stamp, 1, None)
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda p, _d, _x=(): calls.append(p.name) or None)
+    assert authed.portal.call(warmup.credits_library, state) == 0 and calls == [], \
+        "a version bump never sweeps the film drive: an older none is looked at again when it is played"
+    _episode(authed, "Show.S01E03.mkv")
+    authed.portal.call(warmup.probe_library, state)
+    assert authed.portal.call(warmup.credits_library, state) == 1 and calls == ["Show.S01E03.mkv"]

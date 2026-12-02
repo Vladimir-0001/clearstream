@@ -1,0 +1,43 @@
+[project]
+name = "clearstream-nas"
+version = "1.0.0"
+description = "Lawful torrent discovery, qBittorrent download management and media streaming for a home NAS."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+readme = "README.md"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["app/static"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "SIM", "RUF", "ASYNC"]
+ignore = [
+    "S101",   # asserts are fine in tests
+    "B008",   # FastAPI Depends/Query/File defaults in signatures are idiomatic
+    "RUF001", # intentional typographic characters in user-facing strings
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests favour long literal URLs/signatures over wrapping.
+"tests/*" = ["S105", "S106", "S108", "E501"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+plugins = ["pydantic.mypy"]
+exclude = ["tests/"]
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+ignore_errors = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+# Day 22 (docs/SANDBOX.md "Day 22"): a passed test's tmp_path is removed at its teardown, and one run's basetemp is
+# kept, not three. A full run kept about 2 GB (CI's overlay on the root SSD, or RAM under TMPDIR=/dev/shm).
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1

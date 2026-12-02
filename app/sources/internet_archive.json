@@ -1,0 +1,67 @@
+{
+  "sources": [
+    {
+      "id": "internet_archive",
+      "name": "Internet Archive",
+      "description": "Public-domain and Creative Commons items from archive.org, downloaded via archive.org's own item torrents.",
+      "homepage": "https://archive.org",
+      "endpoint": "https://archive.org/advancedsearch.php",
+      "allowed_hosts": ["archive.org"],
+      "rights": {
+        "license_name": "Public domain or Creative Commons (declared per item)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "statement": "Rights are as declared by the uploader on archive.org; queries are restricted to items with a Creative Commons/public-domain license URL or curated public-domain collections. Review the item page and license before downloading or redistributing; public-domain status can differ by jurisdiction.",
+        "evidence_url": "https://archive.org/about/terms.php",
+        "reviewed_by": "Clearstream maintainers (bundled default)",
+        "reviewed_on": "2026-09-30"
+      },
+      "media_types": ["video", "audio", "text", "software", "image"],
+      "default_media_type": "other",
+      "allow_magnets": false,
+      "static_params": [
+        ["fl[]", "identifier"], ["fl[]", "title"], ["fl[]", "description"], ["fl[]", "mediatype"],
+        ["fl[]", "year"], ["fl[]", "creator"], ["fl[]", "licenseurl"], ["fl[]", "item_size"],
+        ["output", "json"]
+      ],
+      "query": {
+        "param": "q",
+        "template": "({query}) AND mediatype:({media_type}) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(prelinger OR feature_films OR publicdomainmovies OR opensource_movies OR librivoxaudio))",
+        "empty_value": "*:*",
+        "sanitize": "lucene",
+        "max_length": 200
+      },
+      "media_type_filter": {
+        "values": {"video": "movies", "audio": "audio OR etree", "text": "texts", "software": "software", "image": "image"},
+        "any": "movies OR audio OR etree OR texts OR software OR image"
+      },
+      "pagination": {
+        "style": "page",
+        "page_param": "page",
+        "size_param": "rows",
+        "first_page": 1,
+        "max_page_size": 50,
+        "total_path": "response.numFound"
+      },
+      "results_path": "response.docs",
+      "fields": {
+        "id": {"path": "identifier", "pattern": "[A-Za-z0-9._-]{1,200}"},
+        "title": {"path": "title", "transform": "strip_html"},
+        "description": {"path": "description", "transform": "strip_html"},
+        "media_type": {"path": "mediatype", "values": {"movies": "video", "audio": "audio", "etree": "audio", "texts": "text", "software": "software", "image": "image", "*": "other"}},
+        "creator": "creator",
+        "size_bytes": {"path": "item_size", "transform": "int"},
+        "published": {"path": "year", "transform": "date"},
+        "torrent_url": {"template": "https://archive.org/download/{identifier}/{identifier}_archive.torrent"},
+        "poster_url": {"template": "https://archive.org/services/img/{identifier}"},
+        "backdrop_url": {"template": "https://archive.org/services/img/{identifier}"},
+        "details_url": {"template": "https://archive.org/details/{identifier}"},
+        "license_url": "licenseurl",
+        "license_name": {"path": "licenseurl", "transform": "license_from_url"}
+      },
+      "timeout_seconds": 12,
+      "cache_ttl_seconds": 300,
+      "max_response_bytes": 4194304,
+      "max_items": 200
+    }
+  ]
+}

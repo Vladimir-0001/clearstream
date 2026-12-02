@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- A card in a RowList/MarkupGrid: artwork, a focus frame in the brand aqua, a title under it, and a
+     progress bar for Continue watching. Draws its own focus so focus is always visible. -->
+<component name="PosterItem" extends="Group">
+  <interface>
+    <field id="itemContent" type="node" onChange="onContent" />
+    <field id="width" type="float" onChange="onSize" />
+    <field id="height" type="float" onChange="onSize" />
+    <field id="focusPercent" type="float" onChange="onFocus" />
+    <field id="itemHasFocus" type="boolean" onChange="onFocus" />
+    <field id="rowListHasFocus" type="boolean" onChange="onFocus" />
+    <field id="gridHasFocus" type="boolean" onChange="onFocus" />
+  </interface>
+  <script type="text/brightscript" uri="PosterItem.brs" />
+  <children>
+    <Rectangle id="frame" color="0x5eead4FF" opacity="0" />
+    <Rectangle id="tile" color="0x1c1c24FF" />
+    <Label id="fallback" color="0xC8C8D0FF" font="font:SmallBoldSystemFont" horizAlign="center" vertAlign="center" wrap="true" />
+    <Poster id="art" loadDisplayMode="scaleToZoom" />
+    <Rectangle id="barTrack" color="0x3a3a44FF" height="6" visible="false" />
+    <Rectangle id="bar" color="0x38bdf8FF" height="6" visible="false" />
+    <Label id="caption" color="0xE6E6EAFF" font="font:SmallestSystemFont" />
+    <Label id="caption2" color="0x9A9AA6FF" font="font:SmallestSystemFont" />
+  </children>
+</component>

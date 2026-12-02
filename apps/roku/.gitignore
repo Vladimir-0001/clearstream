@@ -1,0 +1,7 @@
+# Build output and local tool installs (tools live in ~/.cache/clearstream-apps/roku/tools)
+out/
+dist/
+node_modules/
+*.zip
+*.pkg
+.roku-deploy-staging/

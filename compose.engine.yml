@@ -1,0 +1,65 @@
+# Riptide, Clearstream's own deadline torrent engine (opening_engine/), next to qBittorrent.
+# Both engines share gluetun's network namespace, so all torrent traffic leaves through the VPN tunnel and
+# nothing else does. See docs/VPN-TUNNEL.md.
+#
+#   docker compose -f docker-compose.yml -f compose.engine.yml up -d --build
+services:
+  app:
+    environment:
+      CLEARSTREAM_DEADLINE_ENGINE: ${CLEARSTREAM_DEADLINE_ENGINE:-true}
+      CLEARSTREAM_DEADLINE_ENGINE_SOCKET: /run/engine/api.sock
+      CLEARSTREAM_DEADLINE_ENGINE_TOKEN_FILE: /run/engine-secrets/engine-token
+      CLEARSTREAM_GREEDY: ${CLEARSTREAM_GREEDY:-true}
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}/engine/socket:/run/engine:ro
+    - ${CONFIG_ROOT:-./volumes/config}/engine/secrets:/run/engine-secrets:ro
+  riptide:
+    build:
+      context: .
+      dockerfile: opening_engine/Dockerfile
+    image: clearstream-engine:local
+    container_name: clearstream-engine
+    restart: unless-stopped
+    user: ${PUID:-1000}:${PGID:-1000}
+    # The engine has no network of its own: it lives inside gluetun's namespace, like qBittorrent.
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+      qbittorrent:
+        condition: service_healthy
+    environment:
+      CLEARSTREAM_DOWNLOADS_DIR: /downloads
+      CLEARSTREAM_ENGINE_STATE: /state
+      CLEARSTREAM_ENGINE_API_SOCKET: /run/engine/api.sock
+      CLEARSTREAM_ENGINE_TOKEN_FILE: /run/engine-secrets/engine-token
+      # libtorrent binds to the tunnel interface only; if tun0 disappears the engine pauses (opening_engine/vpn.py).
+      CLEARSTREAM_ENGINE_TORRENT_INTERFACE: tun0
+      CLEARSTREAM_ENGINE_TORRENT_PORT: "6882"
+      CLEARSTREAM_ENGINE_QBIT_URL: http://127.0.0.1:8080
+      CLEARSTREAM_ENGINE_QBIT_USER: ${CLEARSTREAM_QBIT_USERNAME:-admin}
+      CLEARSTREAM_ENGINE_QBIT_PASSWORD_FILE: /run/engine-secrets/qbit-password
+    volumes:
+    - type: bind
+      source: ${DOWNLOADS_ROOT:-./volumes/downloads}
+      target: /downloads
+      bind:
+        create_host_path: false
+    - ${CONFIG_ROOT:-./volumes/config}/engine/state:/state
+    - ${CONFIG_ROOT:-./volumes/config}/engine/socket:/run/engine
+    - ${CONFIG_ROOT:-./volumes/config}/engine/secrets:/run/engine-secrets:ro
+    - ${VPN_CONFIG_DIR:-./volumes/vpn}/resolv.conf:/etc/resolv.conf:ro
+    read_only: true
+    tmpfs:
+    - /tmp:size=64m
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/run/engine/api.sock')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

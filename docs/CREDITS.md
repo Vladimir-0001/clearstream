@@ -1,0 +1,110 @@
+# Next episode at the credits
+
+Status: implemented 2026-11-16 (server and web player; the TV apps do not use it yet).
+
+When an episode's closing credits start, the player shows an **Up next** card naming the next episode, with
+**Keep watching** and **Play now** buttons. A ring around Play now fills over 15 s of playback, then the next
+episode plays. Before this, a card appeared at a fixed 20 s before the end of the file, usually well into the
+credits or after them.
+
+## How the credits are found
+
+TV credits are almost always white text on a pure black background, and a series keeps the same layout
+episode after episode. The server (`app/credits.py`) samples the last 7 minutes of the file:
+
+1. **Sampling.** ffmpeg decodes keyframes only (`-skip_frame nokey`) and picks the last keyframe at or before
+   every 2 s mark. Each frame is scaled to 64×36, converted to full range (black = 0, whatever the source's
+   range or bit depth) and made grey.
+2. **A credits frame** has at least 75% *black* pixels (luma < 16) and at most 5% *dim* pixels (16–39).
+   Measured on Larkspur: credits frames have 85–99% black and 0–4% dim. A dark scene can be just as black on
+   average, but it is full of dim pixels from shadows and grain: 9–30% in the dark final scenes of Larkspur S1E5
+   and S1E8. The dim share is what separates them; overall darkness alone started the credits minutes early
+   in those episodes.
+3. **The credits** are the run of credits frames that lasts to the end of the file:
+   - up to 20 s of something else may follow it (a network or Apple TV+ logo);
+   - gaps of up to 6 s inside it are allowed (a title card);
+   - the run must be at least 20 s long, so a fade to black doesn't count;
+   - day 29: up to 20 s of something else may also sit between runs (a studio logo, a crew card whose lettering reads
+     as dim), and the credits start at the first run of 20 s or more (GET-AND-PLAY.md "Day 29: the next episode,
+     without stopping").
+
+   The answer is the time of its first frame.
+
+No credits found means *no black credits*, for example credits rolling over the picture. The player then
+keeps the old fixed card in the last 20 s. A file that couldn't be read is not remembered as "none".
+
+Day 24 added a second pass for files the keyframe pass finds nothing in: the last 100 s are decoded densely to find
+an opening card on black (Mr Halfway). It also added an Up next offer 78 s before the end when there are still
+no credits. See EPISODES.md "Day 24: credits on 10-bit and dark endings".
+
+Sampling takes 2–5 s per episode (up to ~17 s on the busy NAS disk), under `nice`/`ionice`.
+
+## When it runs
+
+- **Ahead of time:** `warmup.credits_library` checks every library file that `file_identity` sees as an
+  episode, one at a time, only while nobody is watching (`health.busy`), after the probe and keyframe passes.
+- **On demand:** `GET /api/media/{id}/credits` → `{"start": 1874.8, "duration": 1953.0}`, or
+  `{"start": null}`. The player asks once per episode that has a next episode, once playback is past the episode's first minute
+  (a fresh start is never slowed by it; a resume asks at once) or within 10 minutes of the end. Usually the
+  background pass has already answered it, so the ask is a cache read.
+- **Cache:** results are kept in `probe_cache`, keyed by file, size and modification time. Bump
+  `credits.VERSION` after a rule change to check everything again.
+
+## The player (`app/static/app.js`)
+
+- `upNextFrom(end, creditsAt)` decides when the card shows. It uses the credits time when there is one, unless
+  it is less than 10 s from the end or more than 10 minutes before it; otherwise it uses the last 20 s.
+- The countdown counts playback time from when the card appeared. It pauses with the video and restarts after
+  a seek.
+- It moves on once per showing, through the existing `playNext(true)` rules: only to an episode already on
+  the NAS or downloading, and at most 3 episodes without anyone touching the player.
+- **Keep watching** hides the card for the rest of the episode. Seeking back before the credits hides it too.
+- **Play now** reads "Starting…" (and the ring spins) the moment it is tapped. About 30 s before the card
+  appears, the player looks up where the next episode is, so the tap usually starts it at once. Before
+  this, after a start from Continue watching, the first tap waited silently while the show's availability
+  loaded, and further taps were ignored ("cannot interact", owner, 2026-11-17).
+
+### The card's look (2026-11-17)
+
+The first version copied Netflix: two solid grey buttons, "Watch credits / Next episode" with a filling bar.
+It floated over the middle of the picture even with the controls hidden. The card is now Clearstream's own:
+
+- **Glass:** translucent dark (`rgb(14 16 22 / 0.42)` with an 18 px backdrop blur) and a hairline border.
+- **Contents:** an "Up next · S3 · E6 · Northbound" line over the two buttons.
+- **Countdown:** a ring in the brand gradient (`#5eead4` to `#38bdf8`, the wordmark's) around the play icon.
+- **Placement:** above the controls while they show, in the bottom corner when they hide (96 px above the
+  bottom on short landscape phones). On phones in portrait it spans the width, with the buttons sharing it.
+- **One tap:** a tap on the card doesn't bring the controls back. It used to, and the card then slid up out
+  from under the finger, so the first tap on Play now missed and needed a second (owner, 2026-11-17). The
+  Resumed notice works the same way. While the pointer rests on the card, the controls stay up, so it doesn't
+  slide away from under a mouse either.
+
+## Measured (production library, 2026-11-16)
+
+56 files, every copy of every Larkspur and Hallowmark episode in the library; credits found in 54:
+
+| Show | Found | Credits before the end |
+| --- | --- | --- |
+| Larkspur, 32 episodes (1080p) | 32 | S1–S3: 70–82 s; S4: 86–92 s |
+| Larkspur, 5 other copies (720p, AMZN) | 4 | the same as the 1080p copies |
+| Hallowmark S1–S2, 19 episodes | 18 | 58–94 s |
+
+Misses fall back to the 20 s card:
+
+- **Larkspur S01E03 (AMZN 10-bit copy):** about 30 s of non-black material follows the credits, longer than the
+  20 s allowance. The other copy of the same episode is found.
+- **Hallowmark S02E03:** has no black credits in its last 7 minutes.
+
+The keyframe sampling puts the start within about one sample (2 s) of where the black credits begin. The test
+`test_real_file_credits_are_found_within_a_sample` builds a clip with 60 s of picture then 30 s of black with a
+white bar, and finds 60 s ± 2 s.
+
+## Limits and next steps
+
+- **Over-picture credits** aren't detected; those shows keep the 20 s card.
+- **Post-credits scenes** after black credits are still offered as "Up next" at the credits; **Keep
+  watching** keeps the episode going.
+- **Shows that are consistent but not black:** a per-show fallback could use the median credits length of the
+  show's other episodes when one episode isn't detected. It isn't built: the files would have to be grouped by
+  show first.
+- **TV apps:** the TV apps (`apps/`) don't ask for `/credits` yet.

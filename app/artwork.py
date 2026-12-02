@@ -1,0 +1,400 @@
+"""Same-origin title artwork: catalog backdrops fetched once, resized and served as small WebP files.
+
+The catalog's backdrops are 1920x1080 JPEGs of 0.55-1.0 MB on images.metahub.space. A phone on a slow
+connection waited about 14 s for the Home hero (live audit 2026-11-17, "Fix first" #6). This module fetches
+an allowlisted image once, has ffmpeg (already in the image for playback and thumbnails) write it at a few
+widths as WebP, keeps the files in the art cache directory under a size cap, and the route serves them with a
+year-long immutable cache. The browser picks a width with ``srcset``. See docs/ARTWORK.md.
+
+A miss never waits (round-2 audit #2): the route answers 307 to the original image at once and the encode
+runs in the background, under a global cap, at low CPU priority, with every file step off the event loop.
+On the NAS the cache used to sit on the ntfs-3g drive, where one ``stat``/``rename`` after an encode froze
+every request for about 6 s.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import os
+import shutil
+import time
+from collections import deque
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+from app import jobs
+from app.entertainment import artwork
+
+log = logging.getLogger("clearstream.artwork")
+
+WIDTHS = (480, 828, 1280, 1920)  # backdrops
+POSTER_WIDTHS = (185, 342)  # posters (path contains /poster/): ~119 px cards at up to 3x (frontend-perf)
+ACCEPTED_WIDTHS = WIDTHS + POSTER_WIDTHS  # what the route takes; each image is made only at its own set
+QUALITY = 70  # libwebp -quality: a 1280 px backdrop is about 90 KB, against 0.7 MB for the original JPEG
+MAX_SOURCE_BYTES = 8 * 1024 * 1024
+MAX_PIXELS = 40_000_000  # refuse decompression bombs before ffmpeg allocates the frame
+MAX_REDIRECTS = 3
+CACHE_MAX_BYTES = 256 * 1024 * 1024  # trimmed back to TRIM_TO of this, least recently used first
+TRIM_TO = 0.8
+TOUCH_AFTER = 86400  # a hit refreshes the file's mtime (its LRU age) at most once a day
+FAILURE_TTL = 600  # an image that failed is not retried for this long; the route sends the original meanwhile
+ENCODE_TIMEOUT = 30
+# Downloads plus encodes at once, across every viewer and the pre-encoder. The ``.src`` file is written inside
+# a slot, so at most this many sources (8 MB each) sit outside the cache cap (round-2 audit, security N6).
+CONCURRENT = 4
+PENDING_MAX = 64  # images queued or being made; past this, pre-encode requests are dropped (a miss still 307s)
+SESSION_NEW_IMAGES = 60  # images one session may have made per SESSION_WINDOW; later misses just get the original
+SESSION_NEW_POSTERS = 200  # posters have their own budget: one Home visit shows ~40
+SESSION_WINDOW = 600
+# Only these decoders ever see the bytes: a forced image demuxer means a file that is really a playlist or
+# some other container can't make ffmpeg open anything else.
+FORMATS = ((b"\xff\xd8\xff", "jpeg_pipe"), (b"\x89PNG\r\n\x1a\n", "png_pipe"))
+
+
+class ArtUnavailable(Exception):
+    """This image can't be made here (upstream failed, not an image, or ffmpeg is missing)."""
+
+
+def canonical(url: str) -> str:
+    """The URL without its query string and fragment, host in lower case: what is fetched and cached.
+
+    The catalog's image URLs carry no query, so ``?v=1``, ``?x=2`` ... would otherwise each be a new cache
+    entry and a new upstream fetch for the same picture (round-2 audit: unbounded keys)."""
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
+
+
+def widths_for(url: str) -> tuple[int, ...]:
+    """The widths this image is made at: the poster set for catalog posters, the backdrop set otherwise."""
+    return POSTER_WIDTHS if "/poster/" in urlsplit(url).path else WIDTHS
+
+
+def allowed(url: str) -> bool:
+    """Only https URLs on the catalog's artwork hosts, without credentials or a port."""
+    if not isinstance(url, str) or len(url) > 2048:
+        return False
+    try:  # day 26, PT-87: any URL urlsplit refuses ("https://[", "a[b]", a full-width "＃@") is not allowed: 400
+        return artwork(url) is not None and urlsplit(url).port is None
+    except ValueError:
+        return False
+
+
+def input_format(data: bytes) -> str | None:
+    for magic, name in FORMATS:
+        if data.startswith(magic):
+            return name
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp_pipe"
+    return None
+
+
+def encode_args(source: Path, fmt: str, outputs: list[tuple[int, Path]]) -> list[str]:
+    """One ffmpeg run that writes every width: the source is decoded once and split."""
+    labels = "".join(f"[s{i}]" for i in range(len(outputs)))
+    chains = ";".join(
+        f"[s{i}]scale='min({width},iw)':-2:flags=lanczos[o{i}]" for i, (width, _path) in enumerate(outputs)
+    )
+    args = [
+        *jobs.low_priority(), shutil.which("ffmpeg") or "ffmpeg",
+        "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-threads", "2", "-max_pixels", str(MAX_PIXELS),
+        "-protocol_whitelist", "file", "-f", fmt, "-i", str(source),
+        "-filter_complex", f"[0:v]split={len(outputs)}{labels};{chains}",
+    ]
+    for i, (_width, path) in enumerate(outputs):
+        args += ["-map", f"[o{i}]", "-c:v", "libwebp", "-quality", str(QUALITY), "-frames:v", "1", str(path)]
+    return args
+
+
+class ArtCache:
+    def __init__(self, http: httpx.AsyncClient, directory: Path, max_bytes: int = CACHE_MAX_BYTES) -> None:
+        self.http, self.directory, self.max_bytes = http, directory, max_bytes
+        self._making: dict[str, asyncio.Task[None]] = {}
+        self._failed: dict[str, float] = {}
+        self._slots = asyncio.Semaphore(CONCURRENT)
+        self._budget: dict[str, deque[float]] = {}
+        self.fetches = 0  # upstream downloads, for tests and logs
+        self.busy = 0  # downloads + encodes running now, for tests and logs
+        self.peak = 0
+
+    @staticmethod
+    def key(url: str, account: str | None = None) -> str:
+        """The image's file name; with an ``account``, that account's own copy. PT-88 (day 26, docs/SECURITY.md): a
+        shared file answered 200 to a member for a backdrop only another's search or title sheet had made."""
+        name = canonical(url) if account is None else f"{account}\n{canonical(url)}"
+        return hashlib.sha256(name.encode()).hexdigest()[:32]
+
+    def path(self, url: str, width: int, account: str | None = None) -> Path:
+        return self.directory / f"{self.key(url, account)}-{width}.webp"
+
+    def _check(self, url: str, width: int) -> None:
+        if width not in ACCEPTED_WIDTHS or not allowed(url) or not allowed(canonical(url)):
+            raise ValueError("Not an artwork URL this server fetches")
+        if width not in widths_for(url):  # e.g. a backdrop at a poster width: the original instead
+            raise ArtUnavailable("This image isn't made at that width")
+
+    async def get(self, url: str, width: int, owner: str | None = None, account: str | None = None) -> Path:
+        """The cached file. On a miss this starts the encode in the background and raises ArtUnavailable at
+        once, so the route answers 307 to the original instead of holding the viewer for the fetch and encode
+        (p50 2.8 s, p95 15 s live). Later requests find the file.
+
+        ``owner`` (a per-session key) is charged one of its SESSION_NEW_IMAGES for a new image; once it has
+        spent them, its misses aren't encoded (it still gets the original). ``account``: the member's own files."""
+        self._check(url, width)
+        target = self.path(url, width, account)
+        if await asyncio.to_thread(self._hit, target):
+            return target
+        key = self.key(url, account)
+        if key in self._making:
+            raise ArtUnavailable("This image is being prepared")
+        if len(self._making) >= PENDING_MAX:
+            raise ArtUnavailable("Too many images are being prepared")
+        if self._failed.get(key, 0) > time.monotonic() - FAILURE_TTL:  # before the budget: a retry costs nothing
+            raise ArtUnavailable("This image failed recently")
+        if owner is not None and not self._spend(owner, poster=widths_for(url) == POSTER_WIDTHS):
+            log.info("artwork budget spent for a session; serving the original")
+            raise ArtUnavailable("This session has asked for too many new images")
+        if self._start(url, key) is None:
+            raise ArtUnavailable("This image failed recently")
+        raise ArtUnavailable("This image is being prepared")
+
+    async def make(self, url: str, width: int) -> Path:
+        """Like ``get``, but a miss waits for the download and encode (tests, tools)."""
+        self._check(url, width)
+        target = self.path(url, width)
+        if await asyncio.to_thread(self._hit, target):
+            return target
+        task = self._start(url, self.key(url))
+        if task is None:
+            raise ArtUnavailable("This image failed recently")
+        try:
+            await asyncio.shield(task)
+        except ArtUnavailable:
+            raise
+        except Exception as exc:  # anything unexpected is still just "show the original instead"
+            raise ArtUnavailable(str(exc)) from exc
+        if not await asyncio.to_thread(target.is_file):
+            raise ArtUnavailable("ffmpeg wrote no image")
+        return target
+
+    def prewarm(self, urls: Iterable[str | None], account: str | None = None) -> int:
+        """Queue background encodes of catalog images a viewer is about to see (hero, title sheet backdrop), as
+        that ``account``'s own files (``get``).
+
+        Fire and forget, safe from any coroutine: skips URLs that aren't allowlisted, are already queued, failed
+        lately, or would pass PENDING_MAX. A URL already on disk costs one ``stat`` in a worker thread. Returns
+        how many were queued."""
+        queued = 0
+        for url in urls:
+            if not url or not allowed(url) or len(self._making) >= PENDING_MAX:
+                continue
+            key = self.key(url, account)
+            if key not in self._making and self._start(url, key, check_disk=True):
+                queued += 1
+        return queued
+
+    def _start(self, url: str, key: str, *, check_disk: bool = False) -> asyncio.Task[None] | None:
+        task = self._making.get(key)
+        if task is not None:
+            return task
+        if self._failed.get(key, 0) > time.monotonic() - FAILURE_TTL:
+            return None
+        task = asyncio.create_task(self._make(canonical(url), key, check_disk))
+        self._making[key] = task
+
+        def done(t: asyncio.Task[None]) -> None:
+            self._making.pop(key, None)
+            if not t.cancelled():
+                t.exception()  # retrieved here: a background encode's failure is logged, not "never retrieved"
+
+        task.add_done_callback(done)
+        return task
+
+    def _spend(self, owner: str, poster: bool = False) -> bool:
+        now = time.monotonic()
+        spent = self._budget.setdefault(f"{owner}:poster" if poster else owner, deque())
+        while spent and spent[0] < now - SESSION_WINDOW:
+            spent.popleft()
+        if len(spent) >= (SESSION_NEW_POSTERS if poster else SESSION_NEW_IMAGES):
+            return False
+        spent.append(now)
+        if len(self._budget) > 1000:  # forget the oldest sessions
+            self._budget.pop(next(iter(self._budget)))
+        return True
+
+    @staticmethod
+    def _hit(target: Path) -> bool:
+        try:
+            age = time.time() - target.stat().st_mtime
+        except OSError:
+            return False
+        if age > TOUCH_AFTER:
+            with contextlib.suppress(OSError):
+                os.utime(target)
+        return True
+
+    def _complete(self, key: str, widths: tuple[int, ...] = WIDTHS) -> bool:
+        return all((self.directory / f"{key}-{w}.webp").is_file() for w in widths)
+
+    async def _make(self, url: str, key: str, check_disk: bool = False) -> None:
+        try:
+            async with self._slots:
+                if check_disk and await asyncio.to_thread(self._complete, key, widths_for(url)):
+                    return
+                self.busy += 1
+                self.peak = max(self.peak, self.busy)
+                try:
+                    data = await self._download(url)
+                    fmt = input_format(data)
+                    if fmt is None:
+                        raise ArtUnavailable("Upstream did not return an image")
+                    await self._render(data, fmt, key, widths_for(url))
+                finally:
+                    self.busy -= 1
+        except ArtUnavailable as exc:
+            self._failed[key] = time.monotonic()
+            if len(self._failed) > 1000:
+                self._failed.pop(next(iter(self._failed)))
+            log.info("artwork unavailable", extra={"error": str(exc)})
+            raise
+        await asyncio.to_thread(self.trim)
+
+    async def _download(self, url: str) -> bytes:
+        """The image's bytes; every redirect hop is checked against the allowlist again (anti-SSRF)."""
+        for _hop in range(MAX_REDIRECTS + 1):
+            if not allowed(url):
+                raise ArtUnavailable("Artwork redirected off the allowed hosts")
+            try:
+                async with self.http.stream("GET", url, follow_redirects=False) as response:
+                    if response.is_redirect and "location" in response.headers:
+                        url = str(response.url.join(response.headers["location"]))
+                        continue
+                    if response.status_code != 200:
+                        raise ArtUnavailable(f"Artwork host answered HTTP {response.status_code}")
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        data.extend(chunk)
+                        if len(data) > MAX_SOURCE_BYTES:
+                            raise ArtUnavailable("Artwork is too large")
+                    self.fetches += 1
+                    return bytes(data)
+            except httpx.HTTPError as exc:
+                raise ArtUnavailable(f"Artwork host unreachable: {exc.__class__.__name__}") from exc
+        raise ArtUnavailable("Too many redirects")
+
+    def _prepare(self, source: Path, data: bytes) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(data)
+
+    def _publish(self, key: str, outputs: list[tuple[int, Path]]) -> bool:
+        """Move every width into place (a worker thread: on ntfs-3g each call can take seconds)."""
+        if not all(p.is_file() and p.stat().st_size for _w, p in outputs):
+            return False
+        for width, part in outputs:
+            os.replace(part, self.directory / f"{key}-{width}.webp")
+        return True
+
+    @staticmethod
+    def _cleanup(paths: list[Path]) -> None:
+        for path in paths:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+    async def _render(self, data: bytes, fmt: str, key: str, widths: tuple[int, ...] = WIDTHS) -> None:
+        if not shutil.which("ffmpeg"):
+            raise ArtUnavailable("ffmpeg is not installed")
+        source = self.directory / f".{key}.src"
+        outputs = [(w, self.directory / f".{key}-{w}.part.webp") for w in widths]
+        try:
+            await asyncio.to_thread(self._prepare, source, data)
+            proc = await asyncio.create_subprocess_exec(
+                *encode_args(source, fmt, outputs),
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _out, err = await asyncio.wait_for(proc.communicate(), ENCODE_TIMEOUT)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise ArtUnavailable("ffmpeg timed out") from None
+            if proc.returncode != 0 or not await asyncio.to_thread(self._publish, key, outputs):
+                raise ArtUnavailable(f"ffmpeg failed (exit {proc.returncode}): {err.decode(errors='replace')[-200:]}")
+        finally:
+            await asyncio.to_thread(self._cleanup, [source, *(p for _w, p in outputs)])
+
+    def trim(self) -> int:
+        """Delete the least recently used files once the cache passes its cap. Returns bytes freed."""
+        try:
+            files = [(e.stat().st_mtime, e.stat().st_size, Path(e.path)) for e in os.scandir(self.directory)
+                     if e.is_file() and e.name.endswith(".webp") and not e.name.startswith(".")]
+        except OSError:
+            return 0
+        total = sum(size for _m, size, _p in files)
+        if total <= self.max_bytes:
+            return 0
+        freed = 0
+        for _mtime, size, path in sorted(files):
+            if total - freed <= self.max_bytes * TRIM_TO:
+                break
+            with contextlib.suppress(OSError):
+                path.unlink()
+                freed += size
+        return freed
+
+
+def owner_key(session: Any) -> str:
+    """A per-session key for the new-image budget (a digest: the CSRF token itself is never kept)."""
+    return hashlib.sha256(f"art:{session.csrf_token}".encode()).hexdigest()[:16]
+
+
+def directory(settings: Any) -> Path:
+    """CLEARSTREAM_ART_CACHE_DIR, else ``DATA_DIR/cache/art``. Deliberately not CACHE_DIR: on the NAS that is
+    the ntfs-3g drive, whose single-threaded driver stalled for seconds per file operation (round-2 audit #2)."""
+    return getattr(settings, "art_cache_dir", None) or settings.data_dir / "cache" / "art"
+
+
+def cache(state: Any) -> ArtCache:
+    """The app's artwork cache (one per AppState)."""
+    found = getattr(state, "_art_cache", None)
+    if found is None:
+        found = ArtCache(state.http, directory(state.settings))
+        state._art_cache = found
+    return found
+
+
+def _created(db: Any, username: str) -> str:
+    """When this account was made (blocking): ``create_user`` sets it anew and ``delete_user`` removes it, so it
+    names this incarnation of the name ("" if the account has no activity row yet)."""
+    with db.connect() as conn:
+        row = conn.execute("SELECT created_at FROM account_activity WHERE username=?", (username,)).fetchone()
+    return "" if row is None or row[0] is None else repr(float(row[0]))
+
+
+async def member(state: Any, username: str) -> str:
+    """The name a member's own image files are made under (``ArtCache.key``): its username and when that account was
+    made, so a name deleted and made again starts with no images (PT-88b). Read once per name, in memory until it
+    signs out or is removed or made again (``titleindex.forget`` drops it)."""
+    known: dict[str, str] | None = getattr(state, "_art_members", None)
+    if known is None:
+        known = state._art_members = {}
+    found = known.get(username)
+    if found is None:
+        found = known[username] = f"{username}\n{await asyncio.to_thread(_created, state.db, username)}"
+    return found
+
+
+def prewarm(state: Any, urls: Iterable[str | None], account: str | None = None) -> int:
+    """Pre-encode these catalog images in the background (CONTRACTS.md "Artwork pre-encode hook"), as ``account``'s
+    own (PT-88). Never raises."""
+    try:
+        return cache(state).prewarm(urls, account)
+    except Exception:  # noqa: BLE001 - a warm-up must never fail the request that triggered it
+        log.debug("artwork prewarm skipped", exc_info=True)
+        return 0

@@ -1,0 +1,232 @@
+"""Search across enabled authorized providers."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import BaseModel
+
+from app.attribution import record
+from app.deps import AdminCsrfDep, AdminDep, SessionDep, StateDep
+from app.providers import ProviderError, ProviderInfo, SearchPage, SearchResult
+from app.providers.catalog import (
+    ASKING,
+    LOCAL_INDEX_ID,
+    CatalogConfig,
+    CatalogProvider,
+    LocalIndexProvider,
+    _info_hash,
+)
+from app.stepup import RecentAuthDep, require_recent_auth
+
+router = APIRouter(prefix="/api", tags=["search"])
+log = logging.getLogger(__name__)
+
+
+class ProviderFailure(BaseModel):
+    provider: str
+    message: str
+
+
+class SearchResponse(BaseModel):
+    query: str
+    results: list[SearchResult]
+    total: int
+    page: int
+    page_size: int
+    has_more: bool
+    errors: list[ProviderFailure]
+    # docs/LOCAL-INDEX.md: True when the answer came from the local index alone and the public sources can still
+    # add more (ask again with ``scope=public``); ``scope`` says which sources this answer covers.
+    more: bool = False
+    scope: Literal["all", "local", "public"] = "all"
+
+
+class SourceStatus(BaseModel):
+    providers: list[ProviderInfo]
+    allowlist: list[str]
+    loaded: list[str]
+    not_allowlisted: list[str]
+    rejected: list[dict[str, str]]
+
+
+@router.get("/providers", response_model=list[ProviderInfo])
+def list_providers(state: StateDep, _: SessionDep) -> list[ProviderInfo]:
+    return state.registry.describe()
+
+
+@router.get("/sources/status", response_model=SourceStatus)
+def source_status(state: StateDep, _: AdminDep) -> SourceStatus:
+    """Admin view: which sources loaded, which were skipped (not allowlisted) or rejected, and why."""
+    report = state.registry.report
+    return SourceStatus(
+        providers=state.registry.describe(),
+        allowlist=state.settings.providers_enabled,
+        loaded=report.loaded,
+        not_allowlisted=report.not_allowlisted,
+        rejected=report.rejected,
+    )
+
+
+@router.get("/search", response_model=SearchResponse)
+async def search(
+    state: StateDep,
+    session: SessionDep,
+    q: str = Query("", max_length=200),
+    provider: str = Query("all", max_length=64),
+    media_type: Literal["video", "audio", "text", "software", "image"] | None = None,
+    page: int = Query(1, ge=1, le=500),
+    page_size: int = Query(24, ge=1, le=60),
+    scope: Literal["all", "local", "public"] = "all",
+) -> SearchResponse:
+    # PT-88b: the local index's recent answers are this member's own (ASKING; this request's context, and the
+    # local search it leaves running, only).
+    ASKING.set(session.username)
+    if provider == "all":
+        targets = [p for pid in state.registry.enabled if (p := state.registry.get_enabled(pid))]
+    else:
+        single = state.registry.get_enabled(provider)
+        if single is None:
+            raise HTTPException(404, f"Provider '{provider}' is not enabled")
+        targets = [single]
+    if not targets:
+        raise HTTPException(503, "No search providers are enabled")
+
+    # Local index first (docs/LOCAL-INDEX.md): it answers alone when it answers within its budget with results; the
+    # public sources are then a second request (scope=public). Slow, failing or empty: the public sources run too.
+    local = next((p for p in targets if isinstance(p, LocalIndexProvider)), None)
+    public = [p for p in targets if p is not local]
+    if scope == "public":
+        local = None
+    elif scope == "local":
+        public = []
+    first: asyncio.Future[SearchPage] | None = None
+    if local is not None:
+        first = asyncio.ensure_future(local.search(q, media_type=media_type, page=page, page_size=page_size))
+        if public:
+            await asyncio.wait({first}, timeout=0 if local.down() else local.budget)
+        else:
+            await asyncio.wait({first})
+        answer = first.result() if first.done() and first.exception() is None else None
+        if answer is not None and (answer.results or not public):
+            return SearchResponse(
+                query=q, results=answer.results, total=answer.total, page=page, page_size=page_size,
+                has_more=answer.page * answer.page_size < answer.total,
+                errors=[ProviderFailure(provider=local.id, message=n) for n in answer.notes],
+                more=bool(public), scope="local",
+            )
+    # The local index's mirror behind an aggregate is skipped unless the local index failed (or is down).
+    index = local or next((p for p in state.registry.providers.values() if isinstance(p, LocalIndexProvider)), None)
+    failed = first is not None and first.done() and first.exception() is not None
+    # Still answering after its budget: it never holds the public answer up (review of #69: a slow or down local
+    # index made typed search wait for it). Its mirror behind the aggregate is then asked too, so nothing is lost.
+    pending = first if first is not None and not first.done() else None
+    skip = index.mirrors if index is not None and not failed and not index.down() and pending is None else None
+    # Split the page budget across providers so 'all' stays roughly page_size items.
+    per = max(1, page_size // max(1, len(public)))
+
+    async def ask(p: Any) -> SearchPage:
+        if skip is not None and isinstance(p, CatalogProvider):
+            return await p.search(q, media_type=media_type, page=page, page_size=per, skip=skip)
+        return await p.search(q, media_type=media_type, page=page, page_size=per)
+
+    targets = public
+    outcomes: list[Any] = list(await asyncio.gather(*(ask(p) for p in targets), return_exceptions=True))
+    if pending is not None and local is not None:
+        # A last look: if it finished while the public sources answered, its results count. Otherwise it keeps
+        # running in the background and fills its cache for the next search.
+        await asyncio.wait({pending}, timeout=0)
+        if pending.done():
+            targets, outcomes = [*targets, local], [*outcomes, pending.exception() or pending.result()]
+    elif failed and first is not None:
+        targets, outcomes = [*targets, local], [*outcomes, first.exception()]
+    results: list[SearchResult] = []
+    errors: list[ProviderFailure] = []
+    total = 0
+    has_more = False
+    for prov, outcome in zip(targets, outcomes, strict=True):
+        if isinstance(outcome, SearchPage):
+            results.extend(outcome.results)
+            errors.extend(ProviderFailure(provider=prov.id, message=note) for note in outcome.notes)
+            total += outcome.total
+            has_more = has_more or outcome.page * outcome.page_size < outcome.total
+        elif isinstance(outcome, ProviderError):
+            errors.append(ProviderFailure(provider=prov.id, message=str(outcome)))
+        elif isinstance(outcome, BaseException):
+            log.exception("provider crashed", exc_info=outcome, extra={"provider": prov.id})
+            errors.append(ProviderFailure(provider=prov.id, message="Unexpected provider error"))
+    seen: set[str] = set()
+    unique = []
+    for result in results:  # the same torrent from the local index and a public source is listed once
+        key = _info_hash(result.magnet_url) or result.id
+        if key not in seen:
+            seen.add(key)
+            unique.append(result)
+    return SearchResponse(
+        query=q, results=unique, total=total, page=page, page_size=page_size, has_more=has_more, errors=errors,
+        scope=scope,
+    )
+
+
+@router.get("/catalogs")
+def catalogs(state: StateDep, _: AdminDep) -> list[dict[str, Any]]:
+    """Configured sources, each with the outcome of its last real search (``checked_at`` is null until one ran)."""
+    from app.providers.catalog import CatalogProvider, load_catalogs
+
+    def health(catalog_id: str) -> dict[str, Any]:
+        provider = state.registry.providers.get(catalog_id)
+        if not isinstance(provider, CatalogProvider):
+            return {"checked_at": None, "ok": None, "error": None, "failing": []}
+        return provider.health()  # the same model the header's status badge reads
+
+    listed = [
+        {"id": c.id, "name": c.name, "url": c.url, "items": len(c.magnets), "health": health(c.id)}
+        for c in load_catalogs(state.settings.config_dir / "catalogs.json")
+        if c.id != LOCAL_INDEX_ID
+    ]
+    local = state.registry.providers.get(LOCAL_INDEX_ID)
+    if isinstance(local, LocalIndexProvider):
+        # Set by CLEARSTREAM_LOCAL_INDEX_URL, not saved here: listed first, no edit or remove (docs/LOCAL-INDEX.md).
+        listed.insert(0, {"id": local.id, "name": local.name, "url": local.config.url, "items": 0, "local": True,
+                          "budget_seconds": local.budget, "health": local.health()})
+    return listed
+
+
+@router.put("/catalogs", status_code=204, response_class=Response, response_model=None)
+def save_catalog(body: CatalogConfig, request: Request, state: StateDep, session: AdminCsrfDep) -> None:
+    from app.providers.catalog import CatalogProvider, load_catalogs, save_catalogs
+
+    path = state.settings.config_dir / "catalogs.json"
+    if body.id == LOCAL_INDEX_ID:
+        raise HTTPException(409, "The local index is set with CLEARSTREAM_LOCAL_INDEX_URL; choose another id")
+    if any(c.id == body.id for c in load_catalogs(path)):
+        require_recent_auth(request, state, session)  # replacing a source is as destructive as removing it
+    configs = [c for c in load_catalogs(path) if c.id != body.id]
+    configs.append(body)
+    save_catalogs(path, configs)
+    state.registry.providers[body.id] = CatalogProvider(state.http, body)
+    if body.id not in state.registry.enabled:
+        state.registry.enabled.append(body.id)
+    if body.id not in state.registry.report.loaded:
+        state.registry.report.loaded.append(body.id)
+    record(state.db, session.username, "save-source", body.name, body.id)
+
+
+@router.delete("/catalogs/{catalog_id}", status_code=204, response_class=Response, response_model=None)
+def delete_catalog(catalog_id: str, state: StateDep, session: RecentAuthDep) -> None:
+    from app.providers.catalog import load_catalogs, save_catalogs
+
+    if catalog_id == LOCAL_INDEX_ID:
+        raise HTTPException(409, "The local index is set with CLEARSTREAM_LOCAL_INDEX_URL; clear that to turn it off")
+    path = state.settings.config_dir / "catalogs.json"
+    configs = load_catalogs(path)
+    name = next((c.name for c in configs if c.id == catalog_id), catalog_id)
+    save_catalogs(path, [c for c in configs if c.id != catalog_id])
+    if catalog_id.startswith("catalog_"):
+        state.registry.providers.pop(catalog_id, None)
+        state.registry.enabled = [pid for pid in state.registry.enabled if pid != catalog_id]
+        state.registry.report.loaded = [pid for pid in state.registry.report.loaded if pid != catalog_id]
+    record(state.db, session.username, "remove-source", name, catalog_id)

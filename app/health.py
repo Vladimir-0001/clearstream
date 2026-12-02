@@ -1,0 +1,1101 @@
+"""Library health: verify every library file cheaply, so damage is found before someone is mid-film.
+
+``check(path)`` runs a handful of bounded ffprobe/ffmpeg reads at low priority, never a full decode:
+
+- the container opens and has a duration and the streams its kind needs;
+- the file is not implausibly small for its duration;
+- every audio and video stream reaches the end: packet headers in the last ``END_SECONDS`` are read, and a
+  stream missing there is located with a coarse probe at several points, then a binary search with short
+  reads. Ending within the last ``TAIL_SECONDS`` is fine; within the last ``CREDITS_FRACTION`` is a warning
+  (some encodes drop the sound of the end credits); earlier is bad;
+- at 10/50/90 % every stream has packets (no gap) and a short decode sample (``SAMPLE_SECONDS``)
+  produces no decoder errors.
+
+Results live in ``media_health`` with the file's path, size and mtime and the check ``VERSION``, so a
+changed file or changed logic is checked again. ``HealthMonitor`` checks new and changed files soon
+after the indexer records them and sweeps the rest slowly, one file at a time, while nobody is watching.
+See docs/LIBRARY-HEALTH.md.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import functools
+import json
+import logging
+import math
+import shutil
+import subprocess
+import time
+from collections.abc import Collection
+from pathlib import Path
+from typing import Any
+
+from app import jobs
+
+log = logging.getLogger("clearstream.health")
+
+VERSION = 1  # bump when the checks change, so every file is checked again
+TAIL_SECONDS = 60.0
+END_SECONDS = 10.0  # the end read: 4K remuxes carry ~75 MB per 10 s, so this stays short
+WINDOW_SECONDS = 4.0  # one search probe reads this much of the file
+CREDITS_FRACTION = 0.05
+COARSE_POINTS = 8
+SAMPLE_POINTS = (0.1, 0.5, 0.9)
+SAMPLE_SECONDS = 2.0
+PROBE_TIMEOUT = 30.0  # generous: a cold read of a 4K file on the busy library disk took over 20 s
+SAMPLE_TIMEOUT = 45.0
+# Large remuxes read slower cold: limits grow with size (up to 4x at 20 GB) so a 4K file gets a verdict.
+TIMEOUT_GB_PER_STEP = 5
+MIN_KBPS = {"video": 50, "audio": 8}  # below this average bitrate a file is almost certainly incomplete
+BAD_DECODE_ERRORS = 10
+IMAGE_CODECS = {"mjpeg", "png", "bmp", "gif", "webp"}  # cover art stored as a video stream
+
+STARTUP_DELAY = 120.0
+SWEEP_INTERVAL = 3600.0
+PAUSE_SECONDS = 5.0  # between files
+BUSY_WAIT = 60.0
+WATCHING_SECONDS = 60.0  # the player saves progress every 15 s
+SETTLE_SECONDS = 300.0  # a file written this recently may still be changing
+RETRY_DOWNLOADING = 300.0
+RETRY_FAILED = 6 * 3600.0
+PROBLEMS_MAX = 500
+
+
+class CheckFailed(RuntimeError):
+    """The check could not run (tool missing, file gone, timeout): no verdict about the file."""
+
+
+def clock(seconds: float) -> str:
+    """8:14, or 1:02:03 from an hour on."""
+    total = max(0, round(seconds))
+    hours, rest = divmod(total, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+@functools.cache
+def _low_priority() -> tuple[str, ...]:
+    prefix: list[str] = []
+    if nice := shutil.which("nice"):
+        prefix += [nice, "-n", "19"]
+    if ionice := shutil.which("ionice"):
+        prefix += [ionice, "-c", "2", "-n", "7"]  # lowest best-effort; the idle class can starve a check forever
+    return tuple(prefix)
+
+
+def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    exe = shutil.which(args[0])
+    if exe is None:
+        raise CheckFailed(f"{args[0]} is not installed")
+    try:
+        return subprocess.run([*_low_priority(), exe, *args[1:]], capture_output=True, text=True,  # noqa: S603
+                              timeout=timeout, check=False, errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise CheckFailed(f"{args[0]} timed out") from exc
+    except OSError as exc:
+        raise CheckFailed(str(exc)) from exc
+
+
+def _timeout(path: Path, base: float) -> float:
+    try:
+        size_gb = path.stat().st_size / 1024**3
+    except OSError:
+        return base
+    return base * max(1.0, min(4.0, size_gb / TIMEOUT_GB_PER_STEP))
+
+
+def _number(value: object) -> float | None:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _packets(path: Path, start: float, length: float) -> dict[int, float]:
+    """Latest packet end per stream index, reading only packet headers from ``start`` to ``start + length``.
+    The read begins where the seek lands (a keyframe or cluster before ``start``), so the end is given as an
+    absolute time: ffprobe's ``%+length`` would count from the landing point."""
+    run = _run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                "-read_intervals", f"{max(0.0, start):.3f}%{start + length:.3f}",
+                "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time", "-of", "csv=p=0",
+                "--", str(path)], _timeout(path, PROBE_TIMEOUT))
+    latest: dict[int, float] = {}
+    for line in run.stdout.splitlines():
+        parts = line.split(",")
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        at = _number(parts[1]) if parts[1] not in ("", "N/A") else _number(parts[2])
+        if at is None:
+            continue
+        end = at + ((_number(parts[3]) or 0.0) if len(parts) > 3 else 0.0)
+        index = int(parts[0])
+        latest[index] = max(latest.get(index, end), end)
+    return latest
+
+
+def _last_packet(path: Path, index: int, origin: float, before: float, points: list[float],
+                 coarse: dict[float, dict[int, float]]) -> float:
+    """Where stream ``index`` ends (seconds from the start), given it has no packets from ``before`` on.
+    ``points`` (all earlier than ``before``) are probed first; ``coarse`` caches probes across streams."""
+    window = min(WINDOW_SECONDS, max(0.5, before / 4))
+
+    def present(at: float) -> bool:
+        if at not in coarse:
+            coarse[at] = _packets(path, origin + at, window)
+        return coarse[at].get(index, -math.inf) >= origin + at
+
+    found = [p for p in points if present(p)]
+    if not found:
+        return 0.0
+    lo = found[-1]
+    hi = next((p for p in points if p > lo), before)
+    while hi - lo > window:
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if present(mid) else (lo, mid)
+    ends = _packets(path, origin + lo, hi - lo + window)
+    return max(lo, ends.get(index, origin + lo) - origin)
+
+
+def _issue(code: str, severity: str, message: str, at: float | None = None) -> dict[str, Any]:
+    issue: dict[str, Any] = {"code": code, "severity": severity, "message": message}
+    if at is not None:
+        issue["at_seconds"] = round(at, 1)
+    return issue
+
+
+def _result(issues: list[dict[str, Any]], *, unreadable: bool = False, **extra: Any) -> dict[str, Any]:
+    severities = {i["severity"] for i in issues}
+    status = "unreadable" if unreadable else "bad" if "bad" in severities else "warning" if severities else "ok"
+    return {"status": status, "issues": issues, "checked_at": time.time(), "version": VERSION, **extra}
+
+
+def _label(stream: dict[str, Any], position: int, count: int) -> str:
+    if stream.get("codec_type") == "video":
+        return "Video"
+    if count == 1:
+        return "Audio"
+    tags = stream.get("tags") or {}
+    name = str(tags.get("title") or tags.get("language") or "").strip()[:40]
+    return f"Audio track {position + 1}" + (f" ({name})" if name and name != "und" else "")
+
+
+def _size(size: int) -> str:
+    return f"{size / 1024**3:.1f} GB" if size >= 1024**3 else f"{max(1, round(size / 1024**2))} MB"
+
+
+def subtitle_facts(path: Path, streams: list[dict[str, Any]], media_root: Path | None = None) -> dict[str, Any]:
+    """Day 28 (owner: "subtitles are not available on a number of films … that should be added to library health";
+    docs/LIBRARY-HEALTH.md "Day 28: subtitles"): the languages this file has full subtitles in (embedded text tracks,
+    files beside it, ones found for it), those it has only forced ones in, how many text tracks name no language, and
+    how many picture tracks (PGS, VobSub) it has, which the players can't show. Reads the folder only; ``streams`` come
+    from the check's own ffprobe or a stored plan."""
+    from app import subfinder, subtitles
+
+    text, pictures = subtitles._embedded_tracks(streams)
+    found = [(t["language"], t["forced"]) for t in text]
+    with contextlib.suppress(OSError):
+        found += [subtitles._sidecar_language(side, path)[:2] for side in subtitles._sidecars(path, media_root)]
+    found += [(side.stem, False) for side in subfinder.fetched(path)]  # found for it (app/subfinder.py)
+    full = sorted({lang for lang, forced in found if lang and not forced})
+    return {"languages": full, "forced": sorted({lang for lang, forced in found if lang and forced} - set(full)),
+            "unknown": sum(1 for lang, _forced in found if not lang), "pictures": len(pictures)}
+
+
+def check(path: Path, kind: str | None = None, media_root: Path | None = None) -> dict[str, Any]:
+    """Check one file. ``kind`` is the library's "video"/"audio" (inferred from the streams when None).
+    Raises CheckFailed when no verdict could be reached. Day 28: a video's result carries ``subtitles``
+    (``subtitle_facts``; ``media_root`` as for the player's list)."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise CheckFailed("file is missing") from exc
+    if size == 0:
+        return _result([_issue("empty", "bad", "The file is empty (0 bytes)")], unreadable=True)
+    run = _run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-print_format", "json",
+                "-show_format", "-show_streams",
+                "--", str(path)], _timeout(path, PROBE_TIMEOUT))
+    try:
+        raw = json.loads(run.stdout or "{}")
+    except ValueError:
+        raw = {}
+    fmt, streams = raw.get("format") or {}, raw.get("streams") or []
+    if run.returncode != 0 or not fmt or not streams:
+        return _result([_issue("unreadable", "bad", "The file cannot be opened as video or audio. "
+                               "It is damaged, incomplete, or not a media file")], unreadable=True)
+
+    videos = [s for s in streams if s.get("codec_type") == "video" and s.get("codec_name") not in IMAGE_CODECS
+              and not (s.get("disposition") or {}).get("attached_pic")]
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    kind = kind or ("video" if videos else "audio")
+    origin = _number(fmt.get("start_time")) or 0.0
+    duration = _number(fmt.get("duration")) or 0.0
+    if duration <= 0:  # some containers only give stream durations
+        duration = max([_number(s.get("duration")) or 0.0 for s in videos + audios], default=0.0)
+    issues: list[dict[str, Any]] = []
+    if kind == "video" and not videos:
+        issues.append(_issue("no_video", "bad", "There is no picture in this video file"))
+    if not audios and (kind == "audio" or not videos):
+        issues.append(_issue("no_audio", "bad", "There is no sound in this file"))
+    elif not audios:
+        issues.append(_issue("no_audio", "warning", "This video has no sound track"))
+    if duration <= 0:
+        issues.append(_issue("no_duration", "bad", "The file does not say how long it is; it is probably incomplete"))
+        return _result(issues, duration=None, size=size)
+
+    total = clock(duration)
+    kbps = size * 8 / duration / 1000
+    if kbps < MIN_KBPS["video" if videos else "audio"]:
+        issues.append(_issue("too_small", "bad", f"The file is only {_size(size)} for {total}; "
+                             "it is probably incomplete"))
+
+    expected = (videos if kind == "video" else []) + audios
+    main_audio = next((s for s in audios if (s.get("disposition") or {}).get("default")), audios[0] if audios else None)
+
+    def name(stream: dict[str, Any]) -> str:
+        return _label(stream, audios.index(stream) if stream in audios else 0, len(audios))
+
+    def severity(stream: dict[str, Any], broken: set[int]) -> str:
+        # Another language or a commentary track is a warning while the main audio is fine.
+        secondary = main_audio is not None and stream in audios and stream is not main_audio
+        return "warning" if secondary and int(main_audio["index"]) not in broken else "bad"  # type: ignore[index]
+
+    tail = min(TAIL_SECONDS, duration / 4)
+    before = duration - min(END_SECONDS, tail)
+    ends = _packets(path, origin + before, duration - before + WINDOW_SECONDS)
+    missing = [s for s in expected if ends.get(int(s["index"]), -math.inf) < origin + before]
+    stops: dict[int, float] = {}
+    if missing:
+        coarse: dict[float, dict[int, float]] = {}
+        points = sorted(({before * i / COARSE_POINTS for i in range(COARSE_POINTS)} | {duration - tail}) - {before})
+        stops = {int(s["index"]): _last_packet(path, int(s["index"]), origin, before, points, coarse) for s in missing}
+        early = {i: at for i, at in stops.items() if at < duration - tail}  # the last minute may be silent
+        missing = [s for s in missing if int(s["index"]) in early]
+        if missing and len(missing) == len(expected):
+            at = max(early.values())
+            issues.append(_issue("truncated", "bad", f"The file stops at {clock(at)} of {total}; "
+                                 "the rest is missing", at))
+        else:
+            for s in missing:
+                at = early[int(s["index"])]
+                code = "audio_ends" if s in audios else "video_ends"
+                message = f"{name(s)} stops at {clock(at)} of {total}"
+                if at >= duration * (1 - CREDITS_FRACTION):
+                    issues.append(_issue(code, "warning", f"{message}, near the end (the credits may be silent)"
+                                         if s in audios else f"{message}, near the end", at))
+                else:
+                    issues.append(_issue(code, severity(s, set(early)), message, at))
+
+    errors: list[float] = []
+    count = 0
+    gaps: dict[int, list[float]] = {}
+    for fraction in SAMPLE_POINTS:
+        at = min(duration * fraction, max(0.0, duration - SAMPLE_SECONDS))
+        # Decode only the streams that have packets here: FFmpeg would otherwise read on to the end of
+        # the file looking for one that stopped. An expected stream with nothing here is a gap.
+        here = _packets(path, origin + at, SAMPLE_SECONDS)
+        present = [s for s in expected if here.get(int(s["index"]), -math.inf) >= origin + at]
+        for s in expected:
+            if s not in present and stops.get(int(s["index"]), math.inf) > at:
+                gaps.setdefault(int(s["index"]), []).append(at)
+        maps = [arg for s in present if s in audios or s is videos[0] for arg in ("-map", f"0:{s['index']}")]
+        if not maps:
+            continue
+        sample = _run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-ss", f"{at:.3f}",
+                       "-t", f"{SAMPLE_SECONDS}", "-protocol_whitelist", "file", "-i", str(path), *maps,
+                       "-f", "null", "-"],
+                      _timeout(path, SAMPLE_TIMEOUT))
+        # The null muxer's own timestamp complaints after a seek are not decoder errors.
+        lines = [line for line in sample.stderr.splitlines() if line.strip() and not line.startswith("[null @")]
+        if lines or sample.returncode != 0:
+            count += max(1, len(lines))
+            errors.append(at)
+    for s in expected:
+        if absent := gaps.get(int(s["index"])):
+            code = "audio_gap" if s in audios else "video_gap"
+            issues.append(_issue(code, severity(s, set(stops) | set(gaps)), f"{name(s)} is missing around "
+                                 f"{', '.join(clock(p) for p in absent)} of {total}", absent[0]))
+    if errors:
+        where = ", ".join(clock(at) for at in errors)
+        plural = "s" if count != 1 else ""
+        bad = count >= BAD_DECODE_ERRORS or len(errors) == len(SAMPLE_POINTS)
+        issues.append(_issue("decode_errors", "bad" if bad else "warning", f"{count} decoding error{plural} in "
+                             f"short samples at {where}; the picture or sound may glitch there", errors[0]))
+    extra = {"subtitles": subtitle_facts(path, streams, media_root)} if kind == "video" else {}
+    return _result(issues, duration=round(duration, 3), size=size, **extra)
+
+
+# ----- persistence
+
+
+def stored(db: Any, media_id: int, viewer: str | None = None) -> dict[str, Any]:
+    """The last result for a media row, ``{"status": "unchecked"}`` when there is none or the file has
+    changed since; ``stale`` marks a result from an older ``VERSION``. Spots a player couldn't play through
+    (``report_played``) are added as a ``played_damage`` warning, an unchecked file's too: those ``viewer`` may see
+    (``_played_spots``; None: all, the administrator)."""
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT h.*, m.rel_path AS m_rel, m.size AS m_size, m.mtime AS m_mtime FROM media m "
+            "LEFT JOIN media_health h ON h.media_id = m.id WHERE m.id = ?", (media_id,)).fetchone()
+        spots = _played_spots(conn, media_id, viewer).get(media_id, []) if row is not None else []
+    if row is None:
+        raise LookupError(media_id)
+    if row["result"] is None:
+        return with_played({"status": "unchecked"}, spots)
+    if (row["rel_path"], row["size"], row["mtime"]) != (row["m_rel"], row["m_size"], row["m_mtime"]):
+        return with_played({"status": "unchecked", "changed": True}, spots)
+    result: dict[str, Any] = json.loads(row["result"])
+    result["stale"] = row["version"] != VERSION
+    return with_played(result, spots)
+
+
+def store(db: Any, media_id: int, rel_path: str, size: int, mtime: float, result: dict[str, Any]) -> None:
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO media_health(media_id, rel_path, size, mtime, version, status, result, checked_at) "
+            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET rel_path=excluded.rel_path, "
+            "size=excluded.size, mtime=excluded.mtime, version=excluded.version, status=excluded.status, "
+            "result=excluded.result, checked_at=excluded.checked_at",
+            (media_id, rel_path, size, mtime, result["version"], result["status"], json.dumps(result),
+             result["checked_at"]))
+
+
+_CURRENT = "h.media_id IS NOT NULL AND h.rel_path = m.rel_path AND h.size = m.size AND h.mtime = m.mtime"
+
+
+def summary_rows(db: Any, viewer: str | None = None,
+                 hidden: Collection[str] = ()) -> tuple[dict[str, int], list[dict[str, Any]], int]:
+    """Counts by status (files never checked or changed since count as unchecked), the problem rows, each with
+    its ``health`` result, and how many files have a current check. A file a player couldn't play through counts as
+    a warning when its check found nothing worse, checked or not, as its row says (day 6, U5-6: an unchecked one
+    stayed counted as unchecked, so the summary said "none damaged" with no warning above a warning row), and is
+    listed whatever its check said. Counted over every file, not only the listed ones. Spots: those ``viewer`` may
+    see (``_played_spots``; None: all). ``hidden`` (day 7, PT-16): library paths (root 0) of downloads the viewer
+    can't reach (``routers/media.media_access``), left out of the rows and every count."""
+    since, skip = time.time() - PLAYED_KEEP_SECONDS, json.dumps(sorted(hidden))
+    reachable = "NOT (m.root_index = 0 AND m.rel_path IN (SELECT value FROM json_each(?)))"
+    with db.connect() as conn:
+        counts, checked = {}, 0
+        for r in conn.execute(
+                f"SELECT CASE WHEN (NOT ({_CURRENT}) OR h.status = 'ok') AND EXISTS "  # noqa: S608
+                f"(SELECT 1 FROM media_damage d WHERE {_PLAYED_CURRENT} AND {_PLAYED_VISIBLE}) THEN 'warning' "
+                f"WHEN {_CURRENT} THEN h.status ELSE 'unchecked' END AS status, COUNT(*) AS n, "
+                f"SUM(CASE WHEN {_CURRENT} THEN 1 ELSE 0 END) AS checked "
+                f"FROM media m LEFT JOIN media_health h ON h.media_id = m.id WHERE {reachable} GROUP BY 1",
+                (since, viewer, viewer, skip)):
+            counts[r["status"]], checked = r["n"], checked + int(r["checked"] or 0)
+        spots = _played_spots(conn, viewer=viewer)
+        problems = conn.execute(
+            f"SELECT m.*, CASE WHEN {_CURRENT} THEN h.status END AS health_status, "  # noqa: S608
+            f"CASE WHEN {_CURRENT} THEN h.result END AS health_result FROM media m "
+            f"LEFT JOIN media_health h ON h.media_id = m.id WHERE (({_CURRENT} AND h.status != 'ok') "
+            f"OR EXISTS (SELECT 1 FROM media_damage d WHERE {_PLAYED_CURRENT} AND {_PLAYED_VISIBLE})) AND {reachable} "
+            "ORDER BY CASE health_status WHEN 'unreadable' THEN 0 WHEN 'bad' THEN 1 ELSE 2 END, m.title LIMIT ?",
+            (since, viewer, viewer, skip, PROBLEMS_MAX)).fetchall()
+    rows = []
+    for row in problems:
+        result = json.loads(row["health_result"]) if row["health_result"] else {"status": "unchecked"}
+        rows.append({**dict(row), "health": with_played(result, spots.get(row["id"], []))})
+    return {s: counts.get(s, 0) for s in ("ok", "warning", "bad", "unreadable", "unchecked")}, rows, checked
+
+
+# ----- what players saw (docs/LIBRARY-HEALTH.md "Day 4: spots a player couldn't play through")
+# The checks sample a film at three points; a viewer's player sees all of it. When the player's repair of a damaged
+# spot failed, or it skipped past one (docs/IOS-PLAYBACK.md "Day 4"), it reports where (the diagnostic's
+# ``damaged_at``), and the title page and the health list say "This copy may glitch around 47:09" before anyone
+# presses Play again. Kept with the file's path, size and mtime, so a replaced file starts clean.
+
+PLAYED_MERGE_SECONDS = 30  # reports this close are one spot (where a player stopped can be a buffer early)
+PLAYED_SPOTS_MAX = 5  # per file: bounds what one account can add, and five spots already say "replace it"
+PLAYED_KEEP_SECONDS = 90 * 86400  # a spot nobody reports again is forgotten
+# A report of the file as it is now, recent enough (its one parameter: the oldest report time kept).
+_PLAYED_CURRENT = ("d.media_id = m.id AND d.rel_path = m.rel_path AND d.size = m.size AND d.mtime = m.mtime "
+                   "AND d.reported_at >= ?")
+# Day-4 review: one account's player (a bad network, a device the frozen-picture rule misreads, or on purpose) could
+# warn everyone off a healthy film. A spot is shown to everyone once two accounts reported it, or the administrator
+# did (``confirmed``); before that only to the accounts that reported it and to the administrator. Its two
+# parameters: the viewer's username twice (NULL: the administrator, who sees all).
+_PLAYED_VISIBLE = ("(? IS NULL OR d.confirmed = 1 OR EXISTS (SELECT 1 FROM json_each(d.reporters) r "
+                   "WHERE r.value = ?))")
+PLAYED_REPORTERS_MAX = 8  # usernames kept per spot (two already confirm it)
+# Day 5: one account's unconfirmed spots are capped, so it cannot fill a file's PLAYED_SPOTS_MAX (which would refuse
+# everyone else's new spots there) or mark much of the library. Past a cap its new spot is not kept; past the total
+# cap its report on another account's spot counts as a report but does not confirm it. The administrator is exempt.
+PLAYED_ACCOUNT_FILE_MAX = 3  # unconfirmed spots one account holds in one file
+PLAYED_ACCOUNT_MAX = 20  # unconfirmed spots one account reported across the library in PLAYED_ACCOUNT_WINDOW
+PLAYED_ACCOUNT_WINDOW = 30 * 86400
+
+
+def _unconfirmed_of(conn: Any, username: str, since: float, media_id: int | None = None) -> int:
+    """How many current, unconfirmed spots ``username`` reported since ``since`` (in one file, or anywhere)."""
+    return int(conn.execute(
+        f"SELECT COUNT(*) FROM media_damage d JOIN media m ON {_PLAYED_CURRENT} "  # noqa: S608
+        "WHERE d.confirmed = 0 AND (? IS NULL OR d.media_id = ?) "
+        "AND EXISTS (SELECT 1 FROM json_each(d.reporters) r WHERE r.value = ?)",
+        (since, media_id, media_id, username)).fetchone()[0])
+
+
+def report_played(db: Any, media_id: int, at: float, username: str = "", admin: bool = False, *,
+                  sound: bool = False) -> bool:
+    """Record that ``username``'s player couldn't play through ``at`` seconds of this file (``admin``: the
+    administrator's, which confirms the spot at once). A report within PLAYED_MERGE_SECONDS of a known spot counts
+    towards it (the earlier time is kept). False when the spot is not kept: the file already has PLAYED_SPOTS_MAX
+    spots, or the account is past its own caps (PLAYED_ACCOUNT_FILE_MAX, PLAYED_ACCOUNT_MAX). Raises LookupError for
+    an unknown media id. ``sound`` (day 7): the player lost the sound there (the diagnostic's ``trigger: "sound"``);
+    a spot stays the sound's only while every report of it says so (one about the picture makes it a glitch)."""
+    spot, now = max(0, round(at)), time.time()
+    with db.connect() as conn:
+        media = conn.execute("SELECT rel_path, size, mtime FROM media WHERE id = ?", (media_id,)).fetchone()
+        if media is None:
+            raise LookupError(media_id)
+        identity = (media["rel_path"], media["size"], media["mtime"])
+        conn.execute("DELETE FROM media_damage WHERE media_id = ? AND (rel_path != ? OR size != ? OR mtime != ? "
+                     "OR reported_at < ?)", (media_id, *identity, now - PLAYED_KEEP_SECONDS))
+        known = [int(r[0]) for r in conn.execute("SELECT at_seconds FROM media_damage WHERE media_id = ?",
+                                                 (media_id,))]
+        capped = bool(username) and not admin  # whose reports the per-account caps apply to
+        flooding = capped and _unconfirmed_of(conn, username, now - PLAYED_ACCOUNT_WINDOW) >= PLAYED_ACCOUNT_MAX
+        near = min(known, key=lambda s: abs(s - spot), default=None)
+        if near is not None and abs(near - spot) <= PLAYED_MERGE_SECONDS:
+            was = conn.execute("SELECT reporters, confirmed, sound FROM media_damage WHERE media_id = ? "
+                               "AND at_seconds = ?", (media_id, near)).fetchone()
+            reporters = sorted({*_reporters(was["reporters"]), *([username] if username else [])})
+            confirmed = bool(was["confirmed"]) or admin or (len(reporters) >= 2 and not flooding)
+            conn.execute("UPDATE media_damage SET at_seconds = ?, reports = reports + 1, reported_at = ?, "
+                         "reporters = ?, confirmed = ?, sound = ? WHERE media_id = ? AND at_seconds = ?",
+                         (min(near, spot), now, json.dumps(reporters[:PLAYED_REPORTERS_MAX]), int(confirmed),
+                          int(bool(was["sound"]) and sound), media_id, near))
+            return True
+        if len(known) >= PLAYED_SPOTS_MAX:
+            return False
+        if capped and (flooding or _unconfirmed_of(conn, username, now - PLAYED_KEEP_SECONDS, media_id)
+                       >= PLAYED_ACCOUNT_FILE_MAX):
+            return False  # not kept: nobody, not even the reporter, is warned on this account's word past its caps
+        conn.execute("INSERT INTO media_damage(media_id, at_seconds, rel_path, size, mtime, reported_at, reporters, "
+                     "confirmed, sound) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (media_id, spot, *identity, now, json.dumps([username] if username else []), int(admin),
+                      int(sound)))
+    return True
+
+
+def _reporters(raw: object) -> list[str]:
+    try:
+        names = json.loads(str(raw or "[]"))
+    except ValueError:
+        return []
+    return [str(n) for n in names] if isinstance(names, list) else []
+
+
+def clear_played(db: Any, media_id: int, at: int | None = None) -> int:
+    """Forget the spots players reported for this file, or only the one at ``at`` seconds (the administrator's
+    action, day-4 review; one spot: day 5); how many."""
+    with db.connect() as conn:
+        return int(conn.execute("DELETE FROM media_damage WHERE media_id = ? AND (? IS NULL OR at_seconds = ?)",
+                                (media_id, at, at)).rowcount)
+
+
+def confirm_played(db: Any, media_id: int, at: int) -> bool:
+    """The administrator confirms a spot, so everyone is warned (day 5). False when the file has no current spot
+    there (it changed, or the spot was forgotten)."""
+    with db.connect() as conn:
+        return bool(conn.execute(
+            "UPDATE media_damage AS d SET confirmed = 1 WHERE d.media_id = ? AND d.at_seconds = ? AND EXISTS "  # noqa: S608
+            f"(SELECT 1 FROM media m WHERE {_PLAYED_CURRENT})",
+            (media_id, at, time.time() - PLAYED_KEEP_SECONDS)).rowcount)
+
+
+def played_details(db: Any, media_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    """For the administrator's list (day 5): each current spot of these files, earliest first, with how many accounts
+    reported it (not who), how many reports, whether everyone is shown it, and the latest report's time."""
+    if not media_ids:
+        return {}
+    out: dict[int, list[dict[str, Any]]] = {}
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT d.* FROM media_damage d JOIN media m ON {_PLAYED_CURRENT} "  # noqa: S608
+            f"WHERE d.media_id IN ({','.join('?' * len(media_ids))}) ORDER BY d.media_id, d.at_seconds",
+            (time.time() - PLAYED_KEEP_SECONDS, *media_ids)).fetchall()
+    for row in rows:
+        out.setdefault(int(row["media_id"]), []).append({
+            "at_seconds": int(row["at_seconds"]), "reporters": len(_reporters(row["reporters"])),
+            "reports": int(row["reports"]), "confirmed": bool(row["confirmed"]), "reported_at": row["reported_at"],
+            "sound": bool(row["sound"])})
+    return out
+
+
+def _played_spots(conn: Any, media_id: int | None = None,
+                  viewer: str | None = None) -> dict[int, list[tuple[int, bool]]]:
+    """Current spots by media id, earliest first, as (seconds, the sound's only): the file unchanged since the
+    report, reported recently enough, and shown to ``viewer`` (``_PLAYED_VISIBLE``; None: every spot)."""
+    rows = conn.execute(
+        f"SELECT d.media_id, d.at_seconds, d.sound FROM media_damage d JOIN media m ON {_PLAYED_CURRENT} "  # noqa: S608
+        f"WHERE (? IS NULL OR d.media_id = ?) AND {_PLAYED_VISIBLE} ORDER BY d.media_id, d.at_seconds",
+        (time.time() - PLAYED_KEEP_SECONDS, media_id, media_id, viewer, viewer)).fetchall()
+    spots: dict[int, list[tuple[int, bool]]] = {}
+    for row in rows:
+        spots.setdefault(int(row[0]), []).append((int(row[1]), bool(row[2])))
+    return spots
+
+
+def with_played(result: dict[str, Any], spots: list[tuple[int, bool]] | list[int]) -> dict[str, Any]:
+    """``result`` with a ``played_damage`` warning for these spots: an ok or unchecked file becomes a warning (with
+    ``unchecked: true`` when no check has run), a worse verdict stays. The title page shows the message. Day 7: spots
+    only the sound was reported at (``(seconds, True)``) are a ``played_sound`` warning of their own ("The sound may
+    drop out around 0:59"), so the title page doesn't promise a glitch in the picture."""
+    if not spots:
+        return result
+    marked = [spot if isinstance(spot, tuple) else (int(spot), False) for spot in spots]
+    issues = []
+    for code, chosen in (("played_damage", [at for at, sound in marked if not sound]),
+                         ("played_sound", [at for at, sound in marked if sound])):
+        if not chosen:
+            continue
+        where, them = ", ".join(clock(at) for at in chosen), "it" if len(chosen) == 1 else "them"
+        words = (f"The sound may drop out around {where} (a player lost the sound there)" if code == "played_sound"
+                 else f"This copy may glitch around {where} (a player couldn’t play through {them})")
+        issues.append(_issue(code, "warning", words, chosen[0]))
+    status = result["status"]
+    return {**result, "status": "warning" if status in ("ok", "unchecked") else status,
+            "issues": [*result.get("issues", []), *issues], **({"unchecked": True} if status == "unchecked" else {})}
+
+
+def candidates(db: Any, limit: int) -> list[Any]:
+    """Rows to check: never checked or changed since (newest first), then results from an older VERSION."""
+    with db.connect() as conn:
+        rows: list[Any] = conn.execute(
+            f"SELECT m.id, m.root_index, m.rel_path, m.kind, m.size, m.mtime FROM media m "  # noqa: S608
+            f"LEFT JOIN media_health h ON h.media_id = m.id WHERE NOT ({_CURRENT}) OR h.version != ? "
+            f"ORDER BY CASE WHEN {_CURRENT} THEN 1 ELSE 0 END, m.indexed_at DESC, m.id DESC LIMIT ?",
+            (VERSION, limit)).fetchall()
+    return rows
+
+
+# ----- Day 28: subtitles (docs/LIBRARY-HEALTH.md "Day 28: subtitles")
+# Results stored before day 28 have no ``subtitles``. Rather than check the whole library again (VERSION: a decode
+# sample of every file), the sweep adds them with a look at the subtitle streams alone (a stored playback plan's, else
+# an ffprobe of the file's header at low priority) and a listing of its folder.
+
+SUBTITLE_PROBE_TIMEOUT = 30.0
+
+
+def subtitle_candidates(db: Any, limit: int) -> list[Any]:
+    """Videos with a current result that has no ``subtitles`` yet."""
+    with db.connect() as conn:
+        return list(conn.execute(
+            f"SELECT m.id, m.root_index, m.rel_path, m.kind, m.size, m.mtime, m.mime FROM media m "  # noqa: S608
+            f"JOIN media_health h ON h.media_id = m.id WHERE {_CURRENT} AND m.kind = 'video' "
+            "AND h.status != 'unreadable' AND json_extract(h.result, '$.subtitles') IS NULL ORDER BY m.id LIMIT ?",
+            (limit,)).fetchall())
+
+
+def _subtitle_streams(path: Path) -> list[dict[str, Any]]:
+    run = _run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-select_streams",
+                "s", "-show_streams", "--", str(path)], _timeout(path, SUBTITLE_PROBE_TIMEOUT))
+    if run.returncode != 0:
+        raise CheckFailed("the subtitle streams could not be read")
+    try:
+        streams: list[dict[str, Any]] = json.loads(run.stdout or "{}").get("streams") or []
+    except ValueError as exc:
+        raise CheckFailed("the subtitle streams could not be read") from exc
+    return streams
+
+
+def add_subtitles(db: Any, row: Any, path: Path, media_root: Path | None) -> dict[str, Any]:
+    """Fill in a current result's ``subtitles`` (blocking). The stored plan's streams when there is one."""
+    from app import subfinder, transcode
+
+    stamp = (int(row["size"]), float(row["mtime"]))
+    subfinder.forget_replaced(path, stamp[0])  # found for an earlier copy at this path: their timing fitted that one
+    streams = transcode.subtitle_streams(path, stamp, str(row["mime"]), db)
+    facts = subtitle_facts(path, streams if streams is not None else _subtitle_streams(path), media_root)
+    with db.connect() as conn:
+        conn.execute("UPDATE media_health SET result = json_set(result, '$.subtitles', json(?)) WHERE media_id = ? "
+                     "AND rel_path = ? AND size = ? AND mtime = ?",
+                     (json.dumps(facts), int(row["id"]), str(row["rel_path"]), int(row["size"]), float(row["mtime"])))
+    return facts
+
+
+def subtitle_gaps(db: Any, languages: Collection[str], hidden: Collection[str] = ()) -> dict[str, Any]:
+    """The files without full subtitles in one of ``languages`` (the members' own, app/language.py): how many there
+    are, per language missing (never which account wants it), how many have only picture subtitles the players can't
+    show, how many were looked at, and the files themselves (``PROBLEMS_MAX``). ``hidden``: as ``summary_rows``'s."""
+    skip = json.dumps(sorted(hidden))
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT m.*, json_extract(h.result, '$.subtitles') AS subs FROM media m JOIN media_health h "  # noqa: S608
+            f"ON h.media_id = m.id WHERE {_CURRENT} AND m.kind = 'video' AND json_extract(h.result, '$.subtitles') "
+            "IS NOT NULL AND NOT (m.root_index = 0 AND m.rel_path IN (SELECT value FROM json_each(?))) "
+            "ORDER BY m.title",
+            (skip,)).fetchall()
+    wanted = sorted(set(languages))
+    by_language = dict.fromkeys(wanted, 0)
+    items, pictures, files = [], 0, 0
+    for row in rows:
+        facts = json.loads(row["subs"])
+        missing = [code for code in wanted if code not in facts.get("languages", [])]
+        if not missing:
+            continue
+        files += 1
+        for code in missing:
+            by_language[code] += 1
+        only_pictures = bool(facts.get("pictures")) and not facts.get("languages")
+        pictures += only_pictures
+        if len(items) < PROBLEMS_MAX:
+            items.append({**{k: row[k] for k in row.keys() if k != "subs"}, "missing": missing,  # noqa: SIM118 - a Row
+                          "pictures": int(facts.get("pictures", 0)), "unknown": int(facts.get("unknown", 0))})
+    return {"missing": files, "languages": by_language,
+            "pictures_only": pictures, "looked_at": len(rows), "items": items}
+
+
+# ----- scheduling
+
+
+def busy(state: Any) -> str | None:
+    """Why the library disk should be left alone right now, or None."""
+    from app import transcode, vod
+
+    if state.indexer.running:
+        return "library scan"
+    cutoff = time.monotonic() - transcode.HLS_ACTIVE_SECONDS
+    sessions = list(transcode._hls.values()) + list(vod._sessions.values())
+    if any(s.last_access > cutoff for s in sessions):
+        return "someone is watching"
+    if getattr(transcode._sessions, "_value", transcode.MAX_SESSIONS) < transcode.MAX_SESSIONS:
+        return "a conversion is running"
+    with state.db.connect() as conn:
+        if conn.execute("SELECT 1 FROM user_playback WHERE updated_at > ? LIMIT 1",
+                        (time.time() - WATCHING_SECONDS,)).fetchone():
+            return "someone is watching"
+    return None
+
+
+# ----- Day 8 (docs/LIBRARY-HEALTH.md "Day 8: server"): results stored from files that were still downloading
+#
+# Before day 7 (PT-16) a check on demand ran on an unfinished file, and its missing parts were stored as damage
+# ("34770 decoding errors") until the file next changed. Since then a check refuses such a file, except while
+# qBittorrent can't be reached. ``unfinished_checks`` finds the stored problem results (bad, unreadable, warning) of
+# files that are still current but whose download wasn't complete when they were checked: the download holding the
+# file is still unfinished, or qBittorrent's ``completion_on`` is after ``checked_at``. Those results are removed, so
+# the file reads "unchecked" and the background pass checks it again once it is complete. Nothing else is touched: an
+# ``ok`` result, a file in no download qBittorrent lists (its history is unknown: kept), a library root other than the
+# downloads folder, the spots players reported. It ran at every start (idempotent: a removed result is not found
+# again, and a result stored after the download completed is never removed); since the review, once (below).
+
+
+def _problem_rows(db: Any) -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT h.media_id, h.checked_at, h.status, m.rel_path, m.root_index FROM media_health h "  # noqa: S608
+            f"JOIN media m ON m.id = h.media_id WHERE h.status != 'ok' AND m.root_index = 0 AND {_CURRENT}")]
+
+
+#
+# Day-8 review (docs/LIBRARY-HEALTH.md "Day 8 review fixes (server A)"): the rule judged completion per download, so a
+# complete episode in a pack still downloading (or a dead download at 99.99%) lost its true result, and was read from
+# the film drive again, at every start. Now a file qBittorrent reports complete (``watch.finished_files``) is kept, only
+# results stored before PT-16 (``PT16_SINCE``, the day-7 deploy) are looked at, and the cleanup runs once: when it has
+# run with qBittorrent answering, ``CLEARED_KEY`` in the settings table says so and later starts skip it.
+PT16_SINCE = 1795338300.0  # 2026-11-22 09:05 UTC, merge ae38a2b (docs/days/DAY-07.md): checks refuse unfinished files
+CLEARED_KEY = "health:unfinished_cleared"
+
+
+def unfinished_checks(rows: list[dict[str, Any]], torrents: list[dict[str, Any]], save_root: str,
+                      finished: Collection[str] = ()) -> list[int]:
+    """The media ids of these stored problem results (``_problem_rows``) that were checked before their download was
+    complete (above). ``finished``: library paths qBittorrent reports complete inside an unfinished download
+    (``watch.finished_files``), never removed. Pure, for the tests."""
+    from app.watch import _relative
+
+    found = []
+    for row in rows:
+        rel_path = str(row["rel_path"])
+        if rel_path in finished or float(row["checked_at"]) >= PT16_SINCE:
+            continue  # complete now and unchanged since its check (the result is current): a true result
+        for raw in torrents:
+            rel = _relative(str(raw.get("content_path") or ""), save_root, str(raw.get("name", ""))).rstrip("/")
+            if not rel or not (rel_path == rel or rel_path.startswith(rel + "/")):
+                continue
+            done = float(raw.get("progress", 0) or 0) >= 1
+            completed = float(raw.get("completion_on", 0) or 0)  # qBittorrent: -1 or 0 while unfinished
+            # A finished download without a completion time says nothing: kept.
+            if not done or completed > float(row["checked_at"]):
+                found.append(int(row["media_id"]))
+            break
+    return found
+
+
+def clear_results(db: Any, rows: list[dict[str, Any]], media_ids: Collection[int]) -> int:
+    """Remove these results, each only as it was read (``checked_at``): a result stored meanwhile stays."""
+    when = {int(r["media_id"]): float(r["checked_at"]) for r in rows}
+    with db.connect() as conn:
+        return sum(conn.execute("DELETE FROM media_health WHERE media_id = ? AND checked_at = ?",
+                                (media_id, when[media_id])).rowcount for media_id in media_ids)
+
+
+# ----- Day 8 (docs/LIBRARY-HEALTH.md "Day 8: server"): the players' left_reload and refused pip, per device
+#
+# Day 7 made the players report a reload after leaving the app (``left_reload``) and Picture in Picture's steps
+# (``pip``), to the log only. The administrator's health page now counts them per account and device (the sign-in's
+# name in the devices list, "Safari on iPhone"), so a device that keeps reloading, or refuses Picture in Picture, shows
+# without reading logs. A count is a convenience: its write waits REPORT_WRITE_WAIT_MS for the lock and is dropped in a
+# disk stall (the log line has it all the same).
+REPORT_EVENTS = ("left_reload", "pip_refused")
+REPORT_WRITE_WAIT_MS = 250
+REPORTS_SHOWN = 20
+DEVICE_MAX = 64
+
+
+def count_report(db: Any, username: str, device: str, event: str, now: float | None = None) -> bool:
+    """Count one report; False when the database stayed busy (nothing counted)."""
+    import sqlite3
+
+    if event not in REPORT_EVENTS:
+        raise ValueError(event)
+    now = time.time() if now is None else now
+    try:
+        with db.connect() as conn:
+            conn.execute(f"PRAGMA busy_timeout={REPORT_WRITE_WAIT_MS}")
+            conn.execute(
+                "INSERT INTO player_reports(username, device, event, count, first_at, last_at) VALUES(?,?,?,1,?,?) "
+                "ON CONFLICT(username, device, event) DO UPDATE SET count = count + 1, last_at = excluded.last_at",
+                (username, (device or "Unknown device")[:DEVICE_MAX], event, now, now))
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+        return False
+    return True
+
+
+def player_reports(db: Any, limit: int = REPORTS_SHOWN, per_account: int = 5) -> list[dict[str, Any]]:
+    """Per account and device, newest first: how many left_reload and refused pip reports, the first and the last.
+
+    Day 9 follow-up, PT-27 (docs/SECURITY.md "Day 9: PT-24 to PT-27"): a member who signed in from 20 made-up browsers
+    filled the whole list, and every other account's devices dropped off it. Now at most ``per_account`` devices
+    (the newest) of each account, and within ``limit`` every account's newest device before any account's second.
+    ``hidden``: how many more devices of that account aren't listed (the page says so)."""
+    with db.connect() as conn:
+        rows = conn.execute(
+            "WITH devices AS (SELECT username, device, "
+            "SUM(CASE WHEN event = 'left_reload' THEN count ELSE 0 END) AS left_reload, "
+            "SUM(CASE WHEN event = 'pip_refused' THEN count ELSE 0 END) AS pip_refused, MIN(first_at) AS first_at, "
+            "MAX(last_at) AS last_at FROM player_reports GROUP BY username, device), "
+            "ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY username ORDER BY last_at DESC, device) AS n, "
+            "COUNT(*) OVER (PARTITION BY username) AS devices FROM devices) "
+            "SELECT * FROM ranked WHERE n <= ? ORDER BY n, last_at DESC LIMIT ?",
+            (per_account, limit)).fetchall()
+    shown: dict[str, int] = {}
+    for r in rows:
+        shown[r["username"]] = shown.get(r["username"], 0) + 1
+    rows = sorted(rows, key=lambda r: r["last_at"], reverse=True)
+    return [{"account": r["username"], "device": r["device"], "left_reload": int(r["left_reload"]),
+             "pip_refused": int(r["pip_refused"]), "first_at": r["first_at"], "last_at": r["last_at"],
+             "hidden": int(r["devices"]) - shown[r["username"]]} for r in rows]
+
+
+# ----- Day 14 (docs/STREAMING.md "Day 14: server", item 4): the players' start timings, per device
+#
+# Day 13 gave the web player's "start" report its timings as fields (routers/media.py PlaybackDiagnostic: ask ->
+# answer, answer -> first fragment, first -> second, ask -> first frame), to the log only, so reading the owner's
+# iPhone start meant reading logs. Each report with a timing is now kept for START_DAYS, and the administrator's health
+# page gets per account and device (the sign-in's name, "Safari on iPhone", as ``player_reports``) the median of each
+# over those days, with how many starts it is of. A row is a convenience, as a count is: its write waits
+# REPORT_WRITE_WAIT_MS for the lock and is dropped in a disk stall (the log line has it all the same). Each write
+# removes rows past START_DAYS and an account's rows past START_ROWS_PER_ACCOUNT (a member's made-up browsers can't grow
+# it: PT-27). Day 14 follow-up: the table (``player_starts``) is in app/db.py's schema with the others, so
+# ``security.delete_user`` and the sandbox scrub clear its account and device names; it was made here on first use.
+# Day 24 (docs/STREAMING.md "Day 24: adaptive quality, first step"): and the link the start measured, in kbit/s
+# (``start_kbps``), with its median; each row also names its film (``media_id``), for the administrator's own reading.
+START_TIMINGS = ("start_answer_ms", "start_first_ms", "start_second_ms", "start_playing_ms", "start_kbps")
+START_DAYS = 7
+START_ROWS_PER_ACCOUNT = 500
+
+
+def record_start(db: Any, username: str, device: str, timings: dict[str, int | None],
+                 now: float | None = None, media_id: int | None = None) -> bool:
+    """Keep one start's timings (``START_TIMINGS``, None where the player had none) and its film; False when the
+    database stayed busy (nothing kept). A report with no timing at all keeps nothing (True)."""
+    import sqlite3
+
+    values = [timings.get(name) for name in START_TIMINGS]
+    if all(v is None for v in values):
+        return True
+    now = time.time() if now is None else now
+    try:
+        with db.connect() as conn:
+            conn.execute(f"PRAGMA busy_timeout={REPORT_WRITE_WAIT_MS}")
+            conn.execute(f"INSERT INTO player_starts(username, device, at, media_id, {', '.join(START_TIMINGS)}) "
+                         f"VALUES(?,?,?,?,{','.join('?' * len(START_TIMINGS))})",
+                         (username, (device or "Unknown device")[:DEVICE_MAX], now, media_id, *values))
+            conn.execute("DELETE FROM player_starts WHERE at < ? OR rowid IN (SELECT rowid FROM player_starts "
+                         "WHERE username = ? ORDER BY at DESC LIMIT -1 OFFSET ?)",
+                         (now - START_DAYS * 86400, username, START_ROWS_PER_ACCOUNT))
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+        return False
+    return True
+
+
+def start_medians(db: Any, limit: int = REPORTS_SHOWN, per_account: int = 5,
+                  now: float | None = None) -> list[dict[str, Any]]:
+    """Per account and device, the newest first (at most ``per_account`` devices of each, as ``player_reports``): the
+    median of each start timing over the last START_DAYS days (None where no start had it), ``starts`` (how many
+    reports) and ``last_at``. Empty before the first start is kept."""
+    import statistics
+
+    now = time.time() if now is None else now
+    with db.connect() as conn:
+        rows = conn.execute(f"SELECT username, device, at, {', '.join(START_TIMINGS)} "  # noqa: S608
+                            "FROM player_starts WHERE at >= ?", (now - START_DAYS * 86400,)).fetchall()
+    devices: dict[tuple[str, str], list[Any]] = {}
+    for r in rows:
+        devices.setdefault((r["username"], r["device"]), []).append(r)
+    found = []
+    for (account, device), starts in devices.items():
+        entry: dict[str, Any] = {"account": account, "device": device, "starts": len(starts),
+                                 "last_at": max(r["at"] for r in starts)}
+        for name in START_TIMINGS:
+            values = [r[name] for r in starts if r[name] is not None]
+            entry[name] = round(statistics.median(values)) if values else None
+        found.append(entry)
+    found.sort(key=lambda e: e["last_at"], reverse=True)
+    shown: dict[str, int] = {}
+    listed = []
+    for entry in found:
+        if shown.get(entry["account"], 0) < per_account:
+            shown[entry["account"]] = shown.get(entry["account"], 0) + 1
+            listed.append(entry)
+    return listed[:limit]
+
+
+
+class HealthMonitor:
+    def __init__(self, state: Any) -> None:
+        self.state = state
+        self._lock = asyncio.Lock()  # one check at a time, background or requested
+        self._poke = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._retry: dict[int, float] = {}  # media id -> monotonic time before which it is skipped
+        self.current: int | None = None
+        self.cleared: int | None = None  # results of unfinished files removed at this start (None: not run yet)
+
+    async def clear_unfinished(self) -> int | None:
+        """Day 8: remove the stored problem results of files checked before their download was complete
+        (``unfinished_checks``). None when qBittorrent can't be reached (asked again before the next pass). Once it has
+        run, ``CLEARED_KEY`` is set and later starts answer 0 without asking (day-8 review)."""
+        from app.watch import finished_files
+
+        if await asyncio.to_thread(self.state.db.get_setting, CLEARED_KEY):
+            self.cleared = 0
+            return 0
+        torrents = await self._downloading()
+        if torrents is None:
+            return None
+        rows = await asyncio.to_thread(_problem_rows, self.state.db)
+        save_root = self.state.settings.qbit_save_path
+        done = await finished_files(self.state, torrents, {str(r["rel_path"]) for r in rows}) if rows else set()
+        ids = unfinished_checks(rows, torrents, save_root, done)
+        self.cleared = await asyncio.to_thread(clear_results, self.state.db, rows, ids) if ids else 0
+        await asyncio.to_thread(self.state.db.set_setting, CLEARED_KEY, str(time.time()))
+        if self.cleared:
+            log.info("removed health results stored while the file was still downloading",
+                     extra={"count": self.cleared, "media_ids": ids[:50]})
+        return self.cleared
+
+    def poke(self) -> None:
+        """New or changed library files: check them soon. Safe from any thread."""
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._poke.set)
+
+    async def check_media(self, media_id: int) -> dict[str, Any]:
+        """Check one media row now and store the result. Raises LookupError (no such row or file) or
+        CheckFailed."""
+        from fastapi import HTTPException
+
+        from app.routers.media import _resolve
+
+        try:
+            path, row = await asyncio.to_thread(_resolve, self.state, media_id)
+        except HTTPException as exc:
+            raise LookupError(str(exc.detail)) from exc
+        async with self._lock:
+            self.current = media_id
+            try:
+                st = await asyncio.to_thread(path.stat)
+                result = await jobs.run(check, path, str(row["kind"]), _root_of(self.state, row))
+            finally:
+                self.current = None
+        await asyncio.to_thread(store, self.state.db, media_id, str(row["rel_path"]), st.st_size, st.st_mtime, result)
+        if result["status"] != "ok":
+            log.warning("library file has problems", extra={"media_id": media_id, "status": result["status"],
+                                                           "issues": [i["code"] for i in result["issues"]]})
+        return result
+
+    async def _downloading(self) -> list[dict[str, Any]] | None:
+        try:
+            return list(await self.state.qbit.torrents())
+        except Exception:  # noqa: BLE001 - unknown download state: leave the downloads folder alone
+            return None
+
+    async def run_once(self) -> int:
+        """Check candidates one at a time until none is left. Returns how many were checked."""
+        from app.watch import finished_files, unfinished_local
+
+        checked = 0
+        torrents: list[dict[str, Any]] | None = None
+        torrents_at = 0.0
+        while True:
+            now = time.monotonic()
+            self._retry = {k: v for k, v in self._retry.items() if v > now}
+            rows = await asyncio.to_thread(candidates, self.state.db, len(self._retry) + 20)
+            row = next((r for r in rows if int(r["id"]) not in self._retry), None)
+            if row is None:
+                return checked + await self.subtitle_pass()
+            media_id = int(row["id"])
+            if time.time() - float(row["mtime"]) < SETTLE_SECONDS:
+                self._retry[media_id] = now + RETRY_DOWNLOADING
+                continue
+            if int(row["root_index"]) == 0:
+                if now - torrents_at > 60:
+                    torrents, torrents_at = await self._downloading(), now
+                save_root = self.state.settings.qbit_save_path
+                # A file complete in a pack that fetches another is a library file (round 5, GET-AND-PLAY.md).
+                # finished_files asks qBittorrent only when the file lies inside an unfinished download.
+                if torrents is None or unfinished_local(
+                        row, torrents, save_root, await finished_files(self.state, torrents, {row["rel_path"]})):
+                    self._retry[media_id] = now + RETRY_DOWNLOADING
+                    continue
+            while (reason := await asyncio.to_thread(busy, self.state)) is not None:
+                log.debug("health check waiting", extra={"reason": reason})
+                await asyncio.sleep(BUSY_WAIT)
+            try:
+                await self.check_media(media_id)
+                checked += 1
+            except (LookupError, CheckFailed) as exc:
+                log.info("health check skipped", extra={"media_id": media_id, "reason": str(exc)})
+                self._retry[media_id] = time.monotonic() + RETRY_FAILED
+            await asyncio.sleep(PAUSE_SECONDS)
+
+    async def subtitle_pass(self) -> int:
+        """Day 28: ``subtitles`` for the results stored without them, one file at a time while nobody watches; then,
+        with a subtitle provider set up, the missing ones fetched (``find_pass``). Returns the files it looked at."""
+        from fastapi import HTTPException
+
+        from app.routers.media import _resolve
+
+        done = 0
+        while True:
+            now = time.monotonic()
+            rows = await asyncio.to_thread(subtitle_candidates, self.state.db, len(self._retry) + 20)
+            row = next((r for r in rows if int(r["id"]) not in self._retry), None)
+            if row is None:
+                break
+            while (reason := await asyncio.to_thread(busy, self.state)) is not None:
+                log.debug("health check waiting", extra={"reason": reason})
+                await asyncio.sleep(BUSY_WAIT)
+            try:
+                path, _row = await asyncio.to_thread(_resolve, self.state, int(row["id"]))
+                await jobs.run(add_subtitles, self.state.db, row, path, _root_of(self.state, row))
+                done += 1
+            except (HTTPException, CheckFailed, OSError) as exc:
+                log.info("subtitle look skipped", extra={"media_id": int(row["id"]), "reason": str(exc)})
+                self._retry[int(row["id"])] = now + RETRY_FAILED
+            await asyncio.sleep(PAUSE_SECONDS)
+        await self.find_pass()
+        return done
+
+    async def find_pass(self) -> int:
+        """Day 28: with a subtitle provider set up (app/subfinder.py), fetch the subtitles files lack in the members'
+        languages, as many as today's downloads allow. From this sweep only, never from a member's playing (docs/
+        SECURITY.md "Day 28: finding subtitles"). Returns how many languages it kept."""
+        from app import subfinder
+
+        provider = subfinder.provider_from(self.state.settings)
+        if provider is None:
+            return 0
+        kept = 0
+        gaps = await asyncio.to_thread(subtitle_gaps, self.state.db, member_languages(self.state))
+        for item in gaps["items"]:
+            if self._retry.get(-int(item["id"]), 0.0) > time.monotonic():
+                continue  # looked for lately and not found
+            try:
+                kept += len(await find_for(self.state, int(item["id"]), provider))
+            except subfinder.OutOfDownloads:
+                break
+            except Exception as exc:  # noqa: BLE001 - a provider's failure never stops the sweep
+                log.info("subtitle search failed", extra={"media_id": int(item["id"]), "error": type(exc).__name__})
+            self._retry[-int(item["id"])] = time.monotonic() + RETRY_FAILED * 4
+            await asyncio.sleep(PAUSE_SECONDS)
+        return kept
+
+    async def run_forever(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        await asyncio.sleep(STARTUP_DELAY)
+        while True:
+            self._poke.clear()
+            try:
+                if self.cleared is None:  # once for good (CLEARED_KEY), when qBittorrent answers (day-8 review)
+                    await self.clear_unfinished()
+                checked = await self.run_once()
+                if checked:
+                    log.info("library health pass", extra={"checked": checked})
+            except Exception:  # keep the background loop alive
+                log.exception("library health pass failed")
+            now = time.monotonic()
+            wait = min([SWEEP_INTERVAL, *(until - now for until in self._retry.values())])
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._poke.wait(), max(30.0, wait))
+            await asyncio.sleep(PAUSE_SECONDS)
+
+
+def _root_of(state: Any, row: Any) -> Path | None:
+    try:
+        return Path(state.settings.media_roots[int(row["root_index"])])
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
+def member_languages(state: Any) -> set[str]:
+    """The languages of every account (members and the administrator), app/language.py. Blocking (SQLite)."""
+    from app import language
+
+    with state.db.connect() as conn:
+        names = [str(r["username"]) for r in conn.execute("SELECT username FROM users")]
+    return language.members(state.db, [state.settings.admin_username, *names], state.settings.household_language)
+
+
+async def find_for(state: Any, media_id: int, provider: Any | None = None) -> list[str]:
+    """Day 28: fetch the subtitles this file lacks in the members' languages (app/subfinder.py), store them beside it
+    (the app's own folder), and drop its cached track list so the players see them. Returns the languages kept."""
+    from app import display, subfinder
+    from app.routers import media
+    from app.routers.library import cached_titles
+
+    path, row = await asyncio.to_thread(media._resolve, state, media_id)
+    provider = provider or subfinder.provider_from(state.settings)
+    if provider is None:
+        raise subfinder.NotConfigured("Finding subtitles isn’t set up yet")
+    facts = await asyncio.to_thread(add_subtitles, state.db, row, path, _root_of(state, row))
+    wanted = sorted(member_languages(state) - set(facts["languages"]))
+    if not wanted:
+        return []
+    name = await display.describe(state, row, await asyncio.to_thread(cached_titles, state))
+    size = int((await asyncio.to_thread(path.stat)).st_size)
+    ask = subfinder.Wanted(moviehash=await jobs.run(subfinder.moviehash, path), size=size,
+                           imdb_id=name.get("title_id") if str(name.get("title_id") or "").startswith("tt") else None,
+                           season=name.get("season"), episode=name.get("episode"), languages=tuple(wanted))
+    kept = await subfinder.find(state.db, provider, path, ask)
+    if kept:
+        media._subtitle_tracks.clear()  # the players' track lists, cached 10 min
+        await asyncio.to_thread(add_subtitles, state.db, row, path, _root_of(state, row))
+    return kept
+
+
+def service(state: Any) -> HealthMonitor:
+    """The app's health monitor (one per AppState)."""
+    svc = getattr(state, "_health", None)
+    if svc is None:
+        svc = HealthMonitor(state)
+        state._health = svc
+    return svc

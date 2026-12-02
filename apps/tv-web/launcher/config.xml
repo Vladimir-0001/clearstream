@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Samsung Tizen TV web app (.wgt). The launcher opens the TV app on the Clearstream server (/tv/),
+     so it needs network access and navigation to any address the owner types. -->
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets"
+        id="http://clearstream.app/tv" version="0.1.0" viewmodes="maximized">
+  <tizen:application id="ClrStrmTV0.Clearstream" package="ClrStrmTV0" required_version="3.0"/>
+  <content src="index.html"/>
+  <feature name="http://tizen.org/feature/screen.size.all"/>
+  <icon src="icon-tizen.png"/>
+  <name>Clearstream</name>
+  <description>Clearstream: your self-hosted films and series on the TV.</description>
+  <access origin="*" subdomains="true"/>
+  <tizen:allow-navigation>*</tizen:allow-navigation>
+  <tizen:privilege name="http://tizen.org/privilege/internet"/>
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
+  <tizen:profile name="tv-samsung"/>
+  <tizen:setting screen-orientation="landscape" context-menu="disable" background-support="disable"
+                 encryption="disable" install-location="auto" hwkey-event="enable"/>
+</widget>

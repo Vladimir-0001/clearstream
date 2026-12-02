@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Title page: artwork, overview, Resume/Play, My List, library-health warning, and for shows a season list
+     with episodes (resume points and what is in the library). -->
+<component name="TitleScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="TitleScreen.brs" />
+  <children>
+    <Poster id="backdrop" translation="[560,0]" width="1360" height="765" loadDisplayMode="scaleToZoom" opacity="0.85" />
+    <Poster uri="pkg:/images/scrim_left.png" translation="[560,0]" width="900" height="765" />
+    <Poster uri="pkg:/images/scrim_bottom.png" translation="[0,465]" width="1920" height="300" />
+    <Rectangle translation="[0,760]" width="1920" height="320" color="0x0b0b0fFF" />
+    <Poster id="wordmark" uri="pkg:/images/wordmark.png" translation="[96,56]" width="228" height="30" />
+    <Label id="title" translation="[96,150]" width="1100" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" wrap="true" maxLines="2" />
+    <Label id="meta" translation="[96,250]" width="1100" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
+    <Label id="overview" translation="[96,300]" width="860" height="164" color="0xD0D0D8FF" font="font:SmallSystemFont" wrap="true" maxLines="4" />
+    <Label id="health" translation="[96,484]" width="1300" color="0xFBBF24FF" font="font:SmallSystemFont" />
+    <Label id="note" translation="[96,484]" width="1300" color="0xB0B0BAFF" font="font:SmallSystemFont" />
+    <Group id="buttons" translation="[96,556]" />
+    <LabelList id="seasons" translation="[96,660]" itemSize="[260,64]" numRows="6" vertFocusAnimationStyle="floatingFocus"
+               color="0xB0B0BAFF" focusedColor="0x0b0b0fFF" focusBitmapBlendColor="0x5eead4FF" font="font:SmallBoldSystemFont" focusedFont="font:SmallBoldSystemFont" visible="false" />
+    <MarkupList id="episodes" translation="[400,660]" itemComponentName="EpisodeItem" itemSize="[1400,104]" itemSpacing="[0,12]"
+                numRows="4" vertFocusAnimationStyle="floatingFocus" drawFocusFeedback="false" visible="false" />
+  </children>
+</component>

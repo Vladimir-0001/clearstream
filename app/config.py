@@ -1,0 +1,316 @@
+"""Application settings loaded from environment variables (prefix ``CLEARSTREAM_``)."""
+
+from __future__ import annotations
+
+import logging
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated
+from urllib.parse import urlsplit
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="CLEARSTREAM_", env_file=None, extra="ignore", hide_input_in_errors=True  # never log secrets
+    )
+
+    # --- Paths (durable volumes) ---
+    config_dir: Path = Path("/config")
+    data_dir: Path = Path("/data")
+    downloads_dir: Path = Path("/downloads")
+    # Scratch space for on-the-fly HLS segments (a few hundred MB per active player). Defaults to
+    # a folder under the data volume; point it at a roomy disk on a cramped system.
+    cache_dir: Path | None = None
+    hls_dir: Path | None = None
+    # Resized catalog artwork (app/artwork.py, docs/ARTWORK.md). Defaults to DATA_DIR/cache/art, not CACHE_DIR:
+    # on the NAS CACHE_DIR is the ntfs-3g drive, where one file step after an encode froze the app for 6 s.
+    art_cache_dir: Path | None = None
+    # The resume-point journal's folder (app/saves.py). Defaults to DATA_DIR, so each instance (production, the
+    # nightly beta) has its own; never CACHE_DIR's NTFS, where appends wait for downloads and chmod is a no-op.
+    saves_journal_dir: Path | None = None
+    # Additional read-only media roots to index (comma separated in env).
+    media_dirs: Annotated[list[Path], NoDecode] = Field(default_factory=list)
+    # Day 28 (app/language.py): the language an account starts in until its member picks one in Settings (a code).
+    household_language: str = Field("en", pattern=r"^[a-z]{2}$")
+    # Day 28 (app/subfinder.py, docs/PLAY-NOW.md "Day 28: finding subtitles"): an OpenSubtitles.com API key, and an
+    # account for its downloads; empty: finding subtitles is off. Never logged (SecretStr); *_FILE as for the other
+    # secrets (the environment shows in `docker inspect`).
+    opensubtitles_api_key: SecretStr | None = None
+    opensubtitles_api_key_file: Path | None = None
+    opensubtitles_username: str = ""
+    opensubtitles_password: SecretStr | None = None
+    opensubtitles_password_file: Path | None = None
+
+    # --- Authentication ---
+    admin_username: str = "admin"
+    # scrypt hash produced by `python -m app.cli hash-password`. Takes precedence over DB setup.
+    admin_password_hash: SecretStr | None = None
+    # Secrets from files instead of the environment (Compose `secrets:`, mounted under /run/secrets): the
+    # environment shows in `docker inspect` (audit round 2). A *_FILE setting replaces the plain variable.
+    admin_password_hash_file: Path | None = None
+    session_ttl_hours: int = 12
+    # TVs signed in with a device code (docs/DEVICE-SIGNIN.md): sliding, renewed on each use, revocable.
+    device_session_days: int = Field(90, ge=1, le=400)
+    # Hard cap on any session, however often it is used: app and TV sessions sign in again this long after
+    # signing in (audit 2026-11-17: sliding sessions had no absolute lifetime).
+    session_max_days: int = Field(180, ge=1, le=800)
+    # Ask for the password again (within 10 min) before destructive administrator actions (app/stepup.py).
+    # On since the web app's password prompt shipped (api() retries after reauthPrompt, web 08:57). Turn off only
+    # with an older web client, where these actions would just fail for a session more than 10 minutes old.
+    step_up_auth: bool = True
+    cookie_secure: bool = False
+    # Opt-in for a direct RFC1918 IP URL and an RFC1918 peer; HTTPS stays Secure.
+    allow_http_lan_login: bool = False
+    # Day 20, PT-67 (docs/SECURITY.md "Day 20: security"): the networks the direct (LAN) port answers, comma separated
+    # (production: 192.168.1.0/24); every other client gets 403 there (app/serve.py), and only these clients get the LAN
+    # exception above. Empty: the direct port answers everyone and the exception takes any RFC1918 client, as before.
+    direct_allow: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Day 22, PT-77 (docs/SECURITY.md "Day 22: security"): host names the direct (LAN) port answers besides any IP
+    # address, localhost, single-label and mDNS ``.local`` names, comma separated (e.g. ``nas.lan``).
+    # Any other name gets 421 there (app/serve.py): a page that rebinds its own name to the NAS reaches nothing.
+    lan_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    cookie_samesite: str = "strict"
+    cookie_name: str = "cs_session"
+    # The addresses this app is published at (comma separated, scheme://host[:port]). Sign-in accepts a browser's
+    # Origin when it names the request's Host or one of these (PT-18, day 7 review): a proxy that rewrites Host
+    # (cloudflared's httpHostHeader) would otherwise refuse every browser sign-in through it with 403. Only list
+    # origins that serve nothing but this app; another port on the same host is another origin. Empty: Host only.
+    # The public door is the Cloudflare tunnel (owner, 2026-11-28 ~06:00 UTC); the tailnet-only route :8451 stays.
+    # The Tailscale Funnel root (https://nas.example.ts.net, :443) is OFF since then: not listed.
+    public_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [
+        "https://clearstream.example.com",
+        "https://nas.example.ts.net:8451",
+    ])
+
+    # --- qBittorrent Web API ---
+    qbit_url: str = "http://qbittorrent:8080"
+    qbit_username: str = "admin"
+    qbit_password: SecretStr = SecretStr("")
+    qbit_password_file: Path | None = None  # e.g. /run/secrets/clearstream_qbit_password; see docs/SECURITY.md
+    qbit_timeout_seconds: float = 10.0
+    qbit_save_path: str = "/downloads"
+    qbit_category: str = "clearstream"
+    # Release channels (docs/OPERATIONS.md "Release channels"): true refuses every qBittorrent change (add, pause,
+    # resume, remove, priorities) with QbitReadOnly while reads still work. Beta doesn't set it.
+    qbit_readonly: bool = False
+    # Accounts named with this prefix (beta: "beta-", the agents' throwaway accounts) get that refusal for every change;
+    # their reads, and everyone else's changes, work. Empty: nobody (production).
+    qbit_readonly_accounts: str = ""
+    # false (beta): no qBittorrent change the app makes on its own (dead-magnet expiry, PT-60's removal, the kept-copy
+    # sweep, ready-ahead, Follow, the stuck-piece restart). Beta's database is a nightly copy, so only production may.
+    qbit_automation: bool = True
+    # The opening engine (docs/TORRENT-ENGINES.md, docs/OPENING-ENGINE.md): true sends Play's adds to the deadline
+    # engine on deadline_engine_socket while its health says the VPN is up; the engine hands each finished one to
+    # qBittorrent. false (the default): qBittorrent alone, as before; nothing of app/engine.py runs.
+    deadline_engine: bool = False
+    deadline_engine_socket: str = "/run/engine/api.sock"  # from the host's /run/clearstream-engine (0770)
+    deadline_engine_token: SecretStr = SecretStr("")
+    deadline_engine_token_file: Path | None = None  # the 0600 token file mounted into both containers
+    # The greedy layer (app/greedy.py, docs/GET-AND-PLAY.md "Day 27: the greedy layer"): true fetches the top copy's
+    # opening when a title's Play lookup answers, and the next episode's while one plays, hidden until the press.
+    # false (the default): nothing of app/greedy.py runs. greedy_warm_bytes caps each warm's download (0: peers only).
+    greedy: bool = False
+    greedy_warm_bytes: int = Field(64 * 1024 * 1024, ge=0, le=512 * 1024 * 1024)
+    # Day 27 (docs/GET-AND-PLAY.md "Day 27: racing copies from the press"): CLEARSTREAM_RACE=true lets a Get & play
+    # race up to 2 more copies from the press (app/race.py). Off by default: off, nothing of the race runs at all.
+    race: bool = False
+    # The library probe-ahead (app/warmup.py: probes, keyframe indexes, credits). Beta: false, it would read the NAS
+    # drive while the family streams, for a copy that is replaced every night.
+    warmup_enabled: bool = True
+
+    # --- Search sources ---
+    # Administrator allowlist: ONLY these source ids are loaded, whatever the source files contain.
+    providers_enabled: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+    provider_timeout_seconds: float = 12.0
+    linux_cache_seconds: int = 3600
+    # Declarative JSON sources added by the administrator (bundled defaults live in app/sources/).
+    sources_file_path: Path | None = None
+    source_cache_max_entries: int = Field(256, ge=1, le=10_000)
+    # Local index first (docs/LOCAL-INDEX.md): Bitmagnet's own Torznab endpoint on the Docker network. Release
+    # lookups and typed searches ask it before any connected public source; those only top it up. Empty = off.
+    # Bitmagnet shares Gluetun's VPN network namespace; it has no separate Docker DNS endpoint.
+    local_index_url: str = "http://gluetun:3333/torznab/api"
+    local_index_name: str = Field("Local index", min_length=1, max_length=100)
+    # How long a first answer waits on the local index before the public sources start anyway (slow = fallback).
+    local_index_budget_seconds: float = Field(2.0, ge=0.1, le=30)
+    # Longest one local query may run: a cold Bitmagnet query can take 5-16 s, and its answer still lands late.
+    local_index_timeout_seconds: float = Field(20.0, ge=1, le=120)
+    # Indexers behind a connected aggregate that are this same index (matched by id or name, ignoring case).
+    # They are skipped while the local index answers, so it is never asked twice.
+    local_index_mirrors: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["bitmagnet"])
+
+    # --- Storage controls ---
+    min_free_bytes: int = 5 * 1024**3
+    max_torrent_file_bytes: int = 2 * 1024**2
+    max_remote_torrent_bytes: int = 4 * 1024**2
+
+    # --- Scrub thumbnails (docs/TRICKPLAY.md) ---
+    trickplay_enabled: bool = True
+    trickplay_sweep: bool = True  # also render files nobody opened yet, newest first, while the budget has room
+    trickplay_budget_mb: int = Field(1024, ge=16, le=1_000_000)
+    trickplay_path: Path | None = None  # default: CACHE_DIR/trickplay
+
+    # --- Indexing ---
+    index_interval_seconds: int = 900
+    index_on_startup: bool = True
+
+    # --- Rate limiting (docs/SECURITY.md) ---
+    # Sign-in attempts per minute per client address (login, setup, TV code start).
+    rate_limit_login_per_minute: int = 10
+    # Requests per minute per session (per client address for requests without one).
+    rate_limit_mutation_per_minute: int = 120
+    rate_limit_read_per_minute: int = 600
+    # Wrong passwords for one account from one address within the window before that address must wait ...
+    login_failures_per_client: int = Field(5, ge=1, le=1000)
+    # ... and from all addresses together before every address gets only one wrong try per window.
+    login_failures_per_account: int = Field(20, ge=1, le=100_000)
+    login_failure_window_minutes: int = Field(15, ge=1, le=1440)
+
+    # --- HTTP hardening ---
+    # Strict-Transport-Security max-age on HTTPS responses only (0 turns it off). See docs/SECURITY.md.
+    hsts_max_age_seconds: int = Field(31_536_000, ge=0)
+
+    # --- Logging ---
+    log_level: str = "INFO"
+    log_json: bool = True
+
+    @field_validator("media_dirs", "providers_enabled", "local_index_mirrors", "public_origins", mode="before")
+    @classmethod
+    def _split_csv(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        return value
+
+    @field_validator("public_origins")
+    @classmethod
+    def _origins(cls, value: list[str]) -> list[str]:
+        """As a browser writes Origin: lower case, no path, no default port (https 443, http 80)."""
+        out = []
+        for entry in value:
+            if "*" in entry:  # day 8 (pentest cycle 8, Info): a wildcard was kept as a literal that never matched
+                raise ValueError("CLEARSTREAM_PUBLIC_ORIGINS takes no wildcards: list each origin in full")
+            p = urlsplit(entry.strip().lower())
+            if (p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password or p.query
+                    or p.fragment or p.path not in {"", "/"}):
+                raise ValueError("CLEARSTREAM_PUBLIC_ORIGINS lists origins: scheme://host[:port], nothing else")
+            default = {"https": 443, "http": 80}[p.scheme]
+            host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+            out.append(f"{p.scheme}://{host}" + ("" if p.port in (None, default) else f":{p.port}"))
+        return out
+
+    @field_validator("direct_allow", mode="before")
+    @classmethod
+    def _direct_allow(cls, value: object) -> object:
+        """CLEARSTREAM_DIRECT_ALLOW: networks (``192.168.1.0/24``) or addresses, normalized; a typo stops start-up."""
+        from ipaddress import ip_network
+
+        parts = [p.strip() for p in value.split(",")] if isinstance(value, str) else list(value or [])  # type: ignore[call-overload]
+        try:
+            return [str(ip_network(p, strict=False)) for p in parts if p]
+        except ValueError:
+            raise ValueError("CLEARSTREAM_DIRECT_ALLOW lists networks such as 192.168.1.0/24, comma separated") from None
+
+    @field_validator("lan_hosts", mode="before")
+    @classmethod
+    def _lan_hosts(cls, value: object) -> object:
+        """CLEARSTREAM_LAN_HOSTS: host names, lower case, without a port or a trailing dot."""
+        parts = [p.strip() for p in value.split(",")] if isinstance(value, str) else list(value or [])  # type: ignore[call-overload]
+        return [p.lower().rstrip(".") for p in parts if p and p.rstrip(".")]
+
+    @field_validator("local_index_url")
+    @classmethod
+    def _local_index_url(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            p = urlsplit(value)
+            if p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password or p.query:
+                raise ValueError("CLEARSTREAM_LOCAL_INDEX_URL must be a Torznab endpoint without credentials or query")
+        return value
+
+    @field_validator("sources_file_path", "art_cache_dir", "saves_journal_dir", mode="before")
+    @classmethod
+    def _blank_is_none(cls, value: object) -> object:
+        # `CLEARSTREAM_SOURCES_FILE_PATH=` in .env means "use the default", not Path(".").
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("admin_password_hash_file", "qbit_password_file", "deadline_engine_token_file",
+                     "opensubtitles_api_key_file", "opensubtitles_password_file", mode="before")
+    @classmethod
+    def _blank_file_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def _secrets_from_files(self) -> Settings:
+        """Read *_FILE secrets (first line, surrounding whitespace dropped). An unreadable file stops start-up
+        with its path, never its content, rather than starting without the secret."""
+        for name in ("admin_password_hash", "qbit_password", "deadline_engine_token", "opensubtitles_api_key",
+                     "opensubtitles_password"):
+            path: Path | None = getattr(self, f"{name}_file")
+            if path is None or (name == "deadline_engine_token" and not self.deadline_engine):
+                continue  # review: with the engine off its token file is never read (one set early can't stop start-up)
+            try:
+                value = path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                if name.startswith("opensubtitles_"):
+                    # Day 28 round 2: an optional service. Finding subtitles stays off, said with the path only.
+                    logging.getLogger(__name__).warning(
+                        "a subtitle provider secret file can't be read: finding subtitles is off",
+                        extra={"setting": f"CLEARSTREAM_{name.upper()}_FILE", "path": str(path)})
+                    setattr(self, name, None)
+                    continue
+                raise ValueError(f"CLEARSTREAM_{name.upper()}_FILE: cannot read {path} ({exc.strerror})") from None
+            if value:
+                setattr(self, name, SecretStr(value))
+            else:  # an empty file means "not set", like an empty variable
+                setattr(self, name, None if name == "admin_password_hash" else SecretStr(""))
+        return self
+
+    @field_validator("cookie_samesite")
+    @classmethod
+    def _samesite(cls, value: str) -> str:
+        value = value.lower()
+        if value not in {"strict", "lax"}:
+            raise ValueError("cookie_samesite must be 'strict' or 'lax'")
+        return value
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "clearstream.sqlite3"
+
+    @property
+    def hls_cache_dir(self) -> Path:
+        # CLEARSTREAM_HLS_DIR: put stream segments somewhere fast (Compose mounts a RAM disk). Under CACHE_DIR
+        # on the NAS's NTFS drive each converted stream wrote and re-read its segments through the same
+        # single-threaded driver as the films (continuity tests, docs/CONTINUITY.md).
+        return self.hls_dir or (self.cache_dir or self.data_dir / "cache") / "hls"
+
+    @property
+    def trickplay_dir(self) -> Path:
+        return self.trickplay_path or (self.cache_dir or self.data_dir / "cache") / "trickplay"
+
+    @property
+    def sources_file(self) -> Path:
+        return self.sources_file_path or self.config_dir / "sources.json"
+
+    @property
+    def bootstrap_token_path(self) -> Path:
+        return self.config_dir / "bootstrap-token"
+
+    @property
+    def media_roots(self) -> list[Path]:
+        roots = [self.downloads_dir, *self.media_dirs]
+        seen: list[Path] = []
+        for root in roots:
+            if root not in seen:
+                seen.append(root)
+        return seen
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

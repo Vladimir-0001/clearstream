@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Day 22: Who's watching? (clearstream-nas/docs/PLAY-NOW.md "Day 22: Who's watching? on Android TV and Roku").
+     One round tile per person who linked this Roku, then Add a person; the last person chosen has the focus. -->
+<component name="WhosScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Http.brs" />
+  <script type="text/brightscript" uri="WhosScreen.brs" />
+  <children>
+    <Poster uri="pkg:/images/wordmark.png" translation="[808,200]" width="304" height="40" />
+    <Label translation="[0,300]" width="1920" horizAlign="center" text="Who’s watching?" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
+    <Group id="tiles" translation="[0,430]" />
+    <Label id="note" translation="[0,820]" width="1920" horizAlign="center" color="0xB8B8C2FF" font="font:SmallSystemFont" />
+  </children>
+</component>

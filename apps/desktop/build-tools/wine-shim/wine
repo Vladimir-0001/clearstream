@@ -1,0 +1,23 @@
+#!/usr/bin/env node
+'use strict';
+// Stands in for Wine when electron-builder makes the NSIS installer on Linux (build-win-installer.cjs puts this
+// folder first on PATH). electron-builder's only Wine step there is running a first, uninstaller-only build of the
+// installer so that it writes out the uninstaller, which is then embedded in the real installer. electron-builder
+// already has a Wine-free way to get the same file, UninstallerReader (it reads the uninstaller straight out of
+// that first installer; electron-builder uses it on macOS 10.15 and later, where 32-bit Wine can't run). This runs
+// that, writing the file where electron-builder then looks for it. Anything else asked of "Wine" fails loudly.
+const path = require('node:path');
+
+const args = process.argv.slice(2);
+const target = args[0];
+if (args.length !== 1 || !/\.exe$/i.test(target || '')) {
+  console.error(`wine stand-in: only extracts an NSIS uninstaller; refused: ${args.join(' ')}`);
+  process.exit(2);
+}
+// The same name electron-builder gives it (NsisTarget.computeScriptAndSignUninstaller).
+const out = path.join(path.dirname(target), `${path.basename(target, 'exe')}__uninstaller.exe`);
+const nsisUtil = require(require.resolve('app-builder-lib/out/targets/nsis/nsisUtil', { paths: [process.cwd()] }));
+nsisUtil.UninstallerReader.exec(target, out).then(
+  () => console.log(`wine stand-in: wrote ${path.basename(out)}`),
+  (err) => { console.error(`wine stand-in: ${err.message}`); process.exit(1); },
+);

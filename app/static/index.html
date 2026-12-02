@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0a0a0c" />
+    <meta name="description" content="Movies, shows and your own collection in one place." />
+    <title>Clearstream</title>
+    <!-- Starts the session check (and a linked title) while app.js loads; app.js reuses the responses. A classic
+         script ahead of the stylesheets runs as soon as it arrives (an async one waited for the parser), and it is
+         under 1 KB and cached for a year (docs/FRONTEND-PERFORMANCE.md). -->
+    <script src="/static/boot.js"></script>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+    <!-- Day 17 (docs/FRONTEND-PERFORMANCE.md "Day 17: the iPhone app's return"): the Home Screen app's manifest, and
+         what iOS shows while it starts (the boot splash below, as a picture per iPhone screen) instead of black.
+         Browsers ignore the startup images; the manifest has no icons, so desktop Chrome offers no install. -->
+    <link rel="manifest" href="/static/manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Clearstream" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1320x2868.png" media="(device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1206x2622.png" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1290x2796.png" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1260x2736.png" media="(device-width: 420px) and (device-height: 912px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1179x2556.png" media="(device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1284x2778.png" media="(device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1170x2532.png" media="(device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1242x2688.png" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-1125x2436.png" media="(device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-828x1792.png" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/static/launch/launch-750x1334.png" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
+    <link rel="preload" href="/static/fonts/InterLatin.woff2" as="font" type="font/woff2" crossorigin />
+    <!-- Posters come straight from the catalog's image host; backdrops come through /api/entertainment/art. -->
+    <link rel="preconnect" href="https://images.metahub.space" />
+    <link rel="stylesheet" href="/static/base.css?v=3" />
+    <link rel="stylesheet" href="/static/styles.css?v=8" />
+    <script type="module" src="/static/app.js?v=15"></script>
+  </head>
+  <body>
+    <!-- Icon sprite: reference with <svg class="icon"><use href="#i-name"/></svg>. -->
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="brand-gradient-h" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#5eead4" /><stop offset="1" stop-color="#38bdf8" />
+        </linearGradient>
+      </defs>
+      <!-- Brand wordmark: see docs/BRAND.md. -->
+      <symbol id="i-wordmark" viewBox="2.5 -107.4 837.4 110.4">
+        <path fill="url(#brand-gradient-h)" stroke="none" d="M44.5 -107.4C19.8 -107.4 2.5 -89 2.5 -52.5C2.5 -14.7 19.5 3 43.9 3C57.8 3 68.1 -3.8 75 -11.2L62.4 -26.8C56.9 -22.3 52.9 -19.3 46.9 -19.3C37.9 -19.3 33.3 -28.2 33.3 -52.5C33.3 -76.8 37.8 -86 47.1 -86C52.4 -86 56.5 -83.1 60.8 -79.3L74.1 -95.2C66.5 -102.8 56.9 -107.4 44.5 -107.4Z M109.7 -104.4H80V0H138.2L141.1 -22.8H109.7Z M206.7 -104.4H147.1V0H205.5V-20.8H176.8V-42.9H200.5V-63H176.8V-83.8H203.7Z M259.6 0H289.5L265.3 -104.4H230.2L205.9 0H235.5L238.5 -20.7H256.6ZM241.5 -41.4 247.5 -83.5 253.6 -41.4Z M339.6 0H370.8L350.4 -43.4C361.2 -49.8 364.6 -60.8 364.6 -71.4C364.6 -92.8 352.1 -104.4 324.1 -104.4H292.2V0H321.9V-37.6H324.6ZM321.9 -84.1H324.1C331.2 -84.1 334.6 -80.2 334.6 -71.4C334.6 -61.9 332.2 -57.6 324.6 -57.6H321.9Z M406.2 -107.4C386.2 -107.4 370.9 -95.2 370.9 -75.3C370.9 -60.4 377.7 -51.8 398.1 -42.6C407.4 -38.4 410.7 -34.6 410.7 -28.5C410.7 -22.9 408.4 -18.3 401.1 -18.3C393.9 -18.3 387.8 -22.1 381.2 -27.9L367.4 -12.4C375.2 -4.2 385.9 3 403.7 3C427.2 3 441.4 -10.9 441.4 -31.2C441.4 -49.8 433.4 -57.3 416.1 -65.4C404.9 -70.6 401.6 -72.9 401.6 -78C401.6 -82.8 404.1 -86.2 410.1 -86.2C415.9 -86.2 421.5 -83.4 427.2 -78.3L439.5 -93.3C431.1 -102.3 420.8 -107.4 406.2 -107.4Z M514.8 -104.4H444.3V-82.3H463.9V0H493.6V-82.3H511.8Z M566.7 0H597.9L577.5 -43.4C588.3 -49.8 591.8 -60.8 591.8 -71.4C591.8 -92.8 579.1 -104.4 551.2 -104.4H519.3V0H549V-37.6H551.7ZM549 -84.1H551.2C558.3 -84.1 561.8 -80.2 561.8 -71.4C561.8 -61.9 559.4 -57.6 551.7 -57.6H549Z M659.4 -104.4H599.9V0H658.2V-20.8H629.5V-42.9H653.2V-63H629.5V-83.8H656.4Z M712.4 0H742.2L718 -104.4H682.9L658.6 0H688.2L691.2 -20.7H709.4ZM694.2 -41.4 700.2 -83.5 706.4 -41.4Z M834.1 -104.4H797.7L791.4 -36.1L784 -104.4H748L742.2 0H769.8V-37.8C769.8 -52 769.5 -62.1 768.7 -79L777 -10.7H804.9L812.7 -79C812.2 -63.9 812.1 -51.4 812.1 -37.8L811.9 0H840Z" />
+      </symbol>
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2z" /></symbol>
+      <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M7 3v18M17 3v18M3 12h18M3 7.5h4M3 16.5h4M17 7.5h4M17 16.5h4" /></symbol>
+      <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2" /><path d="m17 2-5 5-5-5" /></symbol>
+      <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></symbol>
+      <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></symbol>
+      <symbol id="i-library" viewBox="0 0 24 24"><path d="M22 12H2" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /><path d="M6 16h.01M10 16h.01" /></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m7 10 5 5 5-5M12 15V3" /></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m17 8-5-5-5 5M12 3v12" /></symbol>
+      <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5M9 8V2M15 8V2" /><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" /></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5" /><path d="m21 21-4.35-4.35" /></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12" /></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.75" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.75" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.75" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" /><path d="M12 16v-4.5M12 8h.01" /></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" /><path d="M12 7.5V13M12 16.5h.01" /></symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6" /></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2.5 2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7" /></symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7" /></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4" height="15" rx="1" /><rect x="14" y="4.5" width="4" height="15" rx="1" /></symbol>
+      <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" /></symbol>
+      <symbol id="i-volume-x" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z" /><path d="m23 9-6 6M17 9l6 6" /></symbol>
+      <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7" /></symbol>
+      <symbol id="i-back-10" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 3v5h5" /><text x="12" y="15.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="currentColor" stroke="none">10</text></symbol>
+      <symbol id="i-fwd-10" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 3v5h-5" /><text x="12" y="15.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="currentColor" stroke="none">10</text></symbol>
+      <symbol id="i-minimize" viewBox="0 0 24 24"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" /></symbol>
+      <symbol id="i-airplay" viewBox="0 0 24 24"><path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1" /><path d="m12 15 5 6H7z" /></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></symbol>
+      <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.8-1.2" /></symbol>
+      <symbol id="i-pip" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2" /><rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-subtitles" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M6 12h4M13 12h5M6 15.5h7M16 15.5h2" /></symbol>
+      <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.6 18.5a9 9 0 1 1 14.8 0" /><path d="m12 14 4-5" /><circle cx="12" cy="14" r="1.4" /></symbol>
+      <symbol id="i-skip-next" viewBox="0 0 24 24"><path d="M5 4.8v14.4L15.5 12z" /><path d="M19 5v14" /></symbol>
+      <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" /></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6" /></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" /><path d="M21 3v5h-5" /></symbol>
+      <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5M21 12H9" /></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></symbol>
+      <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></symbol>
+      <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></symbol>
+      <symbol id="i-server" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="8" rx="2" /><rect x="2" y="13" width="20" height="8" rx="2" /><path d="M6 7h.01M6 17h.01" /></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></symbol>
+      <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8" /></symbol>
+    </svg>
+
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <!-- Shown by HTML and CSS alone while the session check runs; app.js removes it (setChrome). -->
+    <div class="boot" id="boot" role="status" aria-label="Loading Clearstream">
+      <svg class="boot-wordmark" aria-hidden="true"><use href="#i-wordmark" /></svg>
+      <span class="boot-bar" aria-hidden="true"></span>
+    </div>
+
+    <header class="appbar" id="appbar" hidden>
+      <div class="appbar-inner">
+        <a class="brand" href="#/home" aria-label="Clearstream home">
+          <svg class="brand-wordmark" aria-hidden="true"><use href="#i-wordmark" /></svg>
+          <span class="brand-name visually-hidden">Clearstream</span>
+        </a>
+        <nav class="primary-nav" aria-label="Primary">
+          <a href="#/home" data-nav="home" data-label="Home">Home</a>
+          <a href="#/movies" data-nav="movies" data-label="Movies">Movies</a>
+          <a href="#/series" data-nav="series" data-label="TV Shows">TV Shows</a>
+          <a href="#/watchlist" data-nav="watchlist" data-label="My List">My List</a>
+          <a href="#/library" data-nav="library" data-label="Library">Library</a>
+        </nav>
+        <form class="search" id="global-search" role="search">
+          <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+          <label for="global-q" class="visually-hidden">Search movies, TV shows and your library</label>
+          <input id="global-q" placeholder="Search titles" maxlength="200" type="search" autocomplete="off" enterkeyhint="search"
+            role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-suggest" />
+          <div class="search-suggest" id="search-suggest" role="listbox" aria-label="Suggestions" hidden></div>
+        </form>
+        <div class="appbar-actions">
+          <button class="icon-btn health-badge" id="health-badge" type="button" popovertarget="account-menu" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+          </button>
+          <a class="icon-btn" href="#/downloads" data-nav="downloads" aria-label="Downloads">
+            <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>
+            <span class="badge" id="active-count" hidden></span>
+          </a>
+          <button class="avatar-btn" type="button" popovertarget="account-menu" aria-label="Account and settings">
+            <svg class="icon" aria-hidden="true"><use href="#i-user" /></svg>
+          </button>
+          <div class="menu" id="account-menu" popover>
+            <div class="menu-identity">
+              <span class="menu-avatar" id="menu-avatar" aria-hidden="true"></span>
+              <div><strong id="menu-username">Signed in</strong><small id="menu-role"></small></div>
+              <button id="account-close" class="icon-btn" type="button" aria-label="Close account menu"><svg class="icon" aria-hidden="true"><use href="#i-x" /></svg></button>
+            </div>
+            <div class="menu-status">
+              <span class="status-dot" id="server-dot"></span>
+              <div><strong>Clearstream</strong><small id="server-label">Connecting…</small></div>
+            </div>
+            <div id="menu-switch"></div>
+            <a href="#/downloads" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>Downloads</a>
+            <a href="#/connections" class="menu-item" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-plug" /></svg>Connections</a>
+            <a href="#/accounts" class="menu-item" id="menu-accounts" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-users" /></svg>Accounts</a>
+            <a href="#/system" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-settings" /></svg>Settings</a>
+            <button id="logout-btn" type="button" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>Sign out</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <section id="view-login" class="auth-view" hidden>
+        <form id="login-form" class="auth-card" novalidate>
+          <svg class="auth-wordmark" role="img" aria-label="Clearstream"><use href="#i-wordmark" /></svg>
+          <h1 id="login-heading">Sign in</h1>
+          <div class="field">
+            <label for="login-user">Username</label>
+            <input id="login-user" autocomplete="username" autocapitalize="none" spellcheck="false" required aria-describedby="login-error" />
+          </div>
+          <div class="field">
+            <label for="login-pass">Password</label>
+            <input id="login-pass" type="password" autocomplete="current-password" required aria-describedby="login-error" />
+          </div>
+          <p class="form-error" id="login-error" role="alert"></p>
+          <button class="btn btn-primary btn-block" type="submit">Sign in</button>
+        </form>
+      </section>
+      <section id="view-setup" class="auth-view" hidden>
+        <form id="setup-form" class="auth-card" novalidate>
+          <svg class="auth-wordmark" role="img" aria-label="Clearstream"><use href="#i-wordmark" /></svg>
+          <h1>Set up Clearstream</h1>
+          <p class="muted">Enter the bootstrap token from your NAS to create your account.</p>
+          <div class="field">
+            <label for="setup-token">Bootstrap token</label>
+            <input id="setup-token" required autocomplete="off" aria-describedby="setup-error" />
+          </div>
+          <div class="field">
+            <label for="setup-pass">Password <span class="hint">12+ characters</span></label>
+            <input id="setup-pass" type="password" minlength="12" required autocomplete="new-password" aria-describedby="setup-error" />
+          </div>
+          <div class="field">
+            <label for="setup-pass2">Repeat password</label>
+            <input id="setup-pass2" type="password" minlength="12" required autocomplete="new-password" aria-describedby="setup-error" />
+          </div>
+          <p id="setup-error" class="form-error" role="alert"></p>
+          <button type="submit" class="btn btn-primary btn-block">Create account</button>
+        </form>
+      </section>
+
+      <section class="view view-home" id="view-home" hidden aria-label="Home">
+        <div id="home-hero" class="hero is-loading" aria-busy="true">
+          <div class="hero-content">
+            <div class="sk sk-line sk-short"></div>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-line"></div>
+            <div class="sk sk-line sk-mid"></div>
+          </div>
+        </div>
+        <div class="page home-rows">
+          <div id="continue-shelf"></div>
+          <div id="home-shelves" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <section class="view page" id="view-browse" hidden aria-labelledby="browse-title">
+        <header class="page-header">
+          <div>
+            <h1 id="browse-title">Movies</h1>
+          </div>
+          <div class="segmented" id="browse-kind" role="group" aria-label="Catalog">
+            <a href="#/movies" data-kind="movies">Movies</a><a href="#/series" data-kind="series">TV Shows</a>
+          </div>
+        </header>
+        <div class="toolbar">
+          <div class="chips" id="genre-chips" role="group" aria-label="Genres"></div>
+          <label class="select-wrap">
+            <span class="visually-hidden">Sort by</span>
+            <select id="browse-sort">
+              <option value="default">Featured</option>
+              <option value="rating">Top rated</option>
+              <option value="year">Newest</option>
+              <option value="title">A–Z</option>
+            </select>
+          </label>
+        </div>
+        <p class="status-line" id="browse-status" role="status"></p>
+        <div id="browse-grid" class="grid"></div>
+        <nav class="pager" id="browse-pager" hidden aria-label="Pages">
+          <button class="btn btn-secondary" id="browse-prev" type="button">Previous</button>
+          <span id="browse-page"></span>
+          <button class="btn btn-secondary" id="browse-next" type="button">Next</button>
+        </nav>
+      </section>
+
+      <section class="view page" id="view-search" hidden aria-labelledby="search-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="search-heading">Search</h1>
+          </div>
+        </header>
+        <!-- Phones and tablets collapse the app bar box to an icon; this one keeps the query in view. -->
+        <form class="search-page-form" id="search-page-form" role="search">
+          <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+          <label for="search-page-q" class="visually-hidden">Search movies, TV shows and your library</label>
+          <input id="search-page-q" placeholder="Search titles" maxlength="200" type="search" autocomplete="off" enterkeyhint="search"
+            role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-page-suggest" />
+          <div class="search-suggest" id="search-page-suggest" role="listbox" aria-label="Suggestions" hidden></div>
+        </form>
+        <div id="search-results" class="search-results"></div>
+      </section>
+
+      <section class="view page" id="view-watchlist" hidden aria-labelledby="watchlist-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="watchlist-heading">My List <span class="count" id="watchlist-total"></span></h1>
+          </div>
+        </header>
+        <form id="watchlist-form" class="toolbar toolbar-fields" hidden>
+          <label class="input-icon">
+            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+            <span class="visually-hidden">Search My List</span>
+            <input id="watchlist-q" type="search" placeholder="Search My List" />
+          </label>
+          <label class="select-wrap">
+            <span class="visually-hidden">Type</span>
+            <select id="watchlist-kind">
+              <option value="">Movies & shows</option>
+              <option value="movie">Movies</option>
+              <option value="series">TV shows</option>
+            </select>
+          </label>
+          <label class="select-wrap">
+            <span class="visually-hidden">Sort My List</span>
+            <select id="watchlist-sort">
+              <option value="added">Recently added</option>
+              <option value="title">A–Z</option>
+              <option value="year">Newest release</option>
+              <option value="rating">Highest rated</option>
+            </select>
+          </label>
+          <button id="watchlist-edit" class="btn btn-secondary" type="button" aria-pressed="false">Edit</button>
+        </form>
+        <div id="watchlist-grid" class="grid"></div>
+      </section>
+
+      <section class="view page" id="view-library" hidden aria-labelledby="library-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="library-heading">Library</h1>
+          </div>
+          <button id="reindex-library" class="btn btn-secondary" type="button" data-admin hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>Scan library
+          </button>
+        </header>
+        <div id="library-overview" class="library-overview" aria-live="polite"></div>
+        <form id="library-form" class="toolbar toolbar-fields">
+          <label class="input-icon">
+            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+            <span class="visually-hidden">Search library</span>
+            <input id="library-q" type="search" placeholder="Search your library" />
+          </label>
+          <!-- Phones: the selects fold behind this so the first screen shows your titles, not controls. -->
+          <button id="library-filters" class="btn btn-secondary library-filters-toggle" type="button" aria-expanded="false">
+            Filters <span class="filters-count" id="library-filters-count"></span>
+          </button>
+          <label class="select-wrap">
+            <span class="visually-hidden">Media type</span>
+            <select id="library-kind">
+              <option value="">All media</option>
+              <option value="series">TV shows</option>
+              <option value="movie">Movies</option>
+              <option value="audio">Audio</option>
+            </select>
+          </label>
+          <label class="select-wrap">
+            <span class="visually-hidden">Collection status</span>
+            <select id="library-completion">
+              <option value="all">Everything</option>
+              <option value="missing">Missing episodes</option>
+              <option value="complete">Ready / up to date</option>
+              <option value="watching">In progress</option>
+            </select>
+          </label>
+          <label class="select-wrap" id="library-owner-wrap" hidden>
+            <span class="visually-hidden">Added by</span>
+            <select id="library-owner">
+              <option value="">Anyone</option>
+            </select>
+          </label>
+          <label class="select-wrap">
+            <span class="visually-hidden">Sort library</span>
+            <select id="library-sort">
+              <option value="recent">Recently added</option>
+              <option value="title">A–Z</option>
+              <option value="size">Collection size</option>
+            </select>
+          </label>
+        </form>
+        <p id="library-notice" class="muted small" role="status"></p>
+        <p id="library-status" class="status-line" role="status"></p>
+        <div id="library-grid" class="library-collection"></div>
+        <nav class="pager" id="library-pager" hidden aria-label="Pages">
+          <button class="btn btn-secondary" data-page="prev" type="button">Previous</button>
+          <span id="library-page-label"></span>
+          <button class="btn btn-secondary" data-page="next" type="button">Next</button>
+        </nav>
+      </section>
+
+      <section class="view page" id="view-downloads" hidden aria-labelledby="downloads-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="downloads-heading">Downloads</h1>
+            <p class="page-sub" id="downloads-status" role="status"></p>
+          </div>
+          <div class="stats" title="NAS download and upload speed (everyone’s downloads)">
+            <span class="stat"><svg class="icon" aria-hidden="true"><use href="#i-arrow-down" /></svg><span class="visually-hidden">NAS download speed</span><strong id="speed-down">–</strong></span>
+            <span class="stat"><svg class="icon" aria-hidden="true"><use href="#i-arrow-up" /></svg><span class="visually-hidden">NAS upload speed</span><strong id="speed-up">–</strong></span>
+          </div>
+        </header>
+        <details class="panel disclosure" id="add-panel" data-admin hidden>
+          <summary>
+            <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+            <span>Add a magnet link or torrent file</span>
+            <svg class="icon chevron" aria-hidden="true"><use href="#i-chevron-down" /></svg>
+          </summary>
+          <form id="add-form" class="disclosure-body" novalidate>
+            <div class="add-grid">
+              <div class="field">
+                <label for="add-magnet">Magnet link</label>
+                <textarea id="add-magnet" rows="3" placeholder="magnet:?xt=urn:btih:…"></textarea>
+              </div>
+              <span class="or">or</span>
+              <div class="field">
+                <label for="add-file">Torrent file <span class="hint">up to 2 MB</span></label>
+                <div class="file-pick">
+                  <input id="add-file" type="file" accept=".torrent" />
+                  <span class="btn btn-secondary btn-sm" aria-hidden="true">Choose file</span>
+                  <span class="file-name">No file chosen</span>
+                </div>
+              </div>
+            </div>
+            <label class="check">
+              <input type="checkbox" id="add-attest" aria-describedby="add-error" />
+              <span>I have the right to download and share this content.</span>
+            </label>
+            <p id="add-error" class="form-error" role="alert"></p>
+            <button class="btn btn-primary" type="submit">Add download</button>
+          </form>
+        </details>
+        <ul id="torrent-list" class="torrent-list"></ul>
+      </section>
+
+      <section class="view page" id="view-connections" hidden aria-labelledby="connections-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="connections-heading">Connections</h1>
+            <p class="page-sub">Manage release sources.</p>
+          </div>
+        </header>
+        <div class="two-col">
+          <section class="panel" aria-labelledby="add-source-heading">
+            <h2 id="add-source-heading">Add a source</h2>
+            <form id="catalog-form" class="stack" novalidate>
+              <div class="field">
+                <label for="catalog-name">Name</label>
+                <input id="catalog-name" required maxlength="100" placeholder="My indexer" aria-describedby="catalog-name-hint" />
+                <small class="hint" id="catalog-name-hint">How it’s shown in this list. Up to 100 characters.</small>
+              </div>
+              <div class="field">
+                <label for="catalog-mode">Type</label>
+                <select id="catalog-mode">
+                  <option value="index">Indexer (Jackett or Prowlarr)</option>
+                  <option value="list">Magnet list</option>
+                </select>
+              </div>
+              <div id="index-fields" class="stack">
+                <div class="field">
+                  <label for="catalog-url">Feed address</label>
+                  <input id="catalog-url" type="url" placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab/api" aria-describedby="catalog-url-hint" />
+                  <small class="hint" id="catalog-url-hint">In Jackett or Prowlarr, copy the indexer’s feed link (it may be called “Torznab feed”). Leave off anything after “?”; the NAS must be able to reach it.</small>
+                </div>
+                <div class="field">
+                  <label for="catalog-key">API key</label>
+                  <input id="catalog-key" type="password" autocomplete="off" placeholder="Stored on your NAS" />
+                </div>
+              </div>
+              <div id="list-fields" class="stack" hidden>
+                <div class="field">
+                  <label for="catalog-list">Magnet links <span class="hint">one per line</span></label>
+                  <textarea id="catalog-list" rows="6" placeholder="magnet:?xt=urn:btih:…"></textarea>
+                </div>
+                <div class="field">
+                  <label for="catalog-file">Or import a text file</label>
+                  <div class="file-pick">
+                    <input id="catalog-file" type="file" accept=".txt,.magnet,text/plain" />
+                    <span class="btn btn-secondary btn-sm" aria-hidden="true">Choose file</span>
+                    <span class="file-name">No file chosen</span>
+                  </div>
+                </div>
+              </div>
+              <p id="catalog-error" class="form-error" role="alert"></p>
+              <button class="btn btn-primary" type="submit">Connect source</button>
+            </form>
+          </section>
+          <section class="panel" aria-labelledby="sources-heading">
+            <div class="panel-head">
+              <h2 id="sources-heading">Connected sources</h2>
+              <button class="icon-btn" id="catalog-refresh" type="button" aria-label="Refresh sources">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+              </button>
+            </div>
+            <div id="catalog-sources" class="source-list"></div>
+            <p class="note">
+              <svg class="icon" aria-hidden="true"><use href="#i-info" /></svg>
+              <span>Downloads require your confirmation.</span>
+            </p>
+          </section>
+        </div>
+        <section class="panel" aria-labelledby="source-search-heading">
+          <h2 id="source-search-heading">Search sources</h2>
+          <form id="source-search-form" class="toolbar toolbar-fields">
+            <label class="input-icon">
+              <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+              <span class="visually-hidden">Search sources</span>
+              <input id="source-q" type="search" placeholder="Search indexes and imported lists" maxlength="200" />
+            </label>
+            <label class="select-wrap">
+              <span class="visually-hidden">Source</span>
+              <select id="filter-provider"><option value="all">All sources</option></select>
+            </label>
+            <button class="btn btn-secondary" type="submit">Search</button>
+          </form>
+          <div id="source-results" class="release-list" aria-live="polite"></div>
+          <nav class="pager" id="source-pager" hidden aria-label="Pages">
+            <button class="btn btn-secondary" id="source-prev" type="button">Previous</button>
+            <span id="source-page"></span>
+            <button class="btn btn-secondary" id="source-next" type="button">Next</button>
+          </nav>
+        </section>
+      </section>
+
+      <section class="view page" id="view-accounts" hidden aria-labelledby="accounts-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="accounts-heading">Accounts</h1>
+          </div>
+          <button id="account-add" class="btn btn-primary" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>Add account
+          </button>
+        </header>
+        <p id="accounts-notice" class="muted small" role="status"></p>
+        <div id="accounts-list" class="account-list"></div>
+        <section class="panel" aria-labelledby="activity-heading">
+          <h2 id="activity-heading">Activity</h2>
+          <ol id="activity-list" class="activity-list"></ol>
+          <button id="activity-more" class="btn btn-secondary btn-sm activity-more" type="button" hidden>Load more</button>
+        </section>
+      </section>
+
+      <section class="view page" id="view-link" hidden aria-labelledby="link-heading">
+        <div class="link-wrap">
+          <form id="link-form" class="panel link-card" novalidate>
+            <span class="link-icon"><svg class="icon" aria-hidden="true"><use href="#i-tv" /></svg></span>
+            <h1 id="link-heading">Link a TV</h1>
+            <p class="muted">Open Clearstream on the TV. Its sign-in screen shows a code: enter it here.</p>
+            <div class="field">
+              <label for="link-code">Code</label>
+              <input id="link-code" class="link-code" inputmode="text" autocomplete="one-time-code" autocapitalize="characters"
+                spellcheck="false" maxlength="7" placeholder="K7Q-4M2" required />
+            </div>
+            <p class="form-error" id="link-error" role="alert"></p>
+            <button class="btn btn-primary btn-block" type="submit">Continue</button>
+          </form>
+          <div id="link-confirm" class="panel link-card" hidden aria-live="polite"></div>
+        </div>
+      </section>
+
+      <section class="view page" id="view-system" hidden aria-labelledby="system-heading">
+        <header class="page-header">
+          <div>
+            <h1 id="system-heading">Settings</h1>
+          </div>
+        </header>
+        <div id="system-cards" class="settings-groups"></div>
+        <div class="system-foot">
+          <p class="muted small">
+            Movie and TV details come from public catalogs.
+            Artwork belongs to its respective owners.
+          </p>
+          <button type="button" id="settings-signout" class="btn btn-secondary">
+            <svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>Sign out
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" id="tabbar" aria-label="Primary" hidden>
+      <a href="#/home" data-nav="home"><svg class="icon" aria-hidden="true"><use href="#i-home" /></svg><span>Home</span></a>
+      <a href="#/movies" data-nav="movies"><svg class="icon" aria-hidden="true"><use href="#i-film" /></svg><span>Movies</span></a>
+      <a href="#/series" data-nav="series"><svg class="icon" aria-hidden="true"><use href="#i-tv" /></svg><span>TV Shows</span></a>
+      <a href="#/watchlist" data-nav="watchlist"><svg class="icon" aria-hidden="true"><use href="#i-bookmark" /></svg><span>My List</span></a>
+      <a href="#/library" data-nav="library"><svg class="icon" aria-hidden="true"><use href="#i-library" /></svg><span>Library</span></a>
+    </nav>
+
+    <dialog id="title-dialog" class="sheet title-sheet" aria-labelledby="title-dialog-heading">
+      <div class="sheet-bar">
+        <span class="sheet-bar-title" id="title-bar-title" aria-hidden="true"></span>
+        <button class="icon-btn icon-btn-float dialog-close" type="button" data-close aria-label="Close">
+          <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
+        </button>
+      </div>
+      <div id="title-content"></div>
+    </dialog>
+    <dialog id="release-dialog" class="modal" aria-labelledby="release-heading">
+      <form id="release-form" class="modal-body">
+        <button class="icon-btn dialog-close" type="button" data-close aria-label="Close">
+          <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
+        </button>
+        <p class="overline">Download to NAS</p>
+        <h2 id="release-heading"></h2>
+        <p id="release-meta" class="release-meta"></p>
+        <p id="release-note" class="muted small"></p>
+        <code id="release-file" class="release-file" hidden></code>
+        <label class="check">
+          <input type="checkbox" id="release-attest" aria-describedby="release-error" />
+          <span>I have the right to download this content.</span>
+        </label>
+        <p class="form-error" id="release-error" role="alert"></p>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" type="button" data-close>Cancel</button>
+          <button class="btn btn-primary" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>Download
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="player-dialog" class="player" aria-labelledby="player-title">
+      <!-- Fullscreen target: browsers refuse fullscreen on <dialog> itself. -->
+      <div class="player-frame">
+      <div class="player-head">
+        <button class="player-back" type="button" data-close aria-label="Close player">
+          <svg class="icon" aria-hidden="true"><use href="#i-arrow-left" /></svg>
+        </button>
+        <div class="player-heading">
+          <h2 id="player-title"></h2>
+          <p id="player-sub" class="player-sub"></p>
+        </div>
+        <button class="player-lock" type="button" aria-label="Lock screen">
+          <svg class="icon" aria-hidden="true"><use href="#i-lock" /></svg>
+        </button>
+      </div>
+      <button class="player-unlock" type="button" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-unlock" /></svg>Tap to unlock
+      </button>
+      <div id="player-slot" class="player-slot"></div>
+      <p id="player-note" class="player-note" aria-live="polite"></p>
+      </div>
+    </dialog>
+    <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-title">
+      <form method="dialog" class="modal-body">
+        <h2 id="confirm-title">Remove download?</h2>
+        <p id="confirm-text" class="muted"></p>
+        <label class="check">
+          <input type="checkbox" id="confirm-files" />
+          <span>Also delete downloaded files</span>
+        </label>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" value="cancel">Cancel</button>
+          <button class="btn btn-danger" value="ok">Remove</button>
+        </div>
+      </form>
+    </dialog>
+    <!-- A manual popover so toasts render in the top layer above modal dialogs (placeToasts in app.js). -->
+    <div id="toasts" class="toasts" aria-live="polite" popover="manual"></div>
+  </body>
+</html>

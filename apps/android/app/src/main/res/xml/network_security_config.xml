@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Clearstream is reached over Tailscale, often as http://100.x.y.z:port or a MagicDNS name. WireGuard
+     already encrypts tailnet traffic, so plain HTTP is allowed; HTTPS (tailscale serve) works as usual. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

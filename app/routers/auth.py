@@ -1,0 +1,748 @@
+"""Session authentication: password sign-in, device-code sign-in for TVs, and the signed-in devices list."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+from collections.abc import Collection
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from app import language, titleindex
+from app.deps import (
+    ADMIN_ON_A_TV,
+    CsrfDep,
+    SessionDep,
+    StateDep,
+    administers,
+    presented_as_host,
+    session_credential,
+    session_token,
+)
+from app.devicecode import DeviceCodeError, Pending, PollBusy
+from app.middleware import (
+    HOST_PREFIX,
+    direct_port,
+    lan_http,
+    names_this_origin,
+    secure_cookies,
+    session_cookie_name,
+    session_cookies,
+)
+from app.security import MIN_PASSWORD_LENGTH, Session, SessionWriteBusy, client_name
+from app.security import _busy as busy_error
+from app.security import _token_digest as token_digest
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+log = logging.getLogger(__name__)
+
+
+class SessionInfo(BaseModel):
+    authenticated: bool
+    setup_required: bool
+    username: str | None = None
+    csrf_token: str | None = None
+    admin: bool = False
+    # Day 28 (app/language.py): the language this account's players start in (a code), and Settings' choices (round 2:
+    # the list lives here, not in app.js's bytes). Every authenticated identity response includes both fields:
+    # clients also install setup/sign-in/switch answers directly, without another /session request.
+    language: str | None = None
+    languages: list[str] | None = None
+
+
+class LanguageChoice(BaseModel):
+    language: str = Field(min_length=2, max_length=2)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
+    # Sent by the web app when it runs as the iPhone app or from the Home Screen: stay signed in like an app
+    # (90 days, extended by use) instead of a 12 h browser session.
+    app: bool = False
+
+
+class SetupRequest(BaseModel):
+    bootstrap_token: str = Field(min_length=8, max_length=256)
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024)
+
+
+def _secure_cookie(request: Request, state: StateDep) -> bool:
+    return secure_cookies(request, state.settings)  # https, or CLEARSTREAM_COOKIE_SECURE off the LAN exception
+
+
+def _lan_session(request: Request, state: StateDep, signed_in_there: bool = False) -> bool:
+    """Day 20, PT-65: the request came over the plain-HTTP LAN port, or its session was signed in there. Such a
+    session has no administrator access (deps.require_admin), so its answers don't say ``admin``. Day 21, PT-70: the
+    direct port by its listener (middleware.direct_port), also with the LAN exception off."""
+    return signed_in_there or lan_http(request, state.settings) or direct_port(request)
+
+
+def _no_admin_password(request: Request, state: StateDep) -> bool:
+    """Day 21, PT-70: where the administrator's password is never taken: plain HTTP on the LAN port, by its listener
+    (whatever the Host says, and also with the LAN exception off), or the LAN exception itself. Plain HTTP on the proxy
+    port stays as it was: that port is published on 127.0.0.1 only, so nothing there crosses the network."""
+    return request.url.scheme == "http" and (lan_http(request, state.settings) or direct_port(request))
+
+
+# Day 20, PT-65: over the plain-HTTP LAN port the administrator signs in only with a code from a phone (device sign-in,
+# approved over HTTPS): the password would cross the LAN in clear, and it opens the HTTPS address, which Funnel makes
+# public. Members still sign in there with their password, for a session that works only on the LAN port.
+ADMIN_SIGNIN_OVER_LAN = ("The administrator can't sign in with a password on this local address. Use the code shown "
+                         "on the TV from your phone, or the HTTPS address.")
+
+
+def _set_cookie(response: Response, state: StateDep, request: Request, token: str, expires_at: float) -> None:
+    """The session cookie. Day 9 (docs/SECURITY.md "Day 9: security"): a Secure one is ``__Host-cs_session`` (Path=/
+    and no Domain, as that name requires), which no other host can set (PT-20); plain http keeps ``cs_session``."""
+    s = state.settings
+    secure = _secure_cookie(request, state)
+    response.set_cookie(
+        session_cookie_name(s, secure),
+        token,
+        max_age=max(0, round(expires_at - time.time())),  # the cookie lives exactly as long as the session
+        httponly=True,
+        secure=secure,
+        samesite=s.cookie_samesite,  # type: ignore[arg-type]
+        path="/",
+    )
+
+
+# Pentest PT-18 (day 7, docs/SECURITY.md "Day 7: PT-16 to PT-19"): sign-in took a body with no Content-Type, which
+# any web page can send without asking (a no-cors fetch of an untyped Blob), and nothing looked at Origin. ts.net is
+# a public suffix, so every page on the tailnet is "same-site" and SameSite=Strict cookies don't tell them apart: a
+# page on another port could sign a family browser into its own account, and any website could spend a family
+# device's wrong-password tries. The unauthenticated sign-in routes now take only application/json (anything else
+# needs a CORS preflight, which this app never answers), and refuse a browser's request from another origin.
+def _same_origin(origin: str, request: Request, public: Collection[str] = ()) -> bool:
+    """``origin`` names the host and port this request was sent to (the Host header, which Tailscale Serve and the
+    LAN port pass on as the browser wrote it; browsers leave the default port out of both), or is one of the app's
+    own published origins (``public``, settings.public_origins, normalized the same way).
+
+    Day 7 review: Cloudflare Tunnel can rewrite Host (``httpHostHeader``), and then a browser's own Origin no longer
+    names it; the configured list covers that. X-Forwarded-Host is not used: any client can send one, and on the LAN
+    port nothing strips it."""
+    # Day 8 (pentest cycle 8, Info): the scheme too, so http:// of this name is another origin. A TLS proxy that
+    # passes no X-Forwarded-Proto makes this https origin look like http here: the published list covers that.
+    # Day 9: the comparison moved to middleware.names_this_origin, which the plain-http Referer check shares.
+    return names_this_origin(origin, request.url.scheme, request.headers.get("host", ""), public)
+
+
+async def from_this_site(request: Request, state: StateDep) -> None:
+    """Route dependency: refuse a request a page of another origin made (``Origin``, "null" included, or
+    ``Sec-Fetch-Site`` naming another site). One with neither header passes: browsers send Origin on every POST, and
+    the Android and Roku apps, which aren't browsers, send none. Async (day 7 review): it only reads headers, so it
+    needs no worker thread."""
+    origin, fetch_site = request.headers.get("origin"), request.headers.get("sec-fetch-site", "").lower()
+    if fetch_site in ("same-site", "cross-site") or (
+            origin is not None and not _same_origin(origin, request, state.settings.public_origins)):
+        # Origin and Host only (no cookies, no body): a proxy that rewrote Host shows here at once (docs/OPERATIONS.md
+        # "After a deploy: sign-in through each way in").
+        log.warning("sign-in request from another site refused", extra={
+            "path": request.url.path, "origin": (origin or "")[:200], "host": request.headers.get("host", "")[:200],
+            "fetch_site": fetch_site[:32]})
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This request came from another site")
+
+
+async def json_from_this_site(request: Request, state: StateDep) -> None:
+    """``from_this_site``, and the body must be ``application/json`` (415 otherwise)."""
+    await from_this_site(request, state)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Send this request as application/json")
+
+
+ThisSite = Depends(from_this_site)
+JsonThisSite = Depends(json_from_this_site)
+
+
+@router.get("/session", response_model=SessionInfo)
+def session_info(request: Request, response: Response, state: StateDep) -> SessionInfo:
+    token, bearer, legacy = session_credential(request, state.settings)
+    session = state.auth.get_session(token, bearer=bearer, legacy=legacy,
+                                     host=presented_as_host(request, state.settings, bearer=bearer, legacy=legacy),
+                                     lan_http=lan_http(request, state.settings))  # day 20, PT-65: the TV's session
+    if session is None:
+        return SessionInfo(authenticated=False, setup_required=not state.auth.is_configured())
+    renew = session.kind == "app" and token and not bearer
+    if legacy and token and not bearer:
+        # Day 9: a session from before the switch, still in a plain cs_session over https, moves to __Host-cs_session
+        # here (middleware deletes the plain one in the same answer). The web app, the TV page and the Android app ask
+        # this at every start. Day 10 (PT-30): under a new token, so the old one can't be tossed at another browser.
+        # Day 10 review: the old token again (the answer was lost, a second tab) gets the same new token back until
+        # the new one is seen, and for MOVE_GRACE_SECONDS in any case; a session seen as __Host- never moves.
+        moved = state.auth.move_to_host(token)
+        if moved is None:  # seen as __Host- since, past its grace, or ended
+            return SessionInfo(authenticated=False, setup_required=False)
+        renew, token = moved != token, moved  # the same token back: the database was busy; the next start moves it
+    if renew:
+        # Follow the sliding session, or set the moved one.
+        _set_cookie(response, state, request, token, session.expires_at)
+    return SessionInfo(
+        authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
+        admin=administers(request, session, state),  # day 21: not on the LAN port, nor a TV's session (PT-70, PT-72)
+        language=_language_of(state, session.username), languages=list(language.CHOICES),
+    )
+
+
+def _language_of(state: StateDep, username: str) -> str:
+    try:
+        return language.account(state.db, username, state.settings.household_language)
+    except sqlite3.Error:  # a start never fails on it: the household's language until the next ask
+        return state.settings.household_language
+
+
+@router.put("/language", response_model=SessionInfo)
+def choose_language(body: LanguageChoice, request: Request, state: StateDep, session: CsrfDep) -> SessionInfo:
+    """Day 28: the signed-in account's own language (Settings' Language), which every player of it starts in. Only
+    this account's: no account can read or set another's."""
+    if body.language not in language.CHOICES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Pick a language from the list")
+    language.choose(state.db, session.username, body.language)
+    return SessionInfo(authenticated=True, setup_required=False, username=session.username,
+                       csrf_token=session.csrf_token, admin=administers(request, session, state),
+                       language=body.language, languages=list(language.CHOICES))
+
+
+def _record_admin(state: StateDep, tasks: BackgroundTasks, username: str, action: str, target: str = "",
+                  detail: str | None = None) -> None:
+    """Day 27 (PT-94, docs/SECURITY.md "Day 27: PT-92 and PT-94"): the administrator's first-run setup, sign-ins and
+    step-ups go in the activity log, as its other actions do; a member's don't (they aren't administration). Written
+    after the answer is sent: a sign-in stays one write (day 6, "slow sign-in": the root disk stalls for seconds), and
+    a failed log write never fails a sign-in. Never a password: only the action, the device's name and the kind."""
+    if not state.auth.is_admin(username):
+        return
+
+    def write() -> None:
+        from app.attribution import record
+
+        try:
+            record(state.db, username, action, target, detail)
+        except Exception:
+            log.exception("could not record an administrator sign-in", extra={"action": action})
+
+    tasks.add_task(write)
+
+
+@router.post("/setup", response_model=SessionInfo, dependencies=[JsonThisSite])  # PT-18
+def setup(body: SetupRequest, request: Request, response: Response, state: StateDep,
+          tasks: BackgroundTasks) -> SessionInfo | JSONResponse:
+    """First-run: set the admin password using the one-time token from ``/config/bootstrap-token``."""
+    try:
+        configured = state.auth.complete_setup(body.bootstrap_token, body.password)
+    except sqlite3.OperationalError as exc:
+        if not busy_error(exc):
+            raise
+        # Day 7 review: the password write waited out the default lock wait. Nothing was saved and the bootstrap
+        # token is still there (it is removed after the write), so the same setup works again.
+        log.warning("admin setup not saved: the database stayed busy")
+        return _guard_error(request, status.HTTP_503_SERVICE_UNAVAILABLE, DISK_BUSY,
+                            retry_after=DISK_BUSY_RETRY_SECONDS, reason="disk")
+    if not configured:
+        log.warning("admin setup rejected")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Setup is unavailable or the bootstrap token is invalid")
+    log.info("admin password configured via bootstrap setup")
+    _record_admin(state, tasks, state.settings.admin_username, "completed-first-run-setup")
+    try:
+        token, session = state.auth.create_session(state.settings.admin_username,
+                                                   client=client_name(request.headers.get("user-agent")))
+    except SessionWriteBusy as exc:
+        # The password is saved and the token spent, so a second setup would be refused: say to sign in instead.
+        return _disk_busy(request, exc, "setup", detail=SETUP_SAVED_DISK_BUSY)
+    _set_cookie(response, state, request, token, session.expires_at)
+    return SessionInfo(
+        authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
+        admin=state.auth.is_admin(session.username),
+        language=_language_of(state, session.username), languages=list(language.CHOICES),
+    )
+
+
+def _guard_error(request: Request, status_code: int, detail: str, **fields: object) -> JSONResponse:
+    """A sign-in refusal with the fields the sign-in form shows (CONTRACTS.md "Sign-in error fields")."""
+    headers = {"Retry-After": str(fields["retry_after"])} if "retry_after" in fields else None
+    return JSONResponse({"detail": detail, **fields, "request_id": getattr(request.state, "request_id", None)},
+                        status_code=status_code, headers=headers)
+
+
+_REFUSED = {
+    "address": "Too many wrong passwords. Try again later.",
+    "account": "Too many wrong passwords for this account. Try again later, or sign in on a device you have used "
+               "before.",
+}
+# A sign-in whose session couldn't be written within security.SESSION_WRITE_WAIT_MS (a stalled disk, day 7). By then
+# the disk has stalled for 27 s or more, and the longest stall seen was 29 s: a retry a few seconds on gets through.
+DISK_BUSY = "Your NAS is busy writing to its disk. Try again in a moment."
+DISK_BUSY_RETRY_SECONDS = 5
+
+
+SETUP_SAVED_DISK_BUSY = "Your password is set, but your NAS is busy writing to its disk. Sign in in a moment."
+
+
+def _disk_busy(request: Request, exc: SessionWriteBusy | PollBusy, kind: str, *,
+               detail: str = DISK_BUSY) -> JSONResponse:
+    """Day 7: the disk stalled longer than the session write waits. Say so (503, not a 500 "server problem"):
+    nothing was written, the old session (or the TV's approved code) still stands, and the same sign-in works again
+    once the disk catches up (docs/PERFORMANCE.md "Day 7: sign-in during a disk stall")."""
+    log.warning("sign-in not saved: the database stayed busy", extra={"waited_s": round(exc.waited, 1), "kind": kind})
+    return _guard_error(request, status.HTTP_503_SERVICE_UNAVAILABLE, detail,
+                        retry_after=DISK_BUSY_RETRY_SECONDS, reason="disk")
+
+
+def check_password(state: StateDep, request: Request, username: str, password: str) -> JSONResponse | None:
+    """Check a password through the sign-in guard (LoginGuard): None when it is right, else the refusal to send.
+
+    Wrong passwords are limited per account and address, so a stranger can't lock others out; an account guessed
+    at from many addresses slows down and then refuses unfamiliar addresses, and the administrator is told once
+    per window (activity log, "login-slowed"). The same answers for unknown names: nothing reveals an account."""
+    guard = state.login_guard
+    assert guard is not None
+    address = request.client.host if request.client else "unknown"
+    verdict = guard.check(username, address)
+    if verdict.wait:
+        log.warning("login refused after wrong passwords", extra={"client": address, "reason": verdict.reason})
+        return _guard_error(request, status.HTTP_429_TOO_MANY_REQUESTS, _REFUSED[verdict.reason],
+                            retry_after=verdict.wait, reason=verdict.reason)
+    if not state.auth.check_credentials(username, password):
+        tries_left, alert = guard.failed(username, address)
+        log.warning("login failed", extra={"client": address})
+        if alert and state.auth.account_exists(username):
+            _record_slowed(state, username, guard.addresses(username))
+        return _guard_error(request, status.HTTP_401_UNAUTHORIZED, "Invalid username or password",
+                            tries_left=tries_left)
+    guard.succeeded(username, address)
+    return None
+
+
+def _record_slowed(state: StateDep, username: str, addresses: int) -> None:
+    from app.attribution import record  # the administrator's activity log (downloads' module)
+
+    window = state.settings.login_failure_window_minutes
+    try:
+        record(state.db, "security", "login-slowed", username,
+               f"many wrong passwords within {window} min from {addresses} addresses; new devices slowed")
+    except Exception:  # the alert must never break sign-in
+        log.exception("could not record the sign-in alert")
+    log.warning("account under password guessing", extra={"addresses": addresses})
+
+
+@router.post("/login", response_model=SessionInfo, dependencies=[JsonThisSite])  # PT-18
+def login(body: LoginRequest, request: Request, response: Response, state: StateDep,
+          tasks: BackgroundTasks) -> SessionInfo | JSONResponse:
+    lan = lan_http(request, state.settings)
+    # PT-65: before the check, so no answer says if it was right. Day 21, PT-70: any plain HTTP of an HTTPS deployment.
+    if _no_admin_password(request, state) and state.auth.is_admin(body.username):
+        log.warning("administrator password sign-in over the plain-HTTP LAN port refused")
+        return _guard_error(request, status.HTTP_403_FORBIDDEN, ADMIN_SIGNIN_OVER_LAN)
+    refused = check_password(state, request, body.username, body.password)
+    if refused is not None:
+        return refused
+    kind = "app" if body.app else "browser"
+    client = client_name(request.headers.get("user-agent"))
+    if body.app:
+        client = "Clearstream app" + (client[client.index(" on "):] if " on " in client else "")
+    # Rotate: the session presented with the request ends in the same write that starts the new one (prevents
+    # session fixation; one write, so one wait when the disk stalls: day 6, docs/SECURITY.md "slow sign-in").
+    # Day-8 review: every session cookie sent (session_cookies, as PT-20 reads them), not Starlette's last one: with a
+    # tossed second cookie, the browser's own old session was left standing. Day 9: of both names.
+    name = state.settings.cookie_name
+    try:
+        token, session = state.auth.create_session(body.username, kind=kind, client=client,
+                                                   replaces=session_cookies(request.headers, HOST_PREFIX + name)
+                                                   + session_cookies(request.headers, name), lan_http=lan)
+    except SessionWriteBusy as exc:
+        return _disk_busy(request, exc, kind)
+    state.auth.mark_password_checked(token)  # counts as a fresh password for step-up (app/stepup.py)
+    _set_cookie(response, state, request, token, session.expires_at)
+    log.info("login ok", extra={"kind": kind})
+    _record_admin(state, tasks, session.username, "signed-in-on", client, kind)  # "admin signed in on Firefox on Linux"
+    return SessionInfo(
+        authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
+        admin=state.auth.is_admin(session.username),
+        language=_language_of(state, session.username), languages=list(language.CHOICES),
+    )
+
+
+class ReauthRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)
+
+
+@router.post("/reauth", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+def reauth(body: ReauthRequest, request: Request, state: StateDep, session: CsrfDep,
+           tasks: BackgroundTasks) -> Response:
+    """Confirm the signed-in account's password before a destructive administrator action (app/stepup.py).
+    Goes through the same guard as sign-in, so it is no way around the wrong-password limits. Day 20, PT-65: never
+    over the plain-HTTP LAN port (no administrator action happens there; the password would cross the LAN in clear)."""
+    if _lan_session(request, state, session.lan_http):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, ADMIN_SIGNIN_OVER_LAN)
+    if session.kind == "device":  # day 22, PT-76: a TV has nothing to step up to, so it never takes a password
+        raise HTTPException(status.HTTP_403_FORBIDDEN, ADMIN_ON_A_TV)
+    refused = check_password(state, request, session.username, body.password)
+    if refused is not None:
+        return refused
+    token = session_token(request, state.settings)[0]
+    assert token is not None
+    state.auth.mark_password_checked(token)
+    log.info("password confirmed for a protected action")
+    _record_admin(state, tasks, session.username, "confirmed-password-for", "a protected action", session.kind)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# PT-18: from this site, but any Content-Type: the web app, TV page and Roku send it without a body, and its CSRF
+# header already needs a preflight no other origin gets.
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, dependencies=[ThisSite])
+def logout(request: Request, response: Response, state: StateDep, session: CsrfDep) -> Response:
+    # Day 11, PT-33: the row this request signed in to (Session.digest: a moved session's, asked with its old cookie),
+    # and the token's own (destroy_session: also a move of it that landed after this request was let in).
+    state.auth.end_session(session.digest)
+    state.auth.destroy_session(session_token(request, state.settings)[0])
+    titleindex.forget(state, session.username)  # day 24: its own searched titles leave the search box
+    response.status_code = status.HTTP_204_NO_CONTENT
+    response.delete_cookie(state.settings.cookie_name, path="/")
+    if _secure_cookie(request, state):  # day 9: a browser refuses a __Host- cookie (its deletion too) without Secure
+        response.delete_cookie(session_cookie_name(state.settings, True), path="/", secure=True, httponly=True)
+    return response
+
+
+# ----- device-code sign-in (docs/DEVICE-SIGNIN.md)
+
+
+class DeviceStartRequest(BaseModel):
+    client: str = Field("", max_length=200)
+
+
+class DeviceStart(BaseModel):
+    device_code: str
+    user_code: str
+    verification_uri: str
+    verification_uri_complete: str
+    interval: int
+    expires_in: int
+
+
+class DevicePollRequest(BaseModel):
+    device_code: str = Field(min_length=1, max_length=128)
+    # Return the session token in the body, for clients that cannot keep the cookie (Roku). Then send it as
+    # ``Authorization: Bearer <token>``. Browser-based TV apps leave this off and keep the HttpOnly cookie.
+    token: bool = False
+
+
+class DeviceSessionInfo(SessionInfo):
+    token: str | None = None
+    expires_at: float | None = None
+
+
+class UserCodeRequest(BaseModel):
+    user_code: str = Field(min_length=1, max_length=32)
+
+
+class DeviceRequest(BaseModel):
+    client: str
+    client_ip: str | None
+    requested_at: float
+    expires_in: int
+
+
+class SignedInDevice(BaseModel):
+    id: int
+    kind: str
+    client: str
+    created_at: float
+    last_seen_at: float
+    expires_at: float
+    current: bool
+
+
+# Day 22 (U22-5; docs/BRAND.md "Day 22: polish"): the TV apps name their code sign-in by platform code ("Clearstream TV
+# (webos)"), which the devices list showed as is. It says the TV the family knows. Display only: the stored name stays.
+TV_NAMES = {"webos": "LG TV", "tizen": "Samsung TV", "android tv": "Android TV", "roku": "Roku TV"}
+
+
+def tv_name(client: str) -> str:
+    """The TV an app's code sign-in name stands for ("LG TV"); any other name as it is."""
+    code = client[16:-1].lower() if client.startswith("Clearstream TV (") and client.endswith(")") else ""
+    return TV_NAMES.get(code, client)
+
+
+def _device_error(exc: DeviceCodeError) -> HTTPException:
+    headers = {"Retry-After": "3"} if exc.status == 429 else None
+    return HTTPException(exc.status, str(exc), headers=headers)
+
+
+def _request_view(pending: Pending) -> DeviceRequest:
+    return DeviceRequest(client=pending.client, client_ip=pending.client_ip, requested_at=pending.created_at,
+                         expires_in=max(0, int(pending.expires_at - time.time())))
+
+
+@router.post("/device/start", response_model=DeviceStart, dependencies=[JsonThisSite])  # PT-18
+def device_start(body: DeviceStartRequest, request: Request, state: StateDep) -> DeviceStart:
+    """A TV asks for a code to show. Unauthenticated; rate limited like login (app/middleware.py)."""
+    assert state.device_codes is not None
+    try:
+        started = state.device_codes.start(body.client, request.client.host if request.client else None)
+    except DeviceCodeError as exc:
+        raise _device_error(exc) from exc
+    base = str(request.base_url).rstrip("/")
+    if request.url.scheme != "https":
+        # Day 20, PT-66: the TV's own address (http://192.168.1.4:8002) would have the phone type its password over plain
+        # HTTP. The phone opens the app's HTTPS address instead (the first https one of CLEARSTREAM_PUBLIC_ORIGINS).
+        base = next((o for o in state.settings.public_origins if o.startswith("https://")), base)
+    log.info("device sign-in code issued")
+    return DeviceStart(device_code=started.device_code, user_code=started.user_code,
+                       verification_uri=f"{base}/#link",
+                       verification_uri_complete=f"{base}/#link?code={started.user_code}",
+                       interval=started.interval, expires_in=started.expires_in)
+
+
+@router.post("/device/poll", response_model=DeviceSessionInfo, response_model_exclude_none=True,
+             dependencies=[JsonThisSite],  # PT-18: a poll of the attacker's approved code signs a browser in too
+             responses={428: {"description": "Waiting for approval"}, 403: {"description": "Declined"},
+                        410: {"description": "Expired or unknown"}, 429: {"description": "Polling too fast"}})
+def device_poll(body: DevicePollRequest, request: Request, response: Response, state: StateDep) -> object:
+    """The TV checks whether its code was approved. Success happens once: the code is deleted as it is read."""
+    assert state.device_codes is not None
+    try:
+        username, client = state.device_codes.poll(body.device_code)
+    except DeviceCodeError as exc:
+        if exc.status == 428:  # the expected answer for minutes on end: no error log, no exception noise
+            return JSONResponse({"detail": str(exc), "status": "pending"}, status_code=428)
+        raise _device_error(exc) from exc
+    except PollBusy as exc:  # day 8: a pending code's poll in a disk stall, as the approved one's session write
+        return _disk_busy(request, exc, "device-poll")
+    codes = state.device_codes
+    try:
+        # The code is deleted in the session's own transaction (day 7 review): a session write the stalled disk
+        # holds up leaves the approval for the TV's next poll, instead of spending it.
+        token, session = state.auth.create_session(  # day 20, PT-65: a TV on the LAN port gets a LAN-only session
+            username, kind="device", client=client, claim=lambda conn: codes.claim(conn, body.device_code, username),
+            lan_http=lan_http(request, state.settings))
+    except DeviceCodeError as exc:  # another poll of the same code signed in first
+        raise _device_error(exc) from exc
+    except SessionWriteBusy as exc:
+        return _disk_busy(request, exc, "device")
+    _set_cookie(response, state, request, token, session.expires_at)
+    log.info("device signed in", extra={"client": client})
+    return DeviceSessionInfo(
+        authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
+        admin=False, token=token if body.token else None,  # day 21, PT-72: a TV's session never administers
+        expires_at=session.expires_at,
+        language=_language_of(state, session.username), languages=list(language.CHOICES),
+    )
+
+
+@router.post("/device/lookup", response_model=DeviceRequest)
+def device_lookup(body: UserCodeRequest, state: StateDep, session: CsrfDep) -> DeviceRequest:
+    """What a typed code would sign in, shown before the person approves it."""
+    assert state.device_codes is not None
+    try:
+        return _request_view(state.device_codes.lookup(body.user_code, session.username))
+    except DeviceCodeError as exc:
+        raise _device_error(exc) from exc
+
+
+@router.post("/device/approve", response_model=DeviceRequest)
+def device_approve(body: UserCodeRequest, state: StateDep, session: CsrfDep) -> DeviceRequest:
+    """Sign the waiting device in as the current account."""
+    assert state.device_codes is not None
+    try:
+        pending = state.device_codes.decide(body.user_code, session.username, approve=True)
+    except DeviceCodeError as exc:
+        raise _device_error(exc) from exc
+    log.info("device sign-in approved", extra={"client": pending.client})
+    return _request_view(pending)
+
+
+@router.post("/device/deny", response_model=DeviceRequest)
+def device_deny(body: UserCodeRequest, state: StateDep, session: CsrfDep) -> DeviceRequest:
+    assert state.device_codes is not None
+    try:
+        pending = state.device_codes.decide(body.user_code, session.username, approve=False)
+    except DeviceCodeError as exc:
+        raise _device_error(exc) from exc
+    log.info("device sign-in declined", extra={"client": pending.client})
+    return _request_view(pending)
+
+
+@router.get("/devices", response_model=list[SignedInDevice])
+def devices(request: Request, state: StateDep, session: SessionDep) -> list[dict[str, object]]:
+    """This account's signed-in browsers and TVs."""
+    rows = state.auth.list_sessions(session.username, session_token(request, state.settings)[0],
+                                    digest=session.digest)  # day 11, PT-33: the row it signed in to
+    return [{**r, "client": tv_name(str(r["client"]))} if r["kind"] == "device" else r for r in rows]
+
+
+@router.delete("/devices/{session_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+def revoke_device(session_id: int, state: StateDep, session: CsrfDep) -> Response:
+    """Sign one of this account's browsers or TVs out."""
+    if not state.auth.revoke_session(session.username, session_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That device is not signed in")
+    log.info("device signed out from the devices list")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/devices/sign-out-others")
+def revoke_other_devices(request: Request, state: StateDep, session: CsrfDep) -> dict[str, int]:
+    """Sign this account out of every other browser and TV; the session asking stays signed in."""
+    count = state.auth.revoke_other_sessions(session.username, session_token(request, state.settings)[0],
+                                             digest=session.digest)  # day 11, PT-33: asked with the old cookie
+    log.info("signed out everywhere else", extra={"sessions": count})
+    return {"signed_out": count}
+
+
+# ----- Day 20, "Who's watching?" (docs/PLAY-NOW.md "Day 20: Who's watching?")
+#
+# A living-room TV is shared. Each person links it once with their own phone (the code sign-in above), and the TV asks
+# "Who's watching?" before it shows anyone's Continue watching or pick-up. The TV must hold several people's sessions
+# without its page ever reading one, and it has one HttpOnly session cookie. So its people are kept in a second
+# HttpOnly cookie, the jar: the device-session tokens of the people who linked it, "."-joined, which only these two
+# routes read. Choosing a person sets the session cookie to that person's token, so every other route sees exactly
+# one person's code-linked TV, as before. Only device sessions join (a password typed on the TV is never kept), each
+# account once; whoever is signed out of the TV (Settings → Devices, a password reset, a disabled account, 90 days
+# unused) drops out at the next list. Over plain http the jar goes only to these routes (its Path), so the tokens cross
+# the LAN only when the TV lists or switches; over https it is __Host- (no other tailnet host can toss one in).
+TV_JAR = "cs_tv"  # with the default cookie_name; _jar_name follows the setting
+TV_JAR_PATH = "/api/auth/tv"
+TV_PEOPLE_MAX = 8  # a family; past it the person who linked the TV longest ago leaves the jar, and is signed out
+
+
+def _jar_name(state: StateDep, secure: bool) -> str:
+    """Day 20 review (docs/SECURITY.md "Day 20: review fixes"): named from ``cookie_name`` as the session cookie is
+    ("cs_session" -> "cs_tv"). Cookies ignore ports, so a fixed name let a sandbox with its own cookie name on this
+    host read or delete production's jar."""
+    name = state.settings.cookie_name.removesuffix("_session") + "_tv"
+    return HOST_PREFIX + name if secure else name
+
+
+class TvPerson(BaseModel):
+    id: int  # the session's row id, as Settings → Devices lists it (not a secret)
+    name: str
+    current: bool
+
+
+class TvPeople(BaseModel):
+    people: list[TvPerson]
+
+
+class TvSwitchRequest(BaseModel):
+    id: int
+
+
+def _jar_tokens(request: Request, state: StateDep, secure: bool) -> list[str]:
+    """The jar's tokens, oldest link first. None when there is no jar, or more than one (PT-20: a tossed copy)."""
+    sent = session_cookies(request.headers, _jar_name(state, secure))
+    if len(sent) != 1:
+        return []
+    return list(dict.fromkeys(t for t in sent[0].split(".") if 0 < len(t) <= 128))[:TV_PEOPLE_MAX]
+
+
+def _set_jar(response: Response, request: Request, state: StateDep, tokens: list[str]) -> None:
+    secure = _secure_cookie(request, state)
+    name, path = _jar_name(state, secure), "/" if secure else TV_JAR_PATH
+    if not tokens:
+        response.delete_cookie(name, path=path, secure=secure, httponly=True)
+        return
+    response.set_cookie(name, ".".join(tokens), max_age=state.settings.session_max_days * 86400,  # every session's cap
+                        httponly=True, secure=secure, samesite=state.settings.cookie_samesite,  # type: ignore[arg-type]
+                        path=path)
+
+
+def _jar_people(request: Request, state: StateDep, tokens: list[str]) -> list[dict[str, object]]:
+    """The jar's live device sessions, in jar order: ``token``, ``id`` and ``username``. A read only: listing a person
+    is not their use of the TV, so it neither slides their session nor marks it seen (get_session would)."""
+    if not tokens:
+        return []
+    now, lan = time.time(), lan_http(request, state.settings)
+    digests = {token_digest(t): t for t in tokens}
+    with state.auth.db.connect() as conn:
+        rows = conn.execute(  # the f-string adds placeholders only
+            "SELECT s.rowid AS id, s.token_hash, s.username, s.kind, s.expires_at, s.created_at, s.lan_http "  # noqa: S608
+            "FROM sessions s LEFT JOIN users u ON u.username = s.username "
+            f"WHERE s.token_hash IN ({','.join('?' * len(digests))}) "
+            "AND (s.username = ? OR (u.username IS NOT NULL AND u.disabled = 0))",
+            (*digests, state.settings.admin_username)).fetchall()
+    cap = state.settings.session_max_days * 86400.0
+    # get_session's own rules: alive, under the cap, and a LAN session only over the LAN port (day 20, PT-65).
+    alive = {r["token_hash"]: r for r in rows if r["kind"] == "device" and r["expires_at"] >= now
+             and (r["created_at"] or 0) + cap >= now and (lan or not r["lan_http"])}
+    return [{"token": t, "id": alive[d]["id"], "username": alive[d]["username"]}
+            for d, t in digests.items() if d in alive]
+
+
+def _tv_busy() -> HTTPException:
+    return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Your NAS is busy. Try again in a moment.",
+                         headers={"Retry-After": "2"})
+
+
+def _tv_jar(request: Request, response: Response,
+            state: StateDep) -> tuple[list[dict[str, object]], str | None, Session | None]:
+    """The jar's people, the TV's own session token and its Session (None when signed out or Bearer). The TV's own
+    session joins when it is a code sign-in not yet in the jar (the person just added, or a TV linked before day 20);
+    it replaces an older link of the same account, whose session ends. The answer rewrites the jar when it changed."""
+    sent = _jar_tokens(request, state, _secure_cookie(request, state))
+    token, bearer, legacy = session_credential(request, state.settings)
+    try:
+        people = _jar_people(request, state, sent)
+        own = None if bearer else state.auth.get_session(token, legacy=legacy,
+                                                         lan_http=lan_http(request, state.settings))
+    except sqlite3.OperationalError as exc:
+        if busy_error(exc):
+            raise _tv_busy() from exc
+        raise
+    if own is not None and own.kind == "device" and token and all(p["token"] != token for p in people):
+        for old in [p for p in people if p["username"] == own.username]:
+            people.remove(old)
+            try:
+                state.auth.end_session(token_digest(str(old["token"])))
+            except sqlite3.OperationalError:
+                log.warning("older TV link not ended (busy database); it ends unused")
+        people = [*people, {"token": token, "id": 0, "username": own.username}]
+        # Day 20 review: the person who linked the TV longest ago leaves the jar, and their TV session ends with it
+        # (it stayed signed in, out of the TV's list, until its 90 days ran out).
+        for old in people[:-TV_PEOPLE_MAX]:
+            try:
+                state.auth.end_session(token_digest(str(old["token"])))
+            except sqlite3.OperationalError:
+                log.warning("TV link past the jar's limit not ended (busy database); it ends unused")
+        people = people[-TV_PEOPLE_MAX:]
+        people = _jar_people(request, state, [str(p["token"]) for p in people])  # the new one's row id
+        log.info("TV person added", extra={"people": len(people)})
+    kept = [str(p["token"]) for p in people]
+    if kept != sent:
+        _set_jar(response, request, state, kept)
+    return people, token, own
+
+
+@router.get("/tv/people", response_model=TvPeople)
+def tv_people(request: Request, response: Response, state: StateDep) -> TvPeople:
+    """Who's watching? The people who linked this TV, oldest link first (``_tv_jar``). No session needed: a TV whose
+    person was signed out still lists the others."""
+    people, token, _ = _tv_jar(request, response, state)
+    return TvPeople(people=[TvPerson(id=int(str(p["id"])), name=str(p["username"]), current=p["token"] == token)
+                            for p in people])
+
+
+@router.post("/tv/switch", response_model=SessionInfo, dependencies=[JsonThisSite])
+def tv_switch(body: TvSwitchRequest, request: Request, response: Response, state: StateDep) -> SessionInfo:
+    """The person picked on "Who's watching?": the session cookie becomes their TV session, from the jar. The TV's own
+    code sign-in stays in the jar (``_tv_jar``); a session it had that can't join (a member's password sign-in on the
+    TV) ends, so nothing is left signed in unseen."""
+    people, token, own = _tv_jar(request, response, state)
+    person = next((p for p in people if p["id"] == body.id), None)
+    try:
+        session = state.auth.get_session(str(person["token"]),
+                                         lan_http=lan_http(request, state.settings)) if person else None
+    except sqlite3.OperationalError as exc:
+        if busy_error(exc):
+            raise _tv_busy() from exc
+        raise
+    if person is None or session is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That person isn't on this TV any more.")
+    if own is not None and own.kind != "device" and token != person["token"]:
+        state.auth.end_session(own.digest)
+    _set_cookie(response, state, request, str(person["token"]), session.expires_at)
+    log.info("TV person chosen")
+    return SessionInfo(authenticated=True, setup_required=False, username=session.username,
+                       csrf_token=session.csrf_token,
+                       admin=administers(request, session, state),  # day 21: a TV's session is false (PT-72)
+                       language=_language_of(state, session.username), languages=list(language.CHOICES))

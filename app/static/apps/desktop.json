@@ -1,0 +1,6 @@
+{
+  "about": "The current Clearstream desktop app, read by the app's update check (apps/desktop/src/lib/update.js; apps/desktop/README.md, Day 21). The app offers a download only for a platform listed in downloads, and never installs anything itself.",
+  "version": "0.2.0",
+  "notes": "Clearstream's own title bar on Windows, its icon on the taskbar, and play, pause and 10-second skips on the taskbar thumbnail.",
+  "downloads": {}
+}

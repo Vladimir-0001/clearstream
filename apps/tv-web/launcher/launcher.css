@@ -1,0 +1,25 @@
+/* Packaged launcher: asks for the server address once, then opens the TV app on the server (/tv/). */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0b0f; color: #f4f4f7;
+  font-family: "LG Smart UI", "SamsungOne", "Roboto", "Segoe UI", sans-serif; font-size: 32px; cursor: none; }
+#app { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; padding: 120px 160px; transform-origin: 0 0; }
+.hidden { display: none !important; }
+.wordmark { width: 304px; height: 40px; display: block; margin-bottom: 60px; }
+.status { color: #a6a6b4; font-size: 34px; }
+h1 { font-size: 60px; font-weight: 800; margin-bottom: 16px; }
+p { color: #a6a6b4; font-size: 30px; max-width: 1300px; margin-bottom: 36px; line-height: 1.4; }
+p b { color: #f4f4f7; }
+.field { width: 900px; height: 100px; padding: 16px 28px; border-radius: 14px; background: #16161d; box-shadow: inset 0 0 0 4px #5eead4; margin-bottom: 28px; }
+.field .label { display: block; font-size: 22px; color: #a6a6b4; }
+.field .value { display: block; font-size: 40px; height: 50px; white-space: nowrap; overflow: hidden; }
+.keys { width: 1300px; }
+.krow { display: flex; margin-bottom: 12px; }
+.key { width: 96px; height: 76px; margin-right: 12px; border-radius: 12px; background: #20202a; display: flex; align-items: center; justify-content: center;
+  font-size: 34px; font-weight: 600; }
+.key.wide { width: 204px; font-size: 26px; }
+.btn { display: inline-flex; align-items: center; height: 84px; padding: 0 44px; margin-right: 24px; border-radius: 14px; background: #20202a;
+  font-size: 34px; font-weight: 600; }
+.btn.primary { background: linear-gradient(90deg, #5eead4, #38bdf8); color: #06221f; }
+.actions { margin-top: 24px; display: flex; }
+.f.is-focus { background: #fff; color: #0b0b0f; box-shadow: 0 0 0 6px #fff, 0 0 34px 8px rgba(94, 234, 212, .45); }
+.error { color: #f87171; font-size: 30px; margin-top: 26px; min-height: 40px; }

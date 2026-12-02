@@ -1,0 +1,14 @@
+# Build output, IDE and local machine files: never commit
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.kotlin/
+*.apk
+*.aab
+*.keystore
+*.jks
+keystore.properties

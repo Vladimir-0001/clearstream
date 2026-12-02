@@ -1,0 +1,15 @@
+{
+  "name": "clearstream-tv-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clearstream 10-foot app for LG webOS, Samsung Tizen and TV browsers",
+  "scripts": {
+    "test": "NODE_PATH=${NODE_PATH:+$NODE_PATH:}$HOME/.cache/clearstream-apps/tv-web/tools/node_modules node --test tests/*.test.js",
+    "serve": "python3 -I tools/serve.py --upstream ${UPSTREAM:-http://127.0.0.1:8000} --port ${PORT:-8001}",
+    "package:webos": "sh tools/package-webos.sh",
+    "package:tizen": "sh tools/package-tizen.sh"
+  },
+  "devDependencies": {
+    "acorn": "^8.14.0"
+  }
+}

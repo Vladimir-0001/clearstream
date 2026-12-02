@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Server address, username and password with Roku's keyboard; remembered in the registry so this happens once.
+     Typing is easier from the Roku mobile app's keyboard, which types into this dialog. -->
+<component name="SignInScreen" extends="Group">
+  <interface>
+    <field id="params" type="assocarray" onChange="onParams" />
+    <field id="action" type="assocarray" />
+    <function name="teardown" />
+    <function name="resumed" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Screen.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Http.brs" />
+  <script type="text/brightscript" uri="SignInScreen.brs" />
+  <children>
+    <Poster uri="pkg:/images/wordmark.png" translation="[96,96]" width="456" height="60" />
+    <Label translation="[96,200]" width="900" text="Sign in to your Clearstream" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
+    <Label id="message" translation="[96,290]" width="900" color="0x5eead4FF" font="font:SmallBoldSystemFont" wrap="true" />
+    <Group id="fields" translation="[96,360]" />
+    <Label id="error" translation="[96,820]" width="900" color="0xFCA5A5FF" font="font:SmallSystemFont" wrap="true" maxLines="3" />
+    <Rectangle translation="[1100,200]" width="724" height="640" color="0x15151cFF" />
+    <Label translation="[1150,240]" width="624" text="Which address?" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" />
+    <Label id="help" translation="[1150,310]" width="624" color="0xB8B8C2FF" font="font:SmallSystemFont" wrap="true"
+           text="A Roku can't join a tailnet itself. On the same Wi-Fi as the server, use the server's home-network address, for example http://192.168.1.20:8000. An https address works when your router can reach it.&#10;&#10;Tip: the free Roku mobile app has a keyboard that types into these boxes." />
+  </children>
+</component>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- One HTTP request to the Clearstream API on a Task thread (roUrlTransfer is not allowed on the render thread).
+     Set `request`, then control = "RUN"; read `response`. A 401 signs in again once with the remembered
+     password and retries, so an expired session never sends the viewer back to the sign-in screen. -->
+<component name="ApiTask" extends="Task">
+  <interface>
+    <field id="request" type="assocarray" />
+    <field id="response" type="assocarray" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Http.brs" />
+  <script type="text/brightscript" uri="ApiTask.brs" />
+</component>

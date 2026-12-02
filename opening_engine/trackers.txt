@@ -1,0 +1,22 @@
+# The opening engine's curated public trackers (docs/OPENING-ENGINE.md "Trackers"). One announce URL per line; "#"
+# starts a comment. The engine reads this file at start (CLEARSTREAM_ENGINE_TRACKERS_FILE; this copy ships in the
+# image at /srv/opening_engine/trackers.txt) and appends these to every add that isn't a private tracker's torrent.
+#
+# Source: the ten UDP trackers of docs/PLAY-NOW.md "Public trackers on tracker-less magnets" (probed 2026-11-21: each
+# answered the scrape in 0.1-0.6 s and knew seeders for the day's Get & play hashes; ordered by the peers they knew).
+# They are app/qbit.py's PUBLIC_TRACKERS, and production's qBittorrent appends the same ten to every download
+# (add_trackers, docs/OPERATIONS.md "qBittorrent settings changed", owner approved 2026-11-22). Keep the three lists
+# equal; re-probe with the PLAY-NOW.md method before changing one.
+#
+# Inside gluetun's namespace these are reached through the tunnel only (outgoing_interfaces=tun0, behind gluetun's
+# firewall), and their names resolve through gluetun's DNS (the resolv.conf the compose change mounts).
+udp://tracker.opentrackr.org:1337/announce
+udp://open.stealth.si:80/announce
+udp://tracker.torrent.eu.org:451/announce
+udp://open.demonii.com:1337/announce
+udp://tracker.qu.ax:6969/announce
+udp://tracker.ducks.party:1984/announce
+udp://tracker.dler.org:6969/announce
+udp://tracker.corpscorp.online:80/announce
+udp://tracker.bittor.pw:1337/announce
+udp://explodie.org:6969/announce

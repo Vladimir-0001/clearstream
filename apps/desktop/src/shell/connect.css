@@ -1,0 +1,53 @@
+:root {
+  --bg: #0a0a0c; --surface: #17171c; --surface-2: #1f1f26; --line: rgb(255 255 255 / 0.08);
+  --line-strong: rgb(255 255 255 / 0.16); --text: #f5f5f7; --text-2: #b4b4be; --text-3: #85858f;
+  --danger: #f87171; --danger-soft: rgb(248 113 113 / 0.12);
+  --brand: linear-gradient(90deg, #5eead4, #38bdf8);
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; }
+body {
+  background: radial-gradient(1200px 600px at 50% -10%, rgb(56 189 248 / 0.10), transparent 60%), var(--bg);
+  color: var(--text); font: 15px/1.5 var(--font); -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+/* Windows: the window has no system title bar (src/lib/titlebar.js); a strip as tall as Windows' buttons drags it.
+   Elsewhere the overlay's variables are undefined and the strip has no height. */
+body::before {
+  content: ""; position: fixed; inset: 0 0 auto; height: env(titlebar-area-height, 0px);
+  -webkit-app-region: drag; app-region: drag;
+}
+.stage { min-height: 100%; display: grid; place-items: center; padding: 24px; }
+.card {
+  display: grid; gap: 18px; width: min(420px, 100%); padding: 40px 36px;
+  border: 1px solid var(--line); border-radius: 20px; background: rgb(23 23 28 / 0.82);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.5); animation: card-in 240ms ease-out;
+}
+.card[hidden] { display: none; }
+.wordmark { width: 152px; height: 20px; }
+h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }
+.muted { color: var(--text-2); margin-top: -10px; font-size: 14px; word-break: break-word; }
+.hint { color: var(--text-3); font-size: 13px; }
+form { display: grid; gap: 14px; }
+.field { display: grid; gap: 6px; font-size: 13px; color: var(--text-2); }
+input {
+  font: inherit; font-size: 15px; color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--line-strong); border-radius: 10px; padding: 11px 13px; outline: none; user-select: text;
+}
+input:focus-visible { border-color: #38bdf8; box-shadow: 0 0 0 3px rgb(56 189 248 / 0.25); }
+.error { color: var(--danger); background: var(--danger-soft); border-radius: 10px; padding: 9px 12px; font-size: 13px; }
+.actions { display: flex; gap: 10px; margin-top: 4px; }
+.btn {
+  font: inherit; font-weight: 600; font-size: 15px; border-radius: 999px; padding: 10px 20px; cursor: pointer;
+  border: 1px solid transparent; transition: filter 120ms, background 120ms;
+}
+.btn.primary { background: var(--brand); color: #04121a; flex: 1; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.primary[disabled] { filter: saturate(0.4) brightness(0.8); cursor: progress; }
+.btn.ghost { background: transparent; color: var(--text); border-color: var(--line-strong); }
+.btn.ghost:hover { background: rgb(255 255 255 / 0.06); }
+.btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+@keyframes card-in { from { opacity: 0; transform: translateY(10px) scale(0.99); } }
+@media (prefers-reduced-motion: reduce) { .card { animation: none; } }

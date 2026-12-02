@@ -1,0 +1,7 @@
+-r requirements.txt
+pytest==8.3.5
+# CI runs the suite across the Jetson's cores (docs/CI.md).
+pytest-xdist==3.6.1
+execnet==2.1.1
+ruff==0.11.8
+mypy==1.15.0

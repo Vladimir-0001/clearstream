@@ -1,0 +1,91 @@
+{
+  "name": "clearstream-desktop",
+  "productName": "Clearstream",
+  "version": "0.2.0",
+  "description": "Clearstream",
+  "main": "src/main.js",
+  "author": "Clearstream",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "e2e": "node e2e/run.cjs",
+    "dist:linux": "electron-builder --linux AppImage",
+    "dist:win": "electron-builder --win portable zip --x64",
+    "dist:mac": "electron-builder --mac zip",
+    "dist:win-installer": "node build-tools/build-win-installer.cjs"
+  },
+  "devDependencies": {
+    "electron": "44.3.0",
+    "electron-builder": "^26.0.12",
+    "playwright-core": "^1.56.0"
+  },
+  "build": {
+    "appId": "app.clearstream.desktop",
+    "productName": "Clearstream",
+    "copyright": "Clearstream",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**",
+      "build/icon.png",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "protocols": [
+      {
+        "name": "Clearstream",
+        "schemes": [
+          "clearstream"
+        ]
+      }
+    ],
+    "artifactName": "Clearstream-${version}-${os}-${arch}.${ext}",
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "AudioVideo",
+      "icon": "build/icon.png",
+      "executableName": "clearstream",
+      "synopsis": "Your Clearstream library",
+      "syncDesktopName": true
+    },
+    "win": {
+      "target": [
+        "portable",
+        "zip"
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true,
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Clearstream",
+      "uninstallDisplayName": "Clearstream",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Clearstream-Setup-${version}.${ext}"
+    },
+    "mac": {
+      "target": [
+        "zip"
+      ],
+      "category": "public.app-category.entertainment",
+      "icon": "build/icon.png",
+      "identity": null
+    },
+    "portable": {
+      "artifactName": "Clearstream-${version}-portable.${ext}"
+    }
+  },
+  "desktopName": "clearstream.desktop"
+}

@@ -1,0 +1,622 @@
+# A table: one entry and its reason per line or two, read down the page.
+# ruff: noqa: E501
+"""Every store more than one request can reach, and whose it is (day 27; docs/SECURITY.md "Privacy checklist").
+
+tests/test_platform_privacy_caches.py scans app/ for module-level containers that functions change, ``lru_cache``s,
+attributes set on the AppState, containers of long-lived objects and the SQLite tables, and fails when one is missing
+here or an entry here names nothing that still exists. Day 26 needed four privacy rounds because such caches kept
+turning up one layer down (PT-88); this list is the record, so the next one is classified when it is written.
+
+Scopes:
+- ``member``: one account's data, kept apart per account; ``test`` names the member-A/B test that proves it.
+- ``household``: shared by design, what every member is shown or can reach anyway (the library, Browse/Home slates,
+  the title index). Entries tagged ``[library file]`` are a library file's own facts (its probe, keyframes,
+  subtitles, thumbnails): the same for every member, but warmed by whoever played it, so a member's first use after
+  another's is faster. That extends the lead's 2026-11-27 household decision from the library list to playing a
+  library file; the lead confirms or splits it (ROADMAP "Lead decisions").
+- ``server``: no member data (configuration, locks, tasks, metrics), or counts kept per account that never answer
+  another account (caps and limiters keyed by the account or sign-in).
+- ``none``: reachable by one request at a time only (startup, a legacy migration).
+- ``member-unproven``: looks member-sensitive and isn't proven per member. Allowed only for the keys in DEBT.
+
+An entry covers what its store holds (``_members`` covers each Member's parsed titles).
+"""
+
+from __future__ import annotations
+
+SCOPES = {"member", "household", "server", "none", "member-unproven"}
+
+D26 = "tests/test_d26_privacy_catalog.py::"
+D27 = "tests/test_d27_privacy_debt.py::"
+GREEDY = "tests/test_d27_greedy.py::"
+PRESENCE = "tests/test_d27_presence.py::"
+
+STORES: dict[str, dict[str, object]] = {
+    # ------------------------------------------------------------------ the catalog (Cinemeta) and its caches
+    "table:entertainment_cache": {
+        "scope": "member", "test": [D26 + "test_b_first_search_of_a_term_a_searched_is_its_own_fetch",
+                                    D26 + "test_b_first_title_sheet_or_save_of_a_title_a_opened_is_its_own_fetch"],
+        "reason": "PT-88: a member's searches and titles in its own rows (member_key); shared rows for household titles "
+                  "and the server's own lookups, which a member's saved titles still read (PT-88b, SECURITY.md)"},
+    "app/entertainment.py:EntertainmentCatalog._members": {
+        "scope": "member", "test": [D26 + "test_b_first_open_costs_the_same_work_whether_or_not_a_opened_it",
+                                    D26 + "test_b_opens_never_evict_a_s_copies"],
+        "reason": "account -> its parsed titles, each with its own recency and budget (PT-88)"},
+    "state._title_bodies": {
+        "scope": "member", "test": [D26 + "test_b_first_open_costs_the_same_work_whether_or_not_a_opened_it",
+                                    D26 + "test_b_opens_never_evict_a_s_copies"],
+        "reason": "account -> its serialized title sheets (PT-88)"},
+    "state._title_reads": {
+        "scope": "member",
+        "test": ["tests/test_d27_slow_catalog_sheet.py::test_member_b_never_gets_a_title_only_member_a_searched",
+                 "tests/test_d27_slowcat_review.py::test_deleting_or_signing_out_an_account_drops_its_reads_still_out"],
+        "reason": "day 27: (account, kind, id) -> its own catalog title read still out (routers.entertainment.title_soon), "
+                  "or failed for READ_FAILED_KEPT s; another member's never shortens its wait; dropped at sign-out"},
+    "app/entertainment.py:EntertainmentCatalog._refreshes": {
+        "scope": "member", "test": D26 + "test_b_first_title_sheet_or_save_of_a_title_a_opened_is_its_own_fetch",
+        "reason": "in-flight Cinemeta fetches by row key; a member's key is its own row, never joined to another's"},
+    "app/entertainment.py:EntertainmentCatalog._details": {
+        "scope": "household",
+        "reason": "titles parsed from the shared rows: household titles and the server's lookups (members' own: _members)"},
+    "app/entertainment.py:EntertainmentCatalog._index": {
+        "scope": "member",
+        "test": [D26 + "test_what_b_opened_never_reaches_a_s_library_matches_or_download_names"],
+        "reason": "cached_titles(account): the shared rows plus that account's own (PT-88b); callers pass the viewer or "
+                  "nobody (library, recommendation seeds, playback, health, Downloads names). Content per viewer; one "
+                  "index of every member's rows, so its rebuilds show how much others opened, not what"},
+    "app/entertainment.py:EntertainmentCatalog._generation": {
+        "scope": "server",
+        "reason": "per account: how often its part was forgotten, so a fetch in flight then writes no row (PT-88b); "
+                  "a counter no answer reads (test_d26_privacy_catalog.py::test_a_fetch_in_flight_when_the_account_goes_writes_no_row)"},
+    "app/entertainment.py:EntertainmentCatalog._stale": {
+        "scope": "server", "reason": "which cache keys changed since _index was built; never answers a request itself"},
+    "app/entertainment.py:EntertainmentCatalog._browsed": {
+        "scope": "household", "reason": "Browse's last good answer per title: the lists every member is shown"},
+    "app/entertainment.py:EntertainmentCatalog._pages": {
+        "scope": "household", "reason": "Browse's upstream pages (kept shared by decision, SECURITY.md PT-88)"},
+    "app/entertainment.py:EntertainmentCatalog._page_retry": {
+        "scope": "household", "reason": "Browse page path -> its next background refetch"},
+    "app/entertainment.py:EntertainmentCatalog._page_failed": {
+        "scope": "household", "reason": "Browse page path -> until when its failure answers at once"},
+    "app/entertainment.py:EntertainmentCatalog._revalidating": {
+        "scope": "household", "reason": "Browse page path -> its background refetch"},
+    "app/entertainment.py:EntertainmentCatalog._detail_failed": {
+        "scope": "household", "reason": "the editorial fallback's failed lookups (Browse/Home slates), by title path"},
+    "app/entertainment.py:EntertainmentCatalog._editorial_late": {
+        "scope": "household", "reason": "editorial fallback lookups that outlived a deadline (Browse/Home slates)"},
+    "app/entertainment.py:EntertainmentCatalog._editorial_jobs": {
+        "scope": "household", "reason": "the editorial fallback's running lookups (Browse/Home slates)"},
+    "app/entertainment.py:EntertainmentCatalog._hidden": {
+        "scope": "server", "reason": "the administrator's 'Wrong artwork' marks over the seed entries"},
+    "app/entertainment.py:EntertainmentCatalog._art_stored": {
+        "scope": "server", "reason": "the stored 'Wrong artwork' marks, read once"},
+    "app/entertainment.py:EntertainmentCatalog._writes": {
+        "scope": "server", "reason": "cache writes still running past their wait; no keys"},
+    "app/titleindex.py:TitleIndex.entries": {
+        "scope": "household", "reason": "the search box's shared titles: Browse pages and the library only (day 24)",
+        "test": "tests/test_d24_suggest.py::test_d24_the_seed_reads_browse_pages_only_never_search_answers_or_title_sheets"},
+    "app/titleindex.py:TitleIndex.accounts": {
+        "scope": "member", "reason": "account -> its own searched titles, suggested to it only",
+        "test": ["tests/test_d24_suggest.py::test_d24_one_accounts_search_is_suggested_to_it_never_to_another",
+                 "tests/test_d24_suggest.py::test_d24_one_accounts_opens_and_searches_never_change_another_accounts_order"]},
+    "app/titleindex.py:TitleIndex._tasks": {"scope": "server", "reason": "the index's background saves; no keys"},
+    "state._titles": {"scope": "household", "reason": "the TitleIndex itself (its entries are classified above)"},
+    "app/artwork.py:ArtCache._making": {
+        "scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
+        "reason": "encodes running, by ArtCache.key(url, account): each member's own copy (PT-88)"},
+    "app/artwork.py:ArtCache._failed": {
+        "scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
+        "reason": "failed encodes, by the same per-account key as _making"},
+    "app/artwork.py:ArtCache._budget": {
+        "scope": "server", "reason": "per-sign-in encode budget: timestamps only, one sign-in's never spends another's"},
+    "state._art_cache": {"scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
+                         "reason": "the ArtCache itself (its files are named per account, PT-88)"},
+    "state._art_members": {"scope": "member", "test": [D26 + "test_a_re_created_name_starts_with_no_images",
+                                                            D26 + "test_b_gets_no_backdrop_a_search_pre_encoded"],
+                           "reason": "account -> its art salt (account_activity.created_at), so a name made again "
+                                     "starts with no images; forgotten with the account (PT-88b)"},
+    "state._lookup_limiter": {
+        "scope": "member", "test": D27 + "test_b_check_again_is_never_refused_for_a_s_presses",
+        "reason": "'Check again' and new-search buckets per member (refresh:title:<title>@<account>, day 27), plus "
+                  "refresh:server, a count of the household's presses that names no title or account"},
+    # ------------------------------------------------------------------ release lookups (Get & play, search)
+    "app/watch.py:ReleaseFinder._cache": {
+        "scope": "member", "test": [D26 + "test_b_release_lookup_costs_the_same_with_or_without_a_s"],
+        "reason": "release lookups keyed (account, kind, id, season, episode), 16 per member (PT-88b); the server's "
+                  "own (Follow, ready-ahead) under account None"},
+    "app/watch.py:ReleaseFinder._inflight": {
+        "scope": "member", "test": [D26 + "test_b_release_lookup_costs_the_same_with_or_without_a_s"],
+        "reason": "release lookups under way, the same per-member key: B never joins A's (PT-88b)"},
+    "app/watch.py:ReleaseFinder._namesakes": {
+        "scope": "member", "test": D27 + "test_b_namesake_checks_never_spare_or_push_out_a_s",
+        "reason": "namesake verdicts keyed (account, kind, id) from the member's own catalog row (PT-88b), each "
+                  "account in its own budget (NAMESAKE_MEMBER 256; the server's NAMESAKE_ENTRIES, day 27)"},
+    "app/routers/entertainment.py:state.<attr in searching>": {
+        "scope": "member", "test": [D26 + "test_b_release_lookup_costs_the_same_with_or_without_a_s"],
+        "reason": "the route's and plans' running release searches: keys of _inflight, per member (PT-88b); their "
+                  "count feeds a server-wide cap of 8, which shows how much others search, not what"},
+    "app/providers/catalog.py:LocalIndexProvider._answers": {
+        "scope": "member", "test": [D26 + "test_b_typed_search_asks_the_local_index_whether_or_not_a_searched_the_same"],
+        "reason": "the local index's recent answers, per member through the ASKING context (PT-88b); None: the server's"},
+    "app/providers/declarative.py:TTLCache._data": {
+        "scope": "member", "test": D27 + "test_b_public_source_search_costs_the_same_with_or_without_a_s",
+        "reason": "each source's pages by (ASKING, query), each member in its own MEMBER_PAGES (day 27); None: the "
+                  "server's"},
+    "app/providers/declarative.py:DeclarativeProvider._locks": {
+        "scope": "member", "test": D27 + "test_b_public_source_search_never_joins_a_s_in_flight",
+        "reason": "one fetch per (ASKING, query) at a time: B never waits on A's fetch or reads its answer (day 27)"},
+    "app/providers/catalog.py:CatalogProvider._resolved": {
+        "scope": "member", "test": D27 + "test_b_release_tokens_never_reach_spare_or_push_out_a_s",
+        "reason": "resolved downloads by token, a token being one search's own; each searcher's in its own "
+                  "RESOLVED_MEMBER (day 27; the server's RESOLVED_MAX)"},
+    "app/providers/catalog.py:CatalogProvider.download_refs": {
+        "scope": "member", "test": D27 + "test_b_release_tokens_never_reach_spare_or_push_out_a_s",
+        "reason": "searcher (ASKING) -> its tokens -> their download URLs, each in its own REFS_MEMBER (day 27)"},
+    "app/providers/catalog.py:CatalogProvider.outcomes": {
+        "scope": "server", "reason": "source health by source key (ok, slow, failed), for the administrator"},
+    "app/providers/catalog.py:CatalogProvider.times": {
+        "scope": "server", "reason": "source answer times by source key, for the administrator"},
+    "app/providers/catalog.py:CatalogProvider._indexers": {
+        "scope": "server", "reason": "the indexer list a catalog source offers, refreshed on a TTL"},
+    "app/providers/linux_distros.py:LinuxDistroProvider._cache": {
+        "scope": "server", "reason": "the built-in public distro list, one answer for every query"},
+    "app/providers/__init__.py:ProviderRegistry.providers": {"scope": "server", "reason": "configured sources"},
+    "app/providers/__init__.py:ProviderRegistry.enabled": {"scope": "server", "reason": "enabled source ids"},
+    # ------------------------------------------------------------------ downloads (qBittorrent)
+    "state._finished_cache": {
+        "scope": "member", "test": [D27 + "test_b_library_reads_a_download_as_if_nobody_had_looked",
+                                    D27 + "test_b_pack_progress_and_file_lists_cost_the_same_with_or_without_a_s"],
+        "reason": "a download's finished files by (qbit.ACCOUNT, hash), 30 s, each account in its own LOOKS_MEMBER "
+                  "(day 27, watch.keep_look); None: the server's own work"},
+    "state._files_cache": {
+        "scope": "member", "test": [D27 + "test_b_library_reads_a_download_as_if_nobody_had_looked",
+                                    D27 + "test_b_pack_progress_and_file_lists_cost_the_same_with_or_without_a_s"],
+        "reason": "a download's file list (PT-60) by (account, hash), kept as _finished_cache is"},
+    "state._pack_progress_cache": {
+        "scope": "member", "test": D27 + "test_b_pack_progress_and_file_lists_cost_the_same_with_or_without_a_s",
+        "reason": "a pack's per-file progress by (account, hash), kept as _finished_cache is"},
+    "state._download_looks": {
+        "scope": "member", "test": D27 + "test_b_playback_info_never_says_arriving_from_a_s_looks",
+        "reason": "playback-info's looks at a download by (account, hash): 'arriving' compares a viewer's own (day 27)"},
+    "app/qbit.py:QbitClient._read_cache": {
+        "scope": "server",
+        "reason": "qBittorrent's whole-list reads (one second), the same ask for every account; one download's reads "
+                  "(files, properties) per qbit.ACCOUNT (day 27). One 128-entry list: volume, not content"},
+    "app/qbit.py:QbitClient._reads": {"scope": "server", "reason": "qBittorrent reads in flight, keyed like _read_cache"},
+    "app/qbit.py:QbitClient._read_tasks": {"scope": "server", "reason": "qBittorrent read tasks; no keys"},
+    "app/qbit.py:QbitClient._parsed": {"scope": "server", "reason": "each shared read's JSON, parsed once (PT-68)"},
+    # The opening engine's router (app/engine.py; only with CLEARSTREAM_DEADLINE_ENGINE). DeadlineEngine is a QbitClient:
+    # its reads are the entries above. The routes filter the merged list per account as they filter qBittorrent's.
+    "app/engine.py:EngineRouter._held": {
+        "scope": "server", "reason": "the hashes the engine holds: where calls go, never an answer; no account"},
+    "app/engine.py:EngineRouter._both": {
+        "scope": "server",
+        "reason": "the held hashes qBittorrent lists complete and seeding too (the hand-over done); no account"},
+    "app/engine.py:EngineRouter._rows": {
+        "scope": "server", "reason": "the engine's last full list, as state._coming_known; filtered per account when read"},
+    "app/engine.py:EngineRouter._health": {
+        "scope": "member",
+        "test": ["tests/test_engine_router.py::test_b_play_add_asks_the_engines_health_whether_or_not_a_just_pressed_play"],
+        "reason": "the engine's health per account for HEALTH_TTL: A's Play add never spares B's ask; no size cap"},
+    "app/engine.py:EngineRouter._pending": {
+        "scope": "member",
+        "reason": "Play adds the engine took, not listed yet: hash, time, the adder and its re-add as the adder; never an "
+        "answer, gone at the next list",
+        "test": ["tests/test_engine_router.py::"
+                 "test_a_play_add_the_engine_took_and_never_listed_is_re_added_to_qbittorrent_as_the_adder"]},
+    "app/engine.py:EngineRouter._fallen": {
+        "scope": "server", "reason": "hashes whose Play add fell back to qBittorrent, until an expiry: where calls go"},
+    "app/engine.py:EngineRouter._dropping": {
+        "scope": "server", "reason": "late engine copies being removed (one at a time per hash); no account"},
+    "app/engine.py:EngineRouter._tasks": {"scope": "server", "reason": "the router's rescues and drops in flight"},
+    # Round 3 (TORRENT-ENGINES.md "Round 3").
+    "app/engine.py:EngineRouter._abandoned": {
+        "scope": "server", "reason": "fallen-back hashes qBittorrent refused too, until _fallen's expiry; no account"},
+    "app/engine.py:EngineRouter._removed": {
+        "scope": "member",
+        "reason": "engine copies a member removed, with the remover and when: followed into qBittorrent as that "
+        "member unless another account added or joined it since; never an answer",
+        "test": ["tests/test_engine_router.py::"
+                 "test_a_removal_during_a_hand_over_follows_the_copy_into_qbittorrent_unless_someone_wants_it"]},
+    "app/engine.py:EngineRouter._following": {
+        "scope": "server", "reason": "removals being followed into qBittorrent (one at a time per hash); no account"},
+    "app/engine.py:EngineRouter._unsure": {
+        "scope": "server", "reason": "day 28 round 2: hashes whose warm's adopt went unanswered, while _fallen holds them, "
+        "so their files are never deleted; no account, never an answer"},
+    "state._coming_known": {
+        "scope": "server", "reason": "qBittorrent's last full list, for a stall (PT-75); filtered per account when read"},
+    "state._handed_media": {
+        "scope": "member", "reason": "account -> media ids its own availability answers handed it",
+        "test": "tests/test_security_d4_media.py::"
+                "test_a_member_gets_the_same_404_as_no_file_for_someone_elses_download_in_progress"},
+    "state._play_waits": {"scope": "member", "reason": "account -> the downloads it is waiting to play",
+                          "test": "tests/test_security_d3_front.py::test_another_members_play_wait_is_not_this_members"},
+    "state._availability_holds": {
+        "scope": "server", "reason": "open held asks per account: a cap, counts only"},
+    "state._play_stages": {"scope": "server", "reason": "Get & play stage times by hash, and day 29 the press's top 5 "
+                                                        "copies (hash prefix, tier, GB, seeders; no names), for a "
+                                                        "log line only"},
+    "state._races": {
+        "scope": "member", "test": ["tests/test_d27_race.py::test_b_never_sees_drives_or_loses_to_a_s_race",
+                                    PRESENCE + "test_b_s_presses_never_end_a_s_race_or_push_out_its_pending_add"],
+        "reason": "day 27: each press's race of copies, under its account; only that account's asks read or drive it; "
+                  "RACES_KEPT per account, ended races dropped first (presence channels: never another's presses)"},
+    "state._race_pending": {
+        "scope": "member", "test": ["tests/test_d27_race.py::test_b_never_sees_drives_or_loses_to_a_s_race",
+                                    PRESENCE + "test_b_s_presses_never_end_a_s_race_or_push_out_its_pending_add"],
+        "reason": "day 27: Play adds by hash, raced only when the same account's Play wait asks about them; "
+                  "PENDING_KEPT per account"},
+    "state._race_removals": {"scope": "server", "reason": "day 28 round 3: hash -> a race copy's removal in flight "
+                                                          "(None) or when it was done, kept 60 s (one owner: the race "
+                                                          "or the sweep; round 4: the copy's, by when it was noted); "
+                                                          "no account, never in an answer"},
+    "app/race.py:_loops": {"scope": "server", "reason": "day 28: the races' running looks, cancelled at shutdown "
+                                                        "(_tasks, every race task, is filled by watch._background now). "
+                                                        "On disk, not here: the copies' journal DATA_DIR/race-copies, "
+                                                        "one 0600 file per copy (hash, the pressing account's name, "
+                                                        "when), read only by sweep_left; each goes when its race or "
+                                                        "the sweep settles the copy, one never listed after LEFT_KEEP "
+                                                        "(3 h), so a deleted account's within 3 h (its copies left "
+                                                        "alone: retire_owner renames their owner rows)"},
+    "state._pack_locks": {"scope": "server", "reason": "one file selector per download at a time"},
+    "state._pack_selections": {
+        "scope": "server", "reason": "per download, the file selection last sent to qBittorrent (not an answer)"},
+    "state._pack_raised": {"scope": "server", "reason": "per download, the files this process raised in priority"},
+    "state._front_limiter": {"scope": "server", "reason": "front:<account> buckets: a per-account cap"},
+    "state._ready_ahead": {"scope": "server", "reason": "the ready-ahead service itself (its rows: table:ready_ahead)"},
+    "state._follow": {"scope": "server", "reason": "the follow service itself (its rows: table:user_follows)"},
+    "app/readyahead.py:ReadyAhead._missing": {
+        "scope": "server", "reason": "hash -> when qBittorrent's list first left it out (the service's own bookkeeping)"},
+    "app/routers/library.py:_lookups": {
+        "scope": "household", "test": "tests/test_d28_catalog_wait.py::test_a_s_library_search_starts_the_lookups_any_read_starts",
+        "reason": "day 28: the library's catalog lookups in flight by file name (every member's library), the same whoever "
+                  "reads it and whatever they type; B joining A's shows only that someone read the Library (SECURITY.md)"},
+    "app/routers/library.py:_slots": {"scope": "server", "reason": "round 2: per event loop, the lookups' one cap of 2; no keys"},
+    "state._title_retry": {
+        "scope": "household",
+        "reason": "round 2: the library's file names (kind:name:year) whose lookup the catalog didn't answer -> next try; "
+                  "the same files for every member, filled by every read alike, never keyed by who read"},
+    "app/routers/torrents.py:_view": {
+        "scope": "server", "reason": "the Downloads page's database read, filtered per viewer when answered (PT-71)"},
+    "app/routers/torrents.py:_files": {
+        "scope": "server", "reason": "the library's files by download for the Downloads page, filtered per viewer"},
+    "app/routers/torrents.py:_resumed": {
+        "scope": "server", "reason": "hash -> when /resume restarted it, to read its activity honestly"},
+    "app/routers/torrents.py:_waiting": {"scope": "server", "reason": "running metadata guards: (app, member) counts"},
+    "app/routers/torrents.py:_adding": {"scope": "server", "reason": "magnet adds past the cap check: per-member counts"},
+    "app/routers/torrents.py:_guarding": {"scope": "server", "reason": "running metadata guard tasks; no keys"},
+    "app/routers/torrents.py:_selecting": {"scope": "server", "reason": "running select-when-listed tasks; no keys"},
+    "app/routers/torrents.py:_guard_lists": {"scope": "server", "reason": "per loop and client: the guards' lists"},
+    "app/watch.py:_fetchings": {
+        "scope": "server", "reason": "the latest downloads lists' indexes (PT-71), the same lists for every caller"},
+    "app/watch.py:_lowering": {"scope": "server", "reason": "running priority lowerings; no keys"},
+    "app/watch.py:_selections": {"scope": "server", "reason": "running select-when-ready tasks; no keys"},
+    # ------------------------------------------------------------------ playing a download still coming in
+    "state._partial_gate": {
+        "scope": "household", "reason": "the gate that serves downloads still coming in (its parts are below)"},
+    "app/partial.py:Gate.openings": {
+        "scope": "server",
+        "reason": "info hash -> an opening's head, index, need and gap bytes for the stage log line (#162, 64 kept); "
+                  "no answer reads it"},
+    "app/partial.py:Gate._waits": {
+        "scope": "server",
+        "reason": "day 28 evening: file key -> the byte a reader of it last waited at, and when (OPENINGS_KEPT kept, "
+                  "dropped once served); only the /hls refusal's and the probe failure's log lines read it (waited_at), "
+                  "no answer does; no account"},
+    "app/partial.py:Gate._files": {
+        "scope": "server", "reason": "unguessable token -> the file one request was given: read by that token only"},
+    "app/partial.py:Gate._accounts": {
+        "scope": "server", "reason": "unguessable token -> the account that made it (release channels): by token only"},
+    "app/partial.py:Gate._handlers": {"scope": "server", "reason": "the gate's running handlers; no keys"},
+    "app/partial.py:Gate._reading": {
+        "scope": "household", "reason": "open reads per file of a download both may play (access checked first)"},
+    "app/partial.py:Gate._probing": {
+        "scope": "household", "reason": "warm-up probes per file of a download both may play (access checked first)"},
+    "app/partial.py:Gate._probe_failed": {
+        "scope": "household", "reason": "failed warm-up probes per file of a download both may play"},
+    # Day 27: the opening engine's deadline window per file (Gate.focus; only for a download the engine holds). Set by
+    # playback reads (access checked first) and by Play's wait for the asker's own copy; never read by an answer.
+    "app/partial.py:Gate._focus_next": {
+        "scope": "household", "reason": "per file: the deadline window not yet sent to the opening engine"},
+    "app/partial.py:Gate._focusing": {
+        "scope": "household", "reason": "per file: the one focus call in flight to the opening engine"},
+    "app/partial.py:Gate._focused": {
+        "scope": "household", "reason": "per file: when the window was last asked for and its read offset (FOCUS_EVERY)"},
+    "app/partial.py:Gate._windows": {
+        "scope": "household",
+        "reason": "per download: which file holds a per-torrent engine's one window (item 9); never an answer"},
+    "app/partial.py:Pieces._cache": {
+        "scope": "household", "reason": "piece maps per download both may play: the same pieces for each"},
+    "app/partial.py:Pieces._locks": {"scope": "server", "reason": "one piece-map ask per download at a time"},
+    "app/partial.py:Pieces._first_gap": {"scope": "household", "reason": "per download: where its first gap is"},
+    "app/partial.py:Pieces._nudged": {"scope": "server", "reason": "per download: when it was last restarted"},
+    "app/partial.py:Pieces._failed": {"scope": "server", "reason": "qBittorrent's last unanswered piece-map ask"},
+    "state._partial_known": {
+        "scope": "household", "reason": "per file of a download: its last look (complete, coming, unanswered)"},
+    "app/partial.py:_ranges": {"scope": "household", "reason": "[library file] (path, size) -> its index ranges"},
+    "app/partial.py:_speeds": {
+        "scope": "household", "reason": "per file of a download: its own speed readings of the last 5 s (steady_speed), "
+        "the speed every reader of that download is shown; pruned by time, no account"},
+    "app/partial.py:_segments": {
+        "scope": "household", "reason": "[library file] (path, size) -> its first copied segment's bytes (day 27b)"},
+    # ------------------------------------------------------------------ playback, streaming and screens
+    "app/transcode.py:_hls": {
+        "scope": "member", "reason": "event-HLS sessions by unguessable id; every route checks the session's account",
+        "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/transcode.py:_starting": {"scope": "server", "reason": "sessions whose encoder is starting -> re-encode flag"},
+    "app/transcode.py:_starting_by": {
+        "scope": "member", "reason": "starting sessions -> their account and sign-in (counted toward its share)",
+        "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/transcode.py:_hls_reaper": {"scope": "server", "reason": "the session reaper task"},
+    "app/transcode.py:_ended_accounts": {
+        "scope": "member", "reason": "ended session -> its account: another account's ask answers 404 like no id",
+        "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/vod.py:_sessions": {
+        "scope": "member", "reason": "native VOD sessions by unguessable id, checked against the account",
+        "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/vod.py:_parked": {
+        "scope": "member", "reason": "parked native VOD sessions, resumed by their own account only",
+        "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/vod.py:_starting_by": {
+        "scope": "member", "reason": "native VOD starts -> their account and sign-in (counted toward its share)",
+        "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/vod.py:_runs": {"scope": "server", "reason": "running encoders' bytes on /hls, for the disk budget"},
+    "app/vod.py:_starting": {"scope": "server", "reason": "how many native VOD starts are under way"},
+    "app/vod.py:_reaper": {"scope": "server", "reason": "the native VOD reaper task"},
+    "app/vod.py:_db": {"scope": "server", "reason": "the database handle, set at startup"},
+    "app/vod.py:_indexes": {"scope": "household", "reason": "[library file] keyframe indexes by file and version"},
+    "app/vod.py:_cache": {"scope": "household", "reason": "[library file] native fragments by file and number"},
+    "app/vod.py:_cache_size": {"scope": "server", "reason": "bytes held by vod._cache"},
+    "app/vod_diagnostics.py:_Limiter._keys": {
+        "scope": "server",
+        "test": "tests/test_vod_diagnostics.py::test_member_b_log_eviction_and_rate_limit_never_change_either_members_playback_work",
+        "reason": "private (session ID, fragment, reason) -> rejection-log suppression time, not anonymous data; "
+                  "128 keys/60 s, never emitted or read by a playback answer/work decision. Shared eviction changes "
+                  "only diagnostic output; the A/B test shrinks both caps to 1 and proves identical HTTP/media work"},
+    "app/vod_diagnostics.py:_Limiter._events": {
+        "scope": "server",
+        "test": "tests/test_vod_diagnostics.py::test_member_b_log_eviction_and_rate_limit_never_change_either_members_playback_work",
+        "reason": "at most 20 monotonic timestamps for a process-wide rejection-log rate cap, no member key or value; "
+                  "one member can suppress another's diagnostic, never its playback answer or work (A/B test, caps 1)"},
+    "app/routers/media.py:_hls_authorized": {
+        "scope": "member", "reason": "playback token -> its account and sign-in, checked on every segment (PT-79)",
+        "test": "tests/test_d23_security.py::test_pt79_the_administrators_tv_cant_read_another_accounts_hls_files"},
+    "app/routers/media.py:_refused_copies": {
+        "scope": "member", "reason": "a refused low's copy by (sign-in, film, ...): handed back to that sign-in only",
+        "test": "tests/test_d7_screens.py::test_another_accounts_re_encode_is_never_given_back_and_records_expire"},
+    "app/transcode.py:_replaced": {
+        "scope": "household", "reason": "the household's shared screens: which sign-in's screen was replaced, when"},
+    "app/transcode.py:_replaced_by": {
+        "scope": "household", "reason": "the household's shared screens: the card says who took it, by design (U7-3)"},
+    "app/transcode.py:_taking_back": {
+        "scope": "household", "reason": "the household's shared screens: a 'Play here instead' tap, by sign-in"},
+    "app/transcode.py:_screens_account": {
+        "scope": "household", "reason": "sign-in -> its account, for the shared-screen records above"},
+    "app/transcode.py:_stopped": {
+        "scope": "household", "reason": "sessions stopped for another screen -> why (shown on the stopped screen)"},
+    "app/transcode.py:_stopped_screens": {
+        "scope": "household", "reason": "a stopped screen's film and idle time, read once by the start that stopped it"},
+    "app/transcode.py:_low_parked": {
+        "scope": "household", "reason": "a parked phone's sign-in -> who took its quality, when, which film"},
+    "app/transcode.py:_seats": {"scope": "server", "reason": "the server's stream seats"},
+    "app/transcode.py:_gpu_holds": {"scope": "server", "reason": "session id -> its GPU hold"},
+    "app/transcode.py:_low_ended": {"scope": "server", "reason": "sessions whose GPU low could not go on"},
+    "app/transcode.py:_low_failed": {"scope": "household", "reason": "[library file] films whose GPU-only low failed"},
+    "app/transcode.py:_cuda_lost": {"scope": "household", "reason": "[library file] films whose CUDA run lost the picture"},
+    "app/transcode.py:_cuda_checked": {"scope": "household", "reason": "[library file] films whose stored mark was read"},
+    "app/transcode.py:_db": {"scope": "server", "reason": "the database handle, set at startup"},
+    "app/transcode.py:_probe_cache": {"scope": "household", "reason": "[library file] ffprobe plans by file and version"},
+    "app/transcode.py:_partial_raw": {
+        "scope": "household", "reason": "[library file] probes of a download still coming in, by file (access checked)"},
+    "app/transcode.py:_partial_running": {
+        "scope": "household", "reason": "[library file] those probes in flight, joined (access checked first)"},
+    "app/transcode.py:_lost_pids": {"scope": "server", "reason": "encoder pids whose status was lost"},
+    "app/transcode.py:_segment_options_flag": {"scope": "server", "reason": "which FFmpeg option names this build has"},
+    "app/transcode.py:_cpu_scale": {"scope": "server", "reason": "learned CPU cost of a low"},
+    "app/transcode.py:_cpu_slow": {"scope": "server", "reason": "the last CPU low that fell behind"},
+    "app/transcode.py:_cpu_usage": {"scope": "server", "reason": "CPU usage samples"},
+    "app/transcode.py:_cpu_runs": {"scope": "server", "reason": "running CPU lows' cost"},
+    "app/transcode.py:_warm_ends": {"scope": "server", "reason": "a warm start's kept sessions' end task"},
+    "app/transcode.py:_warm_pairs": {"scope": "server", "reason": "a warm start's session -> the session it plays beside"},
+    "app/transcode.py:_warm_starting": {"scope": "server", "reason": "warm starts under way -> sign-in, what they keep"},
+    "app/gpu.py:_status": {"scope": "server", "reason": "the GPU's detected status"},
+    "app/gpu.py:_detection": {"scope": "server", "reason": "the GPU detection task"},
+    "app/gpu.py:_active": {"scope": "server", "reason": "GPU sessions running"},
+    "app/gpu.py:_failures": {"scope": "server", "reason": "GPU failures in a row"},
+    "app/gpu.py:_recheck_at": {"scope": "server", "reason": "when the GPU is checked again"},
+    "state._hls_start_limiter": {"scope": "server", "reason": "HLS starts per sign-in: a cap (PT-41)"},
+    "state._hls_account_limiter": {"scope": "server", "reason": "HLS starts per account: a cap (PT-41, PT-43)"},
+    "state._diagnostics_limiter": {"scope": "server", "reason": "diagnostics reports per account: a cap"},
+    "state._health_check_limiter": {"scope": "server", "reason": "member file checks per account: a cap"},
+    "app/routers/media.py:_resolved": {
+        "scope": "household", "reason": "[library file] media id -> its resolved path on disk, 60 s"},
+    "app/routers/media.py:_subtitle_tracks": {
+        "scope": "household", "reason": "[library file] a file's subtitle tracks, by file, size and mtime"},
+    "app/routers/media.py:_background": {"scope": "server", "reason": "background index tasks; no keys"},
+    "state._finished_media": {"scope": "household", "reason": "[library file] media id -> its finished sighting"},
+    "state._finished_written": {"scope": "household", "reason": "[library file] finished sightings written lately"},
+    "state._finished_pending": {"scope": "household", "reason": "[library file] finished sightings not written yet"},
+    "state._finished_writer": {"scope": "server", "reason": "the finished-sighting writer task"},
+    "state._watching_gen": {
+        "scope": "member", "reason": "account -> its Continue watching generation",
+        "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
+    "state._watching_kept": {
+        "scope": "member", "reason": "(account, library) -> its Continue watching read in flight",
+        "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
+    "state._watching_last": {
+        "scope": "member", "reason": "(account, library) -> its last Continue watching answer",
+        "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
+    "state._saves": {
+        "scope": "member", "reason": "the resume-point writer, keyed by account and film",
+        "test": "tests/test_d23_review_server.py::test_replay_skips_a_journal_another_account_owns"},
+    "app/saves.py:Saves._queue": {
+        "scope": "member", "reason": "resume points not yet written, keyed by account and film",
+        "test": "tests/test_d23_review_server.py::test_replay_skips_a_journal_another_account_owns"},
+    "app/saves.py:Saves._newest": {
+        "scope": "member", "reason": "the newest unwritten point per account and film",
+        "test": "tests/test_d23_review_server.py::test_replay_skips_a_journal_another_account_owns"},
+    "app/saves.py:Saves._drop": {"scope": "server", "reason": "retired journal files to remove"},
+    "app/saves.py:_live": {"scope": "server", "reason": "live writers, flushed at shutdown"},
+    "state._trickplay": {"scope": "household", "reason": "the trickplay service itself (its parts are below)"},
+    "app/trickplay.py:TrickplayService.wanted": {
+        "scope": "household", "reason": "[library file] media ids someone opened, rendered for everyone"},
+    "app/trickplay.py:TrickplayService._retry": {"scope": "household", "reason": "[library file] renders to retry later"},
+    "app/trickplay.py:TrickplayService.current": {"scope": "household", "reason": "[library file] the render under way"},
+    "state._health": {"scope": "household", "reason": "the file health monitor itself (its parts are below)"},
+    "app/health.py:HealthMonitor._retry": {"scope": "household", "reason": "[library file] files whose check is skipped"},
+    "app/credits.py:_memory": {"scope": "household", "reason": "[library file] where a film's credits start"},
+    "app/display.py:_cache": {
+        "scope": "household", "reason": "a library row's display title and art (named from _index, see its entry)"},
+    "app/display.py:_catalog": {
+        "scope": "member", "test": [D26 + "test_what_b_opened_never_reaches_a_s_library_matches_or_download_names"],
+        "reason": "the Downloads page's names index, one per viewer, from cached_titles(viewer) (PT-88b)"},
+    # ------------------------------------------------------------------ the greedy layer (day 27, off by default)
+    "state._greedy": {"scope": "server", "reason": "the greedy layer itself, only with CLEARSTREAM_GREEDY (its parts below)"},
+    "app/greedy.py:Greedy._warms": {
+        "scope": "member", "test": [GREEDY + "test_b_never_meets_a_s_warm_and_b_s_work_is_the_same_whatever_a_warmed",
+                                    GREEDY + "test_a_play_lookup_warms_the_top_copy_out_of_sight_and_the_press_adopts_it"],
+        "reason": "account -> its one warm copy, in no answer (QbitClient.hidden_tag) and only adopted by its own press; "
+                  "another account's Play lookup removes it whatever it warmed, in the background, and an add of the "
+                  "same copy does the same work as one without (SECURITY.md 'Day 27: presence channels')"},
+    "app/greedy.py:Greedy._lost": {
+        "scope": "member", "test": [PRESENCE + "test_b_s_warm_lost_to_a_s_lookup_starts_again_once_a_s_is_gone",
+                                    PRESENCE + "test_b_s_lookup_and_press_are_the_same_whether_or_not_a_has_a_next_warm"],
+        "reason": "account -> its own warm another account's Play lookup removed, started again RETRY later once no "
+                  "other account's warm is there; one per account, never evicted by another's"},
+    "app/greedy.py:Greedy._weak": {
+        "scope": "member", "test": ["tests/test_d28_greedy_round4.py::"
+                                    "test_a_weak_warm_is_held_in_its_own_press_s_answer_and_nobody_else_s"],
+        "reason": "round 4: account -> the copy its own press adopted as a weak warm, for 30 s: only that account's "
+                  "answer reads it held; one per account, replaced by its own next, never evicted by another's"},
+    "app/greedy.py:Greedy._removing": {"scope": "server", "reason": "removals a Play lookup left running; no keys"},
+    "app/greedy.py:Greedy._kept": {
+        "scope": "server", "reason": "day 28 warm-cleanup: hashes of moved warms whose removal without files failed, "
+                                     "asked again by the rounds; no answer reads it, and a press of such a copy does "
+                                     "the same work as one of any other copy (tests/test_d28_warm_cleanup.py::"
+                                     "test_b_s_press_does_the_same_work_whether_or_not_a_s_stuck_warm_is_of_its_copy)"},
+    "app/greedy.py:Greedy._watching": {
+        "scope": "member",
+        "test": GREEDY + "test_near_an_episode_s_end_its_missing_next_one_is_warmed_and_goes_when_playing_stops",
+        "reason": "account -> the episode it plays whose next one is missing (its own /display and saves); its lookup "
+                  "is that member's own (ReleaseFinder's account, ASKING); one per account, never evicted by another's"},
+    "app/greedy.py:Greedy._starting": {
+        "scope": "server", "reason": "account -> the token of its warm being added; another account's Play lookup "
+                                     "drops every token but its own, whatever they warm (no answer reads it)"},
+    "app/greedy.py:Greedy._tasks": {"scope": "server", "reason": "the layer's background adds and lookups"},
+    "app/greedy.py:Greedy._locks": {"scope": "server", "reason": "the layer's lock, per loop"},
+    "app/warmup.py:_warmed": {"scope": "household", "reason": "[library file] files read into the page cache lately"},
+    "app/warmup.py:_waiting": {"scope": "server", "reason": "warm reads queued"},
+    "app/warmup.py:_warm_locks": {"scope": "server", "reason": "the warm read lock, per loop"},
+    "app/subtitles.py:_inflight": {"scope": "household", "reason": "[library file] whole-track reads in flight"},
+    "app/subtitles.py:_gates": {"scope": "server", "reason": "per-loop read limits"},
+    "app/subtitles.py:_started_by": {
+        "scope": "member", "reason": "account -> its unfinished whole-file reads: a per-account cap",
+        "test": "tests/test_security_r5_subtitles.py::"
+                "test_an_account_may_have_two_new_whole_reads_unfinished_then_gets_a_busy_answer"},
+    "app/subtitles.py:_track_memo": {"scope": "household", "reason": "[library file] a file's text tracks"},
+    "app/subtitles.py:_windows": {"scope": "household", "reason": "[library file] subtitle windows read lately, by track"},
+    "app/subtitles.py:_window_tasks": {"scope": "server", "reason": "running window reads; no keys"},
+    "app/subtitles.py:_window_slots": {"scope": "server", "reason": "the window read limit, per loop"},
+    "app/subtitles.py:_choosing": {"scope": "server", "reason": "per-loop locks for choosing a read"},
+    "app/subtitles.py:_failed": {"scope": "household", "reason": "[library file] failed whole-track reads, retry time"},
+    "app/subtitles.py:_failures": {"scope": "household", "reason": "[library file] failed whole-track reads in a row"},
+    "app/subtitles.py:_alone": {"scope": "household", "reason": "[library file] files whose all-tracks read failed"},
+    "app/subtitles.py:_sidecar_locks": {"scope": "server", "reason": "one sidecar conversion per file at a time"},
+    # ------------------------------------------------------------------ accounts, sign-in and the server itself
+    "app/security.py:AuthService._valid": {"scope": "server", "reason": "session digest -> last validated (no titles)"},
+    "app/security.py:AuthService._checked": {"scope": "server", "reason": "session digest -> last password check"},
+    "app/security.py:AuthService._seen_claims": {"scope": "server", "reason": "session -> its last-seen stamp write"},
+    "app/security.py:AuthService._dead": {"scope": "server", "reason": "token digests known to name no session (PT-24)"},
+    "app/security.py:AuthService._leftovers": {"scope": "server", "reason": "leftover token digests (PT-24)"},
+    "app/security.py:AuthService._followed": {"scope": "server", "reason": "old token digest -> its new one (day 11)"},
+    "app/security.py:AuthService._legacy_open_until": {"scope": "server", "reason": "the plain-cookie window (PT-35)"},
+    "app/security.py:AuthService.revoke_listeners": {"scope": "server", "reason": "callbacks on a sign-out"},
+    "app/ratelimit.py:RateLimiter._hits": {
+        "scope": "server", "reason": "buckets by the caller's key; each limiter's keys are classified where it lives"},
+    "app/ratelimit.py:LoginGuard._pairs": {"scope": "server", "reason": "wrong passwords by (username, address)"},
+    "app/ratelimit.py:LoginGuard._accounts": {"scope": "server", "reason": "wrong passwords by username"},
+    "app/ratelimit.py:LoginGuard._familiar": {"scope": "server", "reason": "last good sign-in by (username, address)"},
+    "app/ratelimit.py:LoginGuard._alerted": {"scope": "server", "reason": "when a username's ceiling was reported"},
+    "app/devicecode.py:DeviceCodes._failures": {"scope": "server", "reason": "TV code guesses by client"},
+    "app/middleware.py:allowed_networks()": {"scope": "server", "reason": "the configured LAN networks"},
+    "state._refusal_lines": {"scope": "server", "reason": "refusal log lines by key and address"},
+    "state._refusal_places": {"scope": "server", "reason": "refusal log keys per address"},
+    "state._refusal_flushed_at": {"scope": "server", "reason": "when refusals were last written"},
+    "state._refusal_timer": {"scope": "server", "reason": "the refusal flush timer"},
+    "app/routers/system.py:state.<name in _shared>": {
+        "scope": "server", "reason": "the status page's qBittorrent and disk asks in flight, one per server"},
+    "state._status_failures": {"scope": "server", "reason": "failed qBittorrent status asks in a row"},
+    "state._status_held": {"scope": "server", "reason": "the failed status answer, briefly"},
+    "state._status_version": {"scope": "server", "reason": "qBittorrent's version"},
+    "state._status_items": {"scope": "server", "reason": "how many library files there are"},
+    "state._volume_usage": {"scope": "server", "reason": "disk free space, 30 s"},
+    "app/config.py:get_settings()": {"scope": "server", "reason": "the configuration"},
+    "app/health.py:_low_priority()": {"scope": "server", "reason": "the low-priority command prefix"},
+    "app/assets.py:_ENCODED": {"scope": "server", "reason": "compressed static files by digest"},
+    "app/assets.py:_STRIPPED": {"scope": "server", "reason": "stripped static files by name and digest"},
+    "app/assets.py:FreshFiles.prepared": {"scope": "server", "reason": "served static files"},
+    "app/db.py:Database._idle": {"scope": "server", "reason": "the connection pool"},
+    "app/db.py:Database.checkpoints": {"scope": "server", "reason": "WAL checkpoint counts"},
+    "app/db.py:slow_writes": {"scope": "server", "reason": "slow write timings for tests and sandbox reports"},
+    "app/indexer.py:MediaIndexer._tasks": {"scope": "server", "reason": "the indexer's tasks"},
+    "app/indexer.py:MediaIndexer.listeners": {"scope": "server", "reason": "callbacks after an index pass"},
+    "app/logging_setup.py:_listener": {"scope": "server", "reason": "the log queue listener"},
+    # ------------------------------------------------------------------ SQLite tables
+    "table:users": {"scope": "server", "reason": "accounts (the administrator's to manage)"},
+    "table:sessions": {"scope": "server", "reason": "sign-ins by token digest, looked up by the presented token only"},
+    "table:settings": {"scope": "server", "reason": "server settings"},
+    "table:device_codes": {"scope": "server", "reason": "TV sign-in codes, stored as digests"},
+    "table:user_watchlist": {"scope": "member", "reason": "My List rows by account",
+                             "test": "tests/test_accounts.py::test_watchlist_and_progress_are_per_account"},
+    "table:user_playback": {"scope": "member", "reason": "resume points by account",
+                            "test": "tests/test_accounts.py::test_watchlist_and_progress_are_per_account"},
+    "table:watchlist": {"scope": "none", "reason": "legacy shared list, moved into the administrator's rows at start",
+                        "test": "tests/test_accounts.py::test_legacy_shared_data_moves_to_the_administrator"},
+    "table:playback": {"scope": "none", "reason": "legacy shared points, moved into the administrator's rows at start",
+                       "test": "tests/test_accounts.py::test_legacy_shared_data_moves_to_the_administrator"},
+    "table:submissions": {"scope": "member", "reason": "who added which download; a member sees its own name only",
+                          "test": "tests/test_pentest_members.py::test_members_see_you_and_no_other_accounts_name"},
+    "table:ready_ahead": {"scope": "member", "reason": "ready-ahead openings by account",
+                          "test": "tests/test_download_permissions.py::test_someone_elses_ready_ahead_opening_stays_theirs"},
+    "table:user_ready_ahead": {"scope": "member", "reason": "each account's ready-ahead opt-in, read by its account",
+                               "test": D27 + "test_b_never_sees_or_changes_a_s_follows_or_ready_ahead"},
+    "table:user_language": {"scope": "member", "reason": "day 28: each account's language, read and set by its account; "
+                                                        "Library health sees the set of languages, never whose",
+                            "test": "tests/test_d28_subtitles.py::test_b_never_sees_or_changes_a_s_language"},
+    "table:user_tracks": {"scope": "member", "reason": "day 28 round 2: the soundtrack and subtitles each account "
+                                                      "picked in a file, read only by that account",
+                          "test": "tests/test_d28_subtitles.py::test_b_never_sees_or_changes_a_s_tracks"},
+    "app/subtitle_ads.py:_cache": {"scope": "household", "reason": "[library file] cleaned subtitle answers, by "
+                                                                   "their own digest"},
+    "app/subfinder.py:_ROOT": {"scope": "server", "reason": "day 28: the folder found subtitles are kept in (config)"},
+    "app/language.py:_known": {"scope": "member", "reason": "day 28: table:user_language's rows, remembered by account",
+                               "test": "tests/test_d28_subtitles.py::test_b_never_sees_or_changes_a_s_language"},
+    "table:user_follows": {"scope": "member", "reason": "shows each account follows, read by its account",
+                           "test": D27 + "test_b_never_sees_or_changes_a_s_follows_or_ready_ahead"},
+    "table:follow_grabs": {"scope": "household", "reason": "followed episodes the service fetched (shared library)"},
+    "table:recommendation_feedback": {
+        "scope": "member", "reason": "dismissed and shown titles by account",
+        "test": "tests/test_recommend.py::test_real_accounts_do_not_share_feedback_and_delete_cleans_it"},
+    "table:recommendation_slates": {
+        "scope": "member", "reason": "each account's recommendation slate",
+        "test": "tests/test_recommend.py::test_dismiss_undo_small_pool_and_account_isolation"},
+    "table:account_activity": {
+        "scope": "household", "reason": "sign-in times per account, for the administrator's Activity page only"},
+    "table:audit": {"scope": "household", "reason": "who did what, for the administrator's Activity page only"},
+    "table:player_reports": {"scope": "household", "reason": "reloads and refused PiP per device, for the administrator"},
+    "table:player_starts": {"scope": "household", "reason": "start times per device, for the administrator"},
+    "table:media": {"scope": "household", "reason": "the library"},
+    "table:media_finished": {"scope": "household", "reason": "[library file] finished sightings of library files"},
+    "table:media_health": {"scope": "household", "reason": "[library file] each file's last check"},
+    "table:media_damage": {"scope": "household", "reason": "[library file] spots a player couldn't play through"},
+    "table:probe_cache": {"scope": "household", "reason": "[library file] ffprobe plans across restarts"},
+}
+
+# The member-unproven stores: follow-up work, each for its own PR (card rule 9), ranked by family harm (what one
+# member can learn of another's searching, opening and downloading, and how easily). Only shrinks.
+DEBT: list[str] = [
+    # Release lookups, the local index's answers and cached_titles were made per member by PT-88b (#165). The last 12
+    # were paid on day 27 (docs/SECURITY.md "Day 27: the manifest's debt"): the public sources' pages, namesake
+    # verdicts, download tokens, the four Downloads caches and "Check again" per member, each with the
+    # tests/test_d27_privacy_debt.py test its entry names; the follows and ready-ahead tables proven per account.
+]

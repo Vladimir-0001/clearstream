@@ -1,0 +1,4 @@
+# The only third-party dependency. Wheels for cp312 on aarch64 (the Jetson, the NAS's arm64 CI) and x86_64 (the NAS).
+libtorrent==2.0.11 \
+    --hash=sha256:fea392e3e0b2f5e84000ec87fd2b3fa11477216875809737ce00c9ba07db4c55 \
+    --hash=sha256:fbf4418471a96158d995c4573697ce2dcf27ca42d0b03c3bf97b0165015bf641

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Owns the session and a stack of screens. Screens ask for navigation through their `action` field. -->
+<component name="MainScene" extends="Scene">
+  <interface>
+    <field id="deepLink" type="assocarray" onChange="onDeepLink" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/source/Api.brs" />
+  <script type="text/brightscript" uri="pkg:/source/Http.brs" />
+  <script type="text/brightscript" uri="MainScene.brs" />
+  <children>
+    <Rectangle id="background" width="1920" height="1080" color="0x0b0b0fFF" />
+    <Group id="screens" />
+    <Label id="toast" translation="[0,1000]" width="1920" horizAlign="center" color="0xE6E6EAFF" font="font:SmallSystemFont" visible="false" />
+    <Timer id="toastTimer" duration="4" />
+  </children>
+</component>

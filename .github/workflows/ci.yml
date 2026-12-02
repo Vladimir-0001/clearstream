@@ -1,0 +1,40 @@
+name: Checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements-dev.txt
+      - name: Python tests
+        run: .venv/bin/python -m pytest -q -n auto -o faulthandler_timeout=120 tests
+      - name: Source boundary check (public rules)
+        run: python3 scripts/release-scan.py .
+  apps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+      - name: TV app tests
+        working-directory: apps/tv-web
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test tests/*.test.js
+      - name: Desktop app tests
+        run: node --test apps/desktop/test/*.test.js
