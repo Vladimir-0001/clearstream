@@ -211,7 +211,7 @@ test('X1. an unmatched show\'s E1: Next episode is the library\'s E2, and plays 
   await t.flush();
   assert.equal(opened.length, 1);
   assert.equal(opened[0].media.id, 12);
-  assert.deepEqual({ ...opened[0].opts.known }, { title: 'Sandbox Show', subtitle: 'S1 · E2' });
+  assert.deepEqual({ ...opened[0].opts.known }, { title: 'Sandbox Show', subtitle: 'S1 E2' }); // round 13: one episode form (was "S1 · E2")
 });
 
 test('X1. episode order, not the list\'s: past a two-episode file, over a special, into the next season; none after the last', async () => {

@@ -102,7 +102,10 @@ CREATE TABLE IF NOT EXISTS user_ready_ahead (  -- app/readyahead.py: per-account
     username TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, acknowledged_at REAL
 );
 CREATE TABLE IF NOT EXISTS user_language (  -- app/language.py: the language an account's players default to
-    username TEXT PRIMARY KEY, language TEXT NOT NULL
+    username TEXT PRIMARY KEY, language TEXT NOT NULL, subtitle_look TEXT
+);
+CREATE TABLE IF NOT EXISTS user_avatar (  -- day 30 P0: the picture an account chose ("face:hue"); none: from its name
+    username TEXT PRIMARY KEY, avatar TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_tracks (  -- day 28 round 2: the soundtrack and subtitles an account picked in a file
     username TEXT NOT NULL,
@@ -186,6 +189,17 @@ CREATE TABLE IF NOT EXISTS audit (
     action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_action_at ON audit(action, created_at);
+-- day 31, app/caretaker.py: what the Library caretaker did. kind: dedupe | remux | replace; state: moving | held (the
+-- old copy waits in the root's .clearstream-removed folder, Undo until keep_days after ``at``) | restored (put back:
+-- left alone) | cleared | purged | queued | failed | skipped (can't be set aside here). hold_rel: that copy's path
+-- under the root; stamp: JSON, how it moved ({"via": "rename"} or {"via": "qbit", "hash", "save_path"}) and, after a
+-- remux, the size and mtime the caretaker left at rel_path ("made").
+CREATE TABLE IF NOT EXISTS caretaker_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, state TEXT NOT NULL,
+    root_index INTEGER NOT NULL, rel_path TEXT NOT NULL, hold_rel TEXT, size INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', stamp TEXT, at REAL NOT NULL, done_at REAL
+);
+CREATE INDEX IF NOT EXISTS caretaker_actions_at ON caretaker_actions(at);
 """
 
 # Columns added after the first release; ALTER TABLE keeps existing rows.
@@ -198,9 +212,14 @@ _COLUMNS = {
     # every row before it, which keeps working everywhere as before
     "sessions": {"kind": "TEXT NOT NULL DEFAULT 'browser'", "client": "TEXT", "last_seen_at": "REAL",
                  "moved_at": "REAL", "host_seen_at": "REAL", "lan_http": "INTEGER NOT NULL DEFAULT 0"},
+    # day 30: the account's subtitle look (app/language.py LOOK); NULL is the player's own
+    "user_language": {"subtitle_look": "TEXT"},
     # A database made by the day-4 build before its review (media_damage is new in day 4; production never had it).
     # sound: day 7, on every database before it (production's included).
-    "media_damage": {"reporters": "TEXT NOT NULL DEFAULT '[]'", "confirmed": "INTEGER NOT NULL DEFAULT 0",
+    # start (day 31, the merge desk's review of the Play P0): 1 for a "couldn't start" report (the press's own, or the
+    # player's "unplayable" at the start); spots reported before it are 0, so they never steer Play (health.wont_start).
+    "media_damage": {"start": "INTEGER NOT NULL DEFAULT 0",
+                     "reporters": "TEXT NOT NULL DEFAULT '[]'", "confirmed": "INTEGER NOT NULL DEFAULT 0",
                      "sound": "INTEGER NOT NULL DEFAULT 0"},
     # provisional: day 17 (PT-57, docs/SECURITY.md): a point first saved while qBittorrent didn't answer; it resumes
     # but doesn't open a download to its account (routers/media.py ``_member_of``) until a save the check answered

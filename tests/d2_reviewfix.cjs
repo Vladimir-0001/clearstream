@@ -56,11 +56,12 @@ test('2. the redrawn main action keeps the focus there, and the hint is announce
   const primary = between('const renderPrimary = (', '// A damaged copy says so');
   // Whether focus was in the slot is read before anything is replaced (a disabled Check again may have lost it).
   assert.match(primary, /const hadFocus = refocus === true \|\| primarySlot\.contains\(document\.activeElement\);/);
-  assert.ok(primary.indexOf('const hadFocus') < primary.indexOf('primarySlot.replaceChildren('), 'read before the redraw');
-  const none = primary.slice(primary.indexOf('primarySlot.replaceChildren(main, again);'));
+  // Round 11 area 11: the sheet's one main button is drawn by put(); the slot changes only there.
+  assert.ok(primary.indexOf('const hadFocus') < primary.indexOf('put(h('), 'read before the redraw');
+  const none = primary.slice(primary.indexOf('none.label), none.choose ? '));
   assert.match(none.slice(0, 400), /if \(hadFocus\) again\.focus\(\{ preventScroll: true \}\);/, '"Not available": focus on Check again');
   assert.match(primary, /content\.contains\(primarySlot\)\) renderPrimary\(true\);/, 'Check again redraws with its focus');
-  assert.match(primary, /primarySlot\.replaceChildren\(btn\);\n\s*if \(hadFocus\) btn\.focus\(/, 'a copy found: Get & play takes it');
+  assert.match(primary, /\), \(\) => pressing\(btn, \(\) => pressPlay\(sheet, target, btn, openChooser\)\)\);\n\s*if \(hadFocus\) btn\.focus\(/, 'a copy found: Get & play takes it');
   assert.match(between('function renderTitle(', 'const local = h('), /h\("p", \{ class: "play-hint", role: "status", hidden: true \}\)/);
 });
 

@@ -360,3 +360,64 @@ errors.
 - **Cold typed queries.** Diagnosed in round 3: TOAST reads ("Cold typed queries" above). The fix is a two-line
   change to Bitmagnet's prewarm script, which this repository doesn't own. Until it is applied, cold series
   searches still take 1–7 s and fall back to the public sources, and repeats are now answered from the cache.
+
+## Day 30: what Bitmagnet knows about a copy's swarm
+
+The Riptide × Bitmagnet team, 2026-12-03 ~16:00 UTC, answering the owner's "working in tandem with bitmagnets dht
+indexer". Production's database was read **read-only** (`SET default_transaction_read_only = on`, `docker exec
+bitmagnet-postgres psql`, no writes, nothing restarted). Hash prefixes only. Evidence:
+`~/.local/state/clearstream/riptide-bitmagnet-d30/` (`q.sql`, `bm-ages.txt`, `tried-copies.jsonl`, `ages.py`). The
+engine half (a DHT that starts warm) is in [OPENING-ENGINE.md "Day 30"](OPENING-ENGINE.md).
+
+**What Bitmagnet v0.10.0 stores per info-hash** (all 18 tables of the `public` schema):
+- **Existence and metadata:** `torrents` (name, size, files), `torrent_files`, `torrent_pieces`, the classifier's
+  `torrent_contents` and `torrent_hints`, and tags.
+- **Swarm size, once:** `torrents_torrent_sources` (and a copy in `torrent_contents`) has `seeders`, `leechers`,
+  `created_at` and `updated_at`. These are its DHT crawler's BEP 33 scrape estimates. 2,694,803 hashes, all from
+  source `dht`; 2,566,709 (95 %) have a seeder count, 3 on average.
+- **Last seen: in effect, only first seen.** 206,642 (7.7 %) were ever scraped again (`updated_at` more than an hour
+  after `created_at`). 82,997 were touched in the last 24 h and 501,701 in the last 7 days. The crawler scrapes a hash
+  again only when it meets it again after 30 days (`dht_crawler.rescrape_threshold` 720 h, the default, read with
+  `bitmagnet config show`).
+- **Peer addresses: none.** No table has an address or port column. The crawler meets peers only to fetch a
+  torrent's metadata and keeps none of them.
+
+**What that makes possible for a press:**
+
+| Option | Verdict | Evidence |
+|---|---|---|
+| (a) seed a new press with known-live peers | **Not possible** | no peer address is stored anywhere |
+| (b) rank copies by Bitmagnet's seen-alive data | **Already done for the part with a signal; the rest has none** | see below |
+| (c) nothing useful | **Nothing new for a press today** | (a) and (b) |
+
+- **The seeder counts are already Riptide's input.** Every copy of the re-measures' lookups came from
+  `catalog_local_index` (Bitmagnet's Torznab), and its `seeders` feed the copy rank (`app/providers/catalog.py`
+  reads them; `app/releases.py` `_play_key` and `_far_healthier` rank by them). In 415 of 483 tried copies the app's
+  count equals the database's. That count does carry a signal: the copies that won had a median of 33 seeders,
+  against 19 for those that didn't.
+- **The scrape time carries no signal.** Across 483 tried copies from the day-27 to day-30 re-measures
+  (`getplay-*/results.jsonl`), the share that won by how long before the press Bitmagnet last scraped them:
+
+  | Last scraped | Copies | Won |
+  |---|---|---|
+  | under 3 days | 29 | 72 % |
+  | 3-14 days | 78 | 62 % |
+  | 14 days or more | 308 | 68 % |
+
+  The other 68 were scraped again after their press, so they are left out. Winners' median scrape age was 19.3 days,
+  against 19.6 days for the rest.
+- **The 8384 S1E3 failure** (13:57, GET-AND-PLAY's day-30 re-measure): all 8 offered copies were scraped once, at
+  discovery, 5-35 days before the press. The 49-seeder copy that was never tried had the oldest count (10-29), and the
+  13-seeder lead's dated from 11-05. No Bitmagnet field marks the 49-seeder copy as more alive. Play's tries need a
+  rule instead: after two copies die at metadata, try the best-seeded remaining copy. That is the Riptide r5 team's
+  change (Play's copy tries, `app.js` `PLAY_MAX_COPIES`). A freshness weight, if Bitmagnet ever had fresh data, would
+  plug in where `app/providers/catalog.py` reads `seeders`, before `_play_key`.
+- **No prototype was built** (the brief's condition, "clearly cheap and safe", isn't met: there is no data to rank
+  by).
+
+**What would give a press fresher swarm data (not done; each is its own decision):**
+1. A live scrape of the lookup's top copies through the engine's curated trackers (one UDP packet holds many
+   hashes), at lookup time. The warms already announce the top copies, so the trackers learn nothing new. It needs
+   the engine's API and a privacy review: the same hashes, the same trackers, presence-level timing at most.
+2. Lowering Bitmagnet's `rescrape_threshold` from 30 days: a production change to Bitmagnet's settings, with more
+   crawler traffic for 2.7 M hashes, most of which no one will press.

@@ -304,6 +304,7 @@ def test_b_never_meets_a_s_warm_and_b_s_work_is_the_same_whatever_a_warmed(film,
         fake_qbit.torrents.clear()
         fake_qbit.forms.clear()
         layer._lost.clear()
+        layer._claimed.clear()  # day 29 P0: B's press of the run before holds B's warms off that copy for 60 s
         _fresh(client)
         if same:
             client.get(URL, params=PLAY)

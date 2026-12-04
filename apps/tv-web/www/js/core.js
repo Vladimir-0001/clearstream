@@ -691,10 +691,13 @@
     if (focus < 0) focus = tiles.map((t) => t.current).indexOf(true);
     return { tiles, focus: Math.max(0, focus) };
   }
-  // The big letter on a person's tile.
-  function initialOf(name) {
-    const s = String(name || "").replace(/^[^0-9A-Za-zÀ-￿]+/, "");
-    return s ? s.charAt(0).toUpperCase() : "?";
+  // Day 30 (clearstream-nas/docs/UI.md "Day 30: the TV catches up"): a person's picture as the web draws it (app.js
+  // avatar), [face 0-3, hue]: the one the account chose ("face:hue"), else one made from its name. It was a letter.
+  function faceOf(name, pick) {
+    if (/^[0-3]:\d{1,3}$/.test(pick)) return pick.split(":").map(Number);
+    let x = 0;
+    for (const ch of name) x = (x * 31 + ch.charCodeAt(0)) % 360;
+    return [name.length % 4, x];
   }
   // Day 21 (U21-7): a person's name as the TV shows it, "Sbx member" for "sbx-member" and "Quill" for "quill". The
   // account name stays what is sent and matched; only the words on the screen change.
@@ -1838,7 +1841,7 @@
     openingSeason, // day 16 (D15-6)
     continueRows, nextUpNote, // day 17
     pickupOf, pickupWords, PICKUP_MAX_MS, // day 20
-    WHO_IDLE_MS, whoIdle, whoStillHere, whoTiles, initialOf, // day 20: Who's watching?
+    WHO_IDLE_MS, whoIdle, whoStillHere, whoTiles, faceOf, // day 20: Who's watching? (day 30: faceOf)
     personName, qrCode, // day 21
     SeekAccumulator, limitWaitMs, parseVodPlaylist, greedyName, segmentAt,
     chooseBudget, memoryBudget, MemoryStore, IdbStore,

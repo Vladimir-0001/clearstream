@@ -52,7 +52,9 @@ class RangeNotSatisfiable(ValueError):
     pass
 
 
-_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+# Day 31 (the fuzzer, docs/FUZZING.md): ASCII digits, at most 19 (any file's size fits). ``\d`` took any script's
+# digits, and a 5,000-digit number passed Python's int() limit: a 500 and a traceback for one Range header.
+_RANGE_RE = re.compile(r"^bytes=([0-9]{0,19})-([0-9]{0,19})$")
 
 
 def parse_range(header: str | None, size: int) -> ByteRange | None:

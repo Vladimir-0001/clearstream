@@ -1,0 +1,1 @@
+Day 31, P2 (fixed: indexers() refuses NULs as _torznab_query does). A UTF-16 document's DOCTYPE/ENTITY passed the byte checks.

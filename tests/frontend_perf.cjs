@@ -161,15 +161,21 @@ test('artwork sizes are capped at 2x density: a 3x phone picks the 828 px backdr
 test('the app bar and tab bar scroll without backdrop-filter; the hero placeholder reserves the phone hero minimum; the fade is short', () => {
   const css = fs.readFileSync('app/static/styles.css', 'utf8');
   const rules = (selector) => [...css.matchAll(new RegExp(`(^|\\n)\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`, 'g'))].map((m) => m[2]);
+  // Day 29 round 8 (the owner's floating dock; UI.md "Day 29: round 8"): the phone dock may blur, its small area only,
+  // inside @supports with a near-solid fill outside it; the full-width app bar still may not (its 2.6x cost).
   for (const selector of ['.appbar', '.tabbar']) {
     const found = rules(selector);
     assert.ok(found.length, selector);
-    for (const body of found) assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body), selector);
+    for (const body of found) assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body) || selector === '.tabbar', selector);
   }
   assert.ok(rules('.hero-art').some((body) => /transition:\s*opacity 200ms/.test(body)));
   for (const [, selector, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g))
-    if (/\.(appbar|tabbar)\b/.test(selector)) assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body), selector);
-  const placeholder = /@media \(max-width:\s*767px\) \{\n\s+\.hero\.is-loading \{\n\s+min-height:\s*(\d+)px;/.exec(css);
-  assert.ok(placeholder, 'phone loading hero reserves its minimum height');
-  assert.match(css, new RegExp(`\\.hero \\{[^}]*min-height:\\s*${placeholder[1]}px;`), 'loaded phone hero shares that minimum');
+    if (/\.appbar\b/.test(selector)) assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body), selector);
+  const blurred = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, s, b]) => /\.tabbar\b/.test(s) && /backdrop-filter:/.test(b));
+  assert.equal(blurred.length, 1, 'one blurred dock rule');
+  assert.match(css, /@supports \(backdrop-filter: blur\(1px\)\) \{\n\s+\.tabbar \{/, 'only where blur is supported');
+  // Day 29 round 6 (docs/UI.md): the phone hero has one fixed height, loading or loaded, so the rows never move (CLS).
+  const phone = /@media \(max-width: 767px\) \{[\s\S]*?\n {2}\.hero \{([^}]*)\}/.exec(css);
+  assert.match(phone?.[1] ?? '', /\n\s+height:\s*clamp\(/, 'the phone hero has a fixed height');
+  assert.ok(!/\.hero\.is-loading \{[^}]*height/.test(css), 'no height of its own while loading');
 });

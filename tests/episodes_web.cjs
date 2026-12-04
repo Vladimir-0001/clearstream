@@ -92,9 +92,10 @@ test('an episode row says watched, or how much is left', () => {
 });
 test('the season list opens on the season Play is in, until the viewer picks one', () => {
   const list = slice('    renderEpisodes = () => {', '    renderEpisodes();\n');
-  assert.match(list, /const at = sheet\.avail && !seasonPicked \? primaryTarget\(title, sheet\.avail\) : null;/);
+  // Round 10 area 5: with Play's own next (sheet.next), so the list and Play agree.
+  assert.match(list, /const at = sheet\.avail && !seasonPicked \? primaryTarget\(title, sheet\.avail, sheet\.next\) : null;/);
   assert.match(list, /if \(at && seasons\.includes\(at\.season\) && select\.value !== String\(at\.season\)\) select\.value = String\(at\.season\);/);
-  assert.match(list, /select\.addEventListener\("change", \(\) => \{ seasonPicked = true; renderEpisodes\(\); \}\);/);
+  assert.match(list, /select\.addEventListener\("change", \(\) => \{ seasonPicked = true; sheet\.season = Number\(select\.value\); renderEpisodes\(\); sheet\.chose\?\.\(\); \}\);/);
 });
 
 test('Continue watching shows one card per show, its newest episode', async () => {

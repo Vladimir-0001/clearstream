@@ -64,7 +64,8 @@ test('the Link page and Settings describe what the TV shows: a code, no "Sign in
   assert.doesNotMatch(source + html, /Sign in with a code/);
   assert.match(html, /Its sign-in screen shows a code: enter it here\./);
   // Day 28 (docs/UI.md): Settings' Devices panel is the Link a TV button alone; the Link page says the rest.
-  assert.match(source, /class: "btn btn-secondary btn-sm device-link", href: "#\/link" \}, icon\("tv"\), "Link a TV"\)/);
+  // (Round 11: the Devices panel lives in settings.js.)
+  assert.match(fs.readFileSync('app/static/settings.js', 'utf8'), /class: "btn btn-secondary btn-sm device-link", href: "#\/link" \}, icon\("tv"\), "Link a TV"\)/);
   assert.doesNotMatch(source, /enter the code its sign-in screen shows/);
 });
 
@@ -72,7 +73,7 @@ function downloadsPage({ admin, torrents }) {
   const dom = makeDocument();
   const el = {};
   for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count',
-    '#view-downloads .stats']) el[sel] = dom.h('div', {});
+    '#view-downloads .stats', '#add-panel']) el[sel] = dom.h('div', {});
   const context = vm.createContext({
     state: { admin }, h: dom.h, $: (sel) => el[sel], emptyState: () => {}, renderTorrents: () => {},
     fmtSpeed: (n) => `${n} B/s`, downloadsActive: true, DOWNLOADS_BUSY_MS: 3000, DOWNLOADS_IDLE_MS: 15000,
@@ -101,12 +102,19 @@ test('a member downloading sees how many, and no NAS speed (their row says its o
   assert.match(html, /<span class="visually-hidden">NAS download speed<\/span>/);
 });
 
-test('the administrator sees the speeds while something moves, labelled as the NAS\'s', async () => {
+test('the administrator sees the speeds while something moves, labelled as the NAS\'s, behind Advanced (day 30)', async () => {
+  const quiet = downloadsPage({ admin: true, torrents: [finished] });
+  await quiet.context.run({ controller: new AbortController() });
+  assert.equal(quiet.el['#view-downloads .stats'].hidden, true, 'Advanced off: no NAS speeds, no magnet box');
+  assert.equal(quiet.el['#add-panel'].hidden, true);
   const { context, el } = downloadsPage({ admin: true, torrents: [finished] });
+  context.state.advanced = true;
   await context.run({ controller: new AbortController() });
   assert.equal(el['#view-downloads .stats'].hidden, false);
-  // Day 26: the label is the markup's (set once), no longer written by every poll.
-  assert.match(html, /<div class="stats" title="NAS download and upload speed \(everyone’s downloads\)">/);
+  assert.equal(el['#add-panel'].hidden, false);
+  // Day 26: the label is the markup's (set once), no longer written by every poll. Day 30: its spoken names alone (the
+  // hover title said it a third time).
+  assert.match(html, /<span class="visually-hidden">NAS upload speed<\/span>/);
 });
 
 test('suggestions while typing ask the catalog not to respell; the results page lets it (day-1 review)', () => {

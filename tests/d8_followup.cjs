@@ -10,6 +10,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
+const PinnedDate = require('./fixed_locale.js').pinnedDate(Date); // day 30: clock times as the page shows them
 
 const buffered = (from, to) => ({ length: 1, start: () => from, end: () => to });
 const SLOW = /^Your connection is slower than this film needs/;
@@ -191,7 +192,7 @@ test('C3. the card says when by the clock, so it never reads "1 s ago" for minut
     const t = refusedPlayer({ text: WORDS(when), holds: true, ago });
     await t.open(); await t.answer();
     // Day 11, player 3 (tests/d11_player3.cjs C2): a 2-digit hour, and "has had … since" for a screen that holds it.
-    const clock = new Date(t.now() - ago * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    const clock = new PinnedDate(t.now() - ago * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
     const said = WORDS('').replace("took this screen's place :", `has had this screen's place since ${clock}:`);
     assert.equal(t.card().text, said, when);
     assert.doesNotMatch(t.card().text, /ago|just now/);

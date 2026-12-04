@@ -430,7 +430,7 @@ def test_api_search_internet_archive(authed: TestClient, upstream: Upstream) -> 
     assert r["license_name"] == "Public Domain Mark" and r["published"] == "1968-01-01"
     assert r["description"] == "1968 public domain classic."
     q = dict(upstream.requests[-1].url.params.multi_items())["q"]
-    assert q.startswith("(night dead) AND mediatype:(movies) AND (licenseurl:")
+    assert q == "(night dead) AND mediatype:(movies) AND collection:(feature_films OR publicdomainmovies OR prelinger)"
 
 
 def test_api_search_arch_releases_filters_locally(authed: TestClient) -> None:

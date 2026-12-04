@@ -148,7 +148,7 @@ test('a show the catalog doesn\'t know, E4 playable now: its own file plays, nev
   assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 · Four · still downloading… 50% so far', go: 'Play now' });
   t.go.emit('click', { detail: 1 }); await t.flush();
   assert.deepEqual(t.opened.map((a) => a[0].id), [4]);
-  assert.deepEqual({ ...t.opened[0][3].known }, { title: 'Mr Halfway', subtitle: 'S1 · E4' });
+  assert.deepEqual({ ...t.opened[0][3].known }, { title: 'Mr Halfway', subtitle: 'S1 E4' }); // round 13: one episode form (was "S1 · E4")
 });
 
 test('a catalog show whose episode list hasn\'t come yet: words, never its file opened past the show', async () => {

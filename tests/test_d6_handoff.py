@@ -2,8 +2,8 @@
 ``playback_info``, and ``handoff_plans`` kept calling it positionally, so every hand-off plan raised and was dropped
 without a word (tests/test_d2_handoff.py fakes ``playback_info`` and missed it). The plan now comes from the real
 ``playback_info`` with this ask's own request, so it is exactly what the player would get by asking playback-info
-itself from the same browser, for the same account and ``hevc``: an iPhone gets the Apple plan (day 5's Other
-Mommy P0). A plan that fails is logged."""
+itself from the same browser, for the same account and ``hevc``: an iPhone gets the Apple plan (day 5's Quiet
+Lodger P0). A plan that fails is logged."""
 
 from __future__ import annotations
 

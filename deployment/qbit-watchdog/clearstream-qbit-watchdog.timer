@@ -1,0 +1,10 @@
+[Unit]
+Description=Check qBittorrent's network every minute (Clearstream)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

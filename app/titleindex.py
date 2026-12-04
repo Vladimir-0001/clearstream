@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import functools
 import json
 import logging
@@ -34,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.entertainment import Title, artwork, fold, is_adult, match, same_name, text, words
+from app.entertainment import Title, artwork, fold, is_adult, match, same_name, text, typo_of, words
 
 log = logging.getLogger(__name__)
 MAX_TITLES = 4000
@@ -46,6 +47,8 @@ NO_PLACE = 99
 OWN_TITLES = 200  # an account's own searched titles kept, the newest
 OWN_ACCOUNTS = 64  # accounts with such titles kept, the latest to search
 FIELDS = ("id", "kind", "title", "year", "poster", "popularity")
+NEAR_TITLES = 3  # "Did you mean" names at most (nearest)
+NEAR_CUTOFF = 0.75  # difflib's ratio: "harbr lights" is 0.96 alike "harbor lights"; noise like "zqxjvwpk" finds none
 
 
 def _forms(name: str) -> tuple[str, ...]:
@@ -254,11 +257,28 @@ class TitleIndex:
             return (e.plain != wanted, -(e.popularity or 0), e.place, not starts, len(e.title), e.title)
 
         hits.sort(key=rank)
+        # Round 13 (docs/PLAY-NOW.md "Round 13"): no library title starts as typed: the library's titles a typo away
+        # (entertainment.typo_of), so "the matirx" still offers your own copy, as the catalog's search does.
+        if not any(e.library for e in hits):
+            hits += sorted((e for e in self.entries.values() if e.library and typo_of(query, e.title)), key=rank)
         for e in hits:
             for group in ("library", e.kind) if e.library else (e.kind,):
                 if len(found[group]) < per_group:
                     found[group].append(e)
         return found
+
+    def nearest(self, query: str, own: Own | None = None, kind: str | None = None, n: int = NEAR_TITLES) -> list[str]:
+        """Day 30 (docs/PLAY-NOW.md "Day 30: clean suggestions"): "Did you mean" names for a search that found
+        nothing, of that kind, from the shared titles and ``own`` (the asking account's, never another's): the
+        closest to what was typed, at least NEAR_CUTOFF alike (difflib). None close: none, a name is never made up."""
+        wanted = same_name(query)
+        if len(wanted) < 3:
+            return []
+        names: dict[str, str] = {}
+        for e in (*self.entries.values(), *(own.entries.values() if own else ())):
+            if kind in (None, e.kind) and e.plain:
+                names.setdefault(e.plain, e.title)
+        return [names[p] for p in difflib.get_close_matches(wanted, list(names), n, NEAR_CUTOFF)]
 
     @staticmethod
     def item(entry: Entry, query: str) -> dict[str, Any]:

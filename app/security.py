@@ -7,6 +7,7 @@ Password hashes use stdlib scrypt (memory-hard, no native dependency):
 from __future__ import annotations
 
 import base64
+import contextlib
 import contextvars
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -368,6 +370,7 @@ class AuthService:
         with os.fdopen(fd, "w") as fh:
             fh.write(token + "\n")
         log.warning("admin password not configured; setup token written", extra={"token_file": str(path)})
+        announce_setup(token)
         return token
 
     def _remove_bootstrap_token(self) -> None:
@@ -496,7 +499,8 @@ class AuthService:
             # per device (health.record_start's player_starts).
             for table in ("sessions", "user_watchlist", "user_playback", "recommendation_feedback",
                           "recommendation_slates", "account_activity", "user_ready_ahead", "user_language",
-                          "user_tracks", "user_follows", "device_codes", "player_reports", "player_starts", "users"):
+                          "user_avatar", "user_tracks", "user_follows", "device_codes", "player_reports",
+                          "player_starts", "users"):
                 conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))  # noqa: S608 - fixed names
             conn.execute("COMMIT")
         from app import language  # day 28: its remembered choice goes with its row
@@ -1027,3 +1031,20 @@ class AuthService:
         if ended:
             log.warning("sessions named by a request with several session cookies ended", extra={"count": len(ended)})
             self._ended(ended)
+
+
+def announce_setup(token: str) -> None:
+    """Day 31 (docs/SECURITY.md "Day 31: the set-up link in the log"; the lead's decision): the set-up link, its token
+    in the URL's fragment (a browser never sends it, so no access log keeps it), printed once to the container's own
+    log, beside the file, when a new install writes its token: Portainer, Synology and Unraid show `docker logs` with no
+    terminal. Never again: only the start that creates the file prints it, and the file goes once the administrator
+    exists. Whoever can read the container's log can read its config folder too, so nobody new learns it. Printed, not
+    logged: the app's log never carries a secret (its JSON lines are kept and shipped)."""
+    # The address: the compose file publishes the app on the NAS itself only (127.0.0.1) by default, so a printed
+    # "http://<this NAS>:8000" wouldn't open from another device (the review of #395, N4). A closed or broken stderr
+    # never stops a start: the file has the token (N3).
+    with contextlib.suppress(OSError, ValueError):  # ValueError: a closed stream
+        print(f"Clearstream: to set it up, open Clearstream's address followed by /#/setup?token={token} (with the "
+              "compose file's defaults that is http://127.0.0.1:8000, on the NAS itself; from another device, the "
+              f"address you gave it, such as Tailscale's), or paste this token on the set-up page: {token}. It works "
+              "once.", file=sys.stderr, flush=True)

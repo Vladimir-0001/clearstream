@@ -36,10 +36,15 @@ def test_admin_creates_member_and_members_cannot_administer(authed: TestClient) 
     assert authed.post("/api/admin/accounts", json={"username": "admin", "password": MEMBER_PASSWORD}).status_code == 422
     assert authed.post("/api/admin/accounts", json={"username": "x", "password": "short"}).status_code == 422
     rowan = member(authed)
-    assert rowan.get("/api/auth/session").json() | {"csrf_token": None} == {
-        "authenticated": True, "setup_required": False, "username": "rowan", "csrf_token": None, "admin": False,
+    # Day 31: the fields this test is about, not the whole answer (a new field is no failure here).
+    session, want = rowan.get("/api/auth/session").json(), {
+        "authenticated": True, "setup_required": False, "username": "rowan", "admin": False,
         "language": "en", "languages": ["en", "es", "fr", "de", "it", "pt", "nl", "sv", "da", "no", "fi", "pl", "ru",
-                                        "tr", "ar", "he", "hi", "ja", "ko", "zh"]}
+                                        "tr", "ar", "he", "hi", "ja", "ko", "zh"],
+        "subtitle_look": None,  # day 30: never chosen, the player's own look
+        "avatar": None,  # day 30 P0: never picked, the picture from the name
+        "firstrun": False}  # day 31: the first-run guide is the administrator's (docs/SETUP.md)
+    assert {k: session.get(k) for k in want} == want
     assert rowan.get("/api/admin/accounts").status_code == 403
     assert rowan.get("/api/admin/activity").status_code == 403
     assert rowan.post("/api/admin/accounts", json={"username": "x", "password": MEMBER_PASSWORD}).status_code == 403
@@ -246,7 +251,7 @@ def test_activity_pages_and_reads_like_titles(authed: TestClient) -> None:
 def test_readable_release_names() -> None:
     from app.routers.admin import readable_release
 
-    assert readable_release("Larkspur.S01E02.720p.WEB-DL.mkv") == "Larkspur · S1 · E2"  # the same words as Downloads
+    assert readable_release("Larkspur.S01E02.720p.WEB-DL.mkv") == "Larkspur · S1 E2"  # the same words as Downloads
     assert readable_release("The.Wire.S03.1080p.BluRay") == "The Wire · Season 3"
     assert readable_release("Glass.Meridian.2049.2017.2160p.UHD") == "Glass Meridian 2049 (2017)"
     assert readable_release("1917.2019.1080p") == "1917 (2019)"

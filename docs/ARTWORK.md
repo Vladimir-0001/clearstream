@@ -143,3 +143,126 @@ The catalog then sends `null` for that image to everyone, so the card and sheet 
 neither the browser nor `/api/entertainment/art` fetches it. Upstream offers no alternative image for the same title
 (every Cinemeta image is metahub's, keyed by the IMDb id). Already-encoded WebP copies stay in the art cache until the
 LRU trim drops them. Details: docs/CATALOG.md "Round 4".
+
+## Day 29: our origin only (2026-12-02, artwork connectors)
+
+**Why.** Two costs of loading pictures from another site:
+- **Play waited on posters.** On a line Chrome rates 3G or slower, it held a film's stream behind about 12 search posters
+  still loading from `images.metahub.space`: 15.2–15.9 s (`~/.local/state/clearstream/d28-race-repeat/README.md`).
+- **Privacy.** The other site saw which titles a member looked at.
+
+Checked against the code on 6d244b6. Backdrops already came through this route, except a miss, which was a 307 to the
+original. Posters (cards, search box, title page) and the press's waiting picture loaded straight from the other site.
+
+**What changed.**
+- **The page** (as of round 4, the lead's decision "strictly not slower").
+  - Backdrops go through this route, as before (`artAttrs`'s `srcset`). So do title logos (the title page's, by
+    `artAttrs(title.logo).src`; the Home hero's, UI round 6) and the wait's artwork (`openPlayer`), which is also the
+    video's `poster`.
+  - **Posters and small pictures load direct, as before this change:** cards, the search box, the title page's
+    poster-as-backdrop and episode pictures. They stay direct until the NAS path is measured on HTTP/2, on the beta
+    through the tailnet after merge (ROADMAP, a day-30 row).
+    - Round 3 sent them through the NAS too (`h()`). A cold Home's 2nd load then lost about 300 ms on the hero (the
+      table below), so round 4 took that out.
+    - `index.html` keeps its preconnect to metahub for them.
+  - The page no longer keeps its own host list. The server's `ART_HOSTS` is the one allowlist, and anything else gets
+    a 400 there.
+- **The nearest width** (`ArtCache._check`). A width outside an image's role set is answered at the nearest width
+  it is made at: the largest not over it, else its smallest. So `w=1280` serves a poster at 342 px, a logo at 800 px
+  and an episode picture at 300 px. Until now such a width got the original, fetched again on every view.
+- **A miss is an instant 307, as before this change** (round 3, the lead's decision on the desk's review). An
+  uncached picture answers 307 to its own site with `no-store` at once, and its WebP is made behind it. The next
+  request is served from the NAS. The same holds for a failure, a spent session budget and too many encodes pending.
+  - Round 1 made the browser wait while the NAS fetched the original: 8 at once, up to 8 MB, with a 404 placeholder
+    on a failure.
+  - That made every first view of a picture depend on the NAS. The lead put speed on the core path ahead of
+    origin-only for pictures not yet made.
+  - Test: `test_an_uncached_picture_redirects_at_once_and_the_next_comes_from_the_nas`.
+- **The members' files stay per member** (PT-88), and the lead asked for the reason. With one shared cache, a
+  member's first request for a picture someone else had viewed would answer 200 from the NAS instead of 307. That is
+  how PT-88 (day 26) found a member could tell which titles another had searched or opened. So a member's own views
+  are made under that member's name. What every member is shown anyway is made once for everyone, in the household
+  folder below.
+- **Roles** (`artwork.role`):
+  - a Cinemeta `/poster/` URL is a poster;
+  - a TMDB URL names its role by its rendition: `w500` poster, `original` logo, `w300` episode picture, `w1280`
+    backdrop;
+  - a Fanart.tv `.png` is a logo and its `.jpg` a backdrop.
+
+  Logos are WebP with transparency (`yuva420p`; `test_a_logo_keeps_its_transparency`).
+- **The household folder** (`art/household/`, cap `HOUSEHOLD_MAX_BYTES` = 256 MB). Each sweep round
+  (app/artsource.py) pre-encodes the picks for household titles into it, one at a time:
+  - only the sweep writes or trims it;
+  - a member's read never refreshes a file's age;
+  - the members' trim never reaches it.
+
+  So every member's first view of a household title's art is a hit, and no member's views change what another gets
+  (privacy checklist item 5; `test_household_pictures_are_one_set_no_member_touches_or_trims`).
+- **Play still cancels pictures on its way** (`holdArt` in `presentPlayer`, day 27). The same-origin pictures share the
+  page's connection, which over HTTP/2 (Cloudflare) no longer queues behind a separate CDN connection.
+
+**Measured: a cold Home** (round 3, 2026-12-03 00:2x UTC, `~/.local/state/clearstream/artwork/coldhome/`).
+- **Setup:** two kit sandboxes per image, with the real library read-only, no connector keys and a member signed in.
+  Each sandbox had 4 loads, each in a fresh browser. Chrome was throttled to 25 Mbit/s with 60 ms latency.
+- **Images:** base is the default 2d6fce9; r3 is this change.
+- **Measures:** ms from navigation until the hero picture, and the first 8 card pictures, were complete.
+
+| Load | Hero, base | Hero, r3 | 8 cards, base | 8 cards, r3 |
+|---|---|---|---|---|
+| 1st (the NAS has made nothing) | 1007, 1001 | 742, 804 | 788, 677 | 742, 858 |
+| 2nd (WebPs still being made behind 307s) | 481, 469 | 755, 799 | 724, 636 | 755, 799 |
+| 3rd, 4th | 461–514 | 477–520 | 630–729 | 558–749 |
+
+- **Third-party requests:** base asked metahub for 32 pictures on every load. r3 asked for 14 on the 1st load and
+  none on the 4th.
+- **Not faster everywhere:** the 2nd load is about 300 ms slower for the hero. On the kit's plain HTTP/1.1 door, all
+  33 pictures share Chrome's 6 connections to the NAS, where base sent the posters to metahub's own connections, and
+  307s for pictures still being made add a hop.
+- **Not measured:**
+  - Production's door is Cloudflare's HTTP/2, where the pictures share one connection without that queue.
+  - With connectors on, the sweep pre-makes household titles' pictures, so these sandboxes, which have no keys, are
+    the worst case.
+
+**Round 4: posters direct again, measured the same way** (2026-12-03, sandboxes interleaved base, r4, base, r4; ms):
+
+| Load | Hero, base | Hero, r4 | 8 cards, base | 8 cards, r4 |
+|---|---|---|---|---|
+| 1st | 974, 983 | 946, 973 | 861, 763 | 786, 787 |
+| 2nd | 488, 530 | 471, 559 | 657, 690 | 698, 773 |
+| 3rd, 4th | 462–517 | 455–502 | 622–641 | 606–669 |
+
+- **Requests:** both made the same ones on every load, 30–31 to metahub and 1 backdrop to the NAS.
+- **Result:** the 2nd load's hero matches base (mean 515 ms against 509). The cards' spread overlaps base's (606–773
+  against 622–861).
+
+**Disk.** Two caps: the members' 256 MB, as before (production held 213 MB on 2026-12-02), plus the household's
+256 MB.
+
+**Not done.**
+- The TV, Roku and Android apps still load `poster` and `backdrop` URLs directly. Those are now TMDB's where a
+  connector picked one: TMDB `w500` posters and `w1280` backdrops, smaller than Cinemeta's 1920 px JPEGs.
+- **The first view of a picture not yet made still loads from its own site** (the 307 above). So that site sees that
+  first view. A household title's pictures are made ahead by the sweep, so Home's are served from the NAS.
+- **Posters still load from metahub** (round 4): metahub sees the views of cards and the search box, as before this
+  change. Day 30 measures the NAS path on HTTP/2 first.
+
+## Day 30: failures that last (2026-12-03, infra)
+
+**Why.** An image that failed was not retried for `FAILURE_TTL` (600 s), the same as the sweep's `ROUND_EVERY`
+(app/artsource.py). So every round downloaded the same oversize TMDB logos again, up to `MAX_SOURCE_BYTES` (8 MB)
+each, before "Artwork is too large". On 12-03 production logged 69 "too large" in 7.5 h (03:48–11:16 UTC) and 34
+ffmpeg refusals over `MAX_PIXELS` (40 MP), each a full download. The lead counted 97 tries overnight, up to about
+0.8 GB.
+
+**What changed** (`app/artwork.py`). `ArtUnavailable(lasting=True)` marks a failure caused by the image itself: over
+`MAX_SOURCE_BYTES`, not a JPEG or PNG, or ffmpeg's "exceeds specified max pixel count". Such an image isn't tried
+again for `LASTING_FAILURE_TTL` (a day): TMDB's file paths never change their bytes, so a retry would fail the same
+way. Upstream errors (a status, a timeout, a network error), a slow encode and other ffmpeg failures keep the
+10-minute retry. `_failed` now holds when each key may be tried again. The route still answers 307 to the original
+meanwhile, as before. The failures are in memory, so a restart tries each once more.
+
+Not done: asking TMDB for a sized logo (`w500`) instead of `original`. `w500` already names the poster role in
+`TMDB_ROLES`, and 500 px is under the 800 px hero logo, so it would need its own role change and judging.
+
+Tests: `tests/test_d30_artwork_lasting.py`: too large and over 40 MP fetched once a day, not every round; a 503 still
+retried after 10 minutes (a guard).

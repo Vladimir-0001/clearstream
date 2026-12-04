@@ -230,7 +230,8 @@ async def episodes_after(state: Any, row: Any, named: dict[str, Any],
     return sorted(after, key=lambda f: (f[1], f[2][0], str(f[0]["rel_path"]).casefold()))
 
 
-_EPISODE = re.compile(r"(?i)\bs(\d{1,2})[ -]*e(\d{1,3})")
+# Round 13: "1x02" names too (one form for people, "S1 E2"; docs/UI.md "Round 13").
+_EPISODE = re.compile(r"(?i)\bs(\d{1,2})[ -]*e(\d{1,3})|\b(\d{1,2})x(\d{2,3})\b")
 _SEASONS = re.compile(r"(?i)\b(?:s|seasons?[ -]*)(\d{1,2})[ ]*[-–~][ ]*(?:s|season[ -]*)?(\d{1,2})\b")
 _SEASON = re.compile(r"(?i)\b(?:s|season[ -]*)(\d{1,2})\b")
 # Abbreviations whose period is part of the title ("Dr. Strangelove"), not a word separator.
@@ -248,7 +249,8 @@ def _name_parts(name: str) -> tuple[str, str, str]:
     text = re.sub(r"\s+", " ", text)
     label = ""
     if marker := _EPISODE.search(text):
-        label = f"S{int(marker.group(1))} · E{int(marker.group(2))}"
+        season, episode = (marker.group(1), marker.group(2)) if marker.group(1) else (marker.group(3), marker.group(4))
+        label = f"S{int(season)} E{int(episode)}"  # round 13: the person-facing form everywhere (was "S1 · E2")
     elif (marker := _SEASONS.search(text)) and int(marker.group(2)) > int(marker.group(1)):
         label = f"Seasons {int(marker.group(1))}–{int(marker.group(2))}"
     elif marker := _SEASON.search(text):
@@ -264,7 +266,7 @@ _STRAY_DASH = re.compile(r"(?:(?<=\s)|^)-+(?=\w)|(?<=\w)-+(?=\s|$)")
 
 def display_title(name: str) -> str:
     """The one name for a release or file on screen, used by Downloads, the activity log and Account details:
-    "Nosferatu (1922)", "Larkspur · S1 · E2", "Larkspur · Season 1", "Larkspur · Seasons 1-4" (en dash), not the release name
+    "Nosferatu (1922)", "Larkspur · S1 E2", "Larkspur · Season 1", "Larkspur · Seasons 1-4" (en dash), not the release name
     ("www.UIndex.org - Nosferatu.1922.1080p.BluRay.x264-GRP"). Uses the library's own name rules (site
     prefixes and group tags dropped, the title cut at the year or the release tags). No catalog lookup: callers
     that know the catalog use download_title, or the catalog title itself."""

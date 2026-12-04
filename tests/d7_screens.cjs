@@ -9,6 +9,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { player, between, text } = require('./player_harness.js');
+const PinnedDate = require('./fixed_locale.js').pinnedDate(Date); // day 30: clock times as the page shows them
 
 const LIMIT = 'Your account is already playing on 2 other screens, as many as one account can at once. Playback here stopped when one of them started; stop one to watch here. A screen closed without stopping frees its place within about 1–3 minutes.';
 const TAKEN = "Your other screen (Chrome on Linux) took this screen's place 2 minutes ago: one account can play on 2 screens at once. Play here instead to stop it there, or watch here once one of your screens stops.";
@@ -40,7 +41,7 @@ test('S1. the card names who took over, and Play here instead takes the place ba
   // Day 8 (tests/d8_player.cjs F1): the choice is the card's own button (fail's `action`), no longer in its words.
   // Day 8 follow-up (tests/d8_followup.cjs C3): the "when" is this device's clock time, from the answer's `ago`.
   // Day 11, player 3 (tests/d11_player3.cjs C2): a 2-digit hour, and "has had … since" while that screen holds it.
-  const at = new Date(t.now() - 120_000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const at = new PinnedDate(t.now() - 120_000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   assert.equal(card.text, TAKEN.replace("took this screen's place 2 minutes ago", `has had this screen's place since ${at}`), 'the server’s words');
   assert.deepEqual(card.buttons, ['Play here instead', 'Close'], 'then the choice; no Try again: it would only get the same answer');
   assert.deepEqual(t.asked, ['GET /api/media/screens/taken']);

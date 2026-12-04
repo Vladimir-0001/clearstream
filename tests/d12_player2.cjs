@@ -97,7 +97,9 @@ function refused(answers) {
   };
   return t;
 }
-const clock = (t, ago) => new Date(t.now() - ago * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+// Day 30: the expected clock time as the page's (the harness's pinned Date: en-US, UTC; fixed_locale.js) shows it
+const PinnedDate = require('./fixed_locale.js').pinnedDate(Date);
+const clock = (t, ago) => new PinnedDate(t.now() - ago * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 const LIMIT = 'one account can play on 2 screens at once';
 const PLAYING = "Your other screen (Chrome on Linux, playing Mr Halfway S2 · E2) took this screen's place 1 minute ago: " +
   `${LIMIT}. Play here instead to stop it there, or watch here once one of your screens stops.`;

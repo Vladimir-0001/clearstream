@@ -39,7 +39,8 @@ def test_a_finished_file_that_cant_be_read_says_so(garbage, monkeypatch) -> None
     monkeypatch.setattr(partial, "find", none)
     body = client.get(f"/api/media/{mid}/playback-info").json()
     assert body["mode"] == "unreadable" and not body["convertible"]
-    assert body["reason"] == "This file can’t be read (it may be damaged or in an unsupported format)."
+    # Day 31 P0 (docs/PLAY-NOW.md "Day 31: a copy that can't play"): what is true and what happens next, no jargon
+    assert body["reason"] == "This copy can’t be played."  # a look (no `play`) lists nothing in Library health
     assert body["still_downloading"] is False
     assert "downloading" not in body["reason"]
 
@@ -53,8 +54,7 @@ def test_unknown_when_the_download_client_does_not_answer(garbage, monkeypatch) 
     monkeypatch.setattr(partial, "find", down)
     body = client.get(f"/api/media/{mid}/playback-info").json()
     assert body["still_downloading"] is None
-    assert body["reason"] == ("This file can’t be read. If it is still downloading, try again later; otherwise it may "
-                              "be damaged or in an unsupported format.")
+    assert body["reason"] == "This copy can’t be played right now. If it is still downloading, try again in a moment."
 
 
 def test_a_file_a_download_is_still_writing_keeps_may_still_be_downloading(garbage, monkeypatch) -> None:

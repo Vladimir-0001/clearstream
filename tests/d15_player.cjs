@@ -229,7 +229,7 @@ function cards() {
     WIDE_CARD_SIZES: '', fmtBytes: () => '1 GB', Math, String, encodeURIComponent });
   vm.runInContext(harness.between('const epShort = ', '\n'), ctx);
   vm.runInContext(harness.between('function episodeText(', '// The watch point the player saves'), ctx);
-  vm.runInContext(harness.between('function newEpisodeCard(', 'function followRow('), ctx);
+  vm.runInContext(harness.between('function newEpisodeCard(', '// ---------- cards and rows'), ctx); // round 12: followRow is settings.js's
   vm.runInContext(harness.between('function libraryCard(', '// Hiding keeps the resume point'), ctx);
   const meta = (card) => card.kids.find((k) => k.attrs?.class === 'card-body').kids.find((k) => k.attrs?.class === 'card-meta').kids.join('');
   return { ctx, meta };

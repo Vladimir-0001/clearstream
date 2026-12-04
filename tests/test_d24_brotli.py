@@ -45,7 +45,10 @@ def test_brotli_is_pinned_with_its_hash_for_the_image() -> None:
     lock = (root / "requirements.lock").read_text()
     # The CPython 3.12 manylinux x86_64 wheel's SHA-256 (PyPI's, checked against pip download on 2026-11-26).
     wheel = "4b9dd0173ca5e01d1eb307d3c184fe8c09bdc168ede560889b1018d216d38c61"
-    assert re.search(rf"^brotli==1\.2\.1 \\\n    --hash=sha256:{wheel}$", lock, re.M)
+    assert re.search(rf"^brotli==1\.2\.1 \\\n    --hash=sha256:{wheel}( \\|$)", lock, re.M)
+    # Day 31: the manylinux aarch64 wheel's beside it, so a Raspberry Pi or Jetson NAS builds the image (PyPI's digest).
+    arm = "875975f91870682cca4371260522ad3f22d636e845b5c5355c52bc045c0f75c8"
+    assert re.search(rf"^    --hash=sha256:{wheel} \\\n    --hash=sha256:{arm}$", lock, re.M)
 
 
 def test_brotli_is_encoded_at_quality_10(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,7 +104,7 @@ def test_the_tv_app_is_sent_as_brotli_and_gzip_with_one_vary(
     (www / "fonts" / "f.woff2").write_bytes(bytes(range(256)) * 8)
     monkeypatch.setattr(app.main, "TV_DIR", www)
     client = make_client(settings)
-    stripped = "".join(f"function go{i}(){{\nreturn {i};\n}}\n" for i in range(100)).encode()  # day 27: tight
+    stripped = "".join(f"function go{i}(){{\nreturn {i};}}\n" for i in range(100)).encode()  # day 27: tight; 29: "}"
 
     br = client.get("/tv/js/app.js", headers={"Accept-Encoding": BROWSER})
     assert br.headers["content-encoding"] == "br" and br.content == stripped

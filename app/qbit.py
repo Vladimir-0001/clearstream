@@ -365,6 +365,14 @@ class QbitClient:
         data = await self._read_json("/api/v2/transfer/info")
         return dict(data) if isinstance(data, dict) else {}
 
+    async def free_space(self) -> int | None:
+        """qBittorrent's own ``free_space_on_disk`` (its save path's volume, which may not be the app's downloads
+        folder): from the full sync answer, so only the disk guard asks, and only near the floor or after a new
+        error (day 31, app/diskguard.py). None when it doesn't say."""
+        data = await self._read_json("/api/v2/sync/maindata", {"rid": "0"})
+        value = (data.get("server_state") or {}).get("free_space_on_disk") if isinstance(data, dict) else None
+        return int(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
     # --- mutations ---
     async def add_magnet(self, uri: str, *, save_path: str, category: str, trackers: bool = False,
                          top: bool = False, forced: str | None = None) -> None:

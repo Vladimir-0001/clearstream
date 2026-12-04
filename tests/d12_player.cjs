@@ -86,7 +86,11 @@ const between = (from, to) => {
   assert.ok(end > at, `app.js has ${to} after ${from}`);
   return SOURCE.slice(at, end);
 };
-const node = (tag, attrs, ...kids) => ({ tag, attrs: attrs ?? {}, kids: kids.flat(), title: attrs?.title, addEventListener() {}, focus() {} });
+// Round 11 area 11: the sheet's one main button takes each redraw's attributes and words, so a node has them.
+const node = (tag, attrs, ...kids) => ({ tag, attrs: { ...attrs }, kids: kids.flat(), addEventListener() {}, focus() {},
+  get title() { return this.attrs.title; }, set title(v) { this.attrs.title = v; },
+  getAttribute(k) { return this.attrs[k] ?? null; }, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
+  get textContent() { return words(this); }, get childNodes() { return this.kids; }, replaceChildren(...k) { this.kids = k; } });
 const words = (n) => (typeof n === 'string' ? n : (n?.kids ?? []).map(words).join(''));
 
 // The sheet: the real functions in a vm, with the page around them faked. `saved`: /api/playback/ID's answer.
@@ -125,11 +129,11 @@ function sheetPage({ title, local, saved = null }) {
       return renderPrimary;
     }
     this.page = page; this.state = state; this.openTitle = openTitle;`, ctx);
-  const dialog = { open: false, showModal() { this.open = true; }, classList: { remove() {} } };
+  const dialog = { open: false, showModal() { this.open = true; }, focus() {}, classList: { remove() {} } };
   const content = { replaceChildren() {}, addEventListener() {}, removeEventListener() {}, contains: () => true };
   ctx.$ = (sel) => (sel === '#title-content' ? content : dialog);
   ctx.renderTitle = () => {};
-  const slot = { kids: [], querySelector: () => null, contains: () => false, replaceChildren(...k) { this.kids = k; } };
+  const slot = { kids: [], querySelector: () => null, contains: () => false, replaceChildren(...k) { this.kids = k; }, get children() { return this.kids; } };
   const sheet = { key: `${title.kind}/${title.id}`, title, avail: { local, downloads: [], partial: true }, failed: false, listeners: new Set() };
   ctx.state.sheet = sheet;
   const renderPrimary = ctx.page(title, sheet, title.kind === 'series', false, slot, { hidden: true }, content, { append() {} }, null);

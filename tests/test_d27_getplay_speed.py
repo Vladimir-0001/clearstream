@@ -194,11 +194,13 @@ def test_a_copy_play_kept_paused_is_never_restarted_by_its_force_start(show, fak
                                                                       monkeypatch) -> None:
     """Review M1: qBittorrent 5.1.0's setForceStart(false) starts a stopped torrent (checked on a real one). Back keeps
     the copy paused (/keep); 600 s later the wait's end switched force start off and resumed it, and the kept copy then
-    downloaded whole (sweep_kept deletes only paused ones). Now nothing touches a stopped copy."""
+    downloaded whole (sweep_kept deletes only paused ones). Now nothing touches a stopped copy. Day 29: Back's keep no
+    longer pauses (tests/test_d29_leave_keeps_downloading.py), so the copy is stopped here as one kept paused before
+    day 29, or paused since in Downloads, is."""
     client = show.client
     digest = _forced_wait(client, fake_qbit, media_root)
     assert client.post(f"/api/torrents/{digest}/keep").status_code == 204
-    assert fake_qbit.torrents[digest]["state"] == "stoppedDL"
+    fake_qbit.torrents[digest]["state"] = "stoppedDL"
     monkeypatch.setattr(watch, "PLAY_STAGES_SECONDS", 0.0)  # the wait runs out at the next answer
     _fresh(client)
     client.get(AVAILABILITY, params={"hashes": digest, "plan": "true"})
@@ -566,10 +568,10 @@ def test_a_finished_film_is_still_not_a_members_to_cancel(authed, fake_qbit, med
     assert CUT in fake_qbit.torrents
 
 
-def test_back_during_a_force_on_in_flight_pauses_the_copy_again() -> None:
+def test_back_during_a_force_on_in_flight_undoes_the_force() -> None:
     """Review of the fixes (m-A): Play's first plan ask reads the copy running and sends force start on; Back's /keep
-    pauses it between the read and the call, and 5.1's setForceStart starts a stopped torrent. The force-on now sees
-    the release and undoes itself: force start off, then paused again, and its tag goes."""
+    lands between the read and the call. The force-on now sees the release and undoes itself: force start off, and its
+    tag goes. Day 29 (owner P0): never paused again, as Back's keep no longer pauses (the copy goes on downloading)."""
     import asyncio
     import types
 
@@ -598,8 +600,7 @@ def test_back_during_a_force_on_in_flight_pauses_the_copy_again() -> None:
     state.qbit = Qbit()
     watch._play_stages(state)[digest] = {"added": time.monotonic(), "forced": True}
     asyncio.run(watch.force_now(state, digest, True))
-    assert calls == [("tag", watch.FORCED_TAG), ("force", True), ("force", False), ("pause", None),
-                     ("untag", watch.FORCED_TAG)], calls
+    assert calls == [("tag", watch.FORCED_TAG), ("force", True), ("force", False), ("untag", watch.FORCED_TAG)], calls
 
 
 def test_the_sweep_s_release_never_pauses_a_copy_whose_wait_ran_out() -> None:

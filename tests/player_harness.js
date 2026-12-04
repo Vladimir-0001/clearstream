@@ -36,6 +36,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { clockLimit } = require('./virtual_clock.js');
+const { pinnedDate } = require('./fixed_locale.js');
 
 const APP_JS = path.join(__dirname, '..', 'app', 'static', 'app.js');
 let cached = null;
@@ -199,6 +200,14 @@ function elementClass(document, elements, { mediaEvents = false, recordClasses =
     queue(name) { this.dispatched.push(name); setImmediate(() => this.emit(name)); }
     setAttribute(name, value) { this.attrs[name] = value; }
     getAttribute(name) { return this.attrs[name] ?? null; }
+    // The desk's BLOCKER on #366 (menuItems picks by tag): a list of simple selectors, each maybe a tag with one more
+    // (`button,a[href]`).
+    matches(list) {
+      return list.split(',').some((s) => {
+        const [, tag, rest] = /^(\w*)(.*)$/.exec(s.trim());
+        return (!tag || this.tag === tag) && (!rest || matches(this, rest));
+      });
+    }
     removeAttribute(name) { delete this.attrs[name]; }
     set src(value) { this.attrs.src = value; }
     get src() { return this.attrs.src || ''; }
@@ -463,7 +472,7 @@ function player(options = {}) {
     if (own && ((opts.method === 'DELETE' && !own[2]) || (opts.method === 'POST' && own[2]))) nas.end(own[1], own[2] ? 'park' : 'delete');
     return Promise.resolve(null);
   };
-  class FakeDate extends Date {
+  class FakeDate extends pinnedDate(Date) { // day 30: dates and clock times as CI formats them (fixed_locale.js)
     constructor(...args) { super(...(args.length ? args : [clock])); }
     static now() { return clock; }
   }

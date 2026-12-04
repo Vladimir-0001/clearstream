@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app import engine
+from app import diskguard, engine
 from app.qbit import QbitError
 from app.releases import TIER_ORDER
 
@@ -645,6 +645,12 @@ def _decide(state: Any, race: Race, winner: str, now: float) -> None:
                                     "copies": len(race.copies), "reserve": race.reserve is not None,
                                     "after_s": round(now - race.started, 1),
                                     "steady": sustainable(race.copies[winner], now)})
+    if winner != race.handle:
+        from app import watch
+
+        # Day 30: the press is ready now, on a partner's opening (``rewrite`` shows it as the press's copy). Its stages
+        # line said "unfinished" 600 s later: the press's own copy never got ready (4 of 35 presses, getplay-d12528f).
+        watch.note_race_won(state, race.handle, winner)
 
 
 def observe(state: Any, username: str, kind: str, identity: str, asked: set[str], downloads: list[dict[str, Any]],
@@ -816,6 +822,7 @@ async def _shelve(state: Any, race: Race, digest: str) -> None:
     if not c.partner:
         await _note(state, race.account, digest)  # the press's own copy as the reserve: on disk too (a partner is)
     watch.play_released(state, digest)
+    diskguard.service(state).released(digest)  # #399 S1: the reserve is paused: never the disk guard's to resume
     with contextlib.suppress(QbitError):
         await state.qbit.pause([digest])
         # (round 3, the desk: its own copy's calls only, never the family's: ``watch._force`` names each)
@@ -1019,6 +1026,7 @@ async def _switch(state: Any, race: Race, winner: Copy, reserve: Copy) -> None:
     race.dead.add(winner.digest)
     race.copies.pop(winner.digest, None)
     if await _mine(state, race, winner.digest):
+        diskguard.service(state).released(winner.digest)  # #399 S1: paused after a full disk stopped it: kept so
         with contextlib.suppress(QbitError):
             await state.qbit.pause([winner.digest])
         await asyncio.to_thread(record, state.db, race.account, t.KEPT, str((winner.row or {}).get("name") or
@@ -1057,9 +1065,9 @@ def let_go(state: Any, username: str, digest: str, *, back: bool = False) -> Non
 
 async def _back(state: Any, race: Race, digest: str) -> None:
     """Back on a press whose race has a winner: the winner is released and kept, as ``/keep`` keeps the page's own
-    copy (paused, a ``kept-download`` row, so Play again resumes it and the kept-copy sweep removes it unplayed), if it
-    is still this press's alone (``_ours``, a pause: history False). The reserve goes, unless it is the copy the page
-    just kept or cancelled itself."""
+    copy (a ``kept-download`` row, so Play again waits on it as its own), if it is still this press's alone (``_ours``:
+    history False). Day 29 owner P0: it goes on downloading, unforced, as ``/keep``'s copy does; it was paused. The
+    reserve goes, unless it is the copy the page just kept or cancelled itself."""
     from app import watch
     from app.attribution import record
     from app.routers import torrents as t
@@ -1069,10 +1077,8 @@ async def _back(state: Any, race: Race, digest: str) -> None:
         raw = await _row(state, winner)
         if raw is not None and not t._finished(raw) and await asyncio.to_thread(_ours, state, race, winner, raw):
             # The desk's review: released only when it is still this press's alone, as ``/keep`` does. Released
-            # first, another member's Play wait force-starting the same copy undid its own force and paused it.
+            # first, another member's Play wait force-starting the same copy undid its own force.
             watch.play_released(state, winner)
-            with contextlib.suppress(QbitError):
-                await state.qbit.pause([winner])
             await asyncio.to_thread(record, state.db, race.account, t.KEPT, str(raw.get("name") or winner), winner)
     if race.reserve and race.reserve != digest:
         await _remove(state, race, race.reserve)

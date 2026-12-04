@@ -6,12 +6,13 @@ import asyncio
 import logging
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app import __version__
+from app import __version__, connectors, diskguard, grab, healthnotes, qr
 from app.deps import SessionDep, StateDep
 from app.qbit import QbitError
 from app.storage import VolumeUsage, usage
@@ -31,6 +32,11 @@ class IndexStatus(BaseModel):
     running: bool
     last_run: float | None
     items: int
+    note: str | None = None  # day 31 P0: a library drive gone or many files missing, in plain words (indexer.note)
+    # Day 31 (#401 review): what "Forget them" would remove (the administrator's only): the count its confirmation
+    # names, and the token POST /api/library/forget must send back, so a press acts on exactly these rows
+    forget: int = 0
+    forget_token: str | None = None
 
 
 class SourceHealth(BaseModel):
@@ -108,6 +114,26 @@ class SystemStatus(BaseModel):
     # Day 19 (docs/FRONTEND-PERFORMANCE.md "Day 19: web"): the version of app.js this server serves, the `?v=` its
     # shell names. A page left open for days compares it with its own and reloads when idle (app.js watchRelease).
     release: str | None = None
+    # Day 29 P0 (docs/DOWNLOADS.md "Day 29: the badge on every page"): the asker's own downloads under way, the header
+    # badge's count on every page; None when qBittorrent didn't say in time (the page keeps the count it shows).
+    downloading: int | None = None
+    # Day 31 (docs/OPERATIONS.md "What Clearstream looks after by itself"): downloads paused because the downloads disk
+    # is nearly full, in plain words (diskguard.note); Settings shows it under the storage bars instead of the floor.
+    storage_note: str | None = None
+    # Day 31: a connector key that stopped working (connectors.keys_note), in plain words; shown beside storage_note.
+    keys_note: str | None = None
+    # Day 31 (#390 re-review): downloads qBittorrent stopped (a full disk, or for the administrator an error of their
+    # own), in the header's words (diskguard.stopped); qbittorrent stays "ok" while it answers, so nobody polls at 10 s
+    # for a download stuck for days.
+    downloads_stopped: str | None = None
+    # Day 32, round 2 (#412 review S2): no VPN is set up (grab's "vpn"), so the header says downloads_stopped's words in
+    # place of the download client's; any other downloads_stopped (diskguard's) never hides a client that is down.
+    vpn_off: bool = False
+
+
+def _forget_offer(state: Any, admin: bool) -> dict[str, Any]:
+    offer = state.indexer.forget_offer() if admin else None
+    return {"forget": offer[0], "forget_token": offer[1]} if offer else {}
 
 
 @router.get("/healthz", include_in_schema=True)
@@ -136,6 +162,46 @@ async def readyz(state: StateDep) -> JSONResponse:
 @router.get("/api/system/legal")
 def legal() -> dict[str, str]:
     return {"notice": LEGAL_NOTICE}
+
+
+# The iPhone app's first screen (docs/IPHONE-APP.md): it asks an address this, with no sign-in, before saving it, so a
+# typo or another site reads "That's not a Clearstream server" instead of a strange page. Names the product and its
+# version only: nothing about the library, the accounts or the set-up.
+@router.get("/api/app/hello")
+def app_hello() -> dict[str, str]:
+    return {"app": "clearstream", "version": __version__}
+
+
+PAIR_WORDS = {
+    "title": "Connect your phone",
+    "steps": ["Open the Clearstream app on your phone.", "Tap Scan QR and point the camera at this code.",
+              "Sign in there with your Clearstream account."],
+    "note": "The code holds only this server's address, never a sign-in.",
+}
+
+
+@router.get("/api/app/pair")
+def app_pair(request: Request, _: SessionDep, address: str = "") -> dict[str, Any]:
+    """Settings → Devices → Connect your phone: a QR code of the address this page was opened at (the page sends its
+    ``location.origin``), which the app's Scan QR reads. Only an address this server answers at: the Host the request
+    came to, or one of PUBLIC_ORIGINS. 400 for anything else (a path, a query, a sign-in in the address)."""
+    refused = HTTPException(status_code=400, detail="This page's address can't be shown as a code.")
+    try:
+        parts = urlsplit(address)
+        named = bool(parts.hostname) and parts.port != 0  # a malformed address or port raises ValueError here
+    except ValueError:
+        raise refused from None
+    origin = f"{parts.scheme}://{parts.netloc.lower()}"
+    ours = parts.netloc.lower() == request.headers.get("host", "").lower()
+    if (parts.scheme not in ("http", "https") or not named or parts.username or parts.password
+            or parts.path not in ("", "/") or parts.query or parts.fragment
+            or not (ours or origin in request.app.state.cs.settings.public_origins)):
+        raise refused
+    try:
+        modules = qr.rows(origin)
+    except ValueError:  # longer than a version-10 code holds (a legal 253-character name): words, never a 500
+        raise refused from None
+    return {"address": origin, "modules": modules, **PAIR_WORDS}
 
 
 def page_release(app: Any) -> str | None:
@@ -238,6 +304,26 @@ async def _thread_stage(state: Any, stage: dict[str, float], bounded: list[str],
         return known
 
 
+async def _active_stage(state: Any, stage: dict[str, float], bounded: list[str], username: str) -> int | None:
+    """``torrents.active_count`` for the asker within STATUS_QBIT_WAIT; None when qBittorrent failed a moment ago
+    (``_status_held``: nothing is asked), fails, or is slow."""
+    from app.routers.torrents import active_count
+
+    held = getattr(state, "_status_held", None)
+    if held is not None and time.monotonic() < held[0]:
+        return None
+    started = time.monotonic()
+    try:
+        return await asyncio.wait_for(active_count(state, username), STATUS_QBIT_WAIT)  # its qBittorrent read is shared
+    except QbitError:
+        return None
+    except asyncio.TimeoutError:
+        bounded.append("active")
+        return None
+    finally:
+        stage["active_ms"] = round((time.monotonic() - started) * 1000, 1)
+
+
 def _media_count(state: Any) -> int:
     with state.db.connect() as conn:
         count = int(conn.execute("SELECT COUNT(*) FROM media").fetchone()[0])
@@ -245,30 +331,58 @@ def _media_count(state: Any) -> int:
     return count
 
 
+# The desk's review of #357: a member's free space moves in 10 GiB steps, so a download someone else is running can't be
+# watched filling the disk every 30 s (STORAGE_TTL); the administrator sees the bytes. SECURITY.md, day 30.
+COARSE_BYTES = 10 * 1024**3
+
+
+def _coarse(v: VolumeUsage) -> VolumeUsage:
+    free = v.free_bytes // COARSE_BYTES * COARSE_BYTES
+    return v.model_copy(update={"free_bytes": free, "used_bytes": max(0, v.total_bytes - free)})
+
+
 @router.get("/api/system/status", response_model=SystemStatus)
-async def system_status(request: Request, state: StateDep, _: SessionDep) -> SystemStatus:
+async def system_status(request: Request, state: StateDep, session: SessionDep) -> SystemStatus:
     s = state.settings
     started, stage, bounded = time.monotonic(), dict[str, float](), list[str]()
     known_volumes = getattr(state, "_volume_usage", None)
-    (qbit, qbit_version), volumes, items = await asyncio.gather(
+    (qbit, qbit_version), volumes, items, active = await asyncio.gather(
         _qbit_stage(state, stage, bounded),
         _thread_stage(state, stage, bounded, "disk", lambda: volume_usage(state),
                       None if known_volumes is None else list(known_volumes[1])),
         _thread_stage(state, stage, bounded, "count", lambda: _media_count(state),
                       getattr(state, "_status_items", None)),
+        _active_stage(state, stage, bounded, session.username),
     )
     total = (time.monotonic() - started) * 1000
     if total > STATUS_SLOW_MS or bounded:
         log.warning("slow system status", extra={**stage, "total_ms": round(total, 1), "bounded": bounded})
     checked, failing = source_health(state)
+    admin = bool(state.auth.is_admin(session.username))
+    keys = connectors.keys_note(state) if admin else None
+    # #401 re-review S-A: the library note and Forget's offer read the marked roots from SQLite while a big hold
+    # lasts, so they're built in a worker thread, never on the event loop
+    note, offer = await asyncio.to_thread(lambda: (state.indexer.note(), _forget_offer(state, admin)))
+    vpn_off = qbit != "ok" and grab.downloads_known(state) == "vpn"  # the last reading, never an ask: PT-85's hold
     return SystemStatus(
         version=__version__,
         qbittorrent=qbit,
         qbittorrent_version=qbit_version,
-        storage=[v for v in volumes if v is not None],
+        storage=[v if admin else _coarse(v) for v in volumes if v is not None],
         min_free_bytes=s.min_free_bytes,
-        index=IndexStatus(running=state.indexer.running, last_run=state.indexer.last_run, items=items),
+        # day 31: the database's disk nearly full and (the administrator's) a dead key join the downloads disk's note
+        # (app/healthnotes.py), so Settings shows all of them on its one storage line (app.js reads storage_note only)
+        storage_note=healthnotes.joined(diskguard.service(state).note(admin=admin),
+                                        healthnotes.data_note(volumes, s, admin=admin), keys),
+        keys_note=keys,
+        # day 32, round 2: the header said "Downloads are offline" on an install with no VPN (vpn_off: app.js shows
+        # these words in place of the download client's own)
+        downloads_stopped=grab.VPN_OFF if vpn_off else diskguard.service(state).stopped(admin=admin),
+        vpn_off=vpn_off,
+        index=IndexStatus(running=state.indexer.running, last_run=state.indexer.last_run, items=items,
+                          note=note, **offer),
         sources=SourceHealth(checked=checked, failing=failing),
         legal_notice=LEGAL_NOTICE,
         release=page_release(request.app),
+        downloading=active,
     )

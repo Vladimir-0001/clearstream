@@ -43,8 +43,13 @@ def test_public_endpoints(client: TestClient) -> None:
 
 def test_session_flow(client: TestClient) -> None:
     info = client.get("/api/auth/session").json()
-    assert info == {"authenticated": False, "setup_required": False, "username": None, "csrf_token": None,
-                    "admin": False, "language": None, "languages": None}  # day 28: no account, no language
+    # Day 31: the fields this test is about, not the whole answer (a new field is no failure here).
+    want = {"authenticated": False, "setup_required": False, "username": None, "csrf_token": None,
+            "admin": False, "language": None, "languages": None,  # day 28: no account, no language
+            "subtitle_look": None,  # day 30: nor a subtitle look
+            "avatar": None,  # day 30 P0: nor a picture
+            "firstrun": False}  # day 31: nor the first-run guide (docs/SETUP.md)
+    assert {k: info.get(k) for k in want} == want
 
     bad = client.post("/api/auth/login", json={"username": "admin", "password": "nope"})
     assert bad.status_code == 401

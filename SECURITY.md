@@ -9,7 +9,7 @@ accounts.
 Running it safely:
 
 - The web UI binds to `127.0.0.1` by default. Reach it through your own HTTPS reverse proxy or tunnel.
-- Only the torrent engines use the VPN ([docs/VPN-TUNNEL.md](docs/VPN-TUNNEL.md)); check your exit address after
+- Only the torrent engines use the VPN ([docs/CONNECTORS.md](docs/CONNECTORS.md)); check your exit address after
   setup.
 - Keep `.env`, the VPN key files and your config/data backups private: they work like passwords.
 - Revoke lost devices from Settings.

@@ -43,6 +43,8 @@ class PriorityIntentTests(unittest.TestCase):
         self.engine.entries = {"synthetic": self.entry}
         self.engine.lock = threading.RLock()
         self.engine._resume_waiters = {}
+        self.engine._stop, self.engine._stopping = threading.Event(), False  # (round 10: ``_readd`` reads both)
+        self.engine._alerts_lock = threading.Lock()
         self.engine.cfg = NS(state=self.root, downloads=str(self.root))
         self.engine.ses = NS(remove_torrent=self.remove, add_torrent=self.add)
         self.engine._save_meta = lambda key, entry: None
@@ -119,6 +121,9 @@ class PriorityIntentTests(unittest.TestCase):
 
             def unset_flags(self, flags):
                 self.flags &= ~flags
+
+            def set_flags(self, flags, mask=None):  # (libtorrent's: set_flags(flags[, mask]); day 30 Riptide r6's adopt)
+                self.flags = (self.flags & ~(flags if mask is None else mask)) | flags
 
             def save_resume_data(self, flags=0):
                 if event := control.engine._resume_waiters.get("synthetic"):

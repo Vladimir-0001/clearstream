@@ -28,6 +28,8 @@ const ORIGIN = 'http://clearstream.test';
 const REPLY = Symbol('reply');
 // An answer with its own status (a body alone is a 200).
 const reply = (status, json = null) => ({ [REPLY]: true, status, json });
+// A 200 that isn't JSON (round 11: a subtitle track's WebVTT), sent as it is with its own type.
+const text = (body, type = 'text/plain') => ({ [REPLY]: true, status: 200, raw: body, type });
 
 const chrome = () => [process.env.CHROME, '/opt/google/chrome/chrome',
   path.join(os.homedir(), '.cache/ms-playwright/chromium-1208/chrome-linux64/chrome'),
@@ -131,7 +133,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
     if (url.origin !== ORIGIN) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, session);
     const method = p.request.method, route = url.pathname, query = url.search;
     let status = 200, body, type = 'application/json';
-    if (route === '/' || route === '/index.html' || route.startsWith('/static/')) {
+    // A file from app/static, unless the test answers it itself (a lazy page's file failing to load: #395's review).
+    if (!(route in answers) && (route === '/' || route === '/index.html' || route.startsWith('/static/'))) {
       const file = path.join(STATIC, route === '/' ? 'index.html' : route.slice('/static/'.length));
       if (file.startsWith(STATIC) && fs.existsSync(file) && fs.statSync(file).isFile()) {
         body = fs.readFileSync(file); type = MIME[path.extname(file)] ?? 'application/octet-stream';
@@ -147,13 +150,14 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       }
       const shaped = !!got?.[REPLY];
       status = shaped ? got.status : 200;
-      body = Buffer.from(status === 204 ? '' : JSON.stringify(shaped ? got.json : got));
+      body = Buffer.from(status === 204 ? '' : shaped && got.raw != null ? got.raw : JSON.stringify(shaped ? got.json : got));
+      if (shaped && got.type) type = got.type;
     }
     return cdp.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: status,
       responseHeaders: [{ name: 'Content-Type', value: type }, { name: 'Cache-Control', value: 'no-store' }],
       body: body.toString('base64') }, session);
   };
-  cdp.on('Fetch.requestPaused', (p) => { answer(p).catch(() => {}); });
+  cdp.on('Fetch.requestPaused', (p) => { answer(p).catch((e) => { if (process.env.SB_DEBUG) console.error('ANSWER FAILED', p.request.url, String(e).slice(0, 200)); }); });
   const exited = new Promise((resolve) => proc.once('exit', resolve));
   const close = async () => {
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -248,4 +252,4 @@ function safeJson(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-module.exports = { launch, chrome, reply, DEFAULTS, ORIGIN };
+module.exports = { launch, chrome, reply, text, DEFAULTS, ORIGIN };

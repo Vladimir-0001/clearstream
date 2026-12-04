@@ -195,7 +195,8 @@ function home({ snap }) {
     Date: { now: () => NOW }, JSON, Math, Array, Number, String, Promise,
     history: { state: null, replaceState() {} },
     window: { scrollY: 0, addEventListener() {} },
-    document: { hidden: false, body: Object.assign(new El('body'), { dataset: {} }), addEventListener: ev.add, removeEventListener: ev.remove },
+    document: { hidden: false, body: Object.assign(new El('body'), { dataset: {} }), addEventListener: ev.add, removeEventListener: ev.remove,
+      documentElement: { classList: { contains: (c) => c === 'warm' } } }, // a warm start (day 29 round 9), as before
     inAppShell: () => true, URLSearchParams,
     $: (sel, root) => (root ? root.querySelector(sel) : els[sel] ?? null),
     $$: (sel) => (sel === '.view' ? [els['#view-home']] : []),
@@ -351,7 +352,9 @@ function reachApp() {
   const body = new El('body');
   const calls = { enter: 0, asked: [] };
   const ctx = vm.createContext({
-    document: { hidden: false, body, addEventListener: ev.add, removeEventListener: ev.remove },
+    // A warm start (day 29 round 9): the splash goes at once, as these tests always had it.
+    document: { hidden: false, body, addEventListener: ev.add, removeEventListener: ev.remove,
+      documentElement: { classList: { contains: (c) => c === 'warm' } } },
     window: { addEventListener: win.add, removeEventListener: win.remove },
     navigator: { onLine: true }, Math, Array, Promise,
     $: () => null,

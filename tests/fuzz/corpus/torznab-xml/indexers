@@ -1,0 +1,1 @@
+<indexers><indexer id="one" configured="true"><title>One</title><caps><searching><search available="yes" supportedParams="q"/><tv-search available="yes" supportedParams="q,season,ep"/></searching><categories><category id="2000"/><category id="5000"/></categories></caps></indexer></indexers>

@@ -5,24 +5,19 @@ import { JSDOM } from "jsdom";
 import {
   backScript,
   canReload,
-  ChoiceStore,
-  DEFAULT_SERVER,
-  loadServer,
   Origin,
   ROUTES,
-  SERVERS,
   navigationPolicy,
   parseState,
   routeScript,
-  saveServer,
   trailerFrame,
-  serverBadge,
   trustedPage,
   unreachable,
 } from "../src/navigation";
 import { bridgeScript } from "../src/bridge";
-// The tests below run against the default server (Main); the server tests at the end cover both.
-const ORIGIN: Origin = SERVERS[DEFAULT_SERVER];
+// Day 31: no server is written into the app (src/servers.ts); these stand for two saved servers.
+const ORIGIN: Origin = "https://clearstream.example:8451";
+const OTHER: Origin = "https://clearstream.example:21339";
 const BRIDGE = bridgeScript(ORIGIN);
 const BACK_SCRIPT = backScript(ORIGIN);
 const fixture = readFileSync(
@@ -62,10 +57,7 @@ test("only exact HTTPS origin is internal; external HTTPS requires separate conf
     assert.equal(navigationPolicy(url, ORIGIN), "block", url);
   assert.equal(navigationPolicy(ORIGIN + ".evil.com", ORIGIN), "block");
   assert.equal(
-    navigationPolicy(
-      "https://nas.example.ts.net:8452/",
-      ORIGIN,
-    ),
+    navigationPolicy("https://clearstream.example:8452/", ORIGIN),
     "external",
   );
 });
@@ -98,7 +90,7 @@ test("bridge rejects untrusted messages and never accepts a navigation command",
   for (const url of [
     "https://evil.example/",
     ORIGIN + "/static/app.js",
-    "https://nas.example.ts.net/",
+    "https://clearstream.example/",
   ])
     assert.equal(parseState(good, url, ORIGIN), null);
   for (const data of [
@@ -124,7 +116,16 @@ test("bridge rejects untrusted messages and never accepts a navigation command",
   assert.throws(() => routeScript('home";alert(1)' as never, ORIGIN));
   assert.throws(() => routeScript("home", 'x";alert(1)' as never));
   assert.throws(() => backScript('x";alert(1)' as never));
-  assert.throws(() => bridgeScript("https://evil.example" as never));
+  // Day 31: the bridge is built for the server the person saved, any origin; never for anything that isn't one.
+  for (const bad of [
+    'https://x.example/";alert(1)//',
+    "javascript:alert(1)",
+    "https://user:pw@x.example",
+    "https://x.example/path",
+    "",
+  ])
+    assert.throws(() => bridgeScript(bad as never), bad);
+  assert.doesNotThrow(() => bridgeScript(OTHER));
 });
 test("single document route bridge preserves session and returns through hash history", async () => {
   const { dom, w, messages } = page();
@@ -340,48 +341,6 @@ test("native category switching retains encoded search text, other sections clea
   dom.window.close();
 });
 
-// README "Main by default; Beta for checks we ask for". A fake of App.tsx's file-backed store:
-// `disk` outlives a store, as the documents folder outlives an app restart.
-function fileStore(disk: { text: string | null }, fail = false): ChoiceStore {
-  return {
-    read() {
-      if (fail) throw new Error("unreadable");
-      return disk.text;
-    },
-    write(value: string) {
-      if (fail) throw new Error("unwritable");
-      disk.text = value;
-    },
-  };
-}
-test("the shell opens Main by default, and on a missing or damaged choice", () => {
-  assert.equal(DEFAULT_SERVER, "main");
-  assert.equal(
-    SERVERS.main,
-    "https://nas.example.ts.net:8451",
-  );
-  assert.equal(
-    SERVERS.beta,
-    "https://nas.example.ts.net:21339",
-  );
-  assert.equal(loadServer(fileStore({ text: null })), "main");
-  for (const text of ["", "test", "BETA", '"beta"', SERVERS.beta])
-    assert.equal(loadServer(fileStore({ text })), "main", text);
-  assert.equal(loadServer(fileStore({ text: "beta" }, true)), "main");
-});
-test("a saved choice of Beta survives a restart, and so does switching back", () => {
-  const disk = { text: null as string | null };
-  saveServer(fileStore(disk), "beta");
-  assert.equal(loadServer(fileStore(disk)), "beta"); // a new store: the app restarted
-  assert.equal(loadServer(fileStore({ text: "beta\n" })), "beta");
-  saveServer(fileStore(disk), "main");
-  assert.equal(loadServer(fileStore(disk)), "main");
-  assert.doesNotThrow(() => saveServer(fileStore(disk, true), "beta"));
-});
-test("only Beta is labelled in the shell; Main shows no label", () => {
-  assert.equal(serverBadge("beta"), "Beta");
-  assert.equal(serverBadge("main"), null);
-});
 test("link classification and the origin guard follow the chosen server; the other one is external", () => {
   const good = JSON.stringify({
     type: "state",
@@ -391,8 +350,8 @@ test("link classification and the origin guard follow the chosen server; the oth
     authenticated: true,
   });
   for (const [chosen, other] of [
-    [SERVERS.beta, SERVERS.main],
-    [SERVERS.main, SERVERS.beta],
+    [OTHER, ORIGIN],
+    [ORIGIN, OTHER],
   ] as const) {
     assert.equal(navigationPolicy(chosen + "/#/library", chosen), "internal");
     assert.equal(navigationPolicy(other + "/#/library", chosen), "external");
@@ -415,8 +374,8 @@ test("the bridge and the injected navigate/back scripts act only on the chosen s
   };
   // A bridge built for one server stays silent on the other.
   for (const [chosen, other] of [
-    [SERVERS.beta, SERVERS.main],
-    [SERVERS.main, SERVERS.beta],
+    [OTHER, ORIGIN],
+    [ORIGIN, OTHER],
   ] as const) {
     const wrong = open(other + "/#/home", bridgeScript(chosen));
     assert.equal(wrong.messages.length, 0);
@@ -424,35 +383,32 @@ test("the bridge and the injected navigate/back scripts act only on the chosen s
     wrong.dom.window.close();
   }
   // On Beta's page with Beta's bridge (the owner switched), Main's scripts do nothing; Beta's own do.
-  const { dom, w, messages } = open(
-    SERVERS.beta + "/#/home",
-    bridgeScript(SERVERS.beta),
-  );
+  const { dom, w, messages } = open(OTHER + "/#/home", bridgeScript(OTHER));
   assert.ok(messages.length > 0);
-  w.eval(routeScript("library", SERVERS.main));
+  w.eval(routeScript("library", ORIGIN));
   await tick();
   assert.equal(w.location.hash, "#/home");
-  w.eval(routeScript("library", SERVERS.beta));
+  w.eval(routeScript("library", OTHER));
   await tick();
   assert.equal(w.location.hash, "#/library");
-  w.eval(backScript(SERVERS.main));
+  w.eval(backScript(ORIGIN));
   await tick();
   await tick();
   assert.equal(w.location.hash, "#/library");
-  w.eval(backScript(SERVERS.beta));
+  w.eval(backScript(OTHER));
   await tick();
   await tick();
   assert.equal(w.location.hash, "#/home");
   dom.window.close();
 });
-test("when beta doesn't answer, the page says so in one sentence with one way out", () => {
-  assert.deepEqual(unreachable("beta"), {
-    title: "Beta isn’t answering.",
-    text: null,
-    action: "Open Main",
-    switchTo: "main",
+test("a server that doesn't answer is named, with Try again, and the other saved server if there is one", () => {
+  const main = { name: "Home", origin: ORIGIN },
+    beta = { name: "Beta", origin: OTHER };
+  assert.deepEqual(unreachable(beta, main), {
+    title: "Can’t reach Beta",
+    text: "Check that Tailscale is connected (if you use it) and the server is on, then try again.",
+    action: "Try again",
+    switchTo: main,
   });
-  const main = unreachable("main");
-  assert.equal(main.switchTo, null);
-  assert.equal(main.action, "Try again");
+  assert.equal(unreachable(main, null).switchTo, null);
 });

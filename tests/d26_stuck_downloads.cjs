@@ -52,8 +52,9 @@ test('a part-downloaded copy nobody shares says so in plain words, with the next
   assert.match(r.meta, /73%/, 'how far it got stays');
   assert.equal(r.speed, '', 'no "Waiting for sources" or a time left beside it');
   assert.equal(r.panel.hidden, false);
-  assert.match(text(r.panel), /^No one is sharing this copy right now\./);
-  assert.equal(r.another.href, '#/search?q=Nosferatu', 'Try another version: the search, then Get & play, on the press');
+  // Day 30 (DOWNLOADS.md "Day 30: Downloads in family words"): one plain sentence and one thing to do.
+  assert.equal(text(r.panel), 'Waiting for a source.Find another copy');
+  assert.equal(r.another.href, '#/search?q=Nosferatu', 'Find another copy: the search, then Get & play, on the press');
   // Not stuck (moving again, or not yet past the server's wait): the panel goes and the chip is qBittorrent's.
   const waiting = row({ state: 'stalledDL' });
   assert.equal(waiting.chip, 'Waiting for sources');

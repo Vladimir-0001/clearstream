@@ -1,6 +1,6 @@
 # Opening engine: deadline-based Get & play
 
-Day 29 follow-up: [file-priority intent across handle swaps](days/day29-engine-priority-intent.md)
+Day 29 follow-up: [file-priority intent across handle swaps](days/archive/day29/day29-engine-priority-intent.md)
 records the asynchronous-priority evidence, bounded fix and validation status.
 
 Status: design, prototype and service skeleton (opening-engine team, day 27, 2026-11-27), then phase 2, the engine
@@ -339,7 +339,7 @@ switched on its own, and each is measured on against off below.
     elsewhere. Phase 2 builds it.
 - **Inside the VPN:** the trackers are reached through `tun0` only (`outgoing_interfaces`), behind gluetun's
   firewall. Their names resolve through gluetun's DNS-over-TLS. So the engine mounts the same `resolv.conf` as
-  qBittorrent (`${VPN_CONFIG_DIR:-./volumes/vpn}/resolv.conf`, added to the compose change).
+  qBittorrent (`/etc/vpn/resolv.conf`, added to the compose change).
 - **Not measurable offline:** the Jetson swarm has no internet. Phase 4's real-download test measures it, with
   `num_seeds` and `num_leechs` in the stage line.
 - DHT and PEX stay on.
@@ -690,7 +690,7 @@ Additions only. gluetun, qBittorrent, Bitmagnet, the published ports and the bac
 +      target: /run/engine
 +      bind:
 +        create_host_path: false
-+    - ${VPN_CONFIG_DIR:-./volumes/vpn}/resolv.conf:/etc/resolv.conf:ro      # gluetun's DNS, as qBittorrent mounts it
++    - /etc/vpn/resolv.conf:/etc/resolv.conf:ro      # gluetun's DNS, as qBittorrent mounts it
 +    read_only: true
 +    tmpfs:
 +    - /tmp:size=16m
@@ -1529,7 +1529,8 @@ warm; the app then keeps warms on qBittorrent.
 ## Running it
 
 **The service** (`opening_engine/`: `plan.py`, `vpn.py`, `handover.py`, `adopt.py`, `trackers.py` and
-`trackers.txt`, `api.py`, `engine.py`, `__main__.py`, `Dockerfile`, `requirements.txt`):
+`trackers.txt`, `warm.py`, `dhtstate.py`, `lease.py`, `api.py`, `engine.py`, `__main__.py`, `Dockerfile`,
+`requirements.txt`):
 - Build it from `clearstream-nas/`: `scripts/ci/build-engine-image.sh [--check]` (tag `clearstream-engine:<the
   opening_engine tree's hash>`; prints the image ID). 150 MB on amd64, 175 MB on arm64.
 - Its settings are listed in `opening_engine/__main__.py`'s docstring. Production's are in the compose change above.
@@ -1537,6 +1538,8 @@ warm; the app then keeps warms on qBittorrent.
   - `tests/test_opening_engine.py`, 25 tests, no libtorrent needed: the deadline plan, the kill switch, the hand-over
     choice, and the API's shapes and refusals over TCP and the Unix socket.
   - `tests/test_opening_engine_adopt.py`, 16, no libtorrent: trackers, the restart's decisions, retiring.
+  - `tests/test_opening_engine_dht_state.py` (12, day 30): the DHT's known nodes across a restart and a tunnel
+    change, on a loopback DHT; 3 need libtorrent.
   - `tests/test_opening_engine_lt.py` (11) and `tests/test_engine_contract.py` (14 checks × 3 backends): the real
     engine; they skip without libtorrent, so run them with `--libtorrent`:
     `scripts/sandbox/pytest-ffmpeg51.sh --ci --libtorrent --image clearstream-nas:release-66d16c9
@@ -1934,3 +1937,534 @@ Left, for a round 10 or a follow-up:
 - **NITs:**
   - `log.exception` prints exception text, which may hold a path.
   - "Every acting step" overstates it for `_finish_hand_over` (in the docs and SECURITY.md).
+
+## Round 10 (day 29): a resume that gets data again, the desk's round-9 review, two parallel-only flakes
+
+The engine team, on the tip `befa5b5c` (`6d244b6` plus the day-29 kit PR #326, which touches no engine or app file).
+Production's engine still runs the old image `c78e6843` (`clearstream-engine:running-20261202`); this round ships
+with rounds 4-9 as one engine image. It changes only `opening_engine/` and its tests, no app file.
+
+Each finding was checked against the code first, and all held, except that the brief's suggested fix for the resume
+(a re-announce and dialling the known peers) was measured and doesn't work alone (below). Tests are in
+`tests/test_opening_engine_r10.py` on real libtorrent 2.0.11 (`--libtorrent`), and one test in
+`tests/test_opening_engine_lt.py` is rewritten. "Before" is `6d244b6`'s engine: there, 7 of the 9 new tests fail
+for the reason each names, and the 2 guards pass (`~/.local/state/clearstream/engine-r10/fail-before-6d244b6.txt`).
+
+### 1. A copy paused and resumed through the engine got no data for 60 s
+
+**Evidence** (the P0 resume team, `~/.local/state/clearstream/p0-resume/before-on.log`): with production's flags,
+the kit's promise 7 left Get & play's wait, which paused the copy, then pressed Play again. `/resume` answered 204,
+but the engine got no byte from the kit's one seeder in 45 s ("nobody was sending it after 45 s"), and no first frame
+came in 180 s.
+
+**Cause, measured on real libtorrent** (a throwaway probe,
+`~/.local/state/clearstream/engine-r10/probe-resume-nudges.txt`). A 24 MiB film from one seeder at 512 KiB/s: the
+copy is paused once data flows, and resumed once the pause has closed the seeder's connection. Data came back
+**63.0 s** after the resume in all four cases: with nothing done, with `force_reannounce`, with `connect_peer` to the
+seeder, and with both. A pause closes every peer connection, and libtorrent dials a peer it was connected to only
+`min_reconnect_time` later. That is 60 s by default, and production's engine runs without `CLEARSTREAM_ENGINE_GREEDY`
+(checked read-only: the engine container's environment names neither it nor the DHT), so it has the default.
+`connect_peer` doesn't get around it on a handle that knew the peer. A torrent added again does: its peer list is
+fresh, and it dials at once. That is why the tunnel change's re-add (`_readd`) works.
+
+**Change** (`Engine.pause`, `_tick`, `_readd`, `_announce`): a start of a copy the engine had paused marks it
+(`Entry.redial`). The next tick adds it again from its resume data with the tunnel change's own swap (`_readd`:
+fresh resume data, the pause and file priorities kept, `_swap`'s fallback and park), then announces it to its
+trackers and the DHT and dials the peers it had (`_announce`). It never runs during a hand-over; it runs once the
+claim is free. The same goes for the hand-over's own resume when a copy turns out not to be ready (`release` had
+paused it). A start of a copy that isn't paused (the app's force starts) changes nothing.
+
+Who calls it: Play again after Back on a copy that Back paused (on the tip, before the P0 resume team's change
+ships), Downloads' resume, and the race waking a paused reserve (`race._wake`), which hit the same 60 s.
+
+| Test | Before | After |
+|---|---|---|
+| `test_a_copy_paused_and_resumed_through_the_engine_gets_data_again_from_its_one_seeder` | no 1 MiB within 30 s of the resume | passes. The same probe as above, after: the first byte within the first 1 s look, and 1 MiB more **3.0 s** after the resume, 3 of 3 (63.0 s before; `probe-resume-after.txt`) |
+| `test_a_start_of_a_copy_that_isn_t_paused_never_adds_it_again` (guard) | passes | passes: the same handle |
+
+### 2. The desk's round-9 MAJOR: a delete during a finishing hand-over was undone
+
+**Checked:** after a restart mid hand-over, `_adopt` dropped the parked record and started `_finish_hand_over`, with
+no entry and no record left. A member's delete then answered "not found", and the app deleted the copy in qBittorrent
+(`app/engine.py` `delete` always deletes there too). The thread waited for qBittorrent to finish a copy it no longer
+had, gave up after `hand_over`'s 600 s, and parked it again without checking anything. The next minute's retry
+resumed the deleted copy from its state.
+
+**Change:**
+- `Engine._finishing[key] = job` under `self.lock`, where the parked record is dropped.
+- `remove` asks `_remove_finishing` first. It cancels the job and forgets the state under the lock, and the delete
+  answers 200. The files are qBittorrent's (it lists the copy), and the app's delete there removes them.
+- `_finish_hand_over` doesn't start a cancelled job. It forgets the state, or parks the copy again, only while it is
+  still the same job (`self._finishing.get(key) is job`) and not cancelled.
+- `handover.hand_over` stops waiting once its job is cancelled: in the recheck wait for a delete with files, and in
+  the wait for "done" for any cancel. The existing contract is kept: a job cancelled before the add is still added
+  and then deleted with its files, and a cancel without files still finishes qBittorrent's steps.
+
+| Test | Before | After |
+|---|---|---|
+| `test_a_delete_during_a_restart_s_finishing_hand_over_is_never_undone` (hand-over wait 3 s, not 600 s) | parked again (`Decision("wait", "the hand-over's rest failed …")`), and the retry would resume it | not parked, state gone, the next retry adds nothing, qBittorrent gets no add |
+
+### 3. The desk's round-9 MAJOR: shutdown's 5 s tick join timed out under a busy tick
+
+**Checked:** `_readd_all` waited up to 5 s per copy for resume data, and the parked retry's qBittorrent calls take up
+to 10 s, neither checking `_stop`. `_readd`'s swap guard didn't check `_stopping`, and nor did the retry's add.
+
+**Change:**
+- `_readd_all` stops between copies, and `_readd` stops inside its wait, once `_stop` is set.
+- `_readd`'s guard includes `self._stopping`, as `_fresh`'s does.
+- The parked retries stop between copies. `_adopt`'s `still()` is false once shutdown has begun, so a retry that was
+  already in its qBittorrent call adds nothing: the copy stays parked, its state on disk for the next start.
+- One `_alerts_lock` serializes every `pop_alerts` and its dispatch (`_pump`: the tick, `_readd`'s wait and
+  shutdown), so even a timed-out join never has two threads popping alerts.
+
+| Test | Before | After |
+|---|---|---|
+| `test_shutdown_never_leaves_a_busy_tick_swapping_handles_after_its_pause` (3 copies, each re-add's resume wait held for its full 5 s) | the tick was still running when shutdown returned, and went on swapping | the tick has ended when shutdown returns; no handle changes after |
+| `test_a_parked_retry_s_slow_qbittorrent_call_never_restores_the_copy_after_shutdown` (a 7 s qBittorrent answer) | the copy was added after shutdown's pause and save | still parked, its state kept |
+
+### 4. The desk's two round-9 MINORs
+
+| Finding | Change | Test (before → after) |
+|---|---|---|
+| `_remove_parked` isn't exception-safe | The parked record is dropped, then everything else runs in a `try`, with `_forget` in its `finally`. The save path is `os.fsdecode`d, and a path libtorrent can't take (`ValueError`) only skips the file removal. | `test_a_parked_copy_s_delete_forgets_its_state_whatever_its_resume_data_holds` (resume data whose save path isn't UTF-8). Before: `UnicodeDecodeError`, and the state stayed. After: no error, record and state gone. |
+| `_adopt_safely` parks again on any exception | Under `self.lock`, only while `self.parked.get(key) is was` and there's no live entry. It also logs the exception's type, not its text (the desk's NIT: the text may hold a path). | `test_a_failed_minute_retry_never_parks_again_a_copy_a_member_deleted_meanwhile`. Before: parked again. After: not parked. Guard: `test_a_failed_restore_without_a_delete_still_waits_parked` passes on both. |
+
+### 5. The engine's two parallel-only flakes (KNOWN-FLAKES rows removed)
+
+**`test_a_finished_film_is_handed_over_once_…` (CI 3617): a real second hand-over thread.** CI's log
+(`~/.local/state/clearstream/engine-r10/ci-3603.log`, task 3603) shows the second try raising `Unknown` in
+`release()`, so the entry was already gone. The tick loops over a list of the entries taken before the first
+hand-over thread let the copy go, and that thread gives its claim back only after the removal. So the claim was free
+again, and the tick started a second thread on the dead entry. With no re-add, that thread only logged an error.
+With the same hash added again in that window (a press of the same release), its `release()` found the **new** copy
+and paused it, and nothing resumed it.
+- **Change** (`_tick`): after taking the claim, the tick checks the entry is still the engine's own
+  (`self.entries.get(key) is entry`). If not, the claim goes back and no thread starts. This needs no timing: the
+  first thread removes the entry before it gives the claim back.
+- **Test:** `test_a_tick_never_starts_a_second_hand_over_on_a_copy_the_first_already_let_go` runs the first
+  hand-over to its end between the tick's list and its claim, then adds the hash again. Before: "the new copy was
+  paused" (flags 536 & 16), and two tries. After: one try, the new copy running, one qBittorrent add.
+
+**`test_two_members_on_two_episodes_of_one_pack_…` (CI 3615): the test's own timing.** It read the pieces once a
+second, and its seeder was there before the first focus. Under load, the poll that saw both openings came seconds
+late, with E1 whole by then. Also, libtorrent may have queued E1's blocks in sequential order before a late focus.
+- **Rewritten:** the seeder joins only after both focuses. The order libtorrent finished the pieces in (its
+  `piece_finished_alert`s) decides, not when the test looked: each opening's last piece comes before E1 is whole.
+- The per-poll check that every missing opening piece holds a deadline is kept.
+
+### Tests, images and the gate
+
+**The engine image** of this tree: `clearstream-engine:d29-engine-r10`,
+`sha256:0c7d56f53537af455e0220477b44471f80077bcc02b977e23e867faafd763d7c`, 150,164,639 bytes.
+`build-engine-image.sh --check` found 0 of 6,089 files differing. It is tagged by name because the tree is
+uncommitted; the desk's build of the merged commit gets that commit's own 12-hex tag and ID. An earlier build,
+`sha256:5714e5e5…`, checked `_stop` where the final one checks `_stopping`, which differs only at shutdown (below). It
+ran the first two production-flags runs and was then deleted.
+
+**The gate** (`~/.local/state/clearstream/engine-r10/gate/`):
+- **Kit and app:** the tip's kit (`--wait-slot`, the isolated source), with the lead's day-29 window settings
+  (`SBX_MAX=4`, `--calm 10`). The app is `clearstream-nas:release-6d244b6`: `app/` is byte-identical in
+  `befa5b5c` plus this round, so that image is the merge result's app. The engine is this tree's, through
+  `SBX_ENGINE_IMAGE`.
+- **Load:** the 1-minute load ran 4.7-39 (other teams' suites), so most checks carry the kit's "taken above load 8"
+  mark.
+- **Counts:** every run is counted, and none was void.
+
+| Run | Engine | Result |
+|---|---|---|
+| promises 1, 2, 3, 6, production's flags (`--deadline-engine`, greedy, race) | `5714e5e5…` | 4 kept, 0 broken; promise 2's late checks SKIP (they need the fake qBittorrent); a WebKit start wedge (the named kit WARN, counted apart from the drop verdict); press → first frame 6.13 s |
+| the same | `0c7d56f5…` (final) | 4 kept, 0 broken, the same SKIPs; press → first frame 4.44 s |
+| promises 1, 2, 3, 6, flags off | (none: no engine with the flag off) | 4 kept, 0 broken, 0 not checked; press → first frame 4.32 s |
+| promise 2, `--slow-catalog 25`, production's flags | `5714e5e5…` | kept; press → first frame 3.90 s; first key → first frame 34.6 s (the WARN: 27.6 s of it the slow catalog's answer) |
+| the same | `0c7d56f5…` (final) | kept; press → first frame 8.44 s; first key → first frame 39.1 s (27.6 s of it the catalog) |
+| promise 2, `--slow-catalog 25`, flags off | (none) | kept; press → first frame 4.16 s; first key → first frame 35.0 s (27.6 s the catalog) |
+
+Promises 7 and 8 aren't on the tip (`NAMES` is 1-6).
+
+**End to end, the resume:** the P0 resume team's promise 7 ("leave and return": their kit, read-only from their
+unmerged worktree). It ran with production's flags and the tip's app, whose Back pauses the copy. The tip's engine
+(`9ae12426d47f`, rounds 4-9) and this one were alternated:
+
+| Run | Engine | Second press → first frame (Chrome, WebKit) | On return |
+|---|---|---|---|
+| p7-ctl | tip | none in 180 s, none | "paused" |
+| p7-r10 | round 10 | 5.58 s, 1.09 s | "paused" |
+| p7-ctl2 | tip | none, none | "paused" |
+| p7-r10b | round 10 | 4.32 s, 7.36 s | "paused" |
+
+With this engine every press again reaches its first frame, within promise 7's 30 s. Promise 7 still says FAIL in
+all four runs because the title says "paused" on return. That's the tip app's Back pausing the copy, which the P0
+resume team's app change removes (their flags-off run says the same words). It isn't the engine's.
+
+**Tests** (`pytest-ffmpeg51.sh --ci --libtorrent`, the CI image `release-6d244b6-l`):
+- **The engine's files on the final tree:** `test_opening_engine*.py`, the contract, the router, the greedy and race
+  engine tests, the kit's engine test, the timing lint, the testmap and the privacy scan. **315 passed**, 20 xfailed
+  (the named `FakeOpening` drifts), 0 failed.
+- **An earlier run on the build before:** round 6's swap test failed there. It stops the tick with `_stop` and runs
+  `_readd_all` itself, and that build's new checks read `_stop`, so its swaps were skipped. The checks now read
+  `_stopping`, which only shutdown sets.
+- **ruff 0.11.8:** the changed files are clean.
+- **The whole suite** (every `tests/test_*.py`, the final tree, 17:48-18:28 UTC, load 3.8-9.5): **3,891 passed**, 0
+  failed, 138 skipped, 20 xfailed (`suite2.log`). An earlier start was stopped by hand at 1 % for the host's load and
+  isn't counted.
+
+**One failure, counted:** in a later run of the 108 test files that read these docs (1,356 passed, 1 failed;
+`docs-tests.log`), the new resume test failed in its **setup**, before any pause. "Not within 30 s: data from the
+seeder": the engine never reached the loopback tracker. Its first four announces, 0.5-11 s after the kill switch's
+first resume, were all skipped as "unreachable", and after four failures libtorrent backs off for minutes. That is
+older than this round: CI 3600 and 3603 show the same skips (1-3 of them) in other `_lt` tests. A probe of 36 starts
+(3 at once, `probe-startup-*.txt`) reached the tracker every time within about 1 s, with 1-2 skips each, so it is
+rare and wasn't reproduced. Of the 14 runs of this test on this tree, this is the only failure. It is next item 2.
+
+**The parallel repeat** (`repeat.sh`, 18:29-18:35 UTC): `test_opening_engine_lt.py` and `test_opening_engine_r10.py`
+in 3 containers at once, 3 rounds (the runner has neither xdist nor pytest-repeat). **9 of 9 runs passed**, 25 of 25
+tests each. A repeat can't show the old handed-over-once race, which needs one interleaving. The round-10 test forces
+that interleaving instead, so it fails on `6d244b6` every time.
+
+**Not done:**
+- **The Jetson's private swarm:** its 6 cores were busy with two CI jobs, and its CI image has no Python dependencies
+  (CI builds them per job). The resume was measured on real libtorrent in the loopback swarm and end to end in the
+  kit (above).
+- **A real-download re-measure** of a resume: the desk's, after the engine ships.
+- `add()` of a hash whose hand-over a restart is finishing (two clients on one file) is older than this round and
+  unchanged: the app routes such an add to qBittorrent, which lists it.
+- `_finish_hand_over` handles only `QbitError`. Any other exception ends the thread with the job still in
+  `_finishing`: a delete still cancels it, but nothing retries it before the next start.
+- `opening_engine/plan.py:99` is 121 characters (ruff E501). It is older than this round and untouched here.
+
+**Next, ranked:**
+1. Ship this engine with rounds 4-9 (the desk). After the deploy, read the first resumes in the engine's log: the
+   `resume <hash>` swap, and data again within seconds.
+2. **A torrent added just after the engine's start can lose every scheduled announce** ("unreachable", above). A
+   production restart adds the restored copies at that same moment. Measure it on the Jetson with a cold start, and if
+   it holds, announce again on `listen_succeeded` for every copy added since the rebind.
+3. Promise 7 with the P0 resume team's app change and this engine together: expected PASS (their app no longer
+   pauses on Back; this engine resumes the copies other paths still pause).
+4. The restored copy's adopted path (round 9's NIT, `Entry.adopted_to` isn't in the meta).
+
+## Round 11 (day 29 P0): two adds of one copy at once
+
+The copy-rank fix team, 2026-12-02, on 3623bf1 (the brief's SHA; `origin/main` was the
+same). The app half and the measured evidence are in GET-AND-PLAY.md "Day 29 P0: the warm that took the press's copy".
+
+**The symptom (production, engine r10-3623bf1, 20:56 UTC):** greedy's warm of a copy and a press's Play add of the
+same copy reached the engine 4 ms apart. The engine kept the warm. The press's add was answered "Ok.", and the app
+logged no "opening engine add failed" line. The app's `PENDING_WAIT` rescue moved the add to qBittorrent 20 s later
+("never listed a Play add … not listed"). By then the warm held the swarm's peers, and the press died at metadata.
+
+**The mechanism (checked against the code and the test):** `Engine.add` looked for a held torrent before
+`ses.add_torrent` and outside `self.lock`. Both adds passed that look. libtorrent 2.0.11 gave the second add the first
+one's handle without raising, and the locked block then skipped the second add's entry (`if key not in
+self.entries`). The API answers "Ok." whenever `add` returns a key. The brief's step 4 said the engine refused the
+press's add, but a refusal would have been a 400 and the app would have fallen back at once. Only an add that comes
+after the first one's entry exists was refused.
+
+**The change (`Engine.add`):** the look for a held torrent and `ses.add_torrent` now run together under `self.lock`
+(an RLock). Other session calls already run under it (`remove`, the hand-over's release), so there's no new lock
+order. The second add of a copy at the same moment now waits for the first one's entry and is refused like any later
+add: "a warm holds this torrent", or "this torrent is held" when the second is the warm. A plain repeat of a Play add
+over a Play add still answers its key, as before.
+
+- Round 1 put a second look after the session's add instead. The merge desk's review (#336, MAJOR) found that it
+  covered one order only. When the warm's `add_torrent` ran first (with its flags: upload mode, not sequential) but
+  the Play add took the lock first, the Play entry was built on the warm's handle. `_shape` lifts upload mode only for
+  warms, so that press would download nothing. Round 3 replaced the second look with the lock.
+
+**Test:** `tests/test_opening_engine_r11.py`, deterministic interleavings on real libtorrent: both add orders (warm
+first, Play first), times both lock orders. A session proxy holds the first add inside `add_torrent` until the
+second add either reaches the session (it takes the lock after the first) or runs to its end (it takes the lock
+first), with a 2 s cap, because the lock now keeps the second waiting. The assertions:
+- the second add is refused with the right message;
+- the first add's entry is its own;
+- a Play entry never sits on an upload-mode handle.
+
+| Head | Result |
+|---|---|
+| 3623bf1 | all 4 cases fail with `DID NOT RAISE` |
+| Round 2's b7ae1eb | the 2 "second takes the lock first" cases fail (`the second add was not refused`) |
+| Now | all 4 pass |
+
+**Ships with:** the engine image (the app half needs no engine change). With the app half alone, a press no longer
+races its own account's warm. This round covers any remaining case, such as a warm whose start began before another
+account's press of the same copy: that press now goes to qBittorrent at once, not after 20 s.
+
+## Day 30: a DHT that starts warm
+
+The Riptide × Bitmagnet team, 2026-12-03, on production's app 6bff553a. The owner asked whether Riptide could be
+"persistent or like working in tandem with bitmagnets dht indexer". The Bitmagnet half is in
+[LOCAL-INDEX.md "Day 30: what Bitmagnet knows about a copy's swarm"](LOCAL-INDEX.md). Evidence:
+`~/.local/state/clearstream/riptide-bitmagnet-d30/`.
+
+**The premise, confirmed.** Nothing saved libtorrent's DHT between runs (no `save_state`, `session_params` or
+`dht_state` anywhere in `opening_engine/`). It's worse than the brief guessed: the routing table is lost on every
+**tunnel change** too.
+- libtorrent 2.0.11 keeps a routing table per listen socket. The kill switch's `rebind` sets `listen_interfaces` to ""
+  and back, which closes the sockets.
+- On loopback, in the engine's own image (`dht_probe.py`): 8-9 nodes before a re-bind, 0 at 0.1-5 s after, and 1 at
+  10 s.
+
+**Production's DHT after a restart** (the engine's log, read-only: `docker logs --tail 3000` and the two deploy logs
+before it, 232 metadata lines from 11-29 to 12-03):
+
+| Restart (UTC) | DHT nodes at the first press | Its metadata |
+|---|---|---|
+| 12-02 11:41 (the server's reboot; qBittorrent was still refusing connections) | **5**, 48 min later | 0.6 s (7 of 10 trackers answered) |
+| 12-02 20:42 (r10 deploy) | 102, 8.7 min later; 214 at 9.2 min | 3.4 s |
+| 12-03 02:13 (r11 deploy) | 187, 8.9 min later | 2.0 s |
+| Warm (any press later in a run) | 320-369 | median 1.5-1.9 s |
+
+During the tunnel storm of 11-29 14:44-15:02 (186 re-binds), the engine logged 0 DHT nodes.
+
+**Does a cold DHT slow the first press? Not measurably today.** Metadata time by DHT size, over the 232 presses:
+- under 250 nodes: 8 presses, median about 2 s;
+- 250-330: 64 presses, 1.5 s;
+- over 330: 160 presses, 1.9 s.
+
+No press had 0 trackers answering. The curated trackers (9 of 10 answer) find the peers and the metadata, so the DHT is
+the fallback for when they don't: a tracker outage, a copy the trackers don't know, or a run whose DHT never
+bootstrapped (12-02 11:41). The sandbox can't measure the ramp itself (its network has no route out), so the change
+also logs it in production (below).
+
+**The change** (`opening_engine/dhtstate.py`; `Engine._dht_keep`, `_dht_seed`, `_tick`, `_alert`, `shutdown`):
+- Every 300 s (`SAVE_EVERY`) and at shutdown, the table's nodes are written to `state/dht.json`: at most 256, as
+  `{"v": 1, "nodes": [[ip, port], ...]}`, 0600, written whole and renamed. A re-bind keeps them in memory first.
+- A smaller table never replaces a bigger list unless it holds at least 16 nodes (`worth_saving`), so a cold start
+  like 12-02 11:41 (5 nodes) can't wipe a warm list.
+- Each `listen_succeeded_alert` (the start, every tunnel change) adds the known nodes back with
+  `session.add_dht_node`. They only add to the four routers, never replace them. A missing, corrupt or foreign file
+  starts the DHT from the routers, as before, and is logged by exception type only.
+- Two log lines measure the warm-up: `dht: N nodes 30 s after the tunnel came up (M known from before)`, and the same
+  at 120 s. After the first production restart they show the cold-vs-warm difference this team couldn't measure in a
+  sandbox. Read them in `docker logs --tail 50 clearstream-engine`.
+- `CLEARSTREAM_ENGINE_DHT_STATE=0` turns it off; the default is on.
+- **The desk's review of #359** (fixed on the branch):
+  - `load` reads at most 64 KiB (`MAX_FILE`; 256 nodes take about 13 KB) and treats any exception as "no file": a
+    file of deep nesting raised `RecursionError` out of `Engine.__init__`, a crash loop.
+  - `shutdown` writes `dht.json` after the copies' resume data, so a stalled disk delays the DHT's file, never the
+    resume data, before the 30 s `stop_grace_period`.
+  - No node is a LAN, loopback, link-local, multicast, unspecified or reserved address (10/8, 172.16/12, 192.168/16,
+    100.64/10, fc00::/7; v4-mapped v6 unwrapped), from the file or the table, and a host is always an IP string
+    (`_node`; `ALLOW_LOCAL` lets the tests' loopback DHT through). The socket is tun0's, so this is defence in depth.
+  - The table's nodes top up the known list (`merge`: the table's first, then the known ones it lacks, at most 256)
+    instead of replacing it, so a rebind's few router nodes never push out the warm list.
+  - The known nodes are added once per rebind (`DHT_SEED_ONCE`), not once per socket's `listen_succeeded_alert`.
+  - Left as is: `dhtstate.save` and `Engine._write_whole` are two copies of one helper.
+- **Why `add_dht_node`, not `session_params`:** a new session built from `read_session_params` with the saved DHT state
+  had 0 nodes after 10 s on loopback. The same nodes given to `add_dht_node` gave 12 nodes within 0.5 s, both after a
+  re-bind and in a new session (`dht_probe.py`).
+- **Privacy:** the file holds DHT nodes' addresses (strangers on the internet): no info-hash, no account and no time.
+  It stays in the engine's state folder, and no API serves it. Bucket placement follows the engine's own node id, not
+  what was looked up.
+
+**Tests** (`tests/test_opening_engine_dht_state.py`, 12, and 3 from the desk's review; the real engine on a loopback DHT of 8 libtorrent sessions):
+
+| Test | Base 6bff553a | Now |
+|---|---|---|
+| a restarted engine's DHT starts with the nodes it knew | fails: "not within 20 s: the restarted engine's DHT has the saved nodes back" (0 nodes) | passes |
+| a tunnel change keeps the DHT's nodes | fails: "not within 20 s: the re-bound socket's DHT has the known nodes back" (0 nodes) | passes |
+| with the switch off nothing is saved or added (guard) | fails: no `dht_state` setting | passes |
+| 9 pure tests: compact v4/v6 decoding, a 0600 round trip, corrupt or foreign files start clean (5 cases), bad entries skipped, a cold table never replaces a warm list | pass (pure guards) | pass |
+
+- libtorrent 2.0.11 runs no DHT on a socket listening on the device `lo`, only on `127.0.0.1` (5 variants probed), so
+  the test's engine listens on `127.0.0.1:0`. Production listens on `tun0`, which has the DHT (320-369 nodes in its
+  log).
+- The test also relaxes the DHT's IP rules (one node per /24 per bucket, no loopback) for loopback only. Production
+  keeps libtorrent's defaults.
+
+**Not done:**
+- Bitmagnet's own DHT node (3334/udp, in the same namespace) as a bootstrap node for the engine. It answers
+  `find_node` with a crawler's large table, but trying it needs a probe inside production's namespace, which this team
+  may not run.
+- The node id isn't kept. Each restart takes a new one, as before.
+
+## Day 30: Riptide round 6, the pack episode's held first piece
+
+The Riptide round-6 team, 2026-12-03 20:17-21:00 UTC, read on c4c0a285 (production's app; the local
+`origin/main`) with the engine image `clearstream-engine:c50c53634272`'s libtorrent 2.0.11.
+Evidence: `~/.local/state/clearstream/riptide-r6/` (`probe1-5.txt`, `probes/`, the engine log's tail).
+
+**The symptom** (round 5's re-measure, `~/.local/state/clearstream/getplay-3e9e680/REPORT.md` "The slow episodes"):
+in 6 of the 8 episode presses over 30 s, the episode file's first piece was the opening's last missing piece for
+21-45 s while the copy ran at 2-21 MB/s. **The hypothesis:** in a season pack that piece straddles the previous
+(unselected) file and so misses the deadline or the priority.
+
+**The hypothesis doesn't hold.**
+- **The engine places the pieces by the file's offset.** `plan.Span.pieces`, `plan.opening` (the head and the tail
+  guess) and `lease.wanted` all compute `(offset + byte) // piece_length`, so a file that starts mid-piece gets its
+  shared first piece, and its shared last piece, as deadline pieces. The "head pieces" count is by offset too.
+- **libtorrent keeps a shared piece wanted** (`probes/prio.py`, real libtorrent in the engine's image): files at
+  priority 0, 4, 0 make the shared pieces priority 4 (the higher file's), never 0. `set_piece_deadline` raises them to
+  7, and setting the neighbours to 0 again leaves them there.
+- **The rig doesn't reproduce it** (`tests/engine_swarm.py`'s loopback swarm, the real `Engine`): with a 3-file pack
+  where the episode starts half a piece into its first piece, against the same pack aligned, through a Play add and a
+  pick warm adopted before its metadata, the episode's first piece came in 1.6-3.0 s and the whole opening by 4.1 s in
+  every run (`probe3.txt`, 12 runs with a 24 KiB/s peer beside a 4 MiB/s seed). Straddled and aligned were the same.
+  A pick warm focused and then adopted took 1.5-1.7 s in 6 runs with one seed (`probe1.txt`).
+- The engine's log has no per-piece lines (it logs metadata, errors and restarts), so production can't say which
+  pieces were asked for, or when.
+
+**What the evidence does show** (none of it shown to cause 21-45 s):
+1. **Every first copy in round 5 ran without the warm's head start.** The engine's metadata lines against the
+   app's `play add steps`: in all 36 presses (films too) the warm was adopted 0.5-10.4 s *before* it had its
+   metadata. The driver presses right after it opens the sheet, so the greedy layer prefetched nothing, and every copy
+   was a magnet fetched at the press.
+2. **An adopted warm is never sequential.** A warm is added with `play: false`, and `adopt_warm` sets neither
+   `sequential_download` nor `entry.play` (so there's no engine guess window on metadata either). A Play add is
+   sequential. So in round 5, 33 of 34 first copies fetched by rarest-first behind the deadlines.
+3. **A pack's selection takes the opening's top priority away.** libtorrent applies a file priority on its disk
+   thread and then recomputes every piece's priority from the files. A deadline piece set before that completes drops
+   from 7 to 4. `plan.Deadlines.diff` sends a deadline only once (or earlier), so the engine never raises it again. In
+   the rig, 2-5 of 8 pack runs per variant showed opening pieces back at 4.
+4. **Production's engine runs libtorrent's default request settings** (`CLEARSTREAM_ENGINE_GREEDY` isn't set:
+   `request_queue_time` 3 s, `strict_end_game_mode` on).
+
+**The rig's numbers for items 2 and 3** (`probe5.txt`: 4 seeds at 1.5 MiB/s each, a 64 MiB episode in 512 KiB pieces,
+a 4 MiB opening plus the tail guess, the warm adopted before its metadata, 8 runs each, every run counted):
+
+| Variant | Opening in, median (range) | Share of the file in by then |
+|---|---|---|
+| Film, adopted warm | 6.0 s (5.0-11.1) | 20 % |
+| Pack episode, adopted warm (today) | 7.5 s (5.0-12.6) | 22 % |
+| + the opening raised back to 7 | 7.3 s (4.5-8.5) | 21.5 % |
+| + sequential, and raised back to 7 | **4.8 s** (3.5-9.1) | 15 % |
+
+Sequential download saves about 2.7 s here. Re-raising the priority alone saves nothing measurable. Neither explains
+a 21-45 s hold.
+
+**A kit trap found on the way:** the engine's session refuses a second connection from one IP (libtorrent's
+default), and every loopback seeder is 127.0.0.1. So a rig with several `Seeder`s connects only the first one that
+dials. The first probe's "slow peer holds the first piece for 34-50 s" (9 of 18 runs) was runs where only the slow
+seed got in (`probe2.txt`'s peer lists). The later probes set `allow_multiple_connections_per_ip` on the engine for
+the test only.
+
+### Round 2: the change (the lead's decision: items 1-3 of the investigation as one engine change)
+
+1. **The held opening piece, logged once** (`opening_engine/held.py`; `Engine._holds`, `_log_held`, called from
+   `_refresh`). For each focus window, the lowest missing piece of its opening (`plan.opening`) is timed. When one
+   has been the first missing piece for `HELD_LOG_S` (10 s) while the copy downloads (`download_rate > 0`, and not a
+   warm), one INFO line, once per piece:
+
+   ```
+   held opening piece 0d1e2f3a: piece=12 file=1 offset_mod=32768 piece_length=65536 held_s=21.3 priority=4
+   deadline=overdue:19.5s blocks=none:1,requested:2,writing:1,finished:1 holders_kBps=[24] copy_kBps=6100 peers=2
+   sequential=false adopted_warm=true
+   ```
+
+   - `offset_mod` is the file's `offset % piece_length` (not 0: its first piece is shared with the file before it).
+   - `deadline` is `none`, `set`, or `overdue:Ns`.
+   - `blocks` comes from `get_download_queue()` (`not-started`: no block in flight).
+   - `holders_kBps` is the download rate of each peer one of its requested blocks waits on. Only rates are logged,
+     never an address.
+   - The bookkeeping runs under the entry's lock (`focus` refreshes from the API's thread too). The three libtorrent
+     reads (`get_download_queue`, `get_peer_info`, `piece_priority`) happen only when a line is due. An adopt clears
+     the warm's holds, so a held piece is timed from the press, never from the warm's time on the sheet (the desk's
+     review); a restart adds a Play copy, an adopted warm too, back as sequential (meta `play`).
+2. **An adopted warm is a Play copy** (`adopt_warm`): `sequential_download` and `entry.play = True`, saved in its
+   meta. `_swap` sets sequential for every Play copy, since an adopted warm's resume data may predate the flag. An
+   adopted pick warm also sets `told`, so the engine doesn't guess the largest file (another episode of the pack)
+   before the app's focus names the episode. A film warm adopted before its metadata now gets the engine's own guess
+   on metadata, as a Play add does. A warm that's never adopted is unchanged: not sequential, `play` false.
+3. **Deadline pieces go back to priority 7** (`Engine._raise`, every refresh): a missing piece with a deadline whose
+   priority is above 0 and below 7 is raised again. A piece at 0 stays there: its file is unwanted, and libtorrent
+   dropped its deadline.
+
+**The kit** (`tests/engine_swarm.py`): `Running` sets `allow_multiple_connections_per_ip` on the engine's session for
+tests, kept through later settings applies. `Running.connected(key, *seeders)` dials each seeder and fails unless all
+of them are peers. Tests that use it give the seeders no tracker, so every connection is one the engine dialled and
+shows the seeder's listen port.
+
+**Tests** (`tests/test_opening_engine_riptide_r6.py`, 12; real libtorrent 2.0.11 on loopback for 7 of them):
+
+| Test | Base c4c0a285 | Now |
+|---|---|---|
+| an adopted warm fills its episode in order behind the opening (focused, then adopted) | fails: "107 pieces in, only the first 0 contiguous" | passes |
+| the same, adopted before its metadata, then selected (round 5's path) | fails: "103 pieces in, only the first 17 contiguous" | passes |
+| the opening is back at priority 7 after the select | fails: "the opening at 7: [4, 4, …]" | passes |
+| the same after the adopt's `prioritize_files` | fails: "the opening at 7: [4, 4, …]" | passes |
+| a held opening piece is logged once, with numbers only | fails: no line within 30 s | passes |
+| the kit connects every loopback seeder | fails: "every seeder connected … peers []" | passes |
+| a warm never adopted stays out of Play's order (guard) | passes | passes |
+| 5 pure tests of the line's parts: due once after 10 s while downloading, not while stalled, the lowest missing piece, the blocks by state, the line's exact text without an address | pass | pass |
+
+The in-order test's first base run (focused, then adopted) had the episode's own first piece, which was straddled and
+had a deadline, still missing with 107 of its pieces in. That is round 5's symptom. A probe of the same path with the
+seeder joining 1.5 s after the adopt brought that piece in 1.0 s in 6 of 6 runs, both straddled and aligned
+(`probe6-base.txt`). So it's a timing case, not a mechanism shown. The probe did show the adopt drops the opening from
+7 to 4 in 6 of 6 base runs, and that it stays at 7 with the change (`probe6-mine.txt`).
+
+**Validation** (2026-12-03 21:04-21:45 UTC; evidence in `~/.local/state/clearstream/riptide-r6/`):
+- **The engine suite on the Jetson** (`scripts/ci/jetson-pytest.sh`, all 21 `tests/test_*engine*.py` files, CI's
+  image with the pinned libtorrent): 306 passed, 20 xfailed, 0 failed (`jetson-engine-suite-2.txt`).
+  - The first run had 1 failure: `test_opening_engine_priority_intent.py`'s fake handle had no `set_flags`, which the
+    adopt now calls. The fake now takes libtorrent's `set_flags(flags[, mask])`.
+- **The engine image:** `clearstream-engine:riptide-r6-aab252ae` (`scripts/ci/build-engine-image.sh --tag`), image
+  `sha256:34a023c77cc5`.
+- **The family-promise gate on the merge result:** production's app `clearstream-nas:release-c4c0a28` (the same image
+  ID production runs) with this engine. Every run is counted:
+
+| Run | Promises | Press → first frame (promise 2) |
+|---|---|---|
+| All three flags on (`--deadline-engine`, GREEDY, RACE) | 8 kept, 0 broken; promise 2's two late checks not run (they need the fake qBittorrent, which `--deadline-engine` replaces) | 5.44 s |
+| Flags off | 8 kept, 0 broken, 0 not checked (3 checks taken above load 8) | 4.09 s |
+| `--only 2 --slow-catalog 25`, flags on | kept, plus the same two late checks not run; WARN first key → frame 37.3 s | 7.90 s |
+| `--only 2 --slow-catalog 25`, flags off | kept; WARN first key → frame 35.0 s (at load 14) | 5.34 s |
+| Control: the same slow-catalog flags-on gate with production's engine `c50c53634272` | kept, the same two not run; WARN 39.0 s | 9.69 s |
+
+The slow-catalog WARN is the catalog's 27.5 s search answer that the gate injects. It's the same with production's
+engine and with the flags off, so it isn't this change. Each run's `up.log` names its engine image.
+
+**Next, ranked:**
+1. **The next re-measure reads the new line** (`docker logs clearstream-engine | grep "held opening piece"`) for every
+   press over 30 s, and compares episode times against round 5.
+2. **The driver presses before the warm has its metadata** in 36 of 36 presses, so round 5 measured Get & play with
+   greedy's prefetch effectively off. A family member reads the sheet first. A re-measure arm that waits until the
+   warm has its metadata (or 10 s on the sheet) would measure what members get.
+3. **Measure `CLEARSTREAM_ENGINE_GREEDY=1`** on production's next re-measure (shorter request queues, no strict end
+   game), since libtorrent's time-critical requests stop at a fastest peer's 2 s queue.
+
+### Regression check (2026-12-04 00:00-01:00 UTC): does the sequential adopt slow a whole download?
+
+**The question:** CI 4125 (job 4437, PR head 9efd47a7, which contains #372) failed once in
+`tests/test_engine_contract.py::test_an_adopted_warm_is_an_ordinary_listed_copy_in_the_save_path[engine]` with
+"not within 60 s: the download" (61.6 s) and passed alone. Does #372's sequential adopt slow a whole-file download?
+Evidence: `~/.local/state/clearstream/riptide-r6/regress/`; read on 5f9a9bda (the local
+`origin/main`, with #372 and #374).
+
+**The answer: no slowdown, and the stall didn't reproduce.**
+
+| Run (Jetson, CI's image) | Failures | The test's time |
+|---|---|---|
+| The test alone, `--repeat 10 -n 4`, at 5f9a9bda | 0 of 10 | ~5 s |
+| The whole contract file, `--repeat 10 -n 4`, at 5f9a9bda | 0 of 10 rounds | median 5.60 s (5.08-5.61) |
+| The same with #372's adopt change reverted (no `sequential_download`, no `entry.play`) | 2 of 10 rounds, both in another test (`test_file_priorities_round_trip…`, a getter lag; KNOWN-FLAKES.md) | median 5.55 s (4.61-5.62) |
+| The contract's own scenario timed (add → metadata → adopt → whole), `-n 4`, 80 runs, at 5f9a9bda | 0 over 15 s | all under the 75 s cap |
+| The same at `-n 6`, 120 runs, beside a CI job (load 4) | 0 over 15 s | median 7.09 s, max 12.09 s (add to whole) |
+
+- **Sequential download doesn't slow a full download here.** A Play copy fetches the same pieces in a different
+  order, so the time is the swarm's: 5.60 s against 5.55 s on a 1.5 MiB pack at 512 KiB/s.
+- **A 60 s stall isn't slowness.** 61.6 s for a 3 s download means the copy stopped getting data, and 60 s is
+  libtorrent's `min_reconnect_time` for dialling a peer it was connected to.
+- **Ruled out:** a warm that finishes while `adopt_warm` checks it. Its `is_finished` check is synchronous and its
+  `prioritize_files` is applied later, so the warm could finish and drop its seed in between, missing the fresh-handle
+  path. Forced (the adopt sees "not finished" on a finished warm whose seed had gone), the download still finished in
+  9.1 s. Seen normally: 9.3 s.
+- **In 400 CI job logs (from 12-01)** this test failed once: 1 of 13 pytest jobs since #372, 0 of 170 before. One
+  event isn't enough to say (p ≈ 0.07), and the Jetson didn't reproduce it in 330 runs.
+
+**Production:** no change. A copy doesn't finish later. A warm that's never adopted is still non-sequential with
+`play` false, so warms don't hog (`test_a_warm_never_adopted_stays_out_of_plays_order`). Only the press's own copy is
+sequential, as every Play add has been since phase 2.
+
+**"Sequential for the head, then rarest-first"** isn't proposed: no slowdown was measured that it would fix, and the
+deadlines already place the opening and the window ahead of playback.
+
+**Changed (tests only, nothing weakened):**
+- `tests/engine_swarm.py` `copy_facts(engine, key)`: a copy's missing pieces, state, finished, peers, seeds,
+  connections, rate, flags, file priorities, warm/fresh/adopted, deadlines and each peer's port, rate and queue, plus
+  `net_facts`.
+- The contract's `Real.finish` appends it to "not within 60 s: the download", so the next failure says whether the
+  swarm went quiet or the copy stopped asking.
+- Guard: `test_the_kit_s_download_timeout_message_says_what_the_copy_looked_like` (the helper runs only when a test
+  has already failed, so a broken helper would hide the evidence).
+- Validation: Jetson, `test_opening_engine_riptide_r6.py` and `test_engine_contract.py`: 67 passed, 20 xfailed,
+  0 failed. ruff is clean.

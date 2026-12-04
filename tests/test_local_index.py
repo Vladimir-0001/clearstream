@@ -221,7 +221,8 @@ def test_typed_search_answers_from_the_local_index_first(net):
 
 def test_connections_lists_the_local_index_and_it_cannot_be_replaced_or_removed(net):
     listed = net.client.get("/api/catalogs").json()
-    assert [c["id"] for c in listed] == ["catalog_local_index", "catalog_agg"]
+    # Day 32: the bundled public-domain source is listed after them (docs/SOURCES.md)
+    assert [c["id"] for c in listed] == ["catalog_local_index", "catalog_agg", "internet_archive"]
     assert listed[0]["local"] is True and listed[0]["health"]["status"] == "unknown"
     body = {"id": "catalog_local_index", "name": "x", "url": "http://other.example/api"}
     assert net.client.put("/api/catalogs", json=body).status_code == 409

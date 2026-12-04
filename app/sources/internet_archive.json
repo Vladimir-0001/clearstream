@@ -10,10 +10,10 @@
       "rights": {
         "license_name": "Public domain or Creative Commons (declared per item)",
         "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
-        "statement": "Rights are as declared by the uploader on archive.org; queries are restricted to items with a Creative Commons/public-domain license URL or curated public-domain collections. Review the item page and license before downloading or redistributing; public-domain status can differ by jurisdiction.",
+        "statement": "Films come only from archive.org's curated public-domain film collections (Feature Films, Public Domain Movies, the Prelinger Archives); other media also from items whose uploader declared a Creative Commons or public-domain license. Review the item page and license before downloading or redistributing; public-domain status can differ by jurisdiction.",
         "evidence_url": "https://archive.org/about/terms.php",
         "reviewed_by": "Clearstream maintainers (bundled default)",
-        "reviewed_on": "2026-09-30"
+        "reviewed_on": "2026-12-04"
       },
       "media_types": ["video", "audio", "text", "software", "image"],
       "default_media_type": "other",
@@ -25,14 +25,14 @@
       ],
       "query": {
         "param": "q",
-        "template": "({query}) AND mediatype:({media_type}) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(prelinger OR feature_films OR publicdomainmovies OR opensource_movies OR librivoxaudio))",
+        "template": "({query}) AND {media_type}",
         "empty_value": "*:*",
         "sanitize": "lucene",
         "max_length": 200
       },
       "media_type_filter": {
-        "values": {"video": "movies", "audio": "audio OR etree", "text": "texts", "software": "software", "image": "image"},
-        "any": "movies OR audio OR etree OR texts OR software OR image"
+        "values": {"video": "mediatype:(movies) AND collection:(feature_films OR publicdomainmovies OR prelinger)", "audio": "mediatype:(audio OR etree) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(librivoxaudio))", "text": "mediatype:(texts) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(librivoxaudio))", "software": "mediatype:(software) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(librivoxaudio))", "image": "mediatype:(image) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(librivoxaudio))"},
+        "any": "((mediatype:(movies) AND collection:(feature_films OR publicdomainmovies OR prelinger)) OR (mediatype:(audio OR etree OR texts OR software OR image) AND (licenseurl:(*creativecommons.org* OR *publicdomain*) OR collection:(librivoxaudio))))"
       },
       "pagination": {
         "style": "page",

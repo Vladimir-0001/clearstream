@@ -8,11 +8,55 @@ x-logging: &id001
     max-buffer-size: 4m
     max-size: 10m
     max-file: '3'
+# The default stack for a new install: `docker compose up -d --build` (README "Quick start", docs/SETUP.md). It starts
+# the init step, the app and gluetun. Without a VPN, gluetun refuses to start (on purpose, below) and qBittorrent,
+# which lives inside it, isn't started at all: the app, sign-in, the setup guide and your own files work, downloads stay
+# off until Settings → Connectors has a VPN. Nothing here names a particular household's hosts or host files; a
+# maintainer's own additions go in a second file given with -f (deployment/owner/compose.owner.yml is the example).
 services:
+  init:
+    # Makes the folders below and gives them to PUID:PGID before anything else starts, so a fresh clone needs no
+    # mkdir or chown (the day-31 stranger walkthrough: a missing secrets folder, then root-owned config that crash-looped
+    # the app). It changes only folders that are root-owned and hold no files (what Docker itself makes for a missing
+    # bind mount), never your library. Then it exits. app/volumes_init.py; scripts/init-volumes.sh does the same by hand.
+    image: clearstream-nas:local
+    pull_policy: never  # the app's own image, built by the app service below
+    user: '0:0'
+    entrypoint:
+    - python
+    - -m
+    - app.volumes_init
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      # Written to config/clearstream/qbit-password for the app; empty: the one there, or a new random one.
+      CLEARSTREAM_QBIT_PASSWORD: ${CLEARSTREAM_QBIT_PASSWORD:-}
+      CLEARSTREAM_QBIT_USERNAME: ${CLEARSTREAM_QBIT_USERNAME:-admin}  # the name it gives a new qBittorrent
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}:/volumes/config
+    - ${DATA_ROOT:-./volumes/data}:/volumes/data
+    - ${CACHE_ROOT:-./volumes/cache}:/volumes/cache
+    - type: bind
+      source: ${DOWNLOADS_ROOT:-./volumes/downloads}
+      target: /volumes/downloads
+      bind:
+        create_host_path: false  # as the app's below
+    read_only: true
+    network_mode: none
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    cap_add:
+    - CHOWN
+    - DAC_OVERRIDE
+    - FOWNER
+    restart: 'no'
+    logging: *id001
   app:
     build:
       context: .
-    image: clearstream-nas:rackett-compat-20261028
+    image: clearstream-nas:local
     container_name: clearstream-app
     restart: unless-stopped
     user: ${PUID:-1000}:${PGID:-1000}
@@ -25,8 +69,12 @@ services:
       CLEARSTREAM_DOWNLOADS_DIR: /downloads
       CLEARSTREAM_QBIT_URL: http://qbittorrent:8080
       CLEARSTREAM_QBIT_SAVE_PATH: /downloads
-      # Bitmagnet shares Gluetun's VPN namespace. Use '-' so an explicit empty value still disables the index.
-      CLEARSTREAM_LOCAL_INDEX_URL: ${CLEARSTREAM_LOCAL_INDEX_URL-http://gluetun:3333/torznab/api}
+      # The password the init step keeps and gives a new qBittorrent (app/volumes_init.py): no temporary password to
+      # fish out of a log, no qBittorrent page to reach. A Compose secret can take its place (below).
+      CLEARSTREAM_QBIT_PASSWORD_FILE: ${CLEARSTREAM_QBIT_PASSWORD_FILE:-/config/qbit-password}
+      # A Bitmagnet "local index" isn't part of this stack, so none by default (docs/LOCAL-INDEX.md to add yours; it
+      # shares gluetun's VPN namespace, e.g. http://gluetun:3333/torznab/api). Where films come from: docs/SOURCES.md.
+      CLEARSTREAM_LOCAL_INDEX_URL: ${CLEARSTREAM_LOCAL_INDEX_URL-}
       CLEARSTREAM_CACHE_DIR: /cache
       # Stream segments in RAM: on the NAS drive each converted stream wrote and re-read them through the same
       # disk driver as the films. Old segments are pruned, so 3 GB holds a dozen viewers (docs/CONTINUITY.md).
@@ -35,8 +83,11 @@ services:
       CLEARSTREAM_DIRECT_PORT: '8001'
       # Secrets from files instead of the environment (docs/SECURITY.md "Secrets"): create the files (mode 0600),
       # uncomment the app's `secrets:` below and the matching top-level entries, and empty the plain variables.
-      # CLEARSTREAM_QBIT_PASSWORD_FILE: /run/secrets/clearstream_qbit_password
+      # (CLEARSTREAM_QBIT_PASSWORD_FILE=/run/secrets/clearstream_qbit_password in .env for the qBittorrent one.)
       # CLEARSTREAM_ADMIN_PASSWORD_HASH_FILE: /run/secrets/clearstream_admin_password_hash
+      # Day 31 (docs/CONNECTORS.md): the Cloudflare and Tailscale sidecars reach the app from the edge network, so
+      # their X-Forwarded-For is trusted from that subnet too (only those two and the app are on it).
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1},${CLEARSTREAM_EDGE_SUBNET:-172.31.240.0/28}
     # secrets:
     # - clearstream_qbit_password
     # - clearstream_admin_password_hash
@@ -52,6 +103,8 @@ services:
     - ${CONFIG_ROOT:-./volumes/config}/clearstream:/config
     - ${DATA_ROOT:-./volumes/data}:/data
     - ${CACHE_ROOT:-./volumes/cache}/clearstream:/cache
+    # Never created by Docker: a downloads drive that isn't mounted fails the start instead of filling the system
+    # disk. The default folder ships with the repository (volumes/downloads/.gitkeep), so a fresh clone has it.
     - type: bind
       source: ${DOWNLOADS_ROOT:-./volumes/downloads}
       target: /downloads
@@ -67,8 +120,10 @@ services:
     cap_drop:
     - ALL
     depends_on:
-      qbittorrent:
-        condition: service_healthy
+      # Only the init step: the app starts whether or not a VPN is set up, so Settings → Connectors can set one up
+      # (downloads wait for it). Day 32: it no longer names qBittorrent, whose failed start stopped `up` before the app.
+      init:
+        condition: service_completed_successfully
     healthcheck:
       test:
       - CMD
@@ -83,9 +138,15 @@ services:
     logging: *id001
     networks:
     - backend
+    - edge
   qbittorrent:
     image: qbittorrentofficial/qbittorrent-nox:5.1.0-1
     container_name: clearstream-qbittorrent
+    # Started only once a VPN is set up: Settings → Connectors' Switch (the host helper) or by hand, both
+    # `docker compose up -d --force-recreate gluetun qbittorrent` (naming it starts it). In the default `up` it waited
+    # for a gluetun that can't be healthy without a VPN, and that failure stopped the whole `up` (docs/SETUP.md).
+    profiles:
+    - vpn
     restart: unless-stopped
     environment:
       QBT_LEGAL_NOTICE: confirm
@@ -103,8 +164,10 @@ services:
       read_only: false
       bind:
         create_host_path: false
-    - ${VPN_CONFIG_DIR:-./volumes/vpn}/resolv.conf:/etc/resolv.conf:ro
-    - ${VPN_CONFIG_DIR:-./volumes/vpn}/qbit-vpn-entrypoint.sh:/vpn-entrypoint.sh:ro
+    # Inside gluetun's namespace 127.0.0.1 is gluetun's own DNS, so lookups go through the tunnel too; and qBittorrent
+    # starts only once the tunnel is up (scripts/vpn/: files in this repository, not on the host).
+    - ./scripts/vpn/resolv.conf:/etc/resolv.conf:ro
+    - ./scripts/vpn/qbit-vpn-entrypoint.sh:/vpn-entrypoint.sh:ro
     tmpfs:
     - /tmp:size=64m
     security_opt:
@@ -132,8 +195,12 @@ services:
     - /bin/sh
     - /vpn-entrypoint.sh
   flaresolverr:
+    # Only for a Jackett or Prowlarr you run yourself on the backend network (docs/SOURCES.md): Clearstream never
+    # calls it. `docker compose --profile flaresolverr up -d` starts it.
     image: ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767
     container_name: clearstream-flaresolverr
+    profiles:
+    - flaresolverr
     restart: unless-stopped
     environment:
       LOG_LEVEL: info
@@ -204,35 +271,173 @@ services:
     sysctls:
       net.ipv6.conf.all.disable_ipv6: '1'
       net.ipv6.conf.default.disable_ipv6: '1'
+    # Day 31 (docs/CONNECTORS.md "Bring your own VPN"): any provider gluetun supports. The provider, its server
+    # choice and port forwarding come from gluetun.env, which Settings → Connectors writes (or you write by hand:
+    # the guide has the lines); each key or password is a 0600 file in the same folder, read through *_SECRETFILE.
+    # An install made before day 31 (the owner's production included) runs scripts/vpn-migrate.py FIRST: it writes
+    # gluetun.env and the key files from the running gluetun (docs/CONNECTORS.md "Upgrading: migrate first").
+    env_file:
+    - path: ${DATA_ROOT:-./volumes/data}/secrets/access/vpn/gluetun.env
+      required: false
+    # Fail closed (docs/CONNECTORS.md "No VPN, no downloads"): without a gluetun.env that Clearstream or the migration
+    # wrote (it sets CLEARSTREAM_VPN=1), gluetun exits at once, before its own start. It never turns healthy, so
+    # qBittorrent (which waits for that) never starts in its namespace: nothing gets out except through a tunnel.
+    entrypoint:
+    - /bin/sh
+    - -c
+    - |
+      if [ "$${CLEARSTREAM_VPN:-}" != 1 ] || [ ! -s /run/secrets/clearstream-vpn/gluetun.env ]; then
+        echo "clearstream: VPN not configured (no gluetun.env); downloads stay off. Settings > Connectors, or scripts/vpn-migrate.py (docs/CONNECTORS.md)." >&2
+        exit 78
+      fi
+      exec /gluetun-entrypoint "$$@"
+    - gluetun
     environment:
-      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-custom}
-      VPN_TYPE: wireguard
-      # SERVER_CITIES: <optional, your provider's server city>
       WIREGUARD_ALLOWED_IPS: 0.0.0.0/0
       FIREWALL: 'on'
+      # Pinned here so no gluetun.env can turn them off (#378 S6): environment: wins over env_file.
+      FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: 'on'
+      FIREWALL_OUTBOUND_SUBNETS: ''
+      DNS_KEEP_NAMESERVER: 'off'
       FIREWALL_INPUT_PORTS: '8080'
       DNS_UPSTREAM_RESOLVER_TYPE: dot
       DNS_UPSTREAM_RESOLVERS: cloudflare
       DNS_UPSTREAM_IPV6: 'off'
       HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
-    secrets:
-    - wireguard_private_key
-    - wireguard_addresses
     networks:
       backend:
         aliases:
         - qbittorrent
+    depends_on:
+      init:
+        condition: service_completed_successfully  # the vpn folder below exists and the app can write it
     volumes:
-    - ${VPN_CONFIG_DIR:-./volumes/vpn}/post-rules.txt:/iptables/post-rules.txt:ro
+    # Made by the init step, owned by PUID (the app writes it). A missing one is created by Docker (as root, which the
+    # init step then fixes) rather than failing the whole `up`.
+    - ${DATA_ROOT:-./volumes/data}/secrets/access/vpn:/run/secrets/clearstream-vpn:ro
+    # Day 31 (OPERATIONS.md "What Clearstream looks after by itself"): gluetun had no log cap, so Docker kept its log
+    # forever. It writes about 12 lines per failed health check and restart (315 restarts on 11-29, 2,055 on 11-19).
+    logging: *id001
+  # ---- Day 31: Settings → Connectors (docs/CONNECTORS.md). Started only by Connect (the host helper) or by hand. ----
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.1
+    container_name: clearstream-cloudflared
+    profiles:
+    - cloudflare
+    restart: unless-stopped
+    user: ${PUID:-1000}:${PGID:-1000}  # reads the 0600 token the app wrote
+    command:
+    - tunnel
+    - --no-autoupdate
+    - --metrics
+    - 0.0.0.0:2000  # /ready, which Settings → Connectors reads on the edge network
+    - run
+    - --token-file
+    - /run/secrets/cloudflare/token
+    volumes:
+    # A folder, never the file itself: the app replaces the token atomically (a new inode), which a file bind would
+    # never show. connect-cloudflare recreates the container, so a replaced token is the one it runs with.
+    - type: bind
+      source: ${DATA_ROOT:-./volumes/data}/secrets/access/cloudflare
+      target: /run/secrets/cloudflare
+      read_only: true
+      bind:
+        create_host_path: false
+    read_only: true
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    logging: *id001
+    networks:
+    - edge  # the app only: whatever ingress the dashboard sets, this reaches Clearstream and the internet
+  tailscale:
+    image: tailscale/tailscale:v1.104.7  # stable, as the host tailscaled
+    container_name: clearstream-tailscale
+    profiles:
+    - tailscale
+    restart: unless-stopped
+    user: ${PUID:-1000}:${PGID:-1000}  # userspace networking needs no root; reads the app's 0600 files
+    hostname: ${CLEARSTREAM_TAILSCALE_NAME:-clearstream}
+    environment:
+      TS_AUTHKEY: file:/config/authkey
+      TS_HOSTNAME: ${CLEARSTREAM_TAILSCALE_NAME:-clearstream}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: 'true'  # no NET_ADMIN, no /dev/net/tun
+      TS_SERVE_CONFIG: /config/serve.json  # Serve (tailnet only) or Funnel, rewritten by the page; reloaded live
+      TS_SOCKET: /tmp/tailscaled.sock
+      TS_ENABLE_HEALTH_CHECK: 'true'
+      TS_LOCAL_ADDR_PORT: 0.0.0.0:9002  # /healthz, which Settings → Connectors reads on the edge network
+    volumes:
+    - ${CONFIG_ROOT:-./volumes/config}/tailscale:/var/lib/tailscale
+    # A folder (authkey, serve.json), never single files: "Your tailnet only" replaces serve.json atomically, and a
+    # file bind kept showing the old AllowFunnel: true (the desk's probe, #378 B1). tailscale reloads it by itself.
+    - type: bind
+      source: ${DATA_ROOT:-./volumes/data}/secrets/access/tailscale
+      target: /config
+      read_only: true
+      bind:
+        create_host_path: false
+    tmpfs:
+    - /tmp:size=16m,mode=1777
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    logging: *id001
+    networks:
+    - edge
+  gluetun-check:
+    # Test connection: a throwaway gluetun from the saved, not yet applied set-up (vpn-candidate), which the host
+    # helper starts, reads the log of ("Public IP address is …", "port forwarded is …") and removes. No ports, no
+    # other service in its namespace: the live VPN and downloads are untouched.
+    image: qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    container_name: clearstream-gluetun-check
+    profiles:
+    - vpn-check
+    cap_add:
+    - NET_ADMIN
+    devices:
+    - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: '1'
+      net.ipv6.conf.default.disable_ipv6: '1'
+    env_file:
+    - path: ${DATA_ROOT:-./volumes/data}/secrets/access/vpn-candidate/gluetun.env
+      required: true
+    environment:
+      WIREGUARD_ALLOWED_IPS: 0.0.0.0/0
+      FIREWALL: 'on'
+      # Pinned here so no gluetun.env can turn them off (#378 S6): environment: wins over env_file.
+      FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: 'on'
+      FIREWALL_OUTBOUND_SUBNETS: ''
+      DNS_KEEP_NAMESERVER: 'off'
+      DNS_UPSTREAM_RESOLVER_TYPE: dot
+      DNS_UPSTREAM_RESOLVERS: cloudflare
+      DNS_UPSTREAM_IPV6: 'off'
+      HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+    volumes:
+    - type: bind
+      source: ${DATA_ROOT:-./volumes/data}/secrets/access/vpn-candidate
+      target: /run/secrets/clearstream-vpn
+      read_only: true
+      bind:
+        create_host_path: false
+    logging: *id001
+    network_mode: bridge
 networks:
   backend:
     driver: bridge
-secrets:
+  edge:
+    # Day 31: the app and the Cloudflare / Tailscale sidecars only. A fixed subnet, so the app trusts their
+    # X-Forwarded-For (FORWARDED_ALLOW_IPS above); change CLEARSTREAM_EDGE_SUBNET if it clashes with your LAN.
+    driver: bridge
+    ipam:
+      config:
+      - subnet: ${CLEARSTREAM_EDGE_SUBNET:-172.31.240.0/28}
+secrets: {}  # uncomment an entry below (and write it as a mapping) to use it
   # clearstream_qbit_password:
   #   file: ${CONFIG_ROOT:-./volumes/config}/secrets/qbit_password
   # clearstream_admin_password_hash:
   #   file: ${CONFIG_ROOT:-./volumes/config}/secrets/admin_password_hash
-  wireguard_private_key:
-    file: ${VPN_CONFIG_DIR:-./volumes/vpn}/wireguard_private_key
-  wireguard_addresses:
-    file: ${VPN_CONFIG_DIR:-./volumes/vpn}/wireguard_addresses
+  # The VPN's keys moved to ${DATA_ROOT}/secrets/access/vpn (day 31, gluetun's volume above).

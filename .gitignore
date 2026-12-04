@@ -1,6 +1,11 @@
 .env
 .venv/
-volumes/
+# Runtime folders stay out of Git, except the default downloads folder: Compose refuses to create a missing downloads
+# folder (an unmounted drive must not fill the system disk), so a fresh clone carries this one (docs/SETUP.md).
+volumes/*
+!volumes/downloads/
+volumes/downloads/*
+!volumes/downloads/.gitkeep
 __pycache__/
 *.pyc
 .pytest_cache/

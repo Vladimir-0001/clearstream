@@ -1,8 +1,9 @@
 # Riptide, Clearstream's own deadline torrent engine (opening_engine/), next to qBittorrent.
 # Both engines share gluetun's network namespace, so all torrent traffic leaves through the VPN tunnel and
-# nothing else does. See docs/VPN-TUNNEL.md.
+# nothing else does. Like qBittorrent it starts only once a VPN is set up (Settings → Connectors, docs/CONNECTORS.md);
+# the engine itself is described in docs/TORRENT-ENGINES.md and docs/OPENING-ENGINE.md.
 #
-#   docker compose -f docker-compose.yml -f compose.engine.yml up -d --build
+#   docker compose -f docker-compose.yml -f compose.engine.yml --profile vpn up -d --build
 services:
   app:
     environment:
@@ -19,6 +20,8 @@ services:
       dockerfile: opening_engine/Dockerfile
     image: clearstream-engine:local
     container_name: clearstream-engine
+    profiles:
+    - vpn
     restart: unless-stopped
     user: ${PUID:-1000}:${PGID:-1000}
     # The engine has no network of its own: it lives inside gluetun's namespace, like qBittorrent.
@@ -49,7 +52,7 @@ services:
     - ${CONFIG_ROOT:-./volumes/config}/engine/state:/state
     - ${CONFIG_ROOT:-./volumes/config}/engine/socket:/run/engine
     - ${CONFIG_ROOT:-./volumes/config}/engine/secrets:/run/engine-secrets:ro
-    - ${VPN_CONFIG_DIR:-./volumes/vpn}/resolv.conf:/etc/resolv.conf:ro
+    - ./scripts/vpn/resolv.conf:/etc/resolv.conf:ro
     read_only: true
     tmpfs:
     - /tmp:size=64m

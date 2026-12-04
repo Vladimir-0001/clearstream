@@ -284,7 +284,7 @@ def test_b_never_meets_a_s_engine_warm_and_b_s_work_is_the_same_whatever_a_warme
 
     def scenario(same: bool) -> tuple[Counter[str], bool]:
         _settle(layer)
-        for store in (layer._warms, layer._lost, layer._watching, layer._starting):
+        for store in (layer._warms, layer._lost, layer._watching, layer._starting, layer._claimed):
             store.clear()
         for key in list(opening.torrents):
             opening._remove(key, files=True)
@@ -326,7 +326,7 @@ def test_a_s_press_does_the_same_engine_work_whether_or_not_b_warmed_that_copy(
 
     def a_press(b_warmed: bool) -> tuple[Counter[str], bool]:
         _settle(layer)
-        for store in (layer._warms, layer._lost, layer._watching, layer._starting):
+        for store in (layer._warms, layer._lost, layer._watching, layer._starting, layer._claimed):
             store.clear()
         for key in list(opening.torrents):
             opening._remove(key, files=True)

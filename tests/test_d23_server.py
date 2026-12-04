@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from app import db as db_module
 from app import saves, security
 from app.routers import media
+from tests.helpers import wait_until
 from tests.test_d22_security import THEIRS, theirs  # noqa: F401 - fixture: rowan's pack, episode 2 still downloading
 
 SLOW = 3.0  # seconds each of qBittorrent's file-list answers takes (production: 2.2-3.9 s, a host stall)
@@ -30,15 +31,21 @@ SLOW = 3.0  # seconds each of qBittorrent's file-list answers takes (production:
 def slow_files(theirs, fake_qbit, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     """``theirs``, with a qBittorrent whose torrent list answers at once and whose file lists take ``world["slow"]``.
     ``moved()``: the pack downloads on (its progress moves), as the family's film did, so the file memories, kept per
-    progress, don't answer (a download that doesn't move is answered from them)."""
+    progress, don't answer (a download that doesn't move is answered from them). ``world["held"]`` (a threading.Event):
+    the file lists answer only once it is set, however long that takes (day 30: an order, not a clock); ``answered``
+    counts the file lists that answered."""
     state = theirs["state"]
     real = state.qbit.files
-    world: dict[str, Any] = {"slow": 0.0, "asks": 0}
+    world: dict[str, Any] = {"slow": 0.0, "asks": 0, "answered": 0, "held": None}
 
     async def files(info_hash: str) -> list[dict[str, Any]]:  # QbitClient.files's signature
         world["asks"] += 1
+        if world["held"] is not None:
+            await asyncio.to_thread(world["held"].wait, 60)  # (off the app's loop, as a slow qBittorrent is)
         await asyncio.sleep(world["slow"])
-        return await real(info_hash)
+        found = await real(info_hash)
+        world["answered"] += 1
+        return found
 
     def moved() -> None:
         fake_qbit.torrents[THEIRS]["progress"] += 0.01
@@ -95,17 +102,23 @@ def test_a_slow_file_list_never_opens_another_accounts_download(slow_files) -> N
 
 def test_the_look_that_outlived_the_check_still_lands_for_the_next_request(slow_files) -> None:
     """The check's looks go on past its bound (qBittorrent's shared reads, the file memories), so once qBittorrent
-    answers, the next request is answered from them without asking again."""
+    answers, the next request is answered from them without asking again.
+
+    Day 30 (CI 4069, 0.913 s against a 0.8 s bound at load 7.1): proven by order, not by the clock. qBittorrent's file
+    list answers only when the test lets it, so the first answer coming back while a look is still out IS the bound
+    (an unbounded check would wait for the look). Then the looks land, and the next request asks nothing."""
     pack, world = slow_files
     rowan, episode = pack["rowan"], pack["ids"][1]
-    world["slow"] = 1.0
+    world["held"] = threading.Event()
     world["moved"]()
-    first, took = _timed(lambda: rowan.get(f"/api/media/{episode}"))
-    assert first.status_code == 200 and took < media.QBIT_WAIT_SECONDS + 0.3, took
-    time.sleep(2.5)  # both looks answered meanwhile (one after the other)
+    first = rowan.get(f"/api/media/{episode}")
+    assert first.status_code == 200
+    assert world["asks"] >= 1 and world["answered"] == 0, world  # answered past its bound, the look still out
+    world["held"].set()  # qBittorrent answers now
+    assert wait_until(lambda: world["answered"] >= 2 and world["answered"] == world["asks"]), world  # both looks
     asks = world["asks"]
-    item, took = _timed(lambda: rowan.get(f"/api/media/{episode}"))
-    assert item.status_code == 200 and took < 0.5, took
+    item = rowan.get(f"/api/media/{episode}")
+    assert item.status_code == 200
     assert world["asks"] == asks  # answered from what the earlier looks found
 
 

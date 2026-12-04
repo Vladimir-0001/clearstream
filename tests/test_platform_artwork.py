@@ -187,10 +187,10 @@ def test_posters_are_made_at_the_poster_widths_only(tmp_path: Path, jpeg: bytes)
 
     async def scenario() -> None:
         assert (await cache.make(POSTER, 342)).is_file()
+        # Day 29: not a poster width: the nearest made one (was the original, fetched again on every view).
+        assert (await cache.get(POSTER, 1280)).name.endswith("-342.webp")
         with pytest.raises(artwork.ArtUnavailable):
-            await cache.get(POSTER, 1280)  # not a poster width: the route sends the original
-        with pytest.raises(artwork.ArtUnavailable):
-            await cache.get(BACKDROP, 185)
+            await cache.get(BACKDROP, 185)  # its nearest, 480, isn't made yet: a miss
 
     asyncio.run(scenario())
     assert sorted(p.name.split("-")[1] for p in cache.directory.iterdir()) == ["185.webp", "342.webp"]

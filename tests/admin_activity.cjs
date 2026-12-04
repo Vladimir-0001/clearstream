@@ -5,13 +5,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('app/static/app.js', 'utf8');
-const between = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+const between = (from, to, text = source) => text.slice(text.indexOf(from), text.indexOf(to, text.indexOf(from)));
+// The activity log moved to the administrator's own file (lean, day 31).
+const accounts = fs.readFileSync('app/static/accounts.js', 'utf8');
+const activity = () => `${between('const ACTIVITY = {', 'const ACTIVITY_PAGE', accounts)}\n${between('function activityItem(', 'const PASSWORD_FIELDS', accounts)}`;
 const el = (props = {}, ...children) => ({ props, children, isConnected: true, textContent: '' });
 const text = node => typeof node === 'string' ? node : node.textContent || (node.children ?? []).map(text).join('');
 
 test('ready-ahead clean-ups read "Automatic", not the account they ran for', () => {
   const context = vm.createContext({ h: (_tag, props, ...children) => el(props, ...children.flat()) });
-  vm.runInContext(`${between('const ACTIVITY = {', 'const ACTIVITY_PAGE')}\n${between('function activityItem(', '// A small modal form')}
+  vm.runInContext(`${activity()}
     globalThis.timeEl = () => "";`, context);
   const item = context.activityItem({ action: 'ready-ahead-removed', username: 'admin', title: 'Nosferatu', created_at: 1 });
   assert.match(text(item), /^Automatic cleared the ready-to-play start of Nosferatu for admin$/);
@@ -36,7 +39,7 @@ test('a busy label turns into "Still working…" after 3 s, unless the action en
 
 test('ready-ahead fetches and sign-in protection read as automatic, not as an account', () => {
   const context = vm.createContext({ h: (_tag, props, ...children) => el(props, ...children.flat()) });
-  vm.runInContext(`${between('const ACTIVITY = {', 'const ACTIVITY_PAGE')}\n${between('function activityItem(', '// A small modal form')}
+  vm.runInContext(`${activity()}
     globalThis.timeEl = () => "";`, context);
   const fetched = context.activityItem({ action: 'ready-ahead-added', username: 'admin', title: 'Nosferatu (1922)', created_at: 1 });
   assert.match(text(fetched), /^Automatic fetched the ready-to-play start of Nosferatu \(1922\) for admin$/);

@@ -95,6 +95,8 @@ function context(dom, extra = {}) {
     ...extra,
   });
   vm.runInContext(slice('function presentPlayer(dialog) {', '// `known` ({ title, subtitle })'), ctx);
+  // Day 31: a closed dialog gives its opener the focus through focusWhenSettled (docs/UI.md).
+  vm.runInContext(slice('let routeFocusDue = false;', '// Day 29 P0 (showActive)'), ctx);
   vm.runInContext(slice('$$("dialog").forEach((dialog) => {', '// The session check (startApp'), ctx);
   return { ctx, calls };
 }

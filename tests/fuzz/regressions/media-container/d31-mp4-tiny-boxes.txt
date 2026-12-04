@@ -1,0 +1,1 @@
+Day 31, P1 (fixed: moov_range walks at most MP4_BOXES_WALKED boxes). Found by the fuzzer: a read per 8 bytes of the file.

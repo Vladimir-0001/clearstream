@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import time
 from collections.abc import Collection
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -23,6 +25,7 @@ from app.deps import (
     session_token,
 )
 from app.devicecode import DeviceCodeError, Pending, PollBusy
+from app.language import LOOK as SUBTITLE_LOOK  # the field `language` below hides the module in a class body
 from app.middleware import (
     HOST_PREFIX,
     direct_port,
@@ -32,6 +35,7 @@ from app.middleware import (
     session_cookie_name,
     session_cookies,
 )
+from app.routers import firstrun
 from app.security import MIN_PASSWORD_LENGTH, Session, SessionWriteBusy, client_name
 from app.security import _busy as busy_error
 from app.security import _token_digest as token_digest
@@ -51,10 +55,25 @@ class SessionInfo(BaseModel):
     # clients also install setup/sign-in/switch answers directly, without another /session request.
     language: str | None = None
     languages: list[str] | None = None
+    # Day 30: the account's subtitle look (app/language.py LOOK), None for the player's own.
+    subtitle_look: str | None = None
+    # Day 30 P0: the picture this account chose ("face:hue", one of index.html's 4 faces); None: from its name.
+    avatar: str | None = None
+    # Day 31 (docs/SETUP.md "The first-run setup"): the administrator of a new install hasn't finished the first-run
+    # guide (app/routers/firstrun.py), so the web app opens it. Never for an install that had its administrator before.
+    firstrun: bool = False
 
 
 class LanguageChoice(BaseModel):
-    language: str = Field(min_length=2, max_length=2)
+    # Day 30 (the desk's review of #354): either may be left out, None keeping the one the account has.
+    language: str | None = Field(None, min_length=2, max_length=2)
+    subtitle_look: str | None = Field(None, pattern=SUBTITLE_LOOK)
+
+
+class AvatarChoice(BaseModel):
+    # Exactly the picker's 32: a face 0-3 in one of app.js HUES (the desk's review: nothing the picker can't show).
+    avatar: str = Field(pattern=r"^[0-3]:(?:0|28|50|130|175|215|270|320)$")
+    username: str | None = Field(default=None, max_length=128)  # only ever this account's own (else 403)
 
 
 class LoginRequest(BaseModel):
@@ -183,27 +202,58 @@ def session_info(request: Request, response: Response, state: StateDep) -> Sessi
     return SessionInfo(
         authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
         admin=administers(request, session, state),  # day 21: not on the LAN port, nor a TV's session (PT-70, PT-72)
-        language=_language_of(state, session.username), languages=list(language.CHOICES),
+        **_choices_of(state, session.username, administers(request, session, state)),
     )
 
 
-def _language_of(state: StateDep, username: str) -> str:
+def _choices_of(state: StateDep, username: str, admin: bool = False) -> dict[str, Any]:
+    """The account's language, Settings' list, and (day 30) its subtitle look and picture, for every identity answer;
+    day 31: ``firstrun`` when this answer administers (``administers``: not a TV, not the LAN port; the review of #394)
+    and the first-run guide is pending."""
     try:
-        return language.account(state.db, username, state.settings.household_language)
+        return {"language": language.account(state.db, username, state.settings.household_language),
+                "languages": list(language.CHOICES), "subtitle_look": language.look(state.db, username),
+                "avatar": _avatar_of(state, username), "firstrun": admin and firstrun.pending(state.db)}
     except sqlite3.Error:  # a start never fails on it: the household's language until the next ask
-        return state.settings.household_language
+        return {"language": state.settings.household_language, "languages": list(language.CHOICES),
+                "avatar": _avatar_of(state, username)}
 
 
 @router.put("/language", response_model=SessionInfo)
 def choose_language(body: LanguageChoice, request: Request, state: StateDep, session: CsrfDep) -> SessionInfo:
-    """Day 28: the signed-in account's own language (Settings' Language), which every player of it starts in. Only
-    this account's: no account can read or set another's."""
-    if body.language not in language.CHOICES:
+    """Day 28: the signed-in account's own language (Settings' Language), which every player of it starts in, and
+    (day 30) its subtitle look when sent. Only this account's: no account can read or set another's."""
+    if body.language is None and body.subtitle_look is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Pick a language or a subtitle look")
+    if body.language is not None and body.language not in language.CHOICES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Pick a language from the list")
-    language.choose(state.db, session.username, body.language)
+    language.choose(state.db, session.username, body.language, body.subtitle_look)
     return SessionInfo(authenticated=True, setup_required=False, username=session.username,
                        csrf_token=session.csrf_token, admin=administers(request, session, state),
-                       language=body.language, languages=list(language.CHOICES))
+                       **_choices_of(state, session.username, administers(request, session, state)))
+
+
+def _avatar_of(state: StateDep, username: str) -> str | None:
+    try:
+        with state.db.connect() as conn:
+            row = conn.execute("SELECT avatar FROM user_avatar WHERE username = ?", (username,)).fetchone()
+    except sqlite3.Error:  # never fails a sign-in: the picture from the name until the next ask
+        return None
+    return str(row["avatar"]) if row else None
+
+
+@router.put("/avatar", response_model=SessionInfo)
+def choose_avatar(body: AvatarChoice, request: Request, state: StateDep, session: CsrfDep) -> SessionInfo:
+    """Day 30 P0 (the owner: "LET ME CHANGE MY ICON"): the signed-in account's own picture, one of index.html's faces
+    in a colour ("face:hue"). Only this account's: naming another account is refused, an administrator's too."""
+    if body.username is not None and body.username != session.username:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only change your own picture")
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO user_avatar(username, avatar) VALUES(?, ?) ON CONFLICT(username) "
+                     "DO UPDATE SET avatar = excluded.avatar", (session.username, body.avatar))
+    return SessionInfo(authenticated=True, setup_required=False, username=session.username,
+                       csrf_token=session.csrf_token, admin=administers(request, session, state),
+                       **_choices_of(state, session.username, administers(request, session, state)))
 
 
 def _record_admin(state: StateDep, tasks: BackgroundTasks, username: str, action: str, target: str = "",
@@ -245,6 +295,8 @@ def setup(body: SetupRequest, request: Request, response: Response, state: State
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Setup is unavailable or the bootstrap token is invalid")
     log.info("admin password configured via bootstrap setup")
     _record_admin(state, tasks, state.settings.admin_username, "completed-first-run-setup")
+    with contextlib.suppress(sqlite3.Error):  # day 31: a new install: the first-run guide opens (docs/SETUP.md)
+        state.db.set_setting(firstrun.PENDING, "1")
     try:
         token, session = state.auth.create_session(state.settings.admin_username,
                                                    client=client_name(request.headers.get("user-agent")))
@@ -255,7 +307,7 @@ def setup(body: SetupRequest, request: Request, response: Response, state: State
     return SessionInfo(
         authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
         admin=state.auth.is_admin(session.username),
-        language=_language_of(state, session.username), languages=list(language.CHOICES),
+        **_choices_of(state, session.username, administers(request, session, state)),
     )
 
 
@@ -360,7 +412,7 @@ def login(body: LoginRequest, request: Request, response: Response, state: State
     return SessionInfo(
         authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
         admin=state.auth.is_admin(session.username),
-        language=_language_of(state, session.username), languages=list(language.CHOICES),
+        **_choices_of(state, session.username, administers(request, session, state)),
     )
 
 
@@ -527,7 +579,7 @@ def device_poll(body: DevicePollRequest, request: Request, response: Response, s
         authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
         admin=False, token=token if body.token else None,  # day 21, PT-72: a TV's session never administers
         expires_at=session.expires_at,
-        language=_language_of(state, session.username), languages=list(language.CHOICES),
+        **_choices_of(state, session.username),
     )
 
 
@@ -745,4 +797,4 @@ def tv_switch(body: TvSwitchRequest, request: Request, response: Response, state
     return SessionInfo(authenticated=True, setup_required=False, username=session.username,
                        csrf_token=session.csrf_token,
                        admin=administers(request, session, state),  # day 21: a TV's session is false (PT-72)
-                       language=_language_of(state, session.username), languages=list(language.CHOICES))
+                       **_choices_of(state, session.username, administers(request, session, state)))

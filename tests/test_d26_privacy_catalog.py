@@ -339,10 +339,11 @@ def test_a_re_created_name_starts_with_no_images(authed: TestClient, upstream: A
     """PT-88b (round-3 review, the major): image files were named by username and URL, so a name deleted and made
     again was answered 200 for the old account's backdrops."""
     async def render(self: artwork.ArtCache, data: bytes, fmt: str, key: str,
-                     widths: tuple[int, ...] = artwork.WIDTHS) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
+                     widths: tuple[int, ...] = artwork.WIDTHS, folder: Any = None) -> None:
+        folder = folder or self.directory
+        folder.mkdir(parents=True, exist_ok=True)
         for width in widths:
-            (self.directory / f"{key}-{width}.webp").write_bytes(b"RIFF\0\0\0\0WEBP" + data[:16])
+            (folder / f"{key}-{width}.webp").write_bytes(b"RIFF\0\0\0\0WEBP" + data[:16])
 
     monkeypatch.setattr(artwork.ArtCache, "_render", render)
     images: list[int] = []
@@ -432,11 +433,12 @@ def test_b_search_is_never_respelled_into_a_title_only_a_opened(authed: TestClie
 def test_b_gets_no_backdrop_a_search_pre_encoded(authed: TestClient, upstream: Any,
                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     async def render(self: artwork.ArtCache, data: bytes, fmt: str, key: str,
-                     widths: tuple[int, ...] = artwork.WIDTHS) -> None:
+                     widths: tuple[int, ...] = artwork.WIDTHS, folder: Any = None) -> None:
         """ffmpeg's part (CI has none): every width written under the key, as _render publishes them."""
-        self.directory.mkdir(parents=True, exist_ok=True)
+        folder = folder or self.directory
+        folder.mkdir(parents=True, exist_ok=True)
         for width in widths:
-            (self.directory / f"{key}-{width}.webp").write_bytes(b"RIFF\0\0\0\0WEBP" + data[:16])
+            (folder / f"{key}-{width}.webp").write_bytes(b"RIFF\0\0\0\0WEBP" + data[:16])
 
     monkeypatch.setattr(artwork.ArtCache, "_render", render)
     cinemeta(upstream)

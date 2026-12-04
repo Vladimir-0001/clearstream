@@ -821,9 +821,13 @@ class TranscodeUnavailable(RuntimeError):
     """ffmpeg/ffprobe are not installed or the file cannot be read. ``detail``: why, for the log only (day 28 evening:
     ffprobe's own error line, or "timed out"), never a title or a URL."""
 
-    def __init__(self, *args: object, detail: str | None = None) -> None:
+    def __init__(self, *args: object, detail: str | None = None, transient: bool = False) -> None:
         super().__init__(*args)
         self.detail = detail
+        # Day 31 (the merge desk's review of the Play P0): True when ffprobe never got to judge the data (it timed out,
+        # the disk or share answered an I/O error, ffprobe isn't there): no proof the copy is bad, so nothing may mark
+        # it or fetch a fresh one (a NAS spinning up, a share hanging, an EIO blip).
+        self.transient = transient
 
 
 class TranscodePending(RuntimeError):
@@ -893,10 +897,20 @@ def input_protocols(path: Path | str) -> list[str]:
 GATE_FORMATS = "matroska,mov,avi,mpegts"  # .mkv/.webm, .mp4/.m4v/.mov, .avi, .ts/.m2ts
 
 
+# ffprobe's words when the disk or share failed it, not the data (strerror texts): no word on the copy itself.
+IO_FAILURES = (b"Input/output error", b"Transport endpoint is not connected", b"Stale file handle",
+               b"No such file or directory", b"Permission denied", b"Connection timed out", b"Resource temporarily",
+               b"Host is down", b"Connection reset by peer", b"No such device")
+
+
+def _io_failure(stderr: bytes | None) -> bool:
+    return any(word in (stderr or b"") for word in IO_FAILURES)
+
+
 def _run_ffprobe(path: Path | str) -> dict[str, Any]:
     exe = shutil.which("ffprobe")
     if exe is None:
-        raise TranscodeUnavailable("ffprobe is not installed")
+        raise TranscodeUnavailable("ffprobe is not installed", transient=True)
     try:
         out = subprocess.run(  # noqa: S603 - fixed argv, path already confined to a media root
             [exe, "-v", "error", *input_protocols(path), "-print_format", "json", "-show_format", "-show_streams",
@@ -904,11 +918,12 @@ def _run_ffprobe(path: Path | str) -> dict[str, Any]:
             capture_output=True, timeout=PROBE_TIMEOUT, check=True,
         )
     except subprocess.TimeoutExpired as exc:
-        raise TranscodeUnavailable(UNREADABLE, detail=f"timed out after {PROBE_TIMEOUT:g} s") from exc
+        raise TranscodeUnavailable(UNREADABLE, detail=f"timed out after {PROBE_TIMEOUT:g} s", transient=True) from exc
     except subprocess.CalledProcessError as exc:
-        raise TranscodeUnavailable(UNREADABLE, detail=_probe_error(exc.stderr, path)) from exc
+        raise TranscodeUnavailable(UNREADABLE, detail=_probe_error(exc.stderr, path),
+                                   transient=_io_failure(exc.stderr)) from exc
     except (subprocess.SubprocessError, OSError) as exc:
-        raise TranscodeUnavailable(UNREADABLE, detail=type(exc).__name__) from exc
+        raise TranscodeUnavailable(UNREADABLE, detail=type(exc).__name__, transient=True) from exc
     data: dict[str, Any] = json.loads(out.stdout or b"{}")
     return data
 
@@ -1854,8 +1869,8 @@ def every_audio(info: dict[str, Any], asked: bool) -> bool:
 
 def _audio_copies(audio: dict[str, Any] | None, info: dict[str, Any]) -> bool:
     """Is this soundtrack copied as it is (AAC-LC or MP3, at most stereo) rather than converted to AAC?"""
-    return bool(audio and info.get("copy_audio", True) and audio["codec"] in COPY_AUDIO and (audio["channels"] or 2) <= 2
-                and (audio["codec"] != "aac" or audio.get("profile") in {None, "LC"}))
+    return bool(audio and info.get("copy_audio", True) and audio["codec"] in COPY_AUDIO
+                and (audio["channels"] or 2) <= 2 and (audio["codec"] != "aac" or audio.get("profile") in {None, "LC"}))
 
 
 def _every_audio_args(info: dict[str, Any], *, hls: bool) -> list[str]:
@@ -1987,7 +2002,8 @@ def hls_args(path: Path | str, info: dict[str, Any], start: float, audio_index: 
     args = _conversion_args(path, info, start, audio_index, encoder=encoder, keyframes=keyframes, mobile=mobile,
                             audio_stage=audio_stage, all_audio=all_audio, hls=True)
     audio = info["audio"][audio_index] if audio_index < len(info["audio"]) else None
-    if audio and audio["codec"] == "mp3" and "-c:a" in args and "copy" in args[args.index("-c:a") + 1:args.index("-c:a") + 2]:
+    if (audio and audio["codec"] == "mp3" and "-c:a" in args
+            and "copy" in args[args.index("-c:a") + 1:args.index("-c:a") + 2]):
         # HLS fMP4 carries AAC, not MP3: hls.js and Chrome refused copied MP3 (old AVI rips).
         at = args.index("-c:a")
         args[at:at + 2] = [*AAC_OUTPUT]
@@ -3905,6 +3921,10 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
         if session.process.returncode is not None:
             if await encoder_ended(session):
                 raise HlsSessionNotFound(session_id)
+            if _io_failure(session.process.stderr_tail.encode(errors="replace")):
+                # The encoder stopped on the disk, not the data (the merge desk's review of the Play P0): a 503 to
+                # try again, never the 422 the player takes as proof the copy is bad.
+                raise TranscodePending("Your NAS couldn't read this file just now; retry shortly")
             raise TranscodeUnavailable("This file couldn't be converted for playback")
         if time.monotonic() > deadline:
             raise TranscodePending("Playback is still buffering; retry this session shortly")

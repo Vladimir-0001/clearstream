@@ -125,7 +125,8 @@ test('L. the local index is asked on the key itself and its answer shows before 
   await p.c.advance(20); // the NAS answers from memory
   p.local('du', { movie: [DUNE, DUNKIRK], series: [PROPHECY], library: [OWNED_DUNE] });
   await p.c.advance(0);
-  assert.deepEqual(p.names().slice(0, 4), ['Dune · Movie · 2021', 'Dune · 2021', 'Dunkirk · 2017', 'Dune: Prophecy · 2024'],
+  // Day 30: the library's Dune and the catalog's are one row, the library's (was 'Dune · Movie · 2021', 'Dune · 2021').
+  assert.deepEqual(p.names().slice(0, 3), ['Dune · Movie · 2021', 'Dunkirk · 2017', 'Dune: Prophecy · 2024'],
     `the library first, then the catalog groups (${p.shown()})`);
   assert.match(p.shown(), /^In your library ?Dune/);
   assert.ok(p.c.now() - p.locals[0].at < 250 && p.asked.length === 0, 'shown before any Cinemeta lookup started');
@@ -217,8 +218,9 @@ test('P. promise 2: a local suggestion opens its title; a library one opens with
   await p.type('dune', 120);
   p.local('dune', { movie: [DUNE], library: [OWNED_DUNE] });
   await p.c.advance(0);
-  p.key('ArrowDown'); p.key('ArrowDown'); p.key('Enter');
-  assert.deepEqual(p.opened.map((o) => [o.key, o.item.title]), [['movie', 'Dune']], 'the title page, where Get & play is');
+  // Day 30: one row, the library's; collectionOpen opens its catalog title (`title`), the same title page.
+  p.key('ArrowDown'); p.key('Enter');
+  assert.deepEqual(p.opened.map((o) => [o.key, o.item.title.title]), [['library', 'Dune']], 'the title page, where Get & play is');
   // The library's own answer for the same title replaces the local row's details (its files), in place.
   const p2 = typeahead();
   await p2.type('dune', 120);

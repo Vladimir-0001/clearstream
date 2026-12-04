@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', plan = {} } = {}) {
+function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', plan = {}, progress = {}, kept = {} } = {}) {
   const asked = [], vttUrls = [], toasts = [], elements = [], nodes = new Map(), requests = [], timers = [];
   class Element {
     constructor(tag, attrs = {}) {
@@ -46,22 +46,24 @@ function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', p
   const document = { hidden: false, createElement: tag => new Element(tag) };
   const window = { MediaMetadata: class { constructor(data) { Object.assign(this, data); } } };
   for (const target of [document, window]) { target.addEventListener = () => {}; target.removeEventListener = () => {}; }
-  const storage = new Map();
+  const storage = new Map(Object.entries(kept)); // day 30 round 4: what this device remembered before
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
+  const puts = [];  // day 30: what the player saves (the subtitle pick with its nudge)
   const api = (path, options = {}) => {
     asked.push(path);
+    if (options.method === 'PUT') puts.push([path, options.json]);
     if (path.endsWith('/subtitles')) return Promise.resolve(subtitles);
     if (path.split('?')[0].endsWith('/playback-info'))
       return Promise.resolve({ mode: 'transcode', duration: 3000, convertible: true,
         audio: [{ codec: 'aac', channels: 2, language: audio, default: true }], ...plan });
-    if (path === '/api/playback/1' && options.method !== 'PUT') return Promise.resolve({ position: 0, duration: 3000, updated_at: 0, server_time: Date.now() / 1000 });
+    if (path === '/api/playback/1' && options.method !== 'PUT') return Promise.resolve({ position: 0, duration: 3000, updated_at: 0, server_time: Date.now() / 1000, ...progress });
     if (path.startsWith('/api/media/1/hls?')) return new Promise((resolve, reject) => requests.push({ resolve, reject }));
     return Promise.resolve(null);
   };
   const ctx = vm.createContext({ state: { player: null, username: 'viewer' }, $, api, document, localStorage,
     navigator: { vendor: 'Apple Computer, Inc.', language }, Image: class { addEventListener() {} },
     h: (tag, attrs, ...kids) => Object.assign(new Element(tag, attrs), { kids: kids.flat() }),
-    icon() {}, toast: message => toasts.push(message), stopCardPreview() {}, presentPlayer: dialog => dialog.showModal(),
+    icon() {}, toast: message => (toasts.push(message), { remove() {} }), stopCardPreview() {}, presentPlayer: dialog => dialog.showModal(),
     autoPip: () => false, takeWarmStart: () => null, greedyWanted: () => false, greedyPref: (_key, fallback) => fallback,
     greedyPrefSet() {}, greedyKeys: {}, fmtClock: String, setInterval() {}, clearInterval() {},
     setTimeout: (fn, ms) => timers.push({ fn, ms, name: fn.name }), clearTimeout() {}, window,
@@ -82,7 +84,7 @@ function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', p
   vm.runInContext(source.slice(source.indexOf('async function openPlayer('), source.indexOf('\n$("#reindex-library")')), ctx);
   const flush = async (n = 3) => { for (let i = 0; i < n; i++) await new Promise(setImmediate); };
   const media = () => elements.find(el => el.tag === 'video' && el.attrs.playsinline);
-  const t = { asked, vttUrls, toasts, timers, elements, flush, media, requests,
+  const t = { asked, vttUrls, toasts, timers, elements, flush, media, requests, puts,
     // Open, start, and play from `time` (the first frame loads the track list).
     async playFrom(time) {
       ctx.openPlayer({ id: 1, title: 'Test film', kind: 'video', has_poster: true });
@@ -117,7 +119,10 @@ test('a plan that carries the subtitle streams has the track list asked at once,
   await open(t);
   assert.ok(t.asked.includes(LIST), 'asked before the first frame');
   assert.equal(button(t).hidden, false, 'the Subtitles button is there already');
-  assert.deepEqual(t.menu().map(el => el.kids.join('')), ['Off', 'English']);
+  // day 30: the Earlier/Later nudge follows the text tracks (docs/PLAY-NOW.md "Day 30: found subtitles in time")
+  // Round 10 area 9: and the link to the subtitle look in Settings (tests/d30_subtitle_look.cjs).
+  // Round 11 area 12: the timing in words and Reset, the look opening in the player (tests/d30_r11_area12.cjs).
+  assert.deepEqual(t.menu().map(el => el.kids.join('')), ['Off', 'English', 'Timing: in sync', 'Earlier', 'Later', 'Reset', 'Subtitle look…']);
   assert.equal(t.vttUrls.length, 0, 'nothing comes on by itself under an English soundtrack');
   t.requests[0].resolve({ session: 's0', playlist: '/api/media/hls/s0/index.m3u8', start: 0 });
   await t.flush();
@@ -149,4 +154,82 @@ test('a file still downloading keeps the list for after the first frame, even wi
     downloading: { playable_seconds: 600 } } });
   await open(t);
   assert.ok(!t.asked.includes(LIST), 'not before the first frame');
+});
+
+// Day 30 (owner: "opensub isn't syncing properly"; docs/PLAY-NOW.md "Day 30: found subtitles in time"): the menu's
+// Earlier and Later move the lines half a second at a time, and the nudge is kept with this file's pick on the server.
+test('Earlier and Later move the lines half a second at a time and keep the nudge with the pick', async () => {
+  const t = setup({ subtitles: english, vtts: ['WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nA line\n'],
+    plan: { subtitle_streams: [{ index: 2, codec_type: 'subtitle', codec_name: 'subrip' }] } });
+  await t.playFrom(9.6);
+  t.press('e0');
+  await t.flush(6);
+  assert.deepEqual(t.shown(), [], 'at 9.6 s the 10 s line is not on yet');
+  const item = word => t.menu().find(el => el.kids.join('') === word);
+  item('Earlier').onclick();
+  assert.deepEqual(t.shown(), ['A line'], 'half a second earlier: on at 9.5 s');
+  assert.equal(t.toasts.at(-1), 'Subtitles 0.5 s earlier'); // round 11 area 12: in words (it read "+0.5 s")
+  assert.deepEqual(JSON.parse(JSON.stringify(t.puts.at(-1)[1].subtitle)), { id: 'e0', language: 'en', forced: false,
+    default: false, label: 'English', shift: 0.5 });
+  item('Later').onclick();
+  item('Later').onclick();
+  assert.deepEqual(t.shown(), [], 'half a second later than the file: off again');
+  assert.equal(t.toasts.at(-1), 'Subtitles 0.5 s later'); // round 11 area 12: Later read "-0.5 s"
+  assert.equal(t.puts.at(-1)[1].subtitle.shift, -0.5);
+});
+
+test('the nudge kept for this file comes back on the next open', async () => {
+  const t = setup({ subtitles: english, vtts: ['WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nA line\n'],
+    plan: { subtitle_streams: [{ index: 2, codec_type: 'subtitle', codec_name: 'subrip' }] },
+    progress: { tracks: { subtitle: { id: 'e0', language: 'en', forced: false, shift: 1 } } } });
+  await t.playFrom(9.1);
+  await t.flush(6);
+  assert.deepEqual(t.shown(), ['A line'], 'the kept pick comes on by itself, a second early');
+});
+
+// Round 4 (the desk's BLOCKER): the administrator's "Find English subtitles" is an action. Nothing but a press may
+// ask for it: not the warm-ahead of the language this device chose last, not a remembered pick, not a hand-off.
+const findEntry = { id: 'find', language: '', forced: false, default: false, action: 'find', label: 'Find English subtitles' };
+
+test('Find is never asked by itself: not warmed for a remembered "en", not picked from a kept "find" or "en"', async () => {
+  for (const progress of [{}, { tracks: { subtitle: { id: 'find', language: 'en', forced: false } } },
+    { tracks: { subtitle: { id: 'e9', language: 'en', forced: false } } }]) {
+    const t = setup({ subtitles: [findEntry], progress, kept: { 'clearstream.player.subtitles.last': 'en' },
+      plan: { subtitle_streams: [] } });
+    await t.playFrom(30);
+    await t.flush(8);
+    for (const timer of t.timers.splice(0)) if (timer.ms <= 5000) timer.fn();
+    await t.flush(8);
+    assert.deepEqual(t.vttUrls.filter((url) => url.includes('/find.vtt')), [], JSON.stringify(progress));
+    assert.deepEqual(t.menu().map((el) => el.kids.join('')), ['Off', 'Find English subtitles'], 'no nudge for an action');
+  }
+});
+
+test('a press on Find asks for it once and never saves "find" as the pick', async () => {
+  const t = setup({ subtitles: [findEntry], vtts: ['WEBVTT\n\n00:00:31.000 --> 00:00:33.000\nFound\n'],
+    plan: { subtitle_streams: [] } });
+  await t.playFrom(30);
+  t.press('find');
+  await t.flush(8);
+  assert.equal(t.vttUrls.filter((url) => url.includes('/find.vtt?at=')).length, 1);
+  assert.ok(!t.vttUrls.some((url) => url.includes('ahead=1')));
+  assert.deepEqual(t.puts.filter(([path, body]) => path.endsWith('/tracks') && body.subtitle?.id === 'find'), []);
+});
+
+test('the nudge stays with its track, is saved with the pick and stops at 30 s', async () => {
+  const two = [...english, { id: 'e1', language: 'fr', forced: false, default: false, label: 'French' }];
+  const t = setup({ subtitles: two, vtts: ['WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nA line\n', 'WEBVTT\n'],
+    plan: { subtitle_streams: [{ index: 2, codec_type: 'subtitle', codec_name: 'subrip' }] } });
+  await t.playFrom(5);
+  t.press('e0');
+  await t.flush(6);
+  const item = (word) => t.menu().find((el) => el.kids.join('') === word);
+  for (let i = 0; i < 70; i++) item('Earlier').onclick();
+  assert.equal(t.toasts.at(-1), 'Subtitles 30 s earlier', 'clamped: a pick past ±30 s would be refused');
+  assert.equal(t.puts.at(-1)[1].subtitle.shift, 30);
+  t.press('e1');
+  await t.flush(6);
+  const saved = t.puts.filter(([path]) => path.endsWith('/tracks')).at(-1)[1].subtitle;
+  assert.equal(saved.id, 'e1');
+  assert.equal(saved.shift, undefined, 'another track starts on its own time (no nudge kept)');
 });

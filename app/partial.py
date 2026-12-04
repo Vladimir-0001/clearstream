@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 HAVE = 2  # qBittorrent piece state: downloaded and verified
+_GATE_RANGE = re.compile(r"\s*bytes=\s*([0-9]{0,19})\s*-\s*([0-9]{0,19})\s*$")  # the gate's first range
 CHUNK = 256 * 1024
 PIECES_TTL = 1.0  # seconds a piece map is reused
 WAIT_POLL = 0.25  # a reader waiting on a missing piece looks again this often, with a piece map this fresh
@@ -90,7 +92,11 @@ def moov_range(pf: PartialFile, pieces: list[int]) -> tuple[int, int] | None:
     through the pieces downloaded so far. None while a box header that leads there is missing."""
     position = 0
     with pf.path.open("rb") as fh:
-        while position + 8 <= pf.size:
+        # Day 31 (the fuzzer, docs/FUZZING.md): as many boxes as ``_mp4_walk`` reads. A file of 8-byte boxes was a
+        # read per 8 bytes here, on every availability poll (134 million for a 1 GiB file).
+        for _ in range(MP4_BOXES_WALKED):
+            if position + 8 > pf.size:
+                break
             if contiguous(pf, pieces, position, min(pf.size, position + 16)) < min(16, pf.size - position):
                 return None
             header = _read_at(fh, position, 16)
@@ -339,6 +345,11 @@ _SEEKHEAD = 0x114D9B74
 _CUES = 0x1C53BB6B
 _CLUSTER = 0x1F43B675
 HEADER_SCAN = 64 * 1024  # a Matroska SeekHead sits in the first few KB; never look further than this for it
+# The largest second SeekHead read whole (the merge desk's review of the fuzzer's fix): one at the end that lists every
+# cluster (mkvmerge --clusters-in-meta-seek) is ~21 bytes an entry, so 100 KB for 5,000 clusters and ~630 KB for
+# 30,000; a 64 KiB cap dropped it and the Tags it lists from readiness, so ffprobe stalled at the gate. A SeekHead that
+# claims a gigabyte (the fuzzer's reproducer) is still never read.
+SEEKHEAD_READ_MAX = 16 * 1024 * 1024
 
 
 def _vint(buf: bytes, at: int, *, marker: bool = False) -> tuple[int, int] | None:
@@ -444,6 +455,10 @@ def mkv_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | No
                 if head is None or length is None or length[0] < 0:
                     continue  # not an element (a damaged index): ffmpeg skips it too
                 stop = min(pf.size, where + head[1] + length[1] + length[0])
+                if head[0] == _SEEKHEAD and stop - where > SEEKHEAD_READ_MAX:
+                    # Day 31 (the fuzzer): one that claimed the rest of the file was read whole into memory (a
+                    # gigabyte for a 1 GiB file); no real SeekHead is that big (SEEKHEAD_READ_MAX).
+                    continue
                 ranges.append((where, stop))
                 if head[0] == _SEEKHEAD:  # a second SeekHead (often at the end) lists more of them
                     if contiguous(pf, pieces, where, stop) < stop - where:
@@ -453,6 +468,9 @@ def mkv_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | No
             return ranges
     except OSError:
         return []
+
+
+AVI_CHUNKS_WALKED = 4096  # an AVI has a handful of top-level chunks (hdrl, INFO, JUNK, movi, idx1)
 
 
 def avi_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | None:
@@ -467,7 +485,9 @@ def avi_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | No
                 return []
             stop = min(pf.size, 8 + int.from_bytes(riff[4:8], "little"))
             position = 12
-            while position + 8 <= stop:
+            for _ in range(AVI_CHUNKS_WALKED):  # day 31 (the fuzzer): never a read per 8 bytes of the file
+                if position + 8 > stop:
+                    break
                 if contiguous(pf, pieces, position, position + 8) < 8:
                     return None
                 chunk = _read_at(fh, position, 8)
@@ -1133,14 +1153,17 @@ class Gate:
         start, end = 0, pf.size  # end exclusive
         status = "200 OK"
         spec = headers.get("range", "")
-        if spec.startswith("bytes="):
-            first, _, last = spec[6:].split(",")[0].partition("-")
-            if first.strip():
+        # Day 31 (the fuzzer): only a well-formed first range counts. "bytes=x-" raised (a traceback per request),
+        # and "bytes=5-2" answered a negative Content-Length; anything else is read as no range, as RFC 9110 allows.
+        wanted = _GATE_RANGE.match(spec.split(",")[0])
+        if wanted and (wanted[1] or wanted[2]):
+            first, last = wanted[1], wanted[2]
+            if first:
                 start = int(first)
-                end = min(pf.size, int(last) + 1) if last.strip() else pf.size
-            elif last.strip():  # suffix range: the last N bytes
+                end = min(pf.size, int(last) + 1) if last else pf.size
+            else:  # suffix range: the last N bytes
                 start = max(0, pf.size - int(last))
-            if start >= pf.size:
+            if start >= pf.size or end <= start:
                 writer.write(f"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{pf.size}\r\n"
                              "Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
                 return

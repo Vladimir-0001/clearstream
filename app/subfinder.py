@@ -30,16 +30,29 @@ log = logging.getLogger(__name__)
 
 DAILY_DOWNLOADS = 20  # OpenSubtitles.com's free account allows 20 downloads a day
 DAY_KEY = "subfinder.day"  # settings: {"day": "YYYY-MM-DD", "used": n}
+# Day 29 (P0, docs/PLAY-NOW.md "Day 29: finding subtitles that work"): the sweep leaves PRESS_RESERVE of today's
+# downloads to the administrator's Find subtitles, searches one file again only after SEARCH_AGAIN (kept in settings,
+# so a restart doesn't search the whole list again), and stops for PAUSE_KEY's time after a refusal (429, 5xx, 401).
+PRESS_RESERVE = 5
+TRIES = 2  # day 30: downloads per language when the first doesn't fit this copy (``_fits_runtime``)
+SEARCH_AGAIN = 24 * 3600.0
+SEARCHED_KEY = "subfinder.searched"  # settings: {"<media id>": unix time of its last search}
+PAUSE_KEY = "subfinder.pause"  # settings: {"until": unix time, "status": n}
+MAX_PAUSE = 24 * 3600.0  # the longest a 429's Retry-After stops the sweep
 MAX_BYTES = 2 * 1024 * 1024
 SUFFIX = ".srt"
 _SAFE = re.compile(r"[a-z]{2}")  # fullmatch only ("en\n" is no code)
+_OURS = re.compile(r"(?:[a-z0-9-]{1,63}\.)*opensubtitles\.com")  # fullmatch: the hosts the key and the token go to
 _ROOT: Path | None = None  # set by ``configure`` at start-up: the writable folder fetched subtitles live in
 
 
 @dataclass(frozen=True)
 class Wanted:
     """What a provider is asked: the file's OpenSubtitles hash and size, its catalog id (``tt…``) and episode, the
-    languages wanted (codes). No title or file name: the hash and the id find it."""
+    languages wanted (codes). No title or file name: the hash and the id find it.
+
+    Day 30: ``fps``, ``duration`` and ``name`` (the file's own name) stay here: they choose among the answers
+    (``rank``) and are never sent."""
 
     moviehash: str
     size: int
@@ -47,6 +60,9 @@ class Wanted:
     season: int | None
     episode: int | None
     languages: tuple[str, ...]
+    fps: float | None = None
+    duration: float | None = None
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -55,6 +71,9 @@ class Found:
     ref: str  # the provider's own id for the download
     exact: bool  # matched by the file's hash, so its timing fits this copy
     score: float = 0.0
+    fps: float = 0.0  # day 30: the frame rate the subtitle was timed for (0: not said)
+    release: str = ""  # the release it was made for, as its uploader named it
+    ocr: bool = False  # read off picture subtitles (typos), by its uploader's own words
 
 
 class Provider(Protocol):
@@ -71,6 +90,24 @@ class NotConfigured(RuntimeError):
 
 class OutOfDownloads(RuntimeError):
     """Today's downloads are used up (DAILY_DOWNLOADS)."""
+
+
+class NothingFound(RuntimeError):
+    """Day 29: the provider was asked and has no subtitles in ``languages`` for this file."""
+
+    def __init__(self, languages: list[str], fitting: bool = False) -> None:
+        super().__init__(",".join(languages))
+        self.languages = languages
+        self.fitting = fitting  # day 30: some were found, none fitted this copy (``_fits_runtime``) or could be read
+
+
+class ProviderError(RuntimeError):
+    """Day 29: the provider answered with an HTTP error (``status``; ``retry_after`` seconds on 429 when it says).
+    The message carries the status and the start of the answer, never the key or the token."""
+
+    def __init__(self, status: int, detail: str = "", retry_after: float | None = None) -> None:
+        super().__init__(f"HTTP {status} {detail[:120]}".strip())
+        self.status, self.retry_after = status, retry_after
 
 
 def configure(data_dir: Path) -> Path:
@@ -143,15 +180,72 @@ def remaining(db: Any) -> int:
 _spending = threading.Lock()
 
 
-def _spend(db: Any) -> bool:
-    """Take one of today's downloads: False when none is left. One lock around the read and the write (round 2: two
-    finds at once could both read 1 left and both download)."""
+def _spend(db: Any, reserve: int = 0) -> bool:
+    """Take one of today's downloads: False when no more than ``reserve`` are left (the sweep's PRESS_RESERVE). One
+    lock around the read and the write (round 2: two finds at once could both read 1 left and both download)."""
     with _spending:
         left = remaining(db)
-        if left <= 0:
+        if left <= reserve:
             return False
         db.set_setting(DAY_KEY, json.dumps({"day": _today(), "used": DAILY_DOWNLOADS - left + 1}))
         return True
+
+
+def _used_up(db: Any) -> None:
+    """The provider says today's downloads are gone (406): count them all used."""
+    with _spending:
+        db.set_setting(DAY_KEY, json.dumps({"day": _today(), "used": DAILY_DOWNLOADS}))
+
+
+def _read(db: Any, key: str) -> dict[str, Any]:
+    raw = db.get_setting(key)
+    try:
+        kept = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return kept if isinstance(kept, dict) else {}
+
+
+def searched_lately(db: Any, media_id: int, now: float | None = None) -> bool:
+    """Day 29: the sweep searched this file less than SEARCH_AGAIN ago (found or not). Survives a restart."""
+    at = _read(db, SEARCHED_KEY).get(str(media_id))
+    return isinstance(at, int | float) and (now or time.time()) - at < SEARCH_AGAIN
+
+
+_marking = threading.Lock()
+
+
+def mark_searched(db: Any, media_id: int, now: float | None = None) -> None:
+    """Remember this file's search; entries older than SEARCH_AGAIN are dropped as the map is written."""
+    now = now or time.time()
+    with _marking:
+        kept = {k: v for k, v in _read(db, SEARCHED_KEY).items()
+                if isinstance(v, int | float) and now - v < SEARCH_AGAIN}
+        kept[str(media_id)] = now
+        db.set_setting(SEARCHED_KEY, json.dumps(kept))
+
+
+def paused_for(db: Any, now: float | None = None) -> float:
+    """Seconds the sweep still waits after the provider's last refusal (0 when it may ask)."""
+    until = _read(db, PAUSE_KEY).get("until")
+    return max(0.0, float(until) - (now or time.time())) if isinstance(until, int | float) else 0.0
+
+
+def pause(db: Any, error: ProviderError, now: float | None = None) -> float | None:
+    """After a refusal, how long the sweep stops asking (and keep it in settings), or None when the error is about
+    this file alone and the sweep may go on: 429 waits what the provider says (at least a minute, an hour when it
+    says nothing), 5xx and network trouble 30 min, 401/403 (the key or the account) 6 h."""
+    if error.status == 429:
+        # Round 2 (desk): at most MAX_PAUSE, whatever the header says (a reset time read as seconds is decades).
+        wait = min(MAX_PAUSE, max(60.0, error.retry_after)) if error.retry_after else 3600.0
+    elif error.status in (401, 403):
+        wait = 6 * 3600.0
+    elif error.status >= 500 or error.status == 0:
+        wait = 1800.0
+    else:
+        return None
+    db.set_setting(PAUSE_KEY, json.dumps({"until": (now or time.time()) + wait, "status": error.status}))
+    return wait
 
 
 def _subrip(body: bytes) -> bool:
@@ -159,15 +253,61 @@ def _subrip(body: bytes) -> bool:
     return b"-->" in body[:4096]
 
 
-def _best(found: list[Found], language: str) -> Found | None:
-    mine = [f for f in found if f.language == language]
-    return max(mine, key=lambda f: (f.exact, f.score)) if mine else None
+# Day 30: the editions and sources a release name says, by the words uploaders use. A file and a subtitle saying the
+# same one were most likely cut and timed alike ("RM4K" and "REMASTERED" are one remaster).
+EDITIONS = {
+    "remaster": ("remastered", "remaster", "rm4k", "4kremaster"), "criterion": ("criterion",),
+    "extended": ("extended",), "directors": ("directors", "dc"), "theatrical": ("theatrical",),
+    "unrated": ("unrated",), "uhd": ("2160p", "uhd"), "bluray": ("bluray", "bdrip", "brrip", "bdremux", "remux"),
+    "dvd": ("dvdrip", "dvd", "dvdscr"), "web": ("webrip", "webdl", "web"), "hdtv": ("hdtv",),
+}
+_WORDS = re.compile(r"[a-z0-9]+")
 
 
-async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted) -> list[str]:
+def editions(name: str) -> set[str]:
+    words = set(_WORDS.findall(name.lower().replace("web-dl", "webdl").replace("blu-ray", "bluray")))
+    return {edition for edition, said in EDITIONS.items() if words & set(said)}
+
+
+def fps_fit(subtitle: float, film: float | None) -> int:
+    """3: timed for this frame rate (23.976 and 23.98 are one); 2: not said; 1: within 1 % (24 against 23.976,
+    which still drifts seconds over a film); 0: further (25 against 23.976: 4.3 %, minutes by the end)."""
+    if not subtitle or not film:
+        return 2
+    off = abs(subtitle - film) / film
+    return 3 if off <= 0.0005 else 1 if off <= 0.01 else 0
+
+
+def rank(found: Found, wanted: Wanted | None = None) -> tuple[Any, ...]:
+    """Day 30 (owner: "opensub isn't syncing properly"; 78753 had kept a 25 fps DVD's because it was trusted and
+    downloaded most): the hash match first, then the frame rate, then the same edition and source, then not read off
+    pictures, then trust and downloads."""
+    fps = wanted.fps if wanted else None
+    same = len(editions(found.release) & editions(wanted.name)) if wanted and wanted.name else 0
+    return (found.exact, fps_fit(found.fps, fps), same, not found.ocr, found.score)
+
+
+def _best(found: list[Found], language: str, wanted: Wanted | None = None, skip: frozenset[str] = frozenset(),
+          ) -> Found | None:
+    mine = [f for f in found if f.language == language and f.ref not in skip]
+    return max(mine, key=lambda f: rank(f, wanted)) if mine else None
+
+
+def _fits_runtime(body: bytes, wanted: Wanted) -> bool:
+    """Day 30: a subtitle whose last line ends past the film's end (by more than 1 %) was made for a longer cut."""
+    if not wanted.duration:
+        return True
+    from app import subsync
+
+    spans = subsync.cues(body)
+    return not spans or max(e for _, e in spans) <= wanted.duration * 1.01
+
+
+async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, reserve: int = 0) -> list[str]:
     """Fetch the wanted languages this file has no fetched subtitles in yet, one download each, and keep them.
-    Returns the languages kept. Raises NotConfigured or OutOfDownloads (before any download). Advertisements are
-    dropped when served (``subtitles.vtt``), as for every other track."""
+    Returns the languages kept. Raises NotConfigured or OutOfDownloads (before any download; ``reserve``: downloads
+    left alone, the sweep's PRESS_RESERVE), day 29: NothingFound when the provider has none of them, ProviderError on
+    its HTTP error. Advertisements are dropped when served (``subtitles.vtt``), as for every other track."""
     if provider is None:
         raise NotConfigured("Finding subtitles isn’t set up yet")
     where = folder(path)
@@ -178,29 +318,52 @@ async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted) -
     languages = [code for code in wanted.languages if code not in have and _SAFE.fullmatch(code)]
     if not languages:
         return []
-    if await asyncio.to_thread(remaining, db) <= 0:
+    if await asyncio.to_thread(remaining, db) <= reserve:
         raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.")
     results = await provider.search(Wanted(**{**wanted.__dict__, "languages": tuple(languages)}))
     kept: list[str] = []
+    spent = False
     for code in languages:
-        best = _best(results, code)
-        if best is None:
-            continue
-        if not await asyncio.to_thread(_spend, db):
+        tried: set[str] = set()
+        while not spent and len(tried) < TRIES and (best := _best(results, code, wanted, frozenset(tried))):
+            tried.add(best.ref)
+            if not await asyncio.to_thread(_spend, db, reserve):
+                spent = True
+                break
+            try:
+                body = await provider.download(best)
+            except ProviderError as exc:
+                if exc.status != 406:  # OpenSubtitles' "allowed downloads reached"
+                    raise
+                await asyncio.to_thread(_used_up, db)
+                raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.") from exc
+            if not body or len(body) > MAX_BYTES or not _subrip(body) or not _fits_runtime(body, wanted):
+                continue
+            # Day 30: how it was chosen, for the timing fit (app/subsync.py) and the track's label
+            fit = fps_fit(best.fps, wanted.fps)
+            await asyncio.to_thread(_keep, where / f"{code}{SUFFIX}", body, wanted.size,
+                                    {"exact": best.exact, "fps": best.fps, "fps_fit": fit,
+                                     "status": "exact" if best.exact else "unverified"})
+            kept.append(code)
             break
-        body = await provider.download(best)
-        if not body or len(body) > MAX_BYTES or not _subrip(body):
-            continue
-        await asyncio.to_thread(_keep, where / f"{code}{SUFFIX}", body, wanted.size)
-        kept.append(code)
     log.info("subtitles found", extra={"provider": provider.name, "asked": len(languages), "kept": len(kept),
-                                       "exact": sum(1 for f in results if f.exact)})
+                                       "exact": sum(1 for f in results if f.exact), "results": len(results)})
+    if not kept and spent:
+        raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.")
+    if not kept:
+        raise NothingFound(languages, fitting=any(_best(results, code) for code in languages))
     return kept
 
 
-def _keep(target: Path, body: bytes, size: int) -> None:
+def _keep(target: Path, body: bytes, size: int, facts: dict[str, Any] | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     (target.parent / SIZE).write_text(str(size))  # the copy they were found for (forget_replaced)
+    from app import subsync
+
+    target.with_name(f"{target.stem}.orig.srt").unlink(missing_ok=True)  # an earlier find's, before its fit
+    subsync.record_path(target).unlink(missing_ok=True)
+    if facts is not None:
+        subsync.note(target, **facts)
     part = target.with_suffix(".part")
     part.write_bytes(body)
     part.replace(target)
@@ -228,51 +391,98 @@ class OpenSubtitles:
 
         return httpx.AsyncClient(timeout=20.0, follow_redirects=False)
 
+    async def _send(self, client: Any, method: str, url: str, **kwargs: Any) -> Any:
+        """One request; a redirect is followed once and only to an OpenSubtitles host over https (httpx's own
+        following would carry the Api-Key header to any host). Any other non-2xx raises ProviderError with its status
+        (day 29: the logs said only "HTTPStatusError")."""
+        import httpx
+
+        try:
+            answer = await client.request(method, url, headers=self._headers(), **kwargs)
+            if answer.is_redirect:
+                target = answer.url.join(answer.headers.get("location", ""))
+                if target.scheme != "https" or not _OURS.fullmatch(target.host or ""):
+                    raise ProviderError(answer.status_code, "redirect to another host")
+                kwargs.pop("params", None)  # the target's own query is the canonical one
+                answer = await client.request(method, str(target), headers=self._headers(), **kwargs)
+        except httpx.HTTPError as exc:
+            raise ProviderError(0, type(exc).__name__) from exc
+        if not answer.is_success:
+            retry = answer.headers.get("retry-after") or answer.headers.get("ratelimit-reset")
+            try:
+                retry_after = float(retry) if retry else None
+            except ValueError:
+                retry_after = None
+            raise ProviderError(answer.status_code, answer.text.replace(self._key, "…"), retry_after)
+        return answer
+
     async def search(self, wanted: Wanted) -> list[Found]:
         params: dict[str, str] = {"moviehash": wanted.moviehash, "languages": ",".join(sorted(wanted.languages))}
         if wanted.imdb_id and wanted.imdb_id.startswith("tt"):
             params["imdb_id"] = wanted.imdb_id[2:].lstrip("0")
         if wanted.season is not None and wanted.episode is not None:
             params |= {"season_number": str(wanted.season), "episode_number": str(wanted.episode)}
+        # Day 29 P0: OpenSubtitles answers a query whose parameters aren't in alphabetical order with a 301 to the
+        # sorted one, which every search since day 28 got (imdb_id, languages, moviehash: sorted, lowercase).
+        params = {k: v.lower() for k, v in sorted(params.items())}
         async with await self._client() as client:
-            answer = await client.get(f"{self._base}/subtitles", params=params, headers=self._headers())
-            answer.raise_for_status()
+            answer = await self._send(client, "GET", f"{self._base}/subtitles", params=params)
             data = answer.json().get("data") or []
         out = []
+        commentary_wanted = "commentary" in wanted.name.lower()
         for item in data:
             a = item.get("attributes") or {}
             files = a.get("files") or []
             if not files or a.get("machine_translated") or a.get("ai_translated"):
                 continue
+            release = str(a.get("release") or "")
+            # Day 30: never a commentary's words for the film's (78753's list had three), a foreign-parts-only
+            # file, or one split over several CDs (its first part is half the film)
+            if ("commentary" in release.lower() and not commentary_wanted) or a.get("foreign_parts_only") \
+                    or len(files) > 1 or int(a.get("nb_cd") or 1) > 1:
+                continue
+            try:
+                fps = float(a.get("fps") or 0)
+            except (TypeError, ValueError):
+                fps = 0.0
+            said = f"{release} {a.get('comments') or ''}".lower()
             out.append(Found(language=str(a.get("language") or "")[:2].lower(), ref=str(files[0].get("file_id")),
                              exact=bool(a.get("moviehash_match")),
-                             score=float(a.get("download_count") or 0) + (1e6 if a.get("from_trusted") else 0)))
+                             score=float(a.get("download_count") or 0) + (1e6 if a.get("from_trusted") else 0),
+                             fps=fps, release=release[:200], ocr=bool(re.search(r"\bocr", said))))
         return out
 
     async def _login(self, client: Any) -> None:
-        answer = await client.post(f"{self.BASE}/login", headers=self._headers() | {"Content-Type": "application/json"},
-                                   json={"username": self._user, "password": self._password})
-        answer.raise_for_status()
+        answer = await self._send(client, "POST", f"{self.BASE}/login",
+                                  json={"username": self._user, "password": self._password})
         body = answer.json()
         self._token = body.get("token")
         host = str(body.get("base_url") or "").strip().lower()
         # Round 2: the key and the token go only to OpenSubtitles' own hosts, whatever the answer names.
-        if re.fullmatch(r"(?:[a-z0-9-]{1,63}\.)*opensubtitles\.com", host):
+        if _OURS.fullmatch(host):
             self._base = f"https://{host}/api/v1"
 
     async def download(self, found: Found) -> bytes:
         async with await self._client() as client:
             if self._token is None:
                 await self._login(client)
-            answer = await client.post(f"{self._base}/download", headers=self._headers(),
-                                       json={"file_id": int(found.ref), "sub_format": "srt"})
-            answer.raise_for_status()
+            try:
+                answer = await self._send(client, "POST", f"{self._base}/download",
+                                          json={"file_id": int(found.ref), "sub_format": "srt"})
+            except ProviderError as exc:
+                if exc.status != 401:
+                    raise
+                self._token = None  # the token lapsed (they last 24 h): sign in again, once
+                await self._login(client)
+                answer = await self._send(client, "POST", f"{self._base}/download",
+                                          json={"file_id": int(found.ref), "sub_format": "srt"})
             link = str(answer.json().get("link") or "")
             if not link.startswith("https://"):
                 return b""
             body = bytearray()
             async with client.stream("GET", link) as got:  # round 2: read up to the cap, never a whole huge answer
-                got.raise_for_status()
+                if not got.is_success:
+                    raise ProviderError(got.status_code, "the download link")
                 async for chunk in got.aiter_bytes():
                     body += chunk
                     if len(body) > MAX_BYTES:
@@ -280,8 +490,15 @@ class OpenSubtitles:
             return bytes(body[:MAX_BYTES + 1])
 
 
-def provider_from(settings: Any) -> Provider | None:
-    """The configured provider, or None: an API key and an account (CLEARSTREAM_OPENSUBTITLES_*)."""
+def provider_from(settings: Any, store: Any = None) -> Provider | None:
+    """The configured provider, or None: an API key and an account. Day 29: from Settings → Connectors (``store``,
+    app/connectors.py, seeded from CLEARSTREAM_OPENSUBTITLES_*), which the administrator can turn off; without a store
+    (tests, tools), from the settings as before."""
+    if store is not None:
+        if not store.ready("opensubtitles"):
+            return None
+        return OpenSubtitles(store.value("opensubtitles", "api_key"), store.value("opensubtitles", "username"),
+                             store.value("opensubtitles", "password"))
     key = settings.opensubtitles_api_key.get_secret_value() if settings.opensubtitles_api_key else ""
     password = settings.opensubtitles_password.get_secret_value() if settings.opensubtitles_password else ""
     if not key or not settings.opensubtitles_username or not password:

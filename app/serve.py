@@ -28,6 +28,7 @@ import uvicorn
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
+from app import access
 from app.middleware import DOOR_KEY, LISTENER_KEY
 
 log = logging.getLogger(__name__)
@@ -174,6 +175,9 @@ class ProxyPortOnly:
                              if k == b"host"):  # day 23, PT-80: on both ports
             await _refuse(scope, send, 400, BAD_HOST)
         elif proxy:
+            if web:  # day 31: the ways in visits arrive by, for "set up outside Clearstream" (app/access.py)
+                access.saw(scope[DOOR_KEY], next((v.decode("latin-1") for k, v in scope.get("headers") or []
+                                                  if k == b"host"), ""))
             await self.proxied(scope, receive, send)
         else:
             await self.app(scope, receive, send)

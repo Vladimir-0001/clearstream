@@ -133,6 +133,7 @@ HEALTH_WINDOW = 1800.0  # outcomes this much older than a source's newest one no
 # "slow" (bad for the streak, but reported as slow, not failed); an answer slower than SLOW_SECONDS is "slow" too.
 HEALTH_KEPT = 10
 OUTAGE_STREAK = 3
+DORMANT_RETRY = 60.0  # seconds a local index that never answered is skipped before it is tried again (day 32)
 OUTAGE_SAMPLE = 4
 SLOW_SECONDS = 10.0
 TIMED_OUT = "Took too long to answer. Check again later."
@@ -301,8 +302,11 @@ class CatalogProvider(Provider):
             request = {"t": "indexers", "configured": "true", "apikey": self.config.api_key.get_secret_value()}
             response = await self.http.get(self.config.url, params=request, follow_redirects=False, timeout=15)
             content = response.content[: 4 * 1024 * 1024]
+            # Day 31 (the fuzzer): no NUL either, as ``_torznab_query`` refuses. In UTF-16 or UTF-32 "<!DOCTYPE" has
+            # NULs between its letters, so the checks below passed it and expat expanded the document's entities.
             if (
                 response.status_code == 200
+                and b"\x00" not in content
                 and b"<!ENTITY" not in content.upper()
                 and b"<!DOCTYPE" not in content.upper()
             ):
@@ -324,7 +328,7 @@ class CatalogProvider(Provider):
                     found.append(
                         SubIndexer(identity, (node.findtext("title") or identity)[:120], modes, frozenset(cats))
                     )
-        except (httpx.HTTPError, ET.ParseError, ValueError):
+        except (httpx.HTTPError, ET.ParseError, ValueError, LookupError):
             found = []
         self._indexers = (time.time() + (INDEXERS_TTL if found else INDEXERS_RETRY), found)
         return found
@@ -479,7 +483,7 @@ class CatalogProvider(Provider):
         except httpx.TimeoutException as exc:
             # Not "results found so far are shown": a typed search showed that over zero results (round-2 audit).
             raise SourceTimeout(TIMED_OUT) from exc
-        except (httpx.HTTPError, ET.ParseError) as exc:
+        except (httpx.HTTPError, ET.ParseError, LookupError) as exc:  # day 31: an unknown encoding is LookupError
             raise ProviderError("Could not read indexer; check endpoint, API key and connectivity") from exc
         if root.tag == "error" or root.find("error") is not None:
             raise ProviderError("Indexer rejected search; check endpoint and API key")
@@ -497,11 +501,10 @@ class CatalogProvider(Provider):
                 continue
 
             def number(value: str | None) -> int | None:
-                value = (value or "").strip()
-                return int(value) if value.isdigit() and len(value) < 20 else None
+                return _ascii_int((value or "").strip())
 
             imdb = attrs.get("imdbid") or attrs.get("imdb") or ""
-            digits = "".join(ch for ch in imdb if ch.isdigit())[:12]
+            digits = "".join(ch for ch in imdb if "0" <= ch <= "9")[:12]
             results.append(
                 (
                     self.result(
@@ -521,8 +524,8 @@ class CatalogProvider(Provider):
             )
         total = len(results)
         for element in root.iter():
-            if element.tag.endswith("}response") and element.get("total", "").isdigit():
-                total = int(element.attrib["total"])
+            if element.tag.endswith("}response") and (said := _ascii_int(element.get("total", ""))) is not None:
+                total = said
                 break
         return results, total
 
@@ -670,6 +673,26 @@ class LocalIndexProvider(CatalogProvider):
         """An outage by the shared health model (3 bad in a row, or most of the recent ones): don't wait on it."""
         return self.health()["status"] == "down"
 
+    def dormant(self) -> bool:
+        """Day 32 (docs/SOURCES.md): down (the shared health model) without one answer since the start. Most often
+        nothing is there: compose doesn't ship Bitmagnet, yet ``CLEARSTREAM_LOCAL_INDEX_URL`` defaults to it. Home and
+        the guide don't count it as a source, and Connections says it isn't set up."""
+        kept = list(self.outcomes.get("", ()))
+        # #407 N3: only refusals (nothing listening, no such host) say nobody set it up; a slow index at boot times out
+        # instead, and that is "starting" (``never_answered``), not "Not set up".
+        return bool(kept) and all(kind == "failed" for _, kind, _e in kept) and self.down()
+
+    def never_answered(self) -> bool:
+        """Asked since the start, and not one answer yet (refused or timed out)."""
+        kept = list(self.outcomes.get("", ()))
+        return bool(kept) and not any(kind == "ok" or (kind == "slow" and error is None) for _, kind, error in kept)
+
+    def asleep(self) -> bool:
+        """Dormant and tried under DORMANT_RETRY ago: lookups and searches skip it instead of failing every search on
+        it; the first one after DORMANT_RETRY asks it again, and one answer makes it a source again."""
+        kept = self.outcomes.get("", ())
+        return bool(kept) and time.time() - kept[-1][0] < DORMANT_RETRY and self.dormant()
+
     async def indexers(self) -> list[SubIndexer]:
         return []  # a plain Torznab endpoint, never an aggregate
 
@@ -707,7 +730,14 @@ class LocalIndexProvider(CatalogProvider):
 
 def _adult(item: ET.Element) -> bool:
     categories = [a.get("value") or "" for a in item if a.tag.endswith("}attr") and a.get("name") == "category"]
-    return any(c.isdigit() and 6000 <= int(c) < 7000 for c in categories)
+    return any(6000 <= (_ascii_int(c) or 0) < 7000 for c in categories)
+
+
+def _ascii_int(value: str) -> int | None:
+    """A Torznab number: ASCII digits, at most 19 of them, else None. Day 31 (the fuzzer, docs/FUZZING.md):
+    ``str.isdigit`` passes "²", which ``int`` refuses, so one item's seeders, size or IMDb id, or the total, made the
+    whole indexer's answer an exception (and a 5,000-digit total passed Python's int() limit)."""
+    return int(value) if value.isascii() and value.isdigit() and len(value) <= 19 else None
 
 
 def _info_hash(magnet: str | None) -> str | None:
@@ -720,5 +750,5 @@ def _published(value: str | None) -> str | None:
         return None
     try:
         return parsedate_to_datetime(value).date().isoformat()
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):  # day 31: a year past C's long overflowed
         return None

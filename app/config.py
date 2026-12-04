@@ -43,6 +43,18 @@ class Settings(BaseSettings):
     opensubtitles_username: str = ""
     opensubtitles_password: SecretStr | None = None
     opensubtitles_password_file: Path | None = None
+    # Day 29 (app/connectors.py, docs/CATALOG.md "Day 29: artwork connectors"): artwork services' keys. They only seed
+    # the administrator's Settings → Connectors store on its first start; from then on the store is the truth.
+    tmdb_api_key: SecretStr | None = None
+    tmdb_api_key_file: Path | None = None
+    fanarttv_api_key: SecretStr | None = None
+    fanarttv_api_key_file: Path | None = None
+    mediux_api_key: SecretStr | None = None
+    mediux_api_key_file: Path | None = None
+    # Titles the artwork sweep looks up before any other, as "movie/tt…" or "series/tt…" (comma separated): the kit
+    # points it at the title a sandbox features (docs/CATALOG.md "Round 2: the sweep's first titles"). Set by whoever
+    # runs the server, never by a member's request.
+    art_sweep_first: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # --- Authentication ---
     admin_username: str = "admin"
@@ -109,6 +121,11 @@ class Settings(BaseSettings):
     deadline_engine_socket: str = "/run/engine/api.sock"  # from the host's /run/clearstream-engine (0770)
     deadline_engine_token: SecretStr = SecretStr("")
     deadline_engine_token_file: Path | None = None  # the 0600 token file mounted into both containers
+    # Day 30 (docs/OPERATIONS.md "Health page: the host helper"): the host helper's socket and its token, both mounted
+    # by the compose hunk in SECURITY.md "Day 30: the host helper". Without them Settings → Health is read-only.
+    host_helper_socket: str = "/run/helper/helper.sock"
+    host_helper_token: SecretStr | None = None
+    host_helper_token_file: Path | None = None
     # The greedy layer (app/greedy.py, docs/GET-AND-PLAY.md "Day 27: the greedy layer"): true fetches the top copy's
     # opening when a title's Play lookup answers, and the next episode's while one plays, hidden until the press.
     # false (the default): nothing of app/greedy.py runs. greedy_warm_bytes caps each warm's download (0: peers only).
@@ -122,9 +139,11 @@ class Settings(BaseSettings):
     warmup_enabled: bool = True
 
     # --- Search sources ---
-    # Administrator allowlist: ONLY these source ids are loaded, whatever the source files contain.
+    # Administrator allowlist: ONLY these source ids are loaded, whatever the source files contain. Day 32
+    # (docs/SOURCES.md): the Internet Archive's public-domain films by default, so a fresh install has something to
+    # grab; set it empty to load none (production does), or turn it off on Connections.
     providers_enabled: Annotated[list[str], NoDecode] = Field(
-        default_factory=list
+        default_factory=lambda: ["internet_archive"]
     )
     provider_timeout_seconds: float = 12.0
     linux_cache_seconds: int = 3600
@@ -146,6 +165,8 @@ class Settings(BaseSettings):
 
     # --- Storage controls ---
     min_free_bytes: int = 5 * 1024**3
+    # Day 31 (app/healthnotes.py): under this free on the database's disk, Settings says so and the owner is alerted
+    data_min_free_bytes: int = 1024**3
     max_torrent_file_bytes: int = 2 * 1024**2
     max_remote_torrent_bytes: int = 4 * 1024**2
 
@@ -179,7 +200,8 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_json: bool = True
 
-    @field_validator("media_dirs", "providers_enabled", "local_index_mirrors", "public_origins", mode="before")
+    @field_validator("media_dirs", "providers_enabled", "local_index_mirrors", "public_origins", "art_sweep_first",
+                     mode="before")
     @classmethod
     def _split_csv(cls, value: object) -> object:
         if isinstance(value, str):
@@ -239,7 +261,8 @@ class Settings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("admin_password_hash_file", "qbit_password_file", "deadline_engine_token_file",
-                     "opensubtitles_api_key_file", "opensubtitles_password_file", mode="before")
+                     "opensubtitles_api_key_file", "opensubtitles_password_file", "tmdb_api_key_file",
+                     "fanarttv_api_key_file", "mediux_api_key_file", "host_helper_token_file", mode="before")
     @classmethod
     def _blank_file_is_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
@@ -249,17 +272,26 @@ class Settings(BaseSettings):
         """Read *_FILE secrets (first line, surrounding whitespace dropped). An unreadable file stops start-up
         with its path, never its content, rather than starting without the secret."""
         for name in ("admin_password_hash", "qbit_password", "deadline_engine_token", "opensubtitles_api_key",
-                     "opensubtitles_password"):
+                     "opensubtitles_password", "tmdb_api_key", "fanarttv_api_key", "mediux_api_key",
+                     "host_helper_token"):
             path: Path | None = getattr(self, f"{name}_file")
             if path is None or (name == "deadline_engine_token" and not self.deadline_engine):
                 continue  # review: with the engine off its token file is never read (one set early can't stop start-up)
             try:
                 value = path.read_text(encoding="utf-8").strip()
             except OSError as exc:
-                if name.startswith("opensubtitles_"):
-                    # Day 28 round 2: an optional service. Finding subtitles stays off, said with the path only.
+                if name == "qbit_password" and path == self.qbit_password_default_file and not path.exists():
+                    # Day 32 (#409 B1): the file Compose's init step keeps (app/volumes_init.py). An app recreated
+                    # without that step (an update's `up --no-deps app`, an older compose) keeps the plain variable,
+                    # as before; a file named by hand that's missing still stops start-up below.
                     logging.getLogger(__name__).warning(
-                        "a subtitle provider secret file can't be read: finding subtitles is off",
+                        "qBittorrent's password file isn't there yet: using CLEARSTREAM_QBIT_PASSWORD",
+                        extra={"setting": "CLEARSTREAM_QBIT_PASSWORD_FILE", "path": str(path)})
+                    continue
+                if name.startswith(("opensubtitles_", "tmdb_", "fanarttv_", "mediux_", "host_helper_")):
+                    # Day 28 round 2: an optional service. It stays off, said with the path only.
+                    logging.getLogger(__name__).warning(
+                        "an optional service's secret file can't be read: that service is off",
                         extra={"setting": f"CLEARSTREAM_{name.upper()}_FILE", "path": str(path)})
                     setattr(self, name, None)
                     continue
@@ -296,6 +328,11 @@ class Settings(BaseSettings):
     @property
     def sources_file(self) -> Path:
         return self.sources_file_path or self.config_dir / "sources.json"
+
+    @property
+    def qbit_password_default_file(self) -> Path:
+        """Where Compose's init step keeps qBittorrent's password (docker-compose.yml's default for the file)."""
+        return self.config_dir / "qbit-password"
 
     @property
     def bootstrap_token_path(self) -> Path:

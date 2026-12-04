@@ -29,35 +29,57 @@ from app import subtitles
 CHOICES = ("en", "es", "fr", "de", "it", "pt", "nl", "sv", "da", "no", "fi", "pl", "ru", "tr", "ar", "he", "hi",
            "ja", "ko", "zh")
 _COMMENTARY = re.compile(r"comment|kommentar|comentario|commento|komentarz", re.IGNORECASE)
+# Day 30 (docs/UI.md "Day 30: Settings, one language"): an account's subtitle look, "<size>-<background>": size s, m
+# or l, background none, shadow or box. None (never chosen) is the player's own look, m-shadow.
+LOOK = r"^[sml]-(none|shadow|box)$"
 
 
-_known: dict[tuple[int, str], str | None] = {}  # (database, account) -> its choice (None: none), read once
+# (database, account) -> its (language, subtitle look) choices (None: none), read once
+_known: dict[tuple[int, str], tuple[str | None, str | None]] = {}
 
 
-def account(db: Any, username: str, household: str = "en") -> str:
-    """The account's language: its own choice, else the household's. Remembered after the first read, so a player's
-    start adds no SQLite read (a stalled root disk held sign-ins for seconds, day 6). Blocking on a miss."""
+def _choices(db: Any, username: str) -> tuple[str | None, str | None] | None:
+    """The account's row, remembered after the first read, so a player's start adds no SQLite read (a stalled root
+    disk held sign-ins for seconds, day 6). Blocking on a miss; None when the database can't answer."""
     key = (id(db), username)
     if key not in _known:
         try:
             with db.connect() as conn:
-                row = conn.execute("SELECT language FROM user_language WHERE username = ?", (username,)).fetchone()
+                row = conn.execute("SELECT language, subtitle_look FROM user_language WHERE username = ?",
+                                   (username,)).fetchone()
         except sqlite3.Error:
             # Round 2 (the desk's MAJOR 7): a locked or busy database never fails a player's start; the household's
             # language this once, and the account's read again next time (nothing is remembered).
-            return household
+            return None
         if len(_known) > 4096:
             _known.clear()
-        _known[key] = str(row["language"]) if row else None
-    return _known[key] or household
+        # '' (the desk's review of #354): a look chosen before any language; the household's language still applies.
+        _known[key] = (str(row["language"]) or None, row["subtitle_look"]) if row else (None, None)
+    return _known[key]
 
 
-def choose(db: Any, username: str, language: str) -> None:
-    """Keep the account's choice (a code from CHOICES; the caller checks)."""
+def account(db: Any, username: str, household: str = "en") -> str:
+    """The account's language: its own choice, else the household's."""
+    return (_choices(db, username) or (None, None))[0] or household
+
+
+def look(db: Any, username: str) -> str | None:
+    """The account's subtitle look (``LOOK``), or None for the player's own."""
+    return (_choices(db, username) or (None, None))[1]
+
+
+def choose(db: Any, username: str, language: str | None, subtitle_look: str | None = None) -> None:
+    """Keep the account's choices: a code from CHOICES, or None to keep the one it has (a look-only change never pins
+    the household's language to an account that follows it); a look matching ``LOOK``, or None to keep the one it
+    has. The caller checks."""
     with db.connect() as conn:
-        conn.execute("INSERT INTO user_language(username, language) VALUES(?, ?) ON CONFLICT(username) "
-                     "DO UPDATE SET language = excluded.language", (username, language))
-    _known[(id(db), username)] = language
+        conn.execute("INSERT INTO user_language(username, language, subtitle_look) VALUES(?, COALESCE(?, ''), ?) "
+                     "ON CONFLICT(username) DO UPDATE SET language = COALESCE(?, language), "
+                     "subtitle_look = COALESCE(excluded.subtitle_look, subtitle_look)",
+                     (username, language, subtitle_look, language))
+        row = conn.execute("SELECT language, subtitle_look FROM user_language WHERE username = ?",
+                           (username,)).fetchone()
+    _known[(id(db), username)] = (str(row["language"]) or None, row["subtitle_look"])
 
 
 def forget(username: str) -> None:
@@ -71,7 +93,7 @@ def members(db: Any, usernames: list[str], household: str = "en") -> set[str]:
     account wants which is never said."""
     with db.connect() as conn:
         chosen = {str(r["username"]): str(r["language"]) for r in conn.execute(
-            "SELECT username, language FROM user_language")}
+            "SELECT username, language FROM user_language WHERE language != ''")}
     return {chosen.get(name, household) for name in usernames} or {household}
 
 

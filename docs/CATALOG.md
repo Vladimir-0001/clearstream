@@ -506,6 +506,9 @@ not one office.
 - On the web, the search page says **Showing results for “the office”** above the groups, and that group's "See
   all" link opens the respelled query. Typeahead labels the group "TV Shows · for “the office”".
 - No dependencies were added. No dictionary was added either: the words come from the catalog itself.
+- Day 30 (PLAY-NOW.md "Day 30: clean suggestions"): a kind is respelled only when the other kind has no title named
+  like the query either (`named_like`): a show with no films ("Pondly") is not respelled in Movies to "pond"; "the
+  ofice" finds ice titles in both kinds, none named like it, so both are respelled as here.
 
 **Measured** on live Cinemeta, with a fresh cache:
 
@@ -1055,3 +1058,132 @@ Probe: 8 copies at a time, twice. The old test failed 4 of 16 (each `5 !== 4`); 
 
 Day 29: the 2 s re-ask timer isn't cancelled when the user moves to another search, so a stale re-ask still goes out.
 It's harmless, and fixing it costs app.js bytes.
+
+## Day 29: artwork connectors (2026-12-02)
+
+The owner asked: "is there any site or saas that would let you get more creatives for each film". Then: "these need to
+be setup as connectors controllable in settings".
+
+Cinemeta gives each title one poster and one backdrop. The brief said one logo too, but nothing read a logo:
+`Title` had no logo field on 6d244b6. TMDB and Fanart.tv offer many images per title, with languages and votes, plus
+title logos and episode pictures.
+
+### Settings → Connectors
+
+The administrator's Settings has a Connectors panel (`app/static/connectors.js`). app.js imports it only for the
+administrator. It has one card each for TMDB, Fanart.tv, MediUX and OpenSubtitles, and each card has:
+- an on/off switch;
+- write-only key fields, shown as "Set ••••last4" (a password shows no last four), with Replace and Clear;
+- a Test button: one call from the server, answered "Working." or the kind of error.
+
+The routes are under `/api/admin/connectors` (admin; changes need CSRF). The keys are in `app/connectors.py`, a 0600
+file, seeded at every start from the `*_FILE` settings: a field from its file follows a changed file, and a field set in
+Settings keeps Settings' value (round 3). OpenSubtitles now reads its key and account from here too
+(`subfinder.provider_from(settings, store)`), so turning it off stops finding subtitles. Security:
+docs/SECURITY.md "Day 29: connectors".
+
+### Picks (`app/artsource.py`)
+
+The rules, as ROADMAP "Lead decisions" rows (2026-12-02):
+
+- **Hero backdrop.** TMDB's textless backdrops, best voted first (votes shrunk toward 5 for few voters), then Fanart.tv's
+  backgrounds by likes. Up to 3 are measured for brightness: the mean of a 16x9 grey thumbnail from TMDB's `w300`
+  rendition, made by ffmpeg. The first at or over `DARK` (60/255) is chosen; else the brightest measured.
+- **Logo.** TMDB's best-voted PNG in the household language, else Fanart.tv's most liked (`hdmovielogo`,
+  `hdtvlogo`, then the older kinds), then the same in English. An SVG is never chosen, because it can't be resized here.
+- **Card poster.** TMDB's best voted in the household language, else English, else any.
+- **Episode pictures.** TMDB's `still_path` per episode, 20 seasons per call, at most 40 seasons.
+
+`EntertainmentCatalog._normal` puts the picks in place of Cinemeta's images: `poster`, `backdrop`, the new `logo`, and
+each episode's new `still`. `scrub` does the same for saved payloads (My List, slates). An administrator's "Wrong
+artwork" mark still hides whatever is shown. With every connector off, or a title with no picks, Cinemeta's images stay.
+
+### The sweep
+
+`artsource.run_forever` starts 60 s after startup and runs a round every 10 minutes.
+- **Which titles.** Up to 60 per round (about 130 TMDB calls), skipping any whose picks are fresh. In order:
+  - the household titles (the title index's shared entries: the library first, then Browse by place);
+  - then the first 40 of every genre's popular list, films and shows, by rank across genres (`catalog_titles`).
+
+  Home's hero and rows are recommendations drawn from those lists (app/recommend.py). On 2026-12-02 the sandbox's
+  hero, "The Night Of", was in none of the household titles, so a household-only sweep never dressed it. The server
+  asks for every genre with no account. It never sweeps the pages a member's tastes asked for, because those follow
+  the member's watches and My List. Picks are fresh for 30 days. A title no
+  connector knows is retried after 7 days, and a failed lookup after 1 hour.
+- **Calls.** A film costs 2 TMDB calls plus 1 Fanart.tv call; a show costs 1 more TMDB call per 20 seasons. Rate
+  limits: at most 4 TMDB calls a second (TMDB allows about 50) and 1 Fanart.tv call a second. A 429 ends the round.
+- **Storage.** Picks are kept in `artpicks.json` beside the title index, at most 4,000 titles.
+- **After each round.** The picked images of the first 300 of those titles are pre-encoded into the household art
+  folder, about 120 MB of its 256 MB cap (docs/ARTWORK.md "Day 29: our origin only").
+
+A member's search, title sheet or picture never starts a lookup. That keeps the picks household state. Tested in
+`test_a_members_browsing_never_starts_or_changes_a_connector_lookup`.
+
+### Round 2: the sweep's first titles
+
+`CLEARSTREAM_ART_SWEEP_FIRST` lists titles each round looks up before any other, as `movie/tt…` or `series/tt…`,
+comma separated (`artsource.first_titles`, `sweep_titles`; anything else is ignored). It is set by whoever runs the
+server, never by a member's request. The kit sets it for the title a sandbox features, so the blind re-judge's Home
+hero has its backdrop and logo within the first round:
+
+```bash
+SBX_ENV_CLEARSTREAM_ART_SWEEP_FIRST=series/tt2401256 scripts/sandbox/sandbox.sh up NAME --image IMG ...
+```
+
+The sandbox still needs the keys entered in Settings → Connectors (the kit copies no keys). Test:
+`test_the_server_s_first_titles_come_before_every_other`.
+
+### MediUX
+
+MediUX publishes no API documentation. Its own client, AURA (github.com/mediux-team/aura), checks a key with
+`GET https://images.mediux.io/users/me` and a Bearer token, and reads sets by TMDB id over GraphQL (`movies_by_id`,
+`shows_by_id`). The owner's key was refused there on 2026-12-02 (`401 INVALID_CREDENTIALS`), and on api.mediux.pro too.
+On the same day, `api.mediux.io` didn't resolve and `mediux.io` answered 530. AURA's README says personal tokens are
+not out yet. So the MediUX card stores the key and its Test says "refused", but no MediUX art is fetched. Next: when a
+key passes the Test, read `movies_by_id` / `shows_by_id` and add its posters as candidates.
+
+### Measured
+
+- **Live smoke** (`tests/live_d29_connectors.py`, opt-in, never in CI; one call each, 2026-12-02 16:5x UTC): TMDB ok,
+  Fanart.tv ok, OpenSubtitles ok, MediUX rejected.
+- **A real sweep of 4 titles** (The Matrix, Breaking Bad, Inception, Groundhog Day; trial script in
+  `~/.local/state/clearstream/artwork/research/`):
+  - 9 TMDB calls and 4 Fanart.tv calls;
+  - every title got a TMDB poster, a textless backdrop with brightness 92–188 and a PNG logo;
+  - Breaking Bad got 62 episode pictures.
+
+### Tests
+
+- `tests/test_d29_connectors.py` (20), with fake connectors on the mock transport:
+  - the store's 0600 file and its seed;
+  - the admin's API and a member's 403;
+  - Test's error kinds;
+  - the rules and roles;
+  - the sweep, its genre lists and a 429;
+  - the member A/B tests;
+  - an uncached picture's instant 307 and its WebP made behind it (round 3);
+  - a changed key file re-seeding its field unless Settings set it (round 3);
+  - the hero's logo asked at `w=800` (UI round 6, #331), which was a 422 before, and a poster asked at 800 getting
+    its 342;
+  - a logo's transparency and the brightness measure (with ffmpeg).
+- `tests/d29_artwork_web.cjs` (7): the page side.
+- Updated for the changed miss and failure: `tests/test_artwork.py`, `tests/test_d26_privacy_catalog.py` (two art
+  tests) and `tests/home_runtime.cjs`.
+
+### Bytes
+
+| File | Merged tree (2d6fce9, UI round 6 merged, + this) | Change | Ceiling |
+|---|---|---|---|
+| app.js, gzip | 162,434 | +120 (2d6fce9: 162,314) | 162,480 |
+| app.js, Brotli | 135,709 | +93 (2d6fce9: 135,616) | 135,750 |
+| connectors.js (administrator only, its own budget) | 1,451 served | new | — |
+
+The lead accepted these on 12-02; the day-29 lean owes them back (ROADMAP).
+
+### Limits and next
+
+- Picks follow the household language (`CLEARSTREAM_HOUSEHOLD_LANGUAGE`), not each account's. Per-account picks need
+  per-account title bodies.
+- A title only one member searched keeps Cinemeta's art (by decision, above).
+- The TV apps get the TMDB URLs but show no logo or episode picture yet.
+- TMDB's terms ask for its notice wherever its pictures show. It is in Settings → About for everyone.

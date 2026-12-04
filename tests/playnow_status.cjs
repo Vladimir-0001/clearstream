@@ -168,7 +168,7 @@ test('Play’s quick asks update the answer without redrawing the covered title 
 
 test('the player keeps the wait’s artwork until its first frame', () => {
   const open = source.slice(source.indexOf('async function openPlayer('), source.indexOf('const capabilities = document.createElement("video");'));
-  assert.match(open, /art = null(, plan = null)?(, choose = null)? \} = \{\}\)/); // `plan`: day 2, hand-off (tests/d2_handoff.cjs); `choose`: day 3
+  assert.match(open, /art = null(, plan = null)?(, choose = null)?(, fresh = null)? \} = \{\}\)/); // `plan`: day 2, hand-off (tests/d2_handoff.cjs); `choose`: day 3; `fresh`: day 31
   assert.match(open, /art \? h\("img", \{ class: "prep-art", src: art/);
   const poster = source.slice(source.indexOf('if (item.kind === "video" && !info.downloading && item.has_poster)'), source.indexOf('const positiveDuration'));
   assert.match(poster, /else if \(item\.kind === "video" && art\) \{\s*el\.poster = art;/);

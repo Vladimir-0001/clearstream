@@ -247,6 +247,25 @@ test('a joined download (e.g. the torrent a library film came from) is never can
   assert.deepEqual(added(t.calls), ['tok-A'], 'the joined download is the one copy: no second is started');
 });
 
+test('day 31: a fresh copy never plays the copy that couldn’t: the pack it came from, joined again, is given up at once', async () => {
+  // docs/PLAY-NOW.md "Day 31: a copy that can't play": the library copy came out of a season pack still in the
+  // downloads, so the best copy Play finds is that very pack (joined), whose file for the episode is the broken one.
+  const pack = { hash: 'a'.repeat(40), phase: 'ready', progress: 1, stream: { ready: true, media: { id: 7 } } };
+  const good = { hash: 'b'.repeat(40), phase: 'downloading', progress: 0.03, stream: { ready: true, media: { id: 11 } } };
+  const t = setup({
+    releases: choices({ recommended: true, release: release('A'), alternates: [] }, { recommended: false, release: release('B'), alternates: [] }),
+    availability: calls => ({ local: [], downloads: added(calls).includes('tok-B') ? [pack, good] : [pack] }),
+    joins: ['tok-A'],
+  });
+  t.context.state.bad = new Set([7]); // freshCopy: the player couldn't play media 7
+  t.context.FRESH_WORDS = 'That copy won’t play. Getting a fresh one…'; // (beside openPlayer in app.js)
+  await t.context.pressPlay(t.sheet, null, null, null, null, { at: 0 });
+  assert.deepEqual(t.played, [11], 'the next copy plays, never the broken file (before: [7], the same dead end)');
+  assert.deepEqual(added(t.calls), ['tok-A', 'tok-B']);
+  assert.ok(t.now() < 45000, `given up at once, not after PLAY_SWAP_AFTER (${t.now()} ms)`);
+  assert.ok(!t.calls.some(c => c.includes(`${'a'.repeat(40)}/cancel`)), 'the pack (a library copy\'s) is left alone');
+});
+
 test('when the library check fails, Play does not fetch anything', async () => {
   const t = setup({ releases: choices({ recommended: true, release: release('A'), alternates: [] }), availability: () => null });
   t.sheet.avail = null; t.sheet.failed = true;

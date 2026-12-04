@@ -84,6 +84,7 @@ function runRows(scenarios, before = '') {
     ${between('function stillWorking(', '// Releases this tab started')}
     ${between('function startCost(', 'async function releaseChoices(')}
     ${between('const GET_WAIT', '// A release in a member')}
+    ${between('function plural(', '// A season pack')}
     const releaseUrl = (title, t) => \`/releases/\${t.season}/\${t.episode}\`;
     const fmtDay = () => 'Jan 1, 2024', fmtWhen = () => '', followState = () => null, episodeSeen = () => null;
     const libraryEpisodes = () => ({ episodes: 0, specials: 0 }), episodeCount = (n) => \`\${n} episodes\`;
@@ -259,4 +260,43 @@ test('day 26: an episode row’s Play and Resume name their episode, as Get & pl
       episodes: [t.episode], position: t.episode === 1 ? 600 : 0, duration: 1500 });`);
   assert.deepEqual(out.e1, ['Resume S1 E1 Episode 1'], 'before day 26: "Resume"');
   assert.deepEqual(out.e2, ['Play S1 E2 Episode 2'], 'before day 26: "Play"');
+});
+
+// Day 29 round 8 (docs/UI.md "Day 29: round 8"): the blind judges, 0/3 against Netflix's title page: "8 episodes" said
+// twice, a Season picker for one season, a filter with nothing to filter, and "Get episodes…" read as cut off.
+const shown = `
+  const sec = main.querySelector('.collection-episodes');
+  out.summary = sec.querySelector('.collection-series-summary').textContent;
+  out.counts = sec.querySelector('.season-completion').textContent;
+  out.hidden = [...sec.querySelectorAll('.episode-toolbar label')].map((l) => l.hidden);
+  out.get = sec.querySelector('.section-head button').textContent;`;
+test('R8. one season, nothing here: the count once, no Season picker or status filter, "Get episodes" without "…"', { skip }, () => {
+  const out = runRows(shown);
+  assert.equal(out.summary, '3 episodes · 1 season');
+  assert.equal(out.counts, '', 'before: "3 episodes" again under the pickers');
+  assert.deepEqual(out.hidden, [true, true], 'before: a Season picker for one season and a filter with nothing to filter');
+  assert.equal(out.get, 'Get episodes');
+});
+
+test('R8. guard: two seasons with one episode here keep the Season picker, the filter and the season\'s count', { skip }, () => {
+  const out = runRows(shown, `
+    const title = { kind: 'series', id: 'tt1', title: 'Sandbox Show', episodes: [ep(1), ep(2), { ...ep(1), season: 2 }] };
+    sheet.avail.summary = { ready: 1, downloading: 0, missing: 2, total: 3, seasons: 2 };
+    sheet.avail.episodes = [{ season: 1, episode: 1, status: 'ready' }, { season: 1, episode: 2, status: 'missing' },
+      { season: 2, episode: 1, status: 'missing' }];`);
+  assert.deepEqual(out.hidden, [false, false], 'two seasons to pick from, and something here to filter by');
+  assert.equal(out.counts, '1 not downloaded', 'the season\'s own count, as before');
+});
+
+// Day 30 P0 (the owner's screenshot: "24 episodes · 3 seasons", then "8 episodes" again under the Season picker).
+test('P0. several seasons, nothing here: the season\'s count is said once, in its picker ("Season 1 · 2 episodes")', { skip }, () => {
+  const out = runRows(`${shown}
+    out.options = [...main.querySelectorAll('.collection-episodes select[aria-label=Season] option')].map((o) => o.textContent);`, `
+    const title = { kind: 'series', id: 'tt1', title: 'Sandbox Show', episodes: [ep(1), ep(2), { ...ep(1), season: 2 }] };
+    sheet.avail.summary = { ready: 0, downloading: 0, missing: 3, total: 3, seasons: 2 };
+    sheet.avail.episodes = [{ season: 1, episode: 1, status: 'missing' }, { season: 1, episode: 2, status: 'missing' },
+      { season: 2, episode: 1, status: 'missing' }];`);
+  assert.equal(out.counts, '', 'before: "2 episodes" under the picker, repeating the show\'s line');
+  assert.deepEqual(out.options, ['Season 1 · 2 episodes', 'Season 2 · 1 episode'], 'the count is in the picker');
+  assert.equal(out.summary, '3 episodes · 2 seasons', 'the show\'s own line, as before');
 });

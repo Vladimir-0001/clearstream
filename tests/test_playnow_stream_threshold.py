@@ -320,3 +320,36 @@ def test_readers_waiting_on_one_torrent_share_one_piece_map_call(tmp_path: Path)
 
     asyncio.run(scenario())
     assert len(calls) <= 10, f"{len(calls)} calls for five readers over two seconds (one per reader would be 40)"
+
+
+def test_a_second_seekhead_listing_every_cluster_and_the_tags_still_counts(tmp_path: Path) -> None:
+    """The merge desk's review of the fuzzer's fix: mkvmerge --clusters-in-meta-seek writes a second SeekHead at the
+    end listing every cluster (~42 bytes an entry here, 5,000 clusters ≈ 210 KB) and the Tags. A 64 KiB cap skipped it,
+    so neither it nor the Tags it lists were in readiness, and ffprobe stalled at the gate for them."""
+    size = 400 * PIECE
+    info, tracks = _el(0x1549A966, b"\x2a\xd7\xb1\x83\x0f\x42\x40"), _el(0x1654AE6B, b"\xae\x80")
+    tags = _el(0x1254C367, b"\x00" * 200)
+    ebml = _el(0x1A45DFA3, b"\x42\x82\x88matroska")
+    origin = len(ebml) + 4 + 8
+    front_seek_len = len(_el(0x114D9B74, _seek(0x1549A966, 0) * 3))
+    front_len = front_seek_len + len(info) + len(tracks)
+    second_len = len(_el(0x114D9B74, _seek(0x1F43B675, 0) * 5000 + _seek(0x1254C367, 0)))
+    assert second_len > partial.HEADER_SCAN  # the old cap's case
+    tail_len = len(tags) + second_len
+    cluster_body = size - origin - front_len - tail_len - 4 - 8
+    tags_at = front_len + 4 + 8 + cluster_body  # within the segment
+    second_at = tags_at + len(tags)
+    second = _el(0x114D9B74, _seek(0x1F43B675, front_len) * 5000 + _seek(0x1254C367, tags_at))
+    seeks = (_seek(0x1549A966, front_seek_len) + _seek(0x1654AE6B, front_seek_len + len(info))
+             + _seek(0x114D9B74, second_at))
+    front = (ebml + _id(0x18538067) + (1 << 56 | (size - origin)).to_bytes(8, "big") + _el(0x114D9B74, seeks) + info
+             + tracks + _id(0x1F43B675) + (1 << 56 | cluster_body).to_bytes(8, "big"))
+    path = tmp_path / "film.mkv"
+    with path.open("wb") as fh:
+        fh.write(front)
+        fh.seek(size - tail_len)
+        fh.write(tags + second)
+    pf = _pf(path, size)
+    ranges = partial.mkv_ranges(pf, _have(400, head=400))
+    assert (origin + second_at, size) in ranges  # the second SeekHead, read whole
+    assert any(a == origin + tags_at for a, _ in ranges)  # and the Tags it lists

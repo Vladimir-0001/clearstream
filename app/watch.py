@@ -22,13 +22,13 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from app import race
+from app import diskguard, grab, health, race
 from app.attribution import RETIRED_PREFIX
 from app.entertainment import EntertainmentCatalog, Title
 from app.middleware import note_held
 from app.providers import ProviderError, ProviderRegistry, SearchResult
 from app.providers.catalog import ASKING, CatalogProvider, SubIndexer
-from app.qbit import ACCOUNT, QbitError
+from app.qbit import ACCOUNT, QbitError, QbitUnavailable
 from app.releases import (
     COUNTRIES,
     GOOD_SEEDERS,
@@ -42,6 +42,7 @@ from app.releases import (
     match_release,
     normalize,
     original_language,
+    runtime_minutes,
 )
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,31 @@ EXAMPLES = 4
 LOCAL_ENOUGH = 3
 LOCAL_LIMIT = 100  # Bitmagnet's page size
 LOCAL_PAGES = 2  # a whole show's first lookup reads two pages: packs are spread among single episodes
+
+
+PUBLIC_PLAY_SECONDS = 4.0  # #407 S1: how long a release lookup waits on a bundled source (archive.org's own is 12 s)
+
+
+async def _capped(job: Any) -> Any:
+    """A bundled source's search (the Internet Archive), waited on at most PUBLIC_PLAY_SECONDS. Past it the lookup goes
+    on without it (Get & play takes what the others found, or says the sources didn't answer, with Try again); the
+    search itself runs on and fills the source's own cache (``cache_ttl_seconds``), so the next press has it at once."""
+    task = asyncio.ensure_future(job)
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), PUBLIC_PLAY_SECONDS)
+    except asyncio.TimeoutError:
+        raise ProviderError(f"Didn’t answer within {PUBLIC_PLAY_SECONDS:.0f} s") from None
+
+
+def _named(result: SearchResult, provider: Any) -> str:
+    """The name a result is judged by. Day 32 (docs/SOURCES.md): a bundled public-domain source (the Internet Archive)
+    names an item "Night of the Living Dead" and gives its year apart, so the year joins the name, as a release name
+    carries it; without it every such film was "No year to tell it apart". Never for an indexer's release names."""
+    year = (result.published or "")[:4]
+    if isinstance(provider, CatalogProvider) or not year.isdigit() or re.search(r"\b(18|19|20)\d\d\b", result.title):
+        return result.title
+    return f"{result.title} {year}"
 
 
 def _query_name(title: str) -> str:
@@ -118,7 +144,10 @@ _FILE_S_DASH = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,2})[ ._]*(?:-[ ._]*|_?\[)(\d
 _SEASON_DIR = re.compile(r"(?i)(?:season|series|s)[ ._-]*(\d{1,2})")
 _EPISODE_STEM = re.compile(r"(?i)(?:e(?:p(?:isode)?)?[ ._-]*)?(\d{1,3})(?:\D|$)")
 # A bare episode number ("[GRP] Title - 11", "Title-09", "02.Title"), trusted only pack-wide (episode_file).
-_BARE = re.compile(r"(?i)(?:^|[ ._]-[ ._]?|(?<=[a-z])-|\[)(\d{1,3})(?:v\d)?(?=$|[] ._\[(])")
+# Day 30, Riptide round 5 (docs/GET-AND-PLAY.md): also one marked as an episode with no season, "E03. Title" in a
+# "Show [S01] WEB-DL 1080p" folder (production 12-03 13:57: that pack selected 0 files and the press died).
+_BARE = re.compile(r"(?i)(?:^|[ ._]-[ ._]?|(?<=[a-z])-|\[|(?:^|(?<=[ ._\]]))e(?:p(?:isode)?)?[ ._]?)(\d{1,3})(?:v\d)?"
+                   r"(?=$|[] ._\[(])")
 
 
 def file_episodes(name: str) -> tuple[int | None, set[int]]:
@@ -675,6 +704,8 @@ class Search:
             elif "video" in provider.media_types:
                 media_type = None if isinstance(provider, CatalogProvider) else "video"
                 job = provider.search(self.title.title, media_type=media_type, page=1, page_size=60)
+                if not isinstance(provider, CatalogProvider) and provider.id in grab.bundled_ids():
+                    job = _capped(job)  # #407 S1: a bundled source never holds Get & play past PUBLIC_PLAY_SECONDS
                 await self._collect(source, f"Search: “{self.title.title}”", job)
         finally:
             self.pending.pop(source.key, None)
@@ -705,7 +736,7 @@ class Search:
                 continue
             if source.indexer and not result.indexer:
                 result = result.model_copy(update={"indexer": source.indexer.name})
-            verdict = match_release(result.title, self.target, imdb_id=result.imdb_id)
+            verdict = match_release(_named(result, provider), self.target, imdb_id=result.imdb_id)
             if isinstance(verdict, Match):
                 if not (url or result.torrent_url or result.magnet_url):
                     continue
@@ -933,7 +964,9 @@ class ReleaseFinder:
             self._cache.pop(old)
 
     def _providers(self) -> list[Any]:
-        return [p for pid in self.registry.enabled if (p := self.registry.get_enabled(pid)) is not None]
+        """The enabled sources, without a local index that never answered (day 32: ``LocalIndexProvider.asleep``)."""
+        return [p for pid in self.registry.enabled if (p := self.registry.get_enabled(pid)) is not None
+                and not (getattr(p, "local", False) and p.asleep())]
 
     def local(self) -> Any | None:
         """The enabled local index (``LocalIndexProvider``), if any."""
@@ -1115,11 +1148,12 @@ def local_matches(db: Any, title: Title, target: Target, username: str) -> list[
             if token
             else (conn.execute(sql + " LIMIT 2000", (username,)).fetchall())
         )
+        matched = [(row, verdict) for row in rows if (verdict := _local_match(row["rel_path"], target)) is not None]
+        # Day 31 P0 (docs/PLAY-NOW.md "Day 31: a copy that can't play"): a copy the server knows can't start, so Play
+        # fetches a fresh one instead of opening it. Spots as this account's Library health shows them.
+        broken = health.wont_start(conn, [row["id"] for row, _ in matched], username)
     found = []
-    for row in rows:
-        verdict = _local_match(row["rel_path"], target)
-        if verdict is None:
-            continue
+    for row, verdict in matched:
         season = verdict.seasons[0] if verdict.seasons else None
         found.append(
             {
@@ -1128,6 +1162,7 @@ def local_matches(db: Any, title: Title, target: Target, username: str) -> list[
                 "episodes": catalog_episodes(title, season, verdict.episodes, row["rel_path"]),
                 **_played(row),
                 "root_index": row["root_index"],
+                **({"unplayable": True} if row["id"] in broken else {}),
             }
         )
     found.sort(key=lambda m: (m["season"] or 0, (m["episodes"] or [0])[0], -m["media"]["size"]))
@@ -1422,6 +1457,9 @@ async def _select_pack_files(state: Any, digest: str, raw: dict[str, Any],
         return None  # still fetching the file list ("Getting file details")
     found = {e: episode_file(files, pick.season, e) for e in pick.episodes}
     wanted = {int(f["index"]) for f in found.values() if f}
+    if (entry := _play_stages(state).get(digest)) is not None:
+        # Day 30, Riptide round 5: the press's stages line says how many files its pack selected (0: the 13:57 death)
+        entry["files"] = len(wanted)
     applied = _applied(state)
     signature = _selection(raw, pick)
 
@@ -1476,7 +1514,14 @@ async def _select_pack_files(state: Any, digest: str, raw: dict[str, Any],
             # Not in this pack: stop it fetching a season nobody asked for. Play moves on to the next copy and
             # cancels this one (an error phase below).
             await state.qbit.pause([digest])
-        elif (on or off) and raw.get("f_l_piece_prio") is False and await _first_last_off(state, digest):
+            _select_paused(state).add(digest)
+        elif pick.only and wanted and digest in _select_paused(state):
+            # Day 30 (triage, production 12-03 00:51): this step paused the pack for an episode it lacks (S1 E0), and
+            # an ask for one it has came next; nothing resumed it, so that press waited on a paused copy.
+            await state.qbit.resume([digest])
+            _select_paused(state).discard(digest)
+        if (on or off) and not (pick.only and not wanted) and raw.get("f_l_piece_prio") is False \
+                and await _first_last_off(state, digest):
             await state.qbit.toggle_first_last_piece_prio([digest])
     except QbitError as exc:
         log.warning("could not select the episode's file", extra={"hash": digest, "reason": str(exc)[:200]})
@@ -1508,6 +1553,18 @@ async def _select_pack_files(state: Any, digest: str, raw: dict[str, Any],
     log.info("selected episode files", extra={"hash": digest, "files": len(wanted), "only": pick.only,
                                               "first": len(high)})
     return found
+
+
+def _select_paused(state: Any) -> set[str]:
+    """Day 30: the packs this process paused because they lack the asked episode (``_select_pack_files``), resumed by a
+    later ask that finds its file there. Never a pause someone made in Downloads."""
+    paused: set[str] | None = getattr(state, "_pack_paused", None)
+    if paused is None:
+        paused = set()
+        state._pack_paused = paused
+    while len(paused) > 512:
+        paused.pop()
+    return paused
 
 
 def _raised(state: Any) -> dict[str, set[int]]:
@@ -1750,13 +1807,18 @@ ACTIVITY_SLACK = 5.0  # qBittorrent's last_activity may trail the pause by a mom
 
 
 def _kept(db: Any, now: float) -> list[dict[str, Any]]:
-    """The latest keep of each copy, unless anyone added, joined, kept, cancelled or removed it since."""
+    """The latest keep of each copy, unless anyone added, kept, cancelled or removed it since, or another account joined
+    it. Day 30 (triage, production 12-03 00:50): the keeper's own join (Play pressed again on its kept copy) no longer
+    counts. Three paused season packs its press of a missing episode kept were joined again 8 s later by the same
+    press; no keep or cancel followed a join, so they were nobody's kept copies and stayed 10 h. A join that plays
+    resumes the copy, and ``sweep_kept`` leaves anything not paused or that moved since the keep."""
     with db.connect() as conn:
         rows = conn.execute(
             "SELECT lower(a.detail) AS hash, a.username, a.created_at FROM audit a WHERE a.action='kept-download' "
             "AND a.detail IS NOT NULL AND a.created_at > ? AND a.id = (SELECT MAX(b.id) FROM audit b "
             "WHERE lower(b.detail)=lower(a.detail)) AND NOT EXISTS (SELECT 1 FROM submissions s "
-            "WHERE lower(s.info_hash)=lower(a.detail) AND s.created_at > a.created_at)",
+            "WHERE lower(s.info_hash)=lower(a.detail) AND s.created_at > a.created_at "
+            "AND NOT (s.username = a.username AND s.kind = 'joined'))",
             (now - KEEP_LOOKBACK,)).fetchall()
     return [dict(r) for r in rows]
 
@@ -1790,6 +1852,8 @@ async def sweep_kept(state: Any, now: float | None = None) -> list[str]:
     removed: list[str] = []
     for k in kept:
         raw = by_hash.get(k["hash"])
+        if k["hash"] in diskguard.service(state).paused:
+            continue  # day 31: paused by the disk guard, not by the family: it resumes when the disk has room
         if (raw is None or t._finished(raw) or str(raw.get("state", "")) not in t.PAUSED_STATES
                 or float(raw.get("last_activity", 0) or 0) > k["created_at"] + ACTIVITY_SLACK):
             continue  # gone, finished, resumed (Play pressed again, or Downloads), or it moved since
@@ -1813,13 +1877,23 @@ async def sweep_kept(state: Any, now: float | None = None) -> list[str]:
 async def keep_sweeper(state: Any) -> None:
     """The background loop for ``sweep_kept`` (app/main.py), and day 27's ``sweep_forced``: at start-up (a restart
     forgot every Play wait), then each round. Day 28: the race copies left behind too (``race.sweep_left``)."""
-    first = True
+    first, away = True, False
     while True:
         if not first:
             await asyncio.sleep(KEEP_SWEEP_SECONDS)
         try:
-            await sweep_forced(state)
-        except Exception:  # keep the background loop alive (qBittorrent away)
+            await sweep_forced(state)  # asks qBittorrent every round, so it also says whether it is back
+            if away:
+                log.info("the download client answers again; the background sweeps run again")
+            away = False
+        except QbitUnavailable as exc:
+            # Day 32, round 2 of the stranger walkthrough: an install with no VPN (so no download client, by design)
+            # logged this traceback every minute. Said once, plainly, until the client answers again.
+            if not away:
+                log.warning("the download client isn't answering (no VPN set up yet, or it is restarting); the "
+                            "background sweeps wait for it", extra={"error": str(exc)})
+            away = True
+        except Exception:  # keep the background loop alive
             log.exception("forced-copy sweep failed")
         try:
             await race.sweep_left(state)
@@ -2018,6 +2092,7 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         seasons = verdict.seasons if isinstance(verdict, Match) else []
         episodes = verdict.episodes if isinstance(verdict, Match) else []
         finished = progress >= 1 or bool(files)
+        lacks = False  # a pack Get & play asked one episode of that doesn't have it (``wait.dead``, below)
         pick = pack_pick(raw, audit.get(digest, []))
         # A pack cut down to one episode reads 100% once that file is done (qBittorrent counts wanted files only),
         # so Play on another episode of it is selected whatever the progress. A finished pack whose asks were all
@@ -2039,7 +2114,7 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             episode = pick.latest.get(username, pick.episodes[-1])
             season, seasons, episodes = pick.season, [pick.season], [episode]
             if found is not None and found.get(episode) is None:
-                phase, label = "error", "This copy doesn’t include this episode"
+                phase, label, lacks = "error", "This copy doesn’t include this episode", True
             elif found is not None:
                 chosen[len(downloads)] = found[episode]  # type: ignore[assignment]  # checked above
         else:
@@ -2068,6 +2143,10 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
                 "wait": None if phase in {"ready", "finishing"} else wait_facts(raw),  # what Play's wait says
             }
         )
+        if lacks:
+            # Day 30, Riptide round 5 (docs/GET-AND-PLAY.md): said apart from the label, so Play doesn't count this
+            # copy as one of its tries (app.js pressPlay, ``free``), as a copy nobody shares at 20 s (``no_peers``)
+            downloads[-1]["wait"]["dead"] = "no_episode"
     # What "Play now" would play, for every unfinished download at once (each asks qBittorrent for its
     # files and piece map; one after another this added up per download).
     from app import partial
@@ -2091,7 +2170,9 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
                 log.warning("could not tell whether a download can play yet", exc_info=True)
                 return None
 
-    minutes = int(m.group()) if (m := re.search(r"\d+", title.runtime or "")) else 0
+    # Day 29 P0 round 2: "1h 50min" is 110, not 1. Day 30: an implausible one ("1 min") is none: the file's own probed
+    # rate then decides alone (``_film_rate``), as before its probe nothing does
+    minutes = runtime_minutes(title.runtime, "movie" if title.kind == "movie" else "episode") or 0
     streams = await asyncio.gather(*(stream_option(index, raw) for index, raw in playable))
     rates = await asyncio.gather(*(_film_rate(state, raw, stream) for (_, raw), stream in zip(playable, streams,
                                                                                                strict=True)))
@@ -2438,9 +2519,9 @@ def forcing(state: Any) -> bool:
 
 async def force_now(state: Any, digest: str, value: bool) -> None:
     """Force start on or off, reading ``torrents/info`` first. qBittorrent 5.1.0's ``setForceStart`` starts a stopped
-    torrent either way (the Jetson's test instance, 2026-11-27), so a copy Play kept paused (``/keep``), one stopped as
-    not in its pack, or one someone stopped is never touched (review M1: at 600 s the switch-off resumed a kept copy,
-    which then downloaded whole). On: tagged FORCED_TAG, so ``sweep_forced`` finds it after a restart (M3). Off: only a
+    torrent either way (the Jetson's test instance, 2026-11-27), so a stopped copy (one stopped as not in its pack, one
+    someone stopped, a copy kept paused before day 29) is never touched (review M1: at 600 s the switch-off resumed a
+    kept copy). On: tagged FORCED_TAG, so ``sweep_forced`` finds it after a restart (M3). Off: only a
     copy still forced, and the tag goes."""
     try:
         raw = next((t for t in await state.qbit.torrents() if str(t.get("hash", "")).lower() == digest), None)
@@ -2454,10 +2535,9 @@ async def force_now(state: Any, digest: str, value: bool) -> None:
             await state.qbit.force_start([digest], True)
             entry = _play_stages(state).get(digest)
             if entry is not None and entry.get("released"):
-                # Review: Back (/keep, cancel) landed between the read and the calls, and force start on started the
-                # paused copy (5.1 starts a stopped torrent): undone, and paused again
+                # Review: Back (/keep, cancel) landed between the read and the calls: the force is undone. Day 29: not
+                # paused again (a kept copy goes on downloading; a cancelled one is gone)
                 await state.qbit.force_start([digest], False)
-                await state.qbit.pause([digest])
                 await state.qbit.remove_tags([digest], FORCED_TAG)
             return
         if raw.get("force_start") and not stopped and FORCED_TAG in _tags(raw):  # review: never one forced by hand
@@ -2470,13 +2550,16 @@ async def force_now(state: Any, digest: str, value: bool) -> None:
 
 
 def play_released(state: Any, info_hash: str, *, back: bool = True) -> None:
-    """Play kept (``/keep``, paused) or cancelled its copy: its wait no longer switches force start off (M1). A kept
-    copy is stopped, so it isn't forced any more; its tag goes at the next ``sweep_forced``. ``back``: by Back (keep,
+    """Play kept (``/keep``) or cancelled its copy: its wait no longer holds force start on (M1). Day 29: a kept copy
+    goes on downloading, so the next ``sweep_forced`` switches its force start off and it waits in the queue as any
+    download (it was paused, and so no longer forced). ``back``: by Back (keep,
     cancel), so a force-on still in flight undoes itself (``force_now``); not the sweep's, whose copy goes on."""
     entry = _play_stages(state).get(info_hash.lower())
     if entry is not None:
         entry["forced"] = False
         entry["released"] = entry.get("released") or back
+    if back:  # #399: let go by Back or the race: never re-forced, still resumed in the queue (a pause calls released)
+        diskguard.service(state).let_go(info_hash)
 
 
 def play_resumed(state: Any, info_hash: str) -> None:
@@ -2543,6 +2626,13 @@ def note_play_add(state: Any, info_hash: str, *, forced: bool = False) -> None:
         _log_stages(state, digest, entry, "unfinished")
 
 
+def note_add_steps(state: Any, info_hash: str, steps: dict[str, float]) -> None:
+    """Day 30, Riptide round 5: the seconds of each step of the ``/from-result`` that added this copy (routers/torrents
+    ``AddSteps``) go on its stages line too (``add_steps``), so a slow add is read beside its press."""
+    if (entry := _play_stages(state).get(info_hash.lower())) is not None:
+        entry["add_steps"] = dict(steps)
+
+
 PLAY_CANDIDATES = 5  # copies of the press's lookup its stages line lists
 
 
@@ -2558,7 +2648,8 @@ def note_play_candidates(state: Any, username: str, info_hash: str, body: dict[s
 def _note_play_candidates(state: Any, username: str, info_hash: str, body: dict[str, Any]) -> None:
     """Day 29 (docs/GET-AND-PLAY.md "Day 29: the lighter healthy copy"): Get & play's add (``note_play_add`` first)
     puts the top PLAY_CANDIDATES copies of the play order on its stages line: hash prefix, tier, GB and seeders, and
-    the chosen copy's place (``chosen_rank``); neither when no lookup offered it. No names. Only this account's own
+    the chosen copy's place (``chosen_rank``), and (day 29 P0) why the Recommended copy leads (``lead_why``,
+    ``lead_slow``); none when no lookup offered it. No names. Only this account's own
     lookup offering that copy is read (PT-88b), as the race's ``_lookup``; the line is the server log's alone."""
     from app.releases import info_hash as hash_of
     from app.routers.entertainment import play_order
@@ -2573,7 +2664,8 @@ def _note_play_candidates(state: Any, username: str, info_hash: str, body: dict[
         if key[0] != username:
             continue
         try:
-            order = play_order(search.snapshot())
+            found = search.snapshot()
+            order = play_order(found)
         except Exception:  # noqa: BLE001 - a log line never fails the press
             log.debug("play candidates not read", exc_info=True)
             return
@@ -2588,7 +2680,32 @@ def _note_play_candidates(state: Any, username: str, info_hash: str, body: dict[
                                 "gb": round((r.get("size_bytes") or 0) / 2**30, 2), "seeders": r.get("seeders")}
                                for r in order[:PLAY_CANDIDATES]]
         entry["chosen_rank"] = at
+        # Day 29 P0: why the Recommended copy leads (``releases._lead``): "tier", or the swap's gains ("healthier",
+        # "lighter", "direct"), and what made the tier lead slow ("weak", "heavy", "converted"), when it was. Day 30:
+        # its Mbit/s (``lead_mbps``), and ``runtime_ignored`` when the catalog's runtime was implausible.
+        rec = next((c for c in found.get("choices") or [] if c.get("recommended")), {})
+        entry.update({k: rec[v] for k, v in (("lead_why", "why"), ("lead_slow", "slow"), ("lead_mbps", "mbps"),
+                                              ("runtime_ignored", "runtime_ignored")) if v in rec})
         return
+
+
+def note_race_won(state: Any, handle: str, winner: str) -> None:
+    """Day 30 (docs/GET-AND-PLAY.md "Day 30: Riptide round 4"): the race decided for a partner of the press's copy
+    (``handle``): the press is ready, on ``winner``'s opening. Its stages line is logged "ready" now, with ``won_by``
+    (the partner's 8-hex hash prefix), and the times its own copy reached. Before, nothing logged it until
+    PLAY_STAGES_SECONDS had passed, as "unfinished": about one ready press in ten counted as not ready.
+
+    Day 30, Riptide round 5 (the desk's round-4 review): it runs inside the race's ``observe``, so inside a Play ask:
+    a log line never fails the press (as ``note_play_candidates``)."""
+    try:
+        entry = _play_stages(state).pop(handle.lower(), None)
+        if entry is None:
+            return
+        entry["asked_s"] = round(time.monotonic() - entry["added"], 1)
+        entry["won_by"] = winner.lower()[:8]
+        _log_stages(state, handle.lower(), entry, "ready")
+    except Exception:  # noqa: BLE001 - a log line never fails the press
+        log.debug("race win not logged", exc_info=True)
 
 
 def note_play_stages(state: Any, downloads: list[dict[str, Any]], asked: Collection[str] = ()) -> None:
@@ -2609,6 +2726,9 @@ def note_play_stages(state: Any, downloads: list[dict[str, Any]], asked: Collect
         at = entry["asked_s"] = round(now - entry["added"], 1)
         if d["hash"] in asked and not entry.get("forced") and d["phase"] not in {"ready", "finishing", "error"}:
             entry["forced"] = True
+            # Day 29: a wait asking is a new wait (``play_resumed``'s rule): Play again on a copy Back kept downloading
+            # sends no /resume, and the old release would undo this force at once (``force_now``)
+            entry["released"] = False
             _force(state, d["hash"], True)
         stream = d.get("stream") or {}
         if d["phase"] == "queued":

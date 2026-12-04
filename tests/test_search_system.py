@@ -44,7 +44,7 @@ def test_search_validation(authed: TestClient) -> None:
 def test_no_enabled_sources(make_client: Callable[[Settings], TestClient], settings: Settings) -> None:
     client = make_client(settings.model_copy(update={"providers_enabled": []}))
     login(client)
-    assert client.get("/api/search").status_code == 503
+    assert client.get("/api/search").status_code == 409
 
 
 def test_linux_distro_links_are_same_host_tls_only() -> None:

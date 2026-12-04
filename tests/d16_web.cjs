@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { clockLimit } = require('./virtual_clock.js');
 const harness = require('./player_harness.js');
+const { pinnedDate, pinnedIntl } = require('./fixed_locale.js'); // day 30: "airs Jan 1, 2999" in any locale (fixed_locale.js)
 
 const SOURCE = fs.readFileSync('app/static/app.js', 'utf8');
 const between = (from, to) => {
@@ -105,7 +106,7 @@ function healthPage({ items = [KINFALL, VESPER] } = {}) {
   const asked = [], checks = [];
   const ctx = vm.createContext({
     document, h, icon: () => h('svg'), state: { admin: true },
-    Date: class extends Date { constructor(...a) { super(...(a.length ? a : [clock])); } static now() { return clock; } },
+    Date: class extends pinnedDate(Date) { constructor(...a) { super(...(a.length ? a : [clock])); } static now() { return clock; } },
     setInterval: (fn, ms) => { const id = nextId++; timers.push({ id, fn, ms, due: clock + ms }); return id; },
     clearInterval: (id) => { const at = timers.findIndex((t) => t.id === id); if (at >= 0) timers.splice(at, 1); },
     api: (url, opts = {}) => {
@@ -279,8 +280,8 @@ function sheetPage({ title, local, downloads = [], display = {}, partial = true,
   for (const id of ['#player-title', '#player-sub', '#player-slot', '#player-note', '#title-content']) nodes[id] = new El('div');
   nodes['#title-content'].root = true;
   const ctx = vm.createContext({
-    URLSearchParams, Promise, Map, Set, console: { warn() {}, log() {} }, Intl,
-    Date: class extends Date { constructor(...a) { super(...(a.length ? a : [clock])); } static now() { return clock; } },
+    URLSearchParams, Promise, Map, Set, console: { warn() {}, log() {} }, Intl: pinnedIntl(),
+    Date: class extends pinnedDate(Date) { constructor(...a) { super(...(a.length ? a : [clock])); } static now() { return clock; } },
     setTimeout: (fn, ms) => { clock += ms ?? 0; later(fn, clock); return 0; }, clearTimeout() {},
     localStorage: { getItem: (k) => stored[k] ?? null, setItem: (k, v) => { stored[k] = v; }, removeItem: (k) => { delete stored[k]; } },
     api: async (url, opts = {}) => {

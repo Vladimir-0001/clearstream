@@ -119,8 +119,11 @@ def test_a_parked_copy_s_retry_never_touches_the_live_copy_the_app_added_again(t
                 again.engine.add(torrent=None, magnet=film.magnet(), save_path="", category="c", play=True)
                 where = again.downloads / film.name
             live = again.engine.entries[key]
-            until(lambda: again.engine.files(key) and any(p.is_file() for p in where.rglob("*")), 30,
-                  what="the live copy's files")
+            try:
+                until(lambda: again.engine.files(key) and any(p.is_file() for p in where.rglob("*")), 30,
+                      what="the live copy's files")
+            except AssertionError as exc:  # day 30 (CI 4061): say what its announces could reach
+                raise AssertionError(f"{exc}; {engine_swarm.net_facts(again.engine, key)}") from exc
             # (the live copy's own resume data on disk, as a minute later: the retry reads a usable resume then)
             until(lambda: (adopt.read_local(again.state, key).resume or {}).get(b"info-hash"), 15,
                   what="the live copy's resume data")

@@ -169,6 +169,7 @@ test('U2. a stream that ends long before the film is tried once more, then “Th
   assert.match(t.note(), /^The stream stopped early\. Trying again…/);
   await t.plays(0.4);
   t.video().emit('ended'); // and it ends again at the same point
+  await t.flush(); // day 31: the card once /display says the file is no catalog title (no fresh copy to fetch)
   assert.deepEqual(t.card(), { title: 'This copy ends early',
     text: 'It stops at 3:54 of 1:34:17: the rest of this copy can’t be read (it may be damaged or incomplete).',
     buttons: ['Try again', 'Choose another version', 'Close'] });

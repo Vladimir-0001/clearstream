@@ -6,7 +6,9 @@ const vm = require('node:vm');
 const source = fs.readFileSync('app/static/app.js', 'utf8');
 const ctx = vm.createContext({});
 vm.runInContext(source.slice(source.indexOf('function trickplayTile('), source.indexOf('function presentPlayer(')), ctx);
-vm.runInContext(source.slice(source.indexOf('function formatUserCode('), source.indexOf('let linkSeq')), ctx);
+// Link a TV is link.js's since the lean pass (day 31).
+const linkSource = fs.readFileSync('app/static/link.js', 'utf8');
+vm.runInContext(linkSource.slice(linkSource.indexOf('function formatUserCode('), linkSource.indexOf('let linkSeq')), ctx);
 
 const tp = { interval: 10, width: 320, height: 180, columns: 5, rows: 5, count: 60, sheets: ['/s/0.jpg', '/s/1.jpg', '/s/2.jpg'] };
 const tile = (t, w = 320) => JSON.parse(JSON.stringify(ctx.trickplayTile(tp, t, w)));

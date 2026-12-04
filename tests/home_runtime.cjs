@@ -10,28 +10,34 @@ const css = fs.readFileSync('app/static/styles.css', 'utf8');
 const base = fs.readFileSync('app/static/base.css', 'utf8');
 const slice = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
 
-test('catalog backdrops go through the artwork cache with a srcset; other images pass through', () => {
+test('catalog backdrops go through the artwork cache with a srcset; local images pass through', () => {
   const ctx = vm.createContext({ URL, URLSearchParams });
   vm.runInContext(slice('const ART_WIDTHS', 'const WIDE_CARD_SIZES'), ctx);
   const backdrop = 'https://images.metahub.space/background/medium/tt1375666/img';
   const art = ctx.artAttrs(backdrop, '100vw');
-  const at = (w) => `/api/entertainment/art?u=${encodeURIComponent(backdrop)}&w=${w}`;
+  const at = (w, u = backdrop) => `/api/entertainment/art?u=${encodeURIComponent(u)}&w=${w}`;
   assert.equal(art.src, at(1280));
-  assert.equal(art.srcset, [480, 828, 1280, 1920].map((w) => `${at(w)} ${w}w`).join(', '));
+  assert.equal(art.srcset, [480, 828, 1280, 1920].map((w) => `${at(w)} ${w}w`).join(','));
   assert.equal(art.sizes, '100vw');
-  for (const url of ['/api/media/4/thumbnail?v=1', 'https://evil.example/a.jpg', 'http://images.metahub.space/x',
-    'https://images.metahub.space:8443/x', null]) {
+  for (const url of ['/api/media/4/thumbnail?v=1', null]) {
     assert.deepEqual({ ...ctx.artAttrs(url, '100vw') }, { src: url }, String(url));
+  }
+  // Day 29 (docs/ARTWORK.md "Day 29: our origin only"): any other site's picture goes to the NAS too, whose
+  // allowlist (app/entertainment.py ART_HOSTS) answers 400 for one it doesn't fetch.
+  for (const url of ['https://evil.example/a.jpg', 'http://images.metahub.space/x', 'https://images.metahub.space:8443/x']) {
+    assert.equal(ctx.artAttrs(url, '100vw').src, at(1280, url), url);
   }
 });
 
-test('the web app proxies exactly the hosts the server allows', () => {
+test('the web app proxies every outside picture; the server holds the one allowlist', () => {
+  // Day 29: the page kept its own copy of the hosts and loaded any other site's picture directly; now it has none.
   const python = fs.readFileSync('app/entertainment.py', 'utf8');
   const block = python.slice(python.indexOf('ART_HOSTS = {'), python.indexOf('}', python.indexOf('ART_HOSTS = {')));
-  const server = [...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+  const server = [...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   const ctx = vm.createContext({ URL, URLSearchParams });
   vm.runInContext(slice('const ART_WIDTHS', 'const WIDE_CARD_SIZES'), ctx);
-  assert.deepEqual([...vm.runInContext('ART_HOSTS', ctx)].sort(), server);
+  for (const host of server) assert.match(ctx.artAttrs(`https://${host}/x.jpg`).src, /^\/api\/entertainment\/art\?/, host);
+  assert.ok(!/const ART_HOSTS/.test(source));
 });
 
 test('a shared title link loads Home only once nothing covers it', () => {
@@ -209,7 +215,7 @@ test('scrolling stays on the compositor: no blur under badges or dialogs, a tran
 
 test('touch: recommendation posters hide their × behind the ⋯ menu; the mouse keeps the ×', () => {
   assert.match(source, /removable\(titleCard\(title\), `Not interested in \$\{title\.title\}`, async \(\) => dismissPick\(title\),\s*\{ menu: "Not interested", name: title\.title \}\)/);
-  const touch = css.slice(css.indexOf('@media (hover: none) {\n  .has-menu .card-remove'));
+  const touch = css.slice(css.indexOf('@media (hover: none) {', css.indexOf('.card-more { display: none; }')));
   assert.match(touch, /\.has-menu \.card-remove \{ display: none; \}/);
   assert.match(touch, /\.has-menu \.card-more \{/);
 });

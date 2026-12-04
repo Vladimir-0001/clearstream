@@ -9,8 +9,8 @@ from playwright.sync_api import expect, sync_playwright
 mobile=Path(__file__).resolve().parents[1]
 static=mobile.parent/'app/static'
 out=Path('/tmp/clearview-visual');out.mkdir(exist_ok=True)
-bridge=json.loads(subprocess.check_output(['node','--import','tsx','--input-type=module','-e','import {bridgeScript} from "./src/bridge.ts";import {SERVERS} from "./src/navigation.ts";console.log(JSON.stringify(bridgeScript(SERVERS.main)))'],cwd=mobile,text=True))
-films=[('tt0816692','Interstellar',2014),('tt1375666','Inception',2010),('tt1160419','Dune',2021),('tt8100017','Glass Meridian',1982)]
+bridge=json.loads(subprocess.check_output(['node','--import','tsx','--input-type=module','-e','import {bridgeScript} from "./src/bridge.ts";console.log(JSON.stringify(bridgeScript("https://fixture.invalid")))'],cwd=mobile,text=True))
+films=[('tt0816692','Groundhog Day',2014),('tt1375666','Inception',2010),('tt1160419','Dune',2021),('tt8100017','Glass Meridian',1982)]
 series=[('tt8100002','Larkspur',2018),('tt8100009','Hallowmark',2022)]
 for ident,_,_ in films+series:
  for kind in ['poster','background']:
@@ -57,7 +57,7 @@ with sync_playwright() as p:
  page.route('**/*',route)
  page.goto('https://fixture.invalid/#/home',wait_until='networkidle')
  page.evaluate('window.bridgeMessages=[];window.ReactNativeWebView={postMessage:(s)=>window.bridgeMessages.push(JSON.parse(s))}')
- page.evaluate(bridge.replace('https://nas.example.ts.net:8451','https://fixture.invalid'))
+ page.evaluate(bridge)
  page.wait_for_timeout(800)
  assert page.locator(".brand-name").inner_text()=="Clearstream"
  assert page.locator(".brand-wordmark").bounding_box()["height"]==18
@@ -117,7 +117,7 @@ with sync_playwright() as p:
  page.wait_for_url('**/#/library')
  page.reload(wait_until='networkidle')
  page.evaluate('window.bridgeMessages=[];window.ReactNativeWebView={postMessage:(s)=>window.bridgeMessages.push(JSON.parse(s))}')
- page.evaluate(bridge.replace('https://nas.example.ts.net:8451','https://fixture.invalid'))
+ page.evaluate(bridge)
  page.wait_for_function('window.bridgeMessages.at(-1).canBack===true')
  page.evaluate('history.back()')
  page.wait_for_url('**/#/movies?q=Dune')
@@ -127,7 +127,7 @@ with sync_playwright() as p:
  empty_catalog=True
  page.reload(wait_until='networkidle')
  page.evaluate('window.ReactNativeWebView={postMessage:()=>{}}')
- page.evaluate(bridge.replace('https://nas.example.ts.net:8451','https://fixture.invalid'))
+ page.evaluate(bridge)
  page.set_viewport_size(dict(width=320,height=730))
  action=page.locator('#home-hero .hero-actions .btn')
  assert action.inner_text().strip()=='Open library'

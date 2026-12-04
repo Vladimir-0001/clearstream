@@ -84,7 +84,8 @@ def test_names_deleted_before_the_fix_are_retired_when_the_name_is_created_again
 @pytest.mark.parametrize(("name", "shown"), [
     ("Larkspur 2018 S01-S04 1080p WEB", "Larkspur · Seasons 1–4"),
     ("Larkspur.S01.720p.WEB", "Larkspur · Season 1"),
-    ("Larkspur.S01E02.720p.WEB-DL.mkv", "Larkspur · S1 · E2"),
+    ("Larkspur.S01E02.720p.WEB-DL.mkv", "Larkspur · S1 E2"),  # round 13: one person-facing form (was "S1 · E2")
+    ("Larkspur.1x02.720p.WEB-DL.mkv", "Larkspur · S1 E2"),  # round 13: a "1x02" name reads the same
     ("Dr.Strangelove.1964.1080p.BluRay", "Dr. Strangelove (1964)"),
     ("Dr. Strangelove 1964 1080p", "Dr. Strangelove (1964)"),
     ("www.UIndex.org    -    Nosferatu 1922 1080p BluRay x264", "Nosferatu (1922)"),

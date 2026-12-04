@@ -56,7 +56,7 @@ test('a later failed answer drops the cached one instead of keeping it', () => {
 });
 
 test('picture subtitles are disabled menu items, greyed by the player menu CSS', () => {
-  assert.match(source, /pictures\.map\(\(track\) => h\("button", \{ class: "player-menu-item", type: "button", disabled: true/);
+  assert.match(source, /pictures\.map\(\(track\) => h\("button", \{ class: "player-menu-item", disabled: true/);
   const css = fs.readFileSync('app/static/styles.css', 'utf8');
   const rule = /\.player-menu-item:disabled\s*\{([^}]*)\}/.exec(css);
   assert.ok(rule, 'a .player-menu-item:disabled rule');

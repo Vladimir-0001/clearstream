@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.db import Database
 from app.paths import is_within
@@ -30,6 +35,53 @@ AUDIO_EXT = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".f
 POSTER_NAMES = ("poster", "folder", "cover")
 POSTER_EXT = (".jpg", ".jpeg", ".png", ".webp")
 MAX_DEPTH = 12
+# The caretaker's set-aside copies (app/caretaker.py imports it from here): never indexed. Defined here so the indexer,
+# which most of the app and the tests import, never imports the caretaker (the CI test map counted every test as
+# reaching the caretaker, and every change ran the full tier).
+HOLD_FOLDER = ".clearstream-removed"
+# Day 31 P0 (docs/LIBRARY-HEALTH.md "A missing drive never empties the library"): a scan never takes a root's rows
+# away because its drive is gone. Deleting a media row cascades to every account's resume point, track choice and
+# health row (db.py ON DELETE CASCADE), so a drive late at boot, whose mount point is an empty folder, would have
+# wiped them all. An empty root that has rows is "unavailable" and keeps them. A scan that would remove at least
+# HOLD_MIN files and HOLD_SHARE of a root's rows holds them, and removes the same files only when a scan at least
+# CONFIRM_SECONDS later still misses them. The merge desk's review (B1): a drive late at boot leaves the containers'
+# bind mounts on the bare mount point, where one Get & play download makes the root "not empty" and every other row
+# "missing"; time alone then forgot them all. So a hold of CONFIRM_ONLY_SHARE or more of a root is never forgotten on
+# time: only the administrator's "Forget them" lets it go (``forget``; the marker redesign below). CONFIRM_SECONDS
+# counts on the monotonic clock (a clock set right at boot can't skip it). A hold is kept in the settings table
+# (HELD_KEY), so a restart keeps its files, its base size and whose word it waits for; only its 6 h count starts again.
+# Day 31 follow-up (the headless soak's F6b; lead decision 2026-12-04): a small library had no hold at all (3 rows,
+# 3 missing: under HOLD_MIN, so all forgotten at once). Now losing CONFIRM_ONLY_SHARE or more of a root is held at
+# any size, from SMALL_MIN missing files: one file missing of a one- or two-file root (a fresh install's first
+# deletion, a file replaced) still goes at once, so a new library never gets stuck rows waiting for the administrator.
+HOLD_MIN = 10
+HOLD_SHARE = 0.25
+CONFIRM_ONLY_SHARE = 0.5
+SMALL_MIN = 2
+CONFIRM_SECONDS = 6 * 3600.0
+MARKER = ".clearstream-library"
+# Day 31 marker redesign (the lead's review: in #388 a present marker switched the large-removal hold off, so a drive
+# that was there but whose files vanished was wiped). The marker now only says WHICH folder is the real drive: once a
+# root has been seen with it, a scan that finds the root without it treats the root as unavailable ("unmarked": the
+# wrong drive, or the bare mount point). It never lets a removal go. Only a regular, empty file counts (never a link,
+# a folder or a file with bytes in it: root 0 is qBittorrent's save path, where a download could carry the name).
+# Large removals go only when the administrator says so (Settings: "These are really gone, forget them",
+# ``forget``), or after CONFIRM_SECONDS in the HOLD_SHARE..CONFIRM_ONLY_SHARE band.
+MARKED_KEY = "library.marked"  # settings table: the root folders seen with their marker (JSON list of paths)
+# #401 review: holds survive a restart (S1), small removals can't add up past a share a day (S2), and "Forget them"
+# acts at once on exactly what it showed (B1, B2).
+HELD_KEY = "library.held"  # settings table: {root path: {"rows": [...], "base": n, "admin": bool}}
+REMOVED_KEY = "library.removed"  # settings table: {root path: [[unix time, rows removed], ...]} of the last 24 h
+DAY = 24 * 3600.0
+FORGET_WAIT = 10.0  # seconds a Forget waits for a running scan before it says "busy" (well inside Cloudflare's ~100 s)
+
+
+class ForgetRefused(Exception):
+    """``MediaIndexer.forget`` did nothing: ``code`` is "busy", "changed" or "unavailable", ``args[0]`` the words."""
+
+    def __init__(self, code: str, words: str) -> None:
+        super().__init__(words)
+        self.code = code
 # Bonus material that is not a title of its own: release samples and extras folders (Plex/Jellyfin
 # conventions). Listing them gave the library films called "Sample" and "Outtakes".
 EXTRAS_DIRS = {"sample", "samples", "extras", "extra", "featurettes", "featurette", "behind the scenes",
@@ -95,7 +147,18 @@ class MediaIndexer:
         self.last_run: float | None = None
         self.last_stats: IndexStats | None = None
         self.running = False
+        self.unavailable: dict[int, str] = {}  # root index -> "missing" | "empty", from the last scan
+        # root index -> (first missed, rel paths kept, the root's row count when the hold began, the administrator's
+        # word only: a hold the rolling cap made, #401 S2); kept in HELD_KEY too, so a restart keeps it (S1)
+        self.held: dict[int, tuple[float, frozenset[str], int, bool]] = {}
         self._tasks: set[asyncio.Task[object]] = set()
+        self._loaded = False
+        self._saved_held = ""
+        self.walk_failed: set[int] = set()  # roots the last scan couldn't fully read: never offered to Forget (#401)
+        self.empty_roots: set[int] = set()  # roots the last scan found empty with no rows: just empty for now
+        # #401 N1 (revised): whether qBittorrent lists a path as a torrent's file (True/False), or None when it can't
+        # be asked; app/main.py sets it. Unset (tests, a scan from the event loop): root 0 learns no new marker.
+        self.marker_listed: Callable[[Path], bool | None] | None = None
         self.listeners: list[Callable[[], None]] = []  # called (from any thread) after files were added or changed
 
     def _changed(self) -> None:
@@ -128,6 +191,9 @@ class MediaIndexer:
             rel = path.resolve().relative_to(root_resolved).as_posix()
         except (OSError, ValueError):
             return False
+        if HOLD_FOLDER in rel.split("/"):
+            return False  # day 31: never a copy the caretaker set aside (round 4: only its folder; a download in
+            # a folder starting with a dot still plays while it downloads)
         row = (root_index, rel, pretty_title(path), kind[0], kind[1], st.st_size, st.st_mtime,
                find_poster(path, root_resolved), time.time())
         with self.db.connect() as conn:
@@ -143,29 +209,55 @@ class MediaIndexer:
         started = time.monotonic()
         stats = IndexStats()
         try:
+            self._load()
             now = time.time()
             # Walk and stat outside any transaction: on a slow or stalled share this takes seconds
             # to minutes, and holding the write lock meanwhile failed every other writer (sessions,
             # progress saves) with "database is locked". The write below is one short transaction.
             rows: list[tuple[object, ...]] = []
             scanned_roots: list[int] = []
+            unavailable: dict[int, str] = {}
+            walk_failed: set[int] = set()
+            unreadable: set[tuple[int, str]] = set()
             for root_index, root in enumerate(self.roots):
-                if not root.is_dir():
+                try:
+                    there = root.is_dir()
+                except OSError:  # a dead mount (ENOTCONN, EIO) raises on Python 3.12: unavailable, like a missing one
+                    there = False
+                if not there:
                     # Unmounted share: keep its entries instead of wiping the library.
                     log.warning("media root unavailable", extra={"root": str(root)})
+                    unavailable[root_index] = "missing"
                     continue
-                scanned_roots.append(root_index)
+                marked, known = self._marked(root), self._marked_roots()
+                if marked and str(root) not in known and (root_index != 0 or self._not_a_download(root)):
+                    self._remember_marked(str(root), True)
+                if not marked and str(root) in known:
+                    # The lead (#401 re-review): "unmarked" protects removals only, never additions. The root keeps
+                    # every row (it stays unavailable: no removal, no Forget, its hold kept) but its new files are
+                    # still indexed, so Get & play's downloads on production's root 0 keep appearing. A download on a
+                    # bare mount point becomes one row that later goes missing: a small removal.
+                    log.warning("media root without its marker; keeping its entries", extra={"root": str(root)})
+                    unavailable[root_index] = "unmarked"
+                else:
+                    scanned_roots.append(root_index)
                 root_resolved = root.resolve()
-                for path in self._walk(root_resolved):
+                paths, failed = self._walk(root_resolved)
+                if failed:  # a folder the walk couldn't read: its files only look deleted (the desk's review, S1)
+                    log.warning("media root partly unreadable; removing nothing from it",
+                                extra={"root": str(root), "folders": len(failed)})
+                    walk_failed.add(root_index)
+                for path in paths:
                     kind = classify(path)
                     if kind is None or (kind[0] == "video" and is_extra(path, root_resolved)):
                         continue
                     stats.scanned += 1
+                    rel = path.relative_to(root_resolved).as_posix()
                     try:
                         st = path.stat()
-                    except OSError:
+                    except OSError:  # listed but unreadable (a bad sector): kept, not refreshed (the desk's review, S2)
+                        unreadable.add((root_index, rel))
                         continue
-                    rel = path.relative_to(root_resolved).as_posix()
                     rows.append((root_index, rel, pretty_title(path), kind[0], kind[1], st.st_size, st.st_mtime,
                                  find_poster(path, root_resolved), now))
             # Write only what changed. Rewriting every row on each scan (scans run every minute or so while
@@ -178,10 +270,33 @@ class MediaIndexer:
                     for r in conn.execute("SELECT id, root_index, rel_path, title, kind, mime, size, mtime, "
                                           "poster_rel_path FROM media")
                 }
-            seen = {(row[0], row[1]) for row in rows}
+            seen = {(row[0], row[1]) for row in rows} | unreadable
+            found = {row[0] for row in rows}
+            had = {key[0] for key in existing}
+            # #401 S6 (revised): a root with no files and no rows is just empty for now (a new downloads folder)
+            self.empty_roots = {i for i in scanned_roots if i not in found and i not in had}
+            for root_index in [i for i in scanned_roots if i in had and i not in found]:
+                # A drive late at boot leaves its mount point an empty folder: keep the rows, as for a missing root.
+                log.warning("media root empty; keeping its entries", extra={"root": str(self.roots[root_index])})
+                scanned_roots.remove(root_index)
+                unavailable[root_index] = "empty"
             changed = [row for row in rows if existing.get((row[0], row[1]), (None,))[1:] != tuple(row[2:8])]
-            gone = [old[0] for key, old in existing.items()
-                    if (key[0] in scanned_roots and key not in seen) or key[0] >= len(self.roots)]
+            missing: dict[int, set[str]] = {}
+            for key in existing:
+                if key[0] in scanned_roots and key[0] not in walk_failed and key not in seen:
+                    missing.setdefault(key[0], set()).add(key[1])
+            sizes = Counter(key[0] for key in existing)
+            held_now = time.monotonic()
+            removable = {(i, rel) for i, rels in missing.items()
+                         for rel in self._removable(i, rels, sizes[i], held_now)}
+            gone = [old[0] for key, old in existing.items() if key in removable or key[0] >= len(self.roots)]
+            for root_index in [i for i in self.held if i not in missing and i not in walk_failed
+                               and i not in unavailable]:
+                del self.held[root_index]  # all back: a later loss starts its own count (an unavailable root keeps it)
+            self._note_removed(Counter(i for i, _ in removable))
+            self._save_held()
+            self.walk_failed = walk_failed
+            self.unavailable = unavailable
             if changed or gone:
                 with self.db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
@@ -206,10 +321,270 @@ class MediaIndexer:
         log.info("media index scan complete", extra=vars(stats))
         return stats
 
-    def _walk(self, root: Path) -> list[Path]:
+    def _removable(self, root_index: int, missing: set[str], size: int, now: float) -> set[str]:
+        """Which of a root's missed files a scan may forget now. A few go at once (a film deleted, a pack replaced);
+        a large share is held until a scan CONFIRM_SECONDS later still misses the same files (a drive that dropped
+        mid-walk, a share half there); CONFIRM_ONLY_SHARE or more waits for the administrator (``forget``). The marker
+        never lets anything go (the marker redesign).
+        ``now``: the monotonic clock. While a hold lasts, its shares are of the root's size when it began: new files
+        on a bare mount point (downloads landing while the drive is away) must not thin a hold out until it goes (the
+        desk's re-review: 40 films, a download every 10 minutes, all 40 gone at the 42nd)."""
+        held = self.held.get(root_index)
+        if held is not None and not held[1] & missing:
+            # #401 S1: none of the hold's files is missing any more (back, or forgotten): it ends, and what is missing
+            # now is judged afresh, never a hold of nothing that freezes the root with no button
+            del self.held[root_index]
+            held = None
+        if held is not None:
+            size = min(size, held[2])
+        most = len(missing) >= SMALL_MIN and len(missing) >= CONFIRM_ONLY_SHARE * size
+        capped = False
+        if len(missing) < max(HOLD_MIN, HOLD_SHARE * size) and not most:
+            # #401 S2: a few at a time, but no more than HOLD_SHARE of the root (at least one) in a day without the
+            # administrator: small removals scan after scan can't add up to a wipe
+            if self._recent_removed(root_index) + len(missing) <= max(1, int(HOLD_SHARE * size)):
+                self.held.pop(root_index, None)
+                return missing
+            capped = True
+        first, kept, base, admin = held or (now, frozenset(missing), size, capped)
+        admin = admin or capped
+        if not admin and now - first >= CONFIRM_SECONDS and len(kept & missing) < CONFIRM_ONLY_SHARE * base:
+            # #401 S2: a 6 h release counts too, against at most CONFIRM_ONLY_SHARE of the root in a rolling 24 h:
+            # waves just under half can't add up to most of a library without the administrator
+            if self._recent_removed(root_index) + len(kept & missing) <= CONFIRM_ONLY_SHARE * base:
+                del self.held[root_index]
+                return missing & kept
+            admin = True
+        self.held[root_index] = (first, kept & missing, base, admin)
+        log.warning("media root missing many files; keeping them for now",
+                    extra={"root": str(self.roots[root_index]), "missing": len(missing), "of": size})
+        return set()
+
+    def note(self) -> str | None:
+        """The library's problem in plain words, for Settings and the Health page; None when there is none. A hold is
+        told for one library folder at a time, the one the button offers (#401 N6)."""
+        how = "If they're really gone, press \u201cForget them\u201d (administrators)."
+        unavailable = dict(self.unavailable)
+        unmarked = sorted(i for i, why in unavailable.items() if why == "unmarked")
+        if unmarked:  # the lead's words (#401 re-review): which folder, and when to put it back
+            name = self.roots[unmarked[0]].name or str(self.roots[unmarked[0]])
+            return (f"The library marker ({MARKER}) in {name} is missing. Put it back once your files show there. "
+                    "Until then its titles and everyone's places are kept, and new files still appear.")
+        if unavailable:
+            return ("A library drive looks disconnected or empty, so its titles and everyone's places are kept "
+                    "until it's back. Check the drive is plugged in and mounted.")
+        held = dict(self.held)  # a scan thread may change it meanwhile (the desk's review, N2)
+        if not held:
+            # #401 S6 (revised): only a downloads folder with no library rows is "empty for now"; one with rows that
+            # turns up empty is the late or missing drive above
+            return "The downloads folder is empty for now." if 0 in self.empty_roots else None
+        offered = self._offer_rows()
+        root = offered[0][0] if offered else min(held)
+        if not offered and root in set(self.walk_failed):  # #401 re-review N4: no button to point at
+            return (f"{len(held[root][1])} files are missing from a library folder Clearstream couldn't read in full, "
+                    "so they and everyone's places are kept. Check the drive and the folder's permissions.")
+        _, kept, base, admin = held[root]
+        more = " Another library folder has missing files too." if len(held) > 1 else ""
+        if len(kept) >= CONFIRM_ONLY_SHARE * base and not self._forgettable(root):
+            # #401 S3 (lead decision): most of a folder that was never marked may be a late or missing drive
+            # #401 re-review N2: never on a bare mount point (it would be learned, then Forget the real rows)
+            confirm = (f" If the files really are gone, put an empty file named {MARKER} at the top of that folder, on "
+                       "the drive itself, only once you can see your other files there; then \u201cForget them\u201d "
+                       "appears.")
+            return (f"{len(kept)} files went missing at once, most of a library folder, so they and everyone's places "
+                    f"are kept: its drive may be late or missing. Check it's plugged in and mounted.{confirm}{more}")
+        if len(kept) >= CONFIRM_ONLY_SHARE * base:
+            return (f"{len(kept)} files went missing at once, most of a library folder, so they and everyone's places "
+                    f"are kept until you confirm. Check the drive is plugged in and mounted. {how}{more}")
+        if admin:  # #401 N3: the rolling cap's own words
+            return (f"{len(kept)} files went missing over the last day, more than a library folder may lose without "
+                    f"you, so they and everyone's places are kept until you confirm. {how}{more}")
+        hours = f"{CONFIRM_SECONDS / 3600:.0f}"
+        return (f"{len(kept)} files went missing at once, so they're kept for {hours} hours in case a drive dropped. "
+                f"Check the drive if that's unexpected. {how}{more}")
+
+    def _forgettable(self, root_index: int) -> bool:
+        """#401 S3: most of a folder goes by Forget only once the folder is known as the drive (marked: root 0, the
+        downloads folder too, once its marker passed ``_not_a_download``). A smaller hold (the 6 h band, the rolling
+        cap) needs no marker."""
+        _, kept, base, _ = self.held[root_index]
+        if len(kept) < CONFIRM_ONLY_SHARE * base:
+            return True
+        return str(self.roots[root_index]) in self._marked_roots()
+
+    def _offer_rows(self) -> list[tuple[int, str]]:
+        """The held rows "Forget them" may take, one root at a time (#401 B2: one confirmation per root): the lowest
+        root the last scan read with a hold (never one missing, empty or unmarked: the late-drive case shows no
+        button). The next root's are offered once these are gone."""
+        held, unavailable = dict(self.held), dict(self.unavailable)  # snapshots: a scan thread may change them
+        failed = set(self.walk_failed)  # #401 B1: a folder the scan couldn't read may hold the files: never offered
+        roots = sorted(i for i in held if i not in unavailable and i not in failed and self._forgettable(i))
+        return sorted((roots[0], rel) for rel in held[roots[0]][1]) if roots else []
+
+    def forget_offer(self) -> tuple[int, str] | None:
+        """(count, token) for Settings' button, or None when there is nothing to forget. The token names exactly these
+        rows (one root's), so a press acts on what it showed and nothing more (#401 B1)."""
+        rows = self._offer_rows()
+        if not rows:
+            return None
+        return len(rows), hashlib.sha256("\n".join(f"{i}\0{rel}" for i, rel in rows).encode()).hexdigest()[:20]
+
+    def forget(self, token: str, count: int) -> int:
+        """Settings' "Forget them" (the administrator, CSRF, after a confirmation naming ``count``; routers/library.py):
+        at once, under the scan lock, removes exactly the held rows its ``token`` names, if they're still the ones held,
+        their root is there, readable, not empty and still marked if it ever was, and each file is still missing.
+        Anything else raises ``ForgetRefused`` and removes nothing: never pending, never "whatever is missing now"."""
+        if not self._lock.acquire(timeout=FORGET_WAIT):
+            raise ForgetRefused("busy", "The library is being scanned. Try again in a minute.")
+        try:
+            if self.forget_offer() != (count, token):
+                raise ForgetRefused("changed", "The missing files changed since the page showed them. Look again.")
+            rows = self._offer_rows()
+            known = self._marked_roots()
+            unreadable = ForgetRefused("unavailable", "That library drive isn't readable right now, so nothing was "
+                                                      "forgotten. Check it's plugged in and mounted.")
+            for i in sorted({i for i, _ in rows}):
+                root = self.roots[i]
+                try:
+                    if not root.is_dir():
+                        raise unreadable
+                    with os.scandir(root) as entries:
+                        there = any(entries)
+                except OSError:
+                    there = False
+                if not there or (str(root) in known and not self._marked(root)):
+                    raise unreadable
+            for i, rel in rows:
+                # #401 B1: gone means "no such file" and nothing else: a file Clearstream can't look at (a folder it may
+                # not read, an I/O error) may well be there
+                try:
+                    os.lstat(self.roots[i].resolve() / rel)
+                except (FileNotFoundError, NotADirectoryError):  # #401 re-review N5: a file where its folder was
+                    continue
+                except OSError:
+                    raise unreadable from None
+                raise ForgetRefused("changed", "Some of those files are back. Look again.")
+            with self.db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany("DELETE FROM media WHERE root_index=? AND rel_path=?", rows)
+                conn.execute("COMMIT")
+            for i in {i for i, _ in rows}:
+                self.held.pop(i, None)
+            self._note_removed(Counter(i for i, _ in rows))
+            self._save_held()
+            log.info("library: forgot missing files at the administrator's word", extra={"rows": len(rows)})
+            return len(rows)
+        finally:
+            self._lock.release()
+
+    # --- kept across restarts (#401 S1, S2)
+    def _load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        paths = {str(root): i for i, root in enumerate(self.roots)}
+        try:
+            kept = json.loads(self.db.get_setting(HELD_KEY) or "{}")
+        except (ValueError, TypeError):
+            kept = {}
+        now = time.monotonic()  # the 6 h count starts again (the safe way); rows, base and admin are kept
+        for path, entry in (kept.items() if isinstance(kept, dict) else []):
+            # #401 N2: each entry checked; a bad one is dropped, never raised
+            rows, base = (entry.get("rows"), entry.get("base")) if isinstance(entry, dict) else (None, None)
+            if (path in paths and isinstance(rows, list) and rows and all(isinstance(r, str) for r in rows)
+                    and isinstance(base, int) and not isinstance(base, bool) and base > 0):
+                self.held[paths[path]] = (now, frozenset(rows), base, entry.get("admin") is True)
+        self._saved_held = json.dumps(self._held_json(), sort_keys=True)
+
+    def _held_json(self) -> dict[str, Any]:
+        return {str(self.roots[i]): {"rows": sorted(e[1]), "base": e[2], "admin": e[3]}
+                for i, e in list(self.held.items()) if i < len(self.roots)}
+
+    def _save_held(self) -> None:
+        data = json.dumps(self._held_json(), sort_keys=True)
+        if data != self._saved_held:
+            self.db.set_setting(HELD_KEY, data)
+            self._saved_held = data
+
+    def _removed_log(self) -> dict[str, list[list[float]]]:
+        """{root path: [[when, rows], ...]}, each entry checked (#401 N2: a bad one is dropped, never raised) and a
+        time in the future read as now (N1: a clock set back can't make removals look old)."""
+        try:
+            data = json.loads(self.db.get_setting(REMOVED_KEY) or "{}")
+        except (ValueError, TypeError):
+            return {}
+        now, clean = time.time(), {}
+        for path, entries in (data.items() if isinstance(data, dict) else []):
+            good = [[min(float(e[0]), now), int(e[1])] for e in (entries if isinstance(entries, list) else [])
+                    if isinstance(e, list) and len(e) == 2
+                    and all(isinstance(x, int | float) and not isinstance(x, bool) for x in e) and e[1] >= 0]
+            if good:
+                clean[str(path)] = good
+        if clean != data:  # kept as read: a future time becomes this moment, so it ends a day later
+            with contextlib.suppress(Exception):
+                self.db.set_setting(REMOVED_KEY, json.dumps(clean))
+        return clean
+
+    def _recent_removed(self, root_index: int) -> int:
+        cutoff = time.time() - DAY
+        entries = self._removed_log().get(str(self.roots[root_index]), [])
+        return int(sum(n for at, n in entries if at >= cutoff))
+
+    def _note_removed(self, counts: Counter[int]) -> None:
+        counts = Counter({i: n for i, n in counts.items() if n and i < len(self.roots)})
+        if not counts:
+            return
+        now, data = time.time(), self._removed_log()
+        for i, n in counts.items():
+            path = str(self.roots[i])
+            data[path] = [e for e in data.get(path, []) if e[0] >= now - DAY] + [[now, n]]
+        self.db.set_setting(REMOVED_KEY, json.dumps(data))
+
+    def _not_a_download(self, root: Path) -> bool:
+        """#401 N1 (revised, lead decision): root 0 is qBittorrent's save path, so a marker there counts only once
+        qBittorrent says no torrent lists it as one of its files. If it can't be asked, no new mark this scan (an
+        existing one is kept)."""
+        ask = self.marker_listed
+        verdict = ask(root / MARKER) if ask is not None else None
+        if verdict is None:
+            log.info("downloads folder marker not learned this scan: qBittorrent couldn't be asked")
+        elif verdict:
+            log.warning("downloads folder marker ignored: a torrent lists it as its own file")
+        return verdict is False
+
+    @staticmethod
+    def _marked(root: Path) -> bool:
+        """The marker: a regular, empty file at the root's top (lstat, so never a link; never a folder or a file with
+        bytes in it, as a download named so would be)."""
+        try:
+            st = (root / MARKER).lstat()
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+    def _marked_roots(self) -> set[str]:
+        try:
+            raw = self.db.get_setting(MARKED_KEY)
+            return {str(p) for p in json.loads(raw)} if raw else set()
+        except (ValueError, TypeError, OSError):
+            return set()
+
+    def _remember_marked(self, root: str, marked: bool) -> None:
+        roots = self._marked_roots()
+        roots = roots | {root} if marked else roots - {root}
+        self.db.set_setting(MARKED_KEY, json.dumps(sorted(roots)))
+
+    def _waiting_for_marker(self) -> bool:
+        return any(e[3] or len(e[1]) >= CONFIRM_ONLY_SHARE * e[2] for e in list(self.held.values()))
+
+    def _walk(self, root: Path) -> tuple[list[Path], list[str]]:
+        """The files under ``root``, and the folders it couldn't read (``onerror``: before, a folder lost to a
+        permission or I/O error was skipped silently and its files looked deleted)."""
         found: list[Path] = []
+        failed: list[str] = []
         base_depth = len(root.parts)
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False,
+                                                    onerror=lambda err: failed.append(str(err.filename))):
             current = Path(dirpath)
             if len(current.parts) - base_depth >= MAX_DEPTH:
                 dirnames[:] = []
@@ -218,12 +593,16 @@ class MediaIndexer:
                 if name.startswith("."):
                     continue
                 path = current / name
-                if path.is_symlink():
+                try:
+                    link = path.is_symlink()
+                except OSError:  # unreadable (an I/O error): listed, so the scan keeps its row (the desk's review, S2)
+                    link = False
+                if link:
                     target = path.resolve()
                     if not is_within(target, root):
                         continue
                 found.append(path)
-        return found
+        return found, failed
 
     async def run_forever(self, interval: float, run_first: bool) -> None:
         if not run_first:

@@ -40,7 +40,7 @@ def _settle(layer: greedy.Greedy) -> None:
 def _reset(layer: greedy.Greedy, fake_qbit: Any, client: Any) -> None:
     """A fresh household (works on the layer as it was before day 27's presence work too)."""
     _settle(layer)
-    for name in ("_warms", "_lost", "_browsed", "_watching", "_starting"):
+    for name in ("_warms", "_lost", "_browsed", "_watching", "_starting", "_claimed"):  # (day 29 P0: _claimed)
         store = getattr(layer, name, None)
         if store is not None:
             store.clear()

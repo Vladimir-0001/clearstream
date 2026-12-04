@@ -275,11 +275,11 @@ def test_a_finished_opening_stays_linked_to_its_title(authed, ra, fake_qbit):
 
 
 # ---------------------------------------------------------------- day 26: an opening stays near PRIME_BYTES
-# Production, 2026-11-26: an S01E01 (MKV, 4,833,657,965 bytes, out of a season pack) was paused at 3.3 GB after 25 min
+# Production, 2026-11-26: an S01E01 (MKV, 4,833,700,000 bytes, out of a season pack) was paused at 3.3 GB after 25 min
 # (about 2.3 MB/s), because its index (Tags in the last 1,067 bytes) waited on one slow last piece. These drive the
 # real ``run_forever`` on a fake clock that moves only while ready-ahead waits, against a fake swarm.
 
-EPISODE = 4_833_657_965
+EPISODE = 4_833_700_000
 
 
 class Done(Exception):

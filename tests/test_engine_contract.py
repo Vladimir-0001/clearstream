@@ -111,7 +111,10 @@ class Real(Backend):
         until(lambda: self.run.engine.files(key), 30, what="the metadata")
 
     def finish(self, key: str) -> None:
-        until(lambda: all(s == 2 for s in self.run.engine.piece_states(key) or [0]), 60, what="the download")
+        try:
+            until(lambda: all(s == 2 for s in self.run.engine.piece_states(key) or [0]), 60, what="the download")
+        except AssertionError as exc:  # (CI 4125: say what the copy looked like, not only that it didn't finish)
+            raise AssertionError(f"{exc}; {engine_swarm.copy_facts(self.run.engine, key)}") from None
         until(lambda: (r := self.run.engine.infos({key}, None)[0])["state"] in ("uploading", "stalledUP")
               and r["completion_on"], 10, what="seeding, with its completion time")
 

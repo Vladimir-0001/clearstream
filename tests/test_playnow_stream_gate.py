@@ -112,7 +112,7 @@ def _offered(pf: PartialFile, at: list[float], speed: float, poll: float = 2.0) 
     raise AssertionError("never ready")
 
 
-CARNIVAL = 1_251_826_386  # Carnival of Souls, the live-tested 1.2 GB release: 2 MB pieces, about 2.1 Mbit/s
+CARNIVAL = 1_234_567_890  # Carnival of Souls, the live-tested 1.2 GB release: 2 MB pieces, about 2.1 Mbit/s
 
 
 @pytest.mark.parametrize(("rate_mb", "ends", "before", "after"), [

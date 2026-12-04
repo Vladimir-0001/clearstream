@@ -1,0 +1,16 @@
+[Unit]
+Description=Clearstream's watchdog: the rules in rules.json, once a minute (docs/SELF-HEALING.md)
+Documentation=file://%h/projects/clearstream/clearstream-nas/docs/SELF-HEALING.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.config/clearstream/host-helper/clearstream_helper.py watchdog
+# The first-MB probe's doors (CLEARSTREAM_HELPER_PUBLIC_URL, CLEARSTREAM_HELPER_TAILNET_URL); install.sh makes a
+# template. Missing or empty: rule outside-access-slow measures nothing and never acts.
+EnvironmentFile=-%h/.config/clearstream/host-helper/doors.env
+# Above the longest action (the build-cache prune's 600 s) plus the measurements (desk review S1); the cool-down is
+# noted before acting anyway, so a run stopped here has still spent it.
+TimeoutStartSec=900
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

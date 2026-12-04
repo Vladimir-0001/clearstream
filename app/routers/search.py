@@ -7,8 +7,9 @@ import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr
 
+from app import grab
 from app.attribution import record
 from app.deps import AdminCsrfDep, AdminDep, SessionDep, StateDep
 from app.providers import ProviderError, ProviderInfo, SearchPage, SearchResult
@@ -86,14 +87,18 @@ async def search(
     # local search it leaves running, only).
     ASKING.set(session.username)
     if provider == "all":
-        targets = [p for pid in state.registry.enabled if (p := state.registry.get_enabled(pid))]
+        # Day 32: never a local index that never answered (``LocalIndexProvider.asleep``): it failed every search.
+        targets = [p for pid in state.registry.enabled if (p := state.registry.get_enabled(pid))
+                   and not (isinstance(p, LocalIndexProvider) and p.asleep())]
     else:
         single = state.registry.get_enabled(provider)
         if single is None:
             raise HTTPException(404, f"Provider '{provider}' is not enabled")
         targets = [single]
     if not targets:
-        raise HTTPException(503, "No search providers are enabled")
+        # Day 32: in words, and a 4xx so the page shows them (app.js friendlyError hides a 5xx's).
+        raise HTTPException(409, grab.NO_SOURCE_WORDS if state.auth.is_admin(session.username)
+                            else grab.NO_SOURCE_MEMBER)
 
     # Local index first (docs/LOCAL-INDEX.md): it answers alone when it answers within its budget with results; the
     # public sources are then a second request (scope=public). Slow, failing or empty: the public sources run too.
@@ -190,9 +195,60 @@ def catalogs(state: StateDep, _: AdminDep) -> list[dict[str, Any]]:
     local = state.registry.providers.get(LOCAL_INDEX_ID)
     if isinstance(local, LocalIndexProvider):
         # Set by CLEARSTREAM_LOCAL_INDEX_URL, not saved here: listed first, no edit or remove (docs/LOCAL-INDEX.md).
+        # Day 32: one nobody set up (compose doesn't ship Bitmagnet) says so, instead of failing every search.
         listed.insert(0, {"id": local.id, "name": local.name, "url": local.config.url, "items": 0, "local": True,
-                          "budget_seconds": local.budget, "health": local.health()})
+                          "budget_seconds": local.budget, "health": local.health(),
+                          "words": LOCAL_UNSET if local.dormant() else LOCAL_STARTING if local.never_answered()
+                          else None})
+    # Day 32 (docs/SOURCES.md): the bundled public-domain sources, each kept or turned off with one click.
+    # Listed last (older readers index the saved ones first); Connections and the guide show them first.
+    listed += [{"id": p.id, "name": p.name, "url": "", "items": 0, "health": None, "public": True,
+                "on": p.id in state.registry.enabled, "words": p.description}
+               for p in grab.bundled(state) if "video" in p.media_types]
     return listed
+
+
+LOCAL_UNSET = ("Not set up: nothing answers at this address, so searches skip it. It's optional: run Bitmagnet to use "
+               "one (docs/LOCAL-INDEX.md), or set CLEARSTREAM_LOCAL_INDEX_URL empty to hide this.")
+
+
+LOCAL_STARTING = ("Starting or slow: no answer yet since Clearstream started. Lookups don't wait long for it; your "
+                  "other sources answer meanwhile.")
+
+
+class PublicChoice(BaseModel):
+    on: bool
+
+
+@router.put("/sources/public/{provider_id}", status_code=204, response_class=Response, response_model=None)
+def keep_public(provider_id: str, body: PublicChoice, state: StateDep, session: AdminCsrfDep) -> None:
+    """Day 32: keep or turn off a bundled public-domain source (the guide's and Connections' one click). Only a source
+    the allowlist loaded (``CLEARSTREAM_PROVIDERS_ENABLED``); the choice is kept across restarts."""
+    if provider_id not in {p.id for p in grab.bundled(state)}:
+        raise HTTPException(404, "That source isn’t available on this install")
+    grab.set_public(state, provider_id, body.on)
+    record(state.db, session.username, "keep-source" if body.on else "remove-source", provider_id, provider_id)
+
+
+class IndexerTest(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+    api_key: SecretStr = SecretStr("")
+
+
+@router.post("/catalogs/test")
+async def test_catalog(body: IndexerTest, state: StateDep, _: AdminCsrfDep) -> dict[str, Any]:
+    """Day 32: the indexer form's Test button: one small search, nothing saved. ``ok`` and the words to show."""
+    try:
+        config = CatalogConfig(id="catalog_test", name="Test", url=body.url.strip(), api_key=body.api_key)
+    except ValueError:
+        raise HTTPException(422, "Enter the feed address as http://… or https://…, without anything after "
+                                 "“?”.") from None
+    try:
+        page = await CatalogProvider(state.http, config).search("", media_type="video", page=1, page_size=5)
+    except ProviderError:  # #407 N4: never the upstream's own error text
+        return {"ok": False, "words": "It didn’t answer as an indexer. Check the feed address and API key, and that "
+                                      "this server can reach it."}
+    return {"ok": True, "words": f"It answers. {page.total or len(page.results)} recent films and shows found."}
 
 
 @router.put("/catalogs", status_code=204, response_class=Response, response_model=None)

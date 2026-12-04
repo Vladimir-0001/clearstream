@@ -3769,6 +3769,9 @@ dropped every row under `Family.Show/`, and the cascade every member's positions
 
 ## Day 29: the lighter healthy copy
 
+> Since the day-29 P0 fix, `_healthier` and `_lighter` are one rule, `releases._lead`. See "Day 29 P0: one copy-rank
+> rule" below. This section is the history.
+
 The owner (2026-12-02): "i've noticed riptide picks bigger files with less seeders sometimes idk if that's a fluke or
 not but yea". It's the rule, not a fluke.
 
@@ -3944,6 +3947,259 @@ hash prefix, which may be base32, not always hex (the manifest says 8-hex); diff
 size alone, as the day-27 rule already allows. `score()` losing its size term doesn't move Get missing episodes in
 practice (its only other user, `library.py` pick, uses it as the last tie-break, ties keep smallest-first).
 
+## Day 29 P0: one copy-rank rule
+
+The copy-rank fix team, 2026-12-02, on 3623bf1 (the brief's SHA, the same as `origin/main`).
+The owner's complaint was still coming back: "riptide picks bigger files with less seeders sometimes".
+
+### The evidence (the real-download re-measure on production)
+
+`~/.local/state/clearstream/getplay-427ca0b/`: `REPORT.md`, `analysis.md` and `BUG-healthier-picks-remux.md`. There
+were 40 presses on app 427ca0b/41d1cfc.
+
+- **The weak-lead rule's 5× arm weighed nothing but seeders.** A US film's 1080p tier was led by a 1.85 GB copy with
+  7 seeders: smallest first, and it was a few MB smaller than a 1.86 GB copy with 26. That lead was weak, and the
+  only copy in the pool was a 45.86 GB, 48 Mbit/s remux that must be converted (36 ≥ 5 × 7). So the remux became
+  Recommended, play rank 0, both times that title was pressed. The 26-seeder copy failed both arms: 26 < 35, and the
+  3× arm needed at most 60 % of the lead's size. The report's three-release repro shows it on 3623bf1, and so does
+  `tests/test_d29_copy_rank_p0.py`.
+- **Pack episodes led with a 1080p that must be converted**, over a 720p that plays as it is with more seeders, in all
+  three cases the report lists. The pairs were 1.25 GB with 111 seeders against 0.57 GB with 146; 0.90 GB with 10
+  against 0.32 GB with 74; and 0.40 GB with 101 against 0.37 GB with 117. No rule weighed conversion in the lead
+  choice: `start_cost` ordered only the copies after the lead. Pack episodes took a median 61.7 s against 23.3 s for
+  films. That is press → ready, which the conversion doesn't slow; the conversion costs at the first frame and in CPU,
+  which the re-measure couldn't time.
+
+### The rule (`releases._lead`)
+
+**Fast start first, within good quality.** Each tier is led as before: watchable audio, someone sharing it, 5+
+seeders, then the smallest file (`_pick_order`). The best tier leads: 1080p, then 720p, then 4K. That **tier lead**
+stays Recommended unless it starts slowly and a copy of acceptable quality starts sooner.
+
+1. **Slow** (`_slow`) means one or more of these:
+   - `weak`: fewer than 10 seeders;
+   - `heavy`: above 4.5 Mbit/s by the catalog's runtime;
+   - `converted`: `start_cost` above 0, meaning it is converted at play or is above 1080p.
+2. **Acceptable quality:** the lead's tier or the one just below, never unknown quality or a cam (day 27), with
+   watchable audio and not another year.
+3. **Starts sooner** (`_sooner`): the copy is no slower in any way, and it cures one of the lead's slownesses.
+   - **No slower:**
+     - as well shared as the lead (5 at least, 20 at most needed);
+     - no higher `start_cost`;
+     - not heavy, and not below 0.6 Mbit/s (a fake or a cut rip).
+   - **Cures one of these:**
+     - `healthier`, for a weak lead (`_far_healthier`): 5× its seeders and 20+; or 3× and 20+ on a file at most 60 % of
+       its size; or (new) 3× and 20+ on a file of its own tier at most 10 % bigger (`SAME_SIZE`). That's the same
+       bytes at the same quality, so the seeders decide.
+     - `lighter`, for a heavy lead: at most half its bitrate. HD only.
+     - `direct`, for a converted lead: the copy plays as it is and has 10+ seeders itself. HD only.
+   - SD is reached only by `healthier`, below a weak 720p, as on day 27.
+4. **Of the copies that start sooner,** the first enough shared wins (seeders up to 20: above that the swarm isn't
+   the bottleneck). Ties go to the lower start cost, then the better tier, then the most seeders.
+5. **One pass from the tier lead.** No swap is counted from another swap's pick, so a heavy 1080p never ends as SD
+   (the desk's #324 review).
+
+**So:** a copy that must be converted, or a heavy one, can never replace a lead. A healthy copy that plays as it is
+replaces a converted lead of similar quality.
+
+| Case (test) | 3623bf1 | Now |
+|---|---|---|
+| 1.85 GB/7, 1.86 GB/26, 45.86 GB remux/36 converted | the remux | the 1.86 GB copy (`healthier`, tier lead `weak`) |
+| A weak lead and only the remux | the remux | the weak lead stays (the remux is slower to start) |
+| A converted 1080p episode against a 720p that plays as it is (the three pairs above) | the 1080p | the 720p (`direct`) |
+| A converted 1080p, a direct 1080p with 40 seeders, a direct 720p with 146 | the converted one | the direct 1080p (both are past 20 seeders, so quality decides) |
+
+### Decisions (for ROADMAP "Lead decisions")
+
+- **Exactly 10 seeders is not weak.** Films whose first copy had 10-19 seeders were ready in a median 30.2 s, as with
+  20+ (33-35 s). With 5-9 seeders it was 50.1 s ("Day 29: the lighter healthy copy", evidence). The 10-seeder
+  episode (0.90 GB 1080p, converted) moves for its conversion, not for its seeders (`test_exactly_10_seeders_is_not_weak`).
+- **Conversion counts in the lead choice.** A converted lead gives way to an HD copy that plays as it is, is well
+  shared (10+) and is as well shared as the lead (up to 20). Fast before perfect (PRODUCT.md, 2).
+- **A weak lead's replacement may never start slower.** It can't have a higher start cost, be heavy, or sit below the
+  0.6 Mbit/s floor, whatever its seeders.
+- **A copy of the lead's own tier at about its size (up to 10 % bigger) with 3× its seeders and 20+ counts as
+  healthier.** Smallest-first had picked a 7-seeder copy for being a few MB smaller.
+- The ROADMAP row couldn't be written in this PR: ROADMAP.md was held by the UI team. The proposed row is in the PR
+  description, for the desk to add.
+
+### Why the lead won, on the stages line
+
+The press's "get and play stages" line (`watch.note_play_candidates`) now carries two more fields beside
+`candidates` and `chosen_rank`:
+- `lead_why`: `tier` (the tier lead kept), or the swap's gains (`healthier`, `lighter`, `direct`, joined by `+`);
+- `lead_slow`: what made the tier lead slow (`weak`, `heavy`, `converted`, joined by `+`), present only when it was
+  slow. `lead_why: tier` together with `lead_slow: weak` means the lead was weak and no copy started sooner.
+
+They come from the Recommended choice's `why` and `slow` in the account's own lookup (the same lookup as
+`candidates`: PT-88b). They carry no names. The lookup's JSON carries the two short fields too. No app.js or TV code
+reads them, and no bytes were added to app.js.
+
+### Tests (`tests/test_d29_copy_rank_p0.py`)
+
+| Test | Kind | On 3623bf1 |
+|---|---|---|
+| `test_a_weak_lead_never_gives_way_to_a_converted_heavy_remux` | behaviour | fails: `'c remux' == 'b'` |
+| `test_a_converted_lead_gives_way_to_a_healthy_copy_that_plays_as_it_is` | behaviour | fails: `'6946 1080p' == '6946 720p'` |
+| `test_the_stages_line_says_why_the_lead_won` | behaviour | fails: `(None, None) == ('direct', 'converted')` |
+| `test_exactly_10_seeders_is_not_weak` | decision | fails only on the new `why` field; the 10-seeder lead stays on both |
+| `test_guard_the_day_27_weak_lead_swaps_still_happen` | guard | passes |
+| `test_guard_a_same_tier_copy_needs_about_the_lead_s_size_and_3x_its_seeders` | guard | passes |
+| `test_guard_a_converted_lead_keeps_its_place_without_a_healthy_direct_copy` | guard | passes |
+
+Every older copy-rank test (`test_d27_getplay_speed.py`, `test_d29_copy_rank.py`, `test_releases.py`) passes
+unchanged.
+
+### Not done (next, ranked)
+
+1. **The play order after the lead** (`_play_key`) is unchanged. In the remux case the remux is now second (36
+   seeders), so it is the race's first partner. A partner wins only once its rate is above its own bitrate, which is
+   48 Mbit/s here, so it is unlikely to win. But the race still adds it for its 8-12 s. Weighing heaviness in
+   `_play_key` (as start cost) is the next step. It wasn't done here, because it changes the race's partners: that
+   needs its own gate and the race re-measure.
+2. **Press → first frame** for pack episodes, before and after: the conversion cost the `direct` rule removes is
+   paid there, and the re-measure method times only "ready".
+
+Both are day-30 Riptide round 4 (the lead). Their ROADMAP proposal text is in PR #336's summary.
+
+### Round 3: the merge desk's review of #336
+
+No blocker. The desk raised one MAJOR, two MINORs and two NITs.
+
+- **MAJOR, the engine:** the held re-check covered only one order. Fixed under the engine's lock; see
+  OPENING-ENGINE.md "Round 11".
+- **MINOR, a copy of unknown bitrate** (no size, or a pack) skipped the heavy cap and the 0.6 Mbit/s floor, and
+  `direct` let it replace a converted lead. `_sooner` now grants `lighter` and `direct` only for a known bitrate.
+  `healthier` still reaches such a copy, as on day 27, for a weak lead.
+  Test: `test_a_copy_of_unknown_bitrate_never_replaces_a_converted_lead`, which fails on b7ae1eb (`'b' == 'a'`).
+- **MINOR, a later offer:** `claim` cancels only a warm already starting, so a sheet still polling after Play could
+  start a fresh warm of the claimed copy. Now `claim` records its account's claimed copy (`Greedy._claimed`: account
+  → copy and time, one per account, replaced by its own next), and that account's own `_start` skips the copy for
+  `CLAIM_HOLD` (60 s). Nothing reads another account's entry. The manifest classifies it as `member`.
+  - `test_a_later_offer_of_the_claimed_copy_never_warms_it_before_the_press_s_add`, a deterministic interleaving: the
+    lookup's offer is held back, and after the press's claim the same lookup offers again. It fails on b7ae1eb: the
+    warm holds the copy, and the press goes to qBittorrent.
+  - `test_a_press_s_claim_holds_only_its_own_account_s_warms_of_that_copy` is the member-A/B test (rule 9). B's
+    claim does the same work whether or not A claimed that copy, never evicts A's entry, and the entry ends after
+    `CLAIM_HOLD`.
+  - **Known limit (by choice):** a Play lookup's poll can't be told from a fresh open: both call `browse` then
+    `offer`. So a member who presses Play, removes that download and opens the same copy again within 60 s gets no
+    warm. That second press still works; it starts cold. Three earlier privacy tests ran two presses of the same copy
+    seconds apart. They reset `_claimed` between their scenarios, as they already reset `_warms` and `_lost`.
+- **NITs, `runtime_minutes`:** "1h50" read as 60 (the minutes had no unit), and a string with two runtimes was
+  added up. Both are fixed: "1h50" reads as 110, and only the first runtime is read ("90 min / 1h 30min" is 90).
+  Cases were added to `test_a_runtime_with_hours_is_read_whole`.
+
+### Round 2: a runtime's hours (`releases.runtime_minutes`)
+
+- **The bug:** `bitrate` (and the race's bitrate in `watch`, the rate a racing copy must beat) read only a runtime's
+  first number, so "1h 50min" read as 1 minute and every copy looked 110 times heavier. With the one rule above, the
+  lead was marked `heavy`, and every candidate was refused as heavy too. On round 1's head, the remux case under
+  "2h 16min" kept the 7-seeder lead with `lead_slow: weak+heavy`. It is the #324 review's note.
+- **How big:** production's catalog cache (read-only, `mode=ro`, 2026-12-02 22:2x UTC):
+  - 603 of 623 cached titles write "N min" (470 films, 133 shows);
+  - 18 have no runtime (12 films, 6 shows);
+  - 2 shows write "16S min", an upstream quirk that reads as 16 minutes before and after;
+  - **0 write hours.**
+
+  So the bug is latent in production today. It goes live for any catalog source that writes hours.
+- **The change:** `runtime_minutes` reads "N min" and plain minutes, h/min forms ("1h 50min", "1h50m", "1 hr 50
+  mins", "2h", "1.5h"), "H:MM" and "H:MM:SS", and ISO 8601 ("PT1H50M"). It drops seconds. It returns None when the
+  runtime gives no minutes, and `bitrate` then falls back to `FALLBACK_MINUTES` as before. Both `bitrate` and the
+  race's bitrate use it.
+- **Tests** (`test_d29_copy_rank_p0.py`), both failing on round 1's head 01537f2:
+
+  | Test | On 01537f2 |
+  |---|---|
+  | `test_a_runtime_with_hours_is_read_whole` | fails: `ImportError` (no `runtime_minutes`) |
+  | `test_an_hours_runtime_never_turns_the_lead_choice`: through `_lead`, the remux case and the 17 GB heavy lead under "2h 16min", "PT2H16M" and "2:16" | fails: `('a', 'weak+heavy') == ('b', 'weak')` |
+
+- **Validation (2026-12-02 22:20-23:00 UTC, merge result = tip 3623bf1 + c37f411):**
+  - **Whole Python suite** with libtorrent: 3970 passed, 0 failed, 138 skipped, 20 xfailed. ruff is clean.
+  - **The gate: promise 2 only**, production's flags, `--calm 6 --wait-slot 1800`, SBX_MAX=2. Only promise 2 was
+    re-gated because the play path didn't change. All 5 runs were kept, with no voids. Every run ran beside the
+    whole suite, so all were slower than round 1's.
+
+    | Run | Press → first frame |
+    |---|---|
+    | Round 2 alone | 7.04 s |
+    | Interleaved with the live image | live 7.52 s, mine 6.67 s, live 5.87 s, mine 7.13 s |
+
+    It's one pair each way. Over round 1's and round 2's four interleaved pairs, the live median is 6.06 s and this
+    change's is 6.28 s, with 2 wins each. The kit's title writes "N min", which reads the same before and after, so
+    this round can't change the kit's press. That makes the spread noise, not a slowdown.
+
+## Day 29 P0: the warm that took the press's copy
+
+The same team. Evidence: `~/.local/state/clearstream/getplay-427ca0b/BUG-warm-vs-press.md`,
+`bug-app-lines.jsonl` and `engine-log-raw.jsonl`. It was the run's only failure (a pack episode, window C).
+
+### The mechanism (checked first; one step differs from the brief)
+
+1. The Play lookup made greedy start a warm of its top copy. `Greedy._start` resolves the copy's link outside the
+   lock (by design: a slow indexer never holds another account's lookup).
+2. The press's `/from-result` took 14.4 s here (6.0 s in the second case; normally 0.0-1.0 s). It then ran
+   `claim()`, which looks only in `_warms`. The warm wasn't there yet, so `claim()` returned False and the press went
+   on to add the copy itself.
+3. `_start` took the lock in that gap. Its "already there" look can't see an add in flight, so it added the warm to
+   the engine at 20:56:31.729. The press's add reached the engine 4 ms later.
+4. **The brief said the engine refused the press's add.** It didn't: a refusal is a 400, and the app would have
+   logged "opening engine add failed" and fallen back at once. No such line exists. The engine's held look ran
+   outside its lock, so both adds passed it. libtorrent gave the second add the warm's handle, and the engine answered
+   "Ok." with no entry (OPENING-ENGINE.md "Round 11"). The app then waited `PENDING_WAIT` (20 s) for a listing that
+   never came, while the warm held the swarm's peers.
+
+### The change
+
+- **App (`Greedy.claim`):** a member's press first overtakes that account's own warm still being started: its token
+  goes, as `browse` drops another account's, so `_start`'s locked `mine()` check adds nothing. Because the token is
+  taken under the lock that `_start` needs, the warm either landed before the claim (and the claim adopts it) or never
+  lands. A claim with no member (ready-ahead, Follow) drops nothing.
+- **Engine (`Engine.add`, round 11):** the held look is repeated under the lock. A second add of a copy at the same
+  moment is refused, as one that comes later already was, so the app sends it to qBittorrent at once instead of after
+  20 s.
+
+### Privacy (card rule 9)
+
+There's no new state. `claim` changes only the pressing account's own `_starting` entry, and its look at qBittorrent
+and the engine is unchanged (SECURITY.md "Day 27: presence channels", G3: the same work whoever's warm it is).
+Another account's start is still dropped only by `browse`, whatever it warms. The test checks that one account's
+claim leaves another's start alone.
+
+### Tests
+
+| Test | Kind | On 3623bf1 |
+|---|---|---|
+| `test_a_press_overtakes_its_own_warm_still_resolving_and_its_copy_is_the_engine_s_play_add` (`test_d29_copy_rank_p0.py`): the lookup's warm resolves behind an event; the press's claim runs; the event is set and the warm's `_start` runs to its end before the press's add | behaviour, deterministic interleaving | fails: the engine double holds the warm, and the press's add goes to qBittorrent ("opening engine add failed") |
+| `test_a_press_drops_only_its_own_account_s_start` | behaviour + rule-9 guard | fails: the account's own start stayed |
+| `test_the_second_of_two_adds_of_one_copy_at_once_is_refused_never_answered_without_an_entry[warm, play]` (`test_opening_engine_r11.py`, real libtorrent) | behaviour, deterministic interleaving | fails: `DID NOT RAISE` (both orders) |
+
+### Validation (both fixes; 2026-12-02 22:00-22:17 UTC, the merge result = tip 3623bf1 + 0fc94a9)
+
+- **Whole Python suite** in the CI image with the engine's libtorrent (`pytest-ffmpeg51.sh --ci --libtorrent`):
+  3968 passed, 0 failed, 138 skipped, 20 xfailed. ruff 0.11.8 is clean on the changed files. The new tests fail on
+  3623bf1 as the two tables say (8 failed, 3 guards passed).
+- **Perf budget** (`scripts/perf-budget.py` in the image): green. app.js and the TV code are unchanged: 162,103 of
+  162,200 gzip, 135,392 of 135,400 Brotli.
+- **Promise gate** on image `clearstream-nas:crp0-0fc94a9`, `--calm 6 --wait-slot 1800` (SBX_MAX=2 after 22:00),
+  evidence in `~/.local/state/clearstream/copy-rank-p0/gate/`. Every run is counted, and there were no voids:
+
+  | Run | Result |
+  |---|---|
+  | Production's flags (engine, greedy, race), promises 1, 2, 3, 6, 7, 8 | 6 kept, 0 broken. Promise 2's late checks weren't checked: they need the fake qBittorrent. Press → first frame 4.03 s. |
+  | Flags off, the same promises | 6 kept, 0 broken. Press → first frame 4.01 s. |
+  | Promise 2, `--slow-catalog 25`, production's flags | Kept. Press → first frame 6.63 s. First key → frame 37.15 s (WARN), 27.57 s of it the slowed catalog. |
+  | Promise 2, production's flags, interleaved A/B against the live image `rackett-compat-20261028` | live 6.24 s, mine 5.89 s, live 4.53 s, mine 3.48 s: no slower (mine faster in both pairs) |
+
+- **What the gate can't show:** the kit's three seeded copies are the same size and play as they are, so the new
+  rule keeps the tier lead there. Its effect is in the unit tests and in the lead's real-download re-measure.
+
+### Expected effect
+
+In the run's two cases, the press's own copy would have been the engine's at once: no 20 s wait and no warm holding
+the swarm. The lead's real-download re-measure after deploy is the test. The app half ships with the app. The engine
+half ships with the next engine image, and the app half alone covers the measured case.
+
 ## Day 29: the next episode, without stopping (owner P0)
 
 The owner, 2026-12-01: "the auto play next card never shows up on s1 ep 1 of brannock", and "you should never have to
@@ -4038,3 +4294,540 @@ Every run counted (2026-12-02, UTC; evidence `~/.local/state/clearstream/p0-next
 2. **Earlier part-written neighbours** stay on disk until their pack is removed. They are hidden, not deleted.
 3. **The TV and Android apps** get the honest "missing" status; their autoplay is unchanged.
 4. **The card on a real iPhone** is not measured here (no iPhone on this host).
+
+## Day 29: leaving the wait keeps downloading
+
+Owner P0, seen in person: "people press play it says downloading they exit then go back and it pauses download and
+doesn't restart they think it's broken". Base 6d244b6. Not deployed when written.
+
+### What happened
+
+Leaving Get & play's wait paused the download on purpose:
+1. The wait closes (Back, the player's close, or another page). On the web this is `pressPlay`'s `finally`, then
+   `letGo`. The TV app's `CS.letGo` and Android's `GetPlayRun` do the same.
+2. A copy with data on the NAS is sent to `POST /api/torrents/{hash}/keep`.
+3. `torrents.keep` paused it (`state.qbit.pause`). With a race, `race._back` paused the winner too.
+
+Nothing resumed it except pressing Play again. Coming back, the title said "Paused on its way to your library · 4%"
+and "Its download is paused at 4%", and nothing moved. Then `watch.sweep_kept` deleted it 30 min after the keep, with
+its data. This was day 21's deliberate choice (PLAY-NOW.md "Closing keeps what arrived": "Paused, not left
+downloading").
+
+None of the other suspects was the cause:
+- The engine's hand-over happens only at completion.
+- The race's idle end removes only partners, never the press's copy.
+- The page doesn't show a stale state: it asks again, and the copy really was paused.
+- Day 27's presence rule already keeps one member's Back off another member's copy.
+
+**Production** (read-only: the app database's `audit`, `mode=ro`; accounts and copies as hash prefixes only):
+- From 11-25 to 12-02 there were 50 `kept-download` rows. 33 were the test account's (the day-28 real-download
+  measurement) and 17 were family or administrator presses, from 4 accounts.
+- Of the 17, **10 sat paused for 30 min and were deleted unplayed** (`expire-download`): 990ae141, c9a3a000,
+  b5f9c56c, 58dc225a, bc0e4f6e, 8c9d233e, 57b11bf7, dee40096, d1c726cd and 83f89e20, across 3 accounts.
+  - Two of them were added again later by the same account, which started from zero: 990ae141 and 8c9d233e.
+  - One copy was left twice within a minute by the same account (b5f9c56c), so Play was pressed again and left
+    again.
+- The app log only covers the time since today's 13:52 restart, so it can't show whether a person opened the title
+  page in between.
+
+**Reproduced in the kit** (promise 8, "Day 29: leave and return" in SANDBOX.md; numbered 7 on round 1). Image
+`clearstream-nas:release-6d244b6`, 2026-12-02 15:19-15:33 UTC, every run counted; logs in
+`~/.local/state/clearstream/p0-resume/` (`before-off.log`, `before-on.log`, `plays-before-*`):
+
+| Flags | Chrome (desktop) | WebKit (iPhone) |
+|---|---|---|
+| off (`--isolated-source`, fake qBittorrent) | FAIL: on return "Paused on its way to your library · 9%"; a second press played in 1.05 s | FAIL: "· 10%"; played in 1.11 s |
+| production's (`--deadline-engine`, greedy, race) | FAIL: "Paused … · 5%"; **no first frame in 180 s** after pressing again | FAIL: "Paused … · 11%"; no first frame |
+| production's, first try | INCONCLUSIVE: the kit's leave waited for a % the race doesn't show (fixed: a speed counts too) | INCONCLUSIVE, same |
+
+With production's flags, the owner's whole sentence happens. The second press's `/resume` answered 204, but the
+opening engine got no byte from the swarm in 45 s ("Resuming the download… · the download already here: nobody was
+sending it after 45 s"). The page's swap then joined the same hash, which didn't move either. The engine's
+`pause`/`resume` are plain `handle.pause()`/`handle.resume()` (`opening_engine/engine.py` `Engine.pause`), with no
+re-announce. In the kit's one-seeder swarm, the resumed copy never reconnected. Whether real swarms (DHT, PEX)
+recover is not measured (see "Limits").
+
+### The change
+
+Leaving keeps the copy downloading. One server change covers the web, the TV and Android, which all send `/keep`.
+- `torrents.keep` no longer pauses. It still releases the wait's force start (`play_released`), so the next
+  `sweep_forced` (within 60 s) puts the copy back in qBittorrent's queue as an ordinary download. It still records
+  `kept-download`, so Play again treats the copy as its own, and still ends the press's race (`race.let_go`).
+- `race._back`: a race's winner kept by Back goes on downloading too. Before, it was paused.
+- `watch.force_now`: Back landing during a force-on only undoes the force. It no longer pauses the copy again.
+- `watch.note_play_stages`: a Play wait that forces a copy clears Back's earlier release. Play again on a copy that
+  never paused sends no `/resume`, so `play_resumed` never ran. Without this, the new wait's force start was undone
+  at once (`['force on', 'force off']`), and a full queue kept Play again waiting.
+
+Unchanged:
+- A copy with nothing on the NAS yet is still cancelled.
+- A copy another account added, joined or plays is still left alone (rule 9).
+- `sweep_kept` still removes a kept copy that sits paused with nothing since: one kept before this change, or paused
+  by hand right after.
+
+On the way back, the title says "Downloading to your library · 31%", and Play waits on the copy as its own. No
+app.js or TV bytes changed.
+
+**Decision** (ROADMAP "Lead decisions", 2026-12-02): keep downloading rather than "resume when they come back". The
+owner's words say the family expected the download to go on. A copy left alone for 30 min was being deleted anyway,
+so resuming on return would still lose it. Cost accepted: a mis-tap left after data arrived downloads the whole film,
+which Downloads can remove.
+
+**Privacy (card rule 9).** No new shared state. Back now does the same qBittorrent work whether or not another
+member is on the copy: none. Before, the copy was paused when alone and left alone when shared
+(`test_member_a_b_back_does_the_same_for_a_and_nothing_to_b_with_caps_at_1`: `alone` is now `[]`, as `shared` was).
+
+### Tests
+
+- `tests/test_d29_leave_keeps_downloading.py` (2 tests):
+  - Press, leave, return. The keep sends no `stop`. The copy reads `downloading` after `sweep_forced` releases its
+    force, and the title's answer says `downloading` and `kept`. 31 min later the sweep leaves it. Play again forces
+    it once (never undone) and reaches ready.
+  - On 6d244b6 this test fails on the `stop`. With the change but without the `note_play_stages` line, it fails on
+    `['force on', 'force off']`.
+  - A guard (passes before too): a kept copy someone paused since is still swept.
+- Updated, each asserting the new rule:
+  - `test_gp_stuck.py` (3);
+  - `test_d27_race.py` (1);
+  - `test_d27_getplay_speed.py` (2: a stopped copy is still never started by force start; a force-on during Back is
+    undone without a pause);
+  - `test_d27_shared_back.py` (2);
+  - `test_d28_race_safety.py` (3 cases);
+  - `test_sandbox_d23.py` (`--only` takes 1-7).
+- Kit: `play --leave`, and promise 8 "leave" in the default gate (SANDBOX.md "Day 29: leave and return";
+  `tests/test_sandbox_d29.py`, beside promise 7's).
+- The whole Python suite in the CI image (`pytest-ffmpeg51.sh --ci --image clearstream-nas:release-6d244b6`, all
+  369 files): 3791 passed, 0 failed, 223 skipped, 20 xfailed. The TV suite (`node --test`): 350 of 350. No app.js,
+  TV or mobile file changed.
+
+### The gate (the merge result)
+
+Round 1: image `clearstream-nas:p0resume-6d244b6` (6d244b6 + this change; 6d244b6 was the tip). `promises.sh --calm
+6`, 2026-12-02 15:34-16:35 UTC. Every run is counted, with no voids. Logs are in
+`~/.local/state/clearstream/p0-resume/`. Promise 8 was numbered 7 then.
+
+| Run | 1 drop | 2 search | 3 handoff | 6 keys | 8 leave |
+|---|---|---|---|---|---|
+| flags off (`--isolated-source`) | PASS ×2 | PASS ×3 (press → frame 4.01 s) | PASS (0.01 s) | PASS ×4 | PASS ×2 (Chrome 0.49 s, WebKit 0.57 s; return "Downloading to your library · 47%") |
+| production's flags (`--deadline-engine`, greedy, race) | PASS ×2 | PASS (4.31 s), late checks SKIP (need the fake) | PASS (0.01 s) | PASS ×4 | PASS ×2 (0.35 s, 0.62 s; return "· 55-61%") |
+| `--only 2 --slow-catalog 25 --isolated-source` | | PASS ×3 (4.14 s) | | | |
+| the same on 6d244b6 (control) | | PASS ×3 (4.13 s) | | | |
+| `--only 2 --slow-catalog 25` (the local index), twice | | **FAIL ×3, twice** | | | |
+| the same on 6d244b6 (control) | | **FAIL ×3** | | | |
+
+- **The local index with a slow catalog breaks promise 2 on 6d244b6 too**, the same way: "Your sources aren't
+  answering right now, so we couldn't look for this." This change doesn't touch the lookup. It is the kit's known
+  limit, not a new finding: the local index doesn't answer inside a sandbox today (#326 made the isolated source the
+  default, and `--real-source` reads INCONCLUSIVE). Evidence: `ev-after-slow/`, `ev-control-slow/`.
+- Flags: the production run's promise 2 is PASS, not INCONCLUSIVE, so the race's and greedy layer's lines ran.
+
+**Round 2** (rebased onto #323's head b177d0e, with #326's kit). Image `clearstream-nas:p0resume-b177d0e`,
+`promises.sh --only 1,2,3,6,8 --wait-slot 3600`, isolated source (the default), 2026-12-02 16:45-18:05 UTC. Logs are
+in `~/.local/state/clearstream/p0-resume/r2/`.
+
+| Run | 1 drop | 2 search | 3 handoff | 6 keys | 8 leave |
+|---|---|---|---|---|---|
+| flags off (`--calm 6`) | PASS ×2 | PASS ×3 (4.04 s) | PASS (0.01 s) | PASS ×4 | PASS ×2 (0.55 s, 0.88 s; return "Downloading to your library · 48-57%") |
+| production's flags (`--calm 10`, `SBX_MAX=4`) | PASS ×2 | PASS (3.87 s), late checks SKIP (need the fake) | PASS (0.04 s) | PASS ×4 | PASS ×2 (0.37 s, 0.53 s; return "· 48-52%") |
+
+- One more production-flags run is counted, as no result: it was refused a slot after its 3600 s wait. It was
+  started before the lead raised the host's limit to 4 sandboxes, and the others filled the 4 slots.
+- Several results were taken at a 1-minute load of 8.7-11.9, which the gate marks.
+- Load: the first runs were taken at a 1-minute load of 8.5-10.1 (other teams' gates), which the results mark. The
+  later runs were at 1.5-6.
+
+### Limits
+
+- A race the partner won leaves the page's own copy as the race paused it (the reserve), kept. The sheet can then
+  list two downloads, one paused. Play again resumes the one it finds, and `sweep_kept` removes the idle reserve
+  after 30 min. Not changed here.
+- Copies kept paused before the deploy stay paused until Play is pressed, or are swept 30 min after their keep.
+- A Play ask still in flight that lands after Back re-forces the kept copy until its wait's 600 s are up
+  (`PLAY_STAGES_SECONDS`). It downloads either way.
+- **The engine's resume after a pause** (above) is not fixed here: this change only stops Back from pausing. A copy
+  paused another way (Downloads' pause, a copy kept before this deploy, `race._switch`'s dead winner) and then
+  resumed in the engine may still not restart. Next: re-announce on resume (`handle.force_reannounce()`, and the DHT
+  where it is on) and test it on the Jetson's private swarm. Ranked first in the next items.
+
+### The merge desk's review (PR #329, 2026-12-02)
+
+No blocker; shipped as a P0 (today's harm, 10 of 17 left copies deleted unplayed, outweighs the two gaps below).
+The desk restored one weakened check (`test_d27_shared_back`: the exact work list again, so a force on then off or a
+stop fails it). For the team's next round, ranked:
+
+1. **MAJOR: no cap on left copies, and "waits in qBittorrent's queue" is wrong under production's flags.** Play's
+   copies live in the opening engine, which has no queue (`opening_engine/engine.py` ~181 `active_downloads: -1`,
+   not auto-managed ~314; `DeadlineEngine.force_start` does nothing, `app/engine.py` ~150). A member who presses
+   four titles and leaves each downloads all four at once with the greedy connection settings, beside another
+   member's stream on the same VPN line; disk is checked only at the add (a magnet: the 5 GB floor). Next: at most
+   ~1 running left copy per account and 2 overall (the oldest beyond paused, with honest words, e.g. "Waiting its
+   turn"); at `/keep`, check free space for the copy's remaining bytes; fix the docstrings' queue claim
+   (`torrents.keep`, `watch.play_released`).
+2. **MAJOR: a stalled left copy stays forever.** `sweep_kept` removes only paused copies (`watch.py` ~1795), and the
+   new test asserts a 31-minute idle copy stays. A dead swarm left at 3% reads "Downloading · 3%" for good, holding
+   its data and an engine handle. Next: also sweep a left, unplayed, unfinished copy whose `last_activity` is older
+   than a window (2-6 h).
+3. MINOR: a Play ask in flight just after `/keep` re-forces the copy and wipes the release (`watch.py` ~2614): keep a
+   `released_at` and ignore asks within ~3 s. On qBittorrent setups (beta, Jetson) that bypasses the 3 slots for up to
+   600 s.
+4. MINOR: back after more than `PLAY_STAGES_SECONDS` (600 s), Play again doesn't force the copy (no stage entry, no
+   `/resume` → no `top_priority`): on qBittorrent with full slots it reads "queued". Create the entry with
+   `note_play_add` when a kept hash is asked about; test a return after the window.
+5. NIT: `race._back` leaves the winner forced until the next `sweep_forced` (up to 60 s); say so in its docstring.
+
+Checked and fine: `keep` needs this account's own recent add and `play_released` runs only without other members on
+the copy, so no member can keep, release or stop another's; the race's reserve goes through `_remove`, the winner stays
+held with a kept-download row, no torrent is left untracked and unpaused; no double force start; the updated tests
+assert the new behaviour.
+
+Speed check before the ship (merge desk, 2026-12-02 19:00-19:36 UTC): the gate's promise 2 with production's flags
+read 6.64 s on #328+#329, so press → first frame was A/B'd, interleaved, `promises.sh --only 2 --deadline-engine`
+(race, greedy), host load 5-9. Live 427ca0b, 10 runs: 3.19 3.62 4.86 5.59 5.94 6.66 6.88 6.90 7.05 7.75 (median
+6.27 s). Images with #329, 10 runs: 5.22 5.84 6.00 6.43 6.81 6.84 7.04 7.12 7.40 8.34 (median 6.82 s). #328 alone,
+3 runs: 5.74 5.86 6.32; 6d244b6, 3 runs: 5.60 5.79 6.80. The first 6 pairs leaned against #329 (30 of 36); the last
+4 interleaved rounds had #329 faster in 3. Within the noise: no regression shown. The extra time, where present, was
+before the copy read ready (the availability polls), never after it. Evidence: `~/.local/state/clearstream/gates/
+ab-p2/`, `ab-p2b/`, `ab-p2c/` (`summary.txt` in each).
+
+## Day 30: Riptide round 4
+
+The copy-rank team, 2026-12-03, on e82a451 (the default's tip and production's app; engine r11-p0b). The round-3
+re-measure on production (`~/.local/state/clearstream/getplay-d12528f/`: `analysis.md`, `results.jsonl`,
+`stages-raw.jsonl`, `race-log-raw.jsonl`, `BUG-runtime-1min.md`) had 35 of 35 presses ready, with a median of 17.5 s
+(films 14.5 s, pack episodes 23.7 s). The night's triage found the S1 E0 press at 00:50 UTC
+(`~/.local/state/clearstream/deploy-logs/prod-logs-before-d12528f-20261203T015616Z.txt`).
+
+### 1. Why pack episodes are slower (measured)
+
+- **Converted leads that stayed:** 3 of the 11 pack episodes (4947, 3792, 8384) led with a 1080p HEVC copy that must be
+  converted, at 16-21 seeders. Each had a copy that plays as it is with 12-13 seeders (`results.jsonl`, `top`).
+  `direct` asked for as many seeders as the lead, up to 20, so none qualified. Those three pressed slow swarms:
+  0.29, 0.77 and 1.0 MB/s, ready in 23.7, 27.2 and 22.1 s.
+- **A "1 min" catalog runtime:** 1 series (8936) had one. See item 3.
+- **The opening's first piece in a pack:** the stage times put episodes behind films on `gap_s`, the longest wait
+  for the opening's first missing piece. Episodes have a median of 11.9 s against films' 7.5 s, and `gap_piece` is 0
+  or 1 in 9 of 11. In a season pack the episode's first piece is shared with the previous file's tail. Press 5444, a
+  7-file pack with 32 MiB pieces, downloaded at 3-6 MB/s while that piece stayed missing for 59.7 s, with 4 overdue
+  deadlines. The race woke only on `held`, at 32 s, and a partner won at 61.9 s.
+  - **A wake on "opening not growing while bytes flow" was replayed over the 35 traces, and rejected.** At 12 s, with
+    no opening growth for 8 s and 512 KB/s or more arriving, it fires on 14 presses (13-18 for 6-10 s windows), most
+    of them healthy films ready in about 14 s. It would add races, and household bandwidth, to about 40 % of presses
+    to save time on one. It's left as the next step, below.
+- **The 24 MiB need** (`partial.READY_BYTES`) on 6 of 11 episodes is the designed cushion for a download slower than
+  its film plays (speed < bitrate × 1.15). Or it fell on fast copies, where it cost under 2 s. It isn't the gap.
+
+### 2. The rule changes (`releases._sooner`, `releases._lead`)
+
+- **`direct` needs at most 10 seeders** (`WEAK_SEEDERS`, was 20): "as well shared" is now 5 at least, 10 at most.
+  Films were ready in a median 30.2 s with 10-19 seeders and 33-35 s with 20+ ("Day 29: the lighter healthy copy").
+  This holds for every gain: the 20-seeder bar of `_far_healthier` itself is unchanged.
+- **A lead both weak and converted** may give way to a heavy copy, up to `WEAK_CONVERTED_MBPS` (2 × 4.5 Mbit/s), when
+  that copy plays as it is and is far healthier. This is title 3064: 2.39 GB, 6 seeders, converted (32.2 s, won by
+  a partner), against 7.75 GB, 57 seeders, 8.1 Mbit/s over 137 min. A remux-sized copy (65 Mbit/s) stays out, and so
+  does a heavy copy for a lead that is only weak or only converted.
+- **The stages line:** `lead_mbps` (the Recommended copy's Mbit/s, so a heavy pick shows) and `runtime_ignored`.
+
+### 3. An implausible catalog runtime (`releases.runtime_minutes`, `PLAUSIBLE_MINUTES`)
+
+A film's runtime outside 10-600 minutes, or an episode's outside 3-300, is set aside: `bitrate` falls back to the
+catalog medians (`FALLBACK_MINUTES`). The race's bitrate in `watch` then uses the file's own probed rate alone
+(`_film_rate`), which is the "file's own duration" once the file is probed. The lookup's stages line says
+`runtime_ignored`. BUG-runtime-1min.md's repro now recommends the copy that plays as it is.
+
+**Not done: the library-health flag.** Library health checks files (ffprobe of each library file); a catalog title
+has no row there. Flagging it needs a title-level health row and its UI (app.js has no bytes to spare). Until then,
+`runtime_ignored` on the stages line counts them.
+
+### 4. An episode no copy has (production 12-03 00:50)
+
+The owner pressed S1 E0 of a 1959 series that the catalog lists and no copy has. Each of three season packs logged
+`selected episode files: 0` and turned dead at 1.4 s, with 0 content bytes and 11-21 KB/s of metadata traffic. All
+three were kept (`/keep`), not cancelled. The same press joined them again 8 s later. A later press (00:51:03) found
+its own episode in one of them, which stayed paused.
+
+| Item | Mechanism (checked) | Change |
+|---|---|---|
+| (a), (b) the wording | Every copy's reason was "This copy doesn’t include this episode", and the page added "Try again later or choose a different version", with a Try again button | `pressPlay`'s `noCopy`: "No copy has this episode.", with no Try again. Showing it before the press would need each pack's file list at lookup time: not done |
+| (c) the paused pack | `select_pack_files` pauses a pack that lacks the asked episode; a later ask that finds its file set the file's priority but never resumed it | Resumed when that step had paused it (`state._pack_paused`, a server-scope set in the privacy manifest). A pause made in Downloads is never lifted |
+| (d) `/keep` on 0 bytes | `copyHasData` counted `dlspeed > 0`, which metadata traffic is | It counts content only (`progress`, `stream.fraction`) |
+| (e) kept 10 h | `watch._kept` dropped a keep after any later submission, the keeper's own join included. A join is never kept or cancelled by the page, so the three packs were nobody's kept copies | The keeper's own join no longer counts; another account's join or any add still does. `sweep_kept`'s paused and unmoved checks are unchanged |
+
+app.js pays for (b) and (d) with trims of the same behaviour (`x && x.y` written `x?.y`, and `.length > 0` used as
+a truth). Net change on 162,660 B gzip: −3 B; Brotli −8 B.
+
+### 5. "Unfinished" presses that were ready (`watch.note_race_won`)
+
+All 4 "unfinished" stages lines in the re-measure were presses whose race a partner won (`race decided`,
+`winner_is_own: false`): 4947, 5444 and 6414, plus film 6692. Title 3064 had no line at all. `rewrite` shows the
+partner's ready opening as the press's copy, but the press's own copy never got ready, so its line was written by
+the 600 s timeout as "unfinished". `race._decide` now logs the press's line "ready" at the decision, with `won_by`
+(the partner's 8-hex prefix) and the times its own copy reached.
+
+### Tests (`tests/test_d30_riptide_r4.py`, `tests/d30_riptide_r4.cjs`)
+
+| Test | Kind | On e82a451 |
+|---|---|---|
+| `test_a_converted_episode_lead_gives_way_to_a_direct_copy_with_10_or_more_seeders` | behaviour | fails: `('4947', 'tier') == ('4947 720p', 'direct')` |
+| `test_a_weak_converted_lead_gives_way_to_a_heavy_far_healthier_copy_that_plays_as_it_is` | behaviour | fails: the 6-seeder lead stays |
+| `test_an_implausible_catalog_runtime_is_set_aside` | behaviour | fails: `runtime_minutes` takes no kind |
+| `test_the_stages_line_shows_the_lead_s_bitrate_and_an_ignored_runtime` | behaviour | fails: no fields |
+| `test_a_press_a_race_partner_won_is_logged_ready_at_the_decision` | behaviour | fails: no line at the decision |
+| `test_a_pack_paused_for_an_episode_it_lacks_resumes_when_an_ask_finds_its_file` | behaviour | fails: no resume |
+| `test_a_kept_copy_its_own_press_joined_again_is_still_swept` | behaviour | fails: nothing swept |
+| `d30_riptide_r4.cjs`: a copy with only metadata traffic has no data | behaviour | fails: `true` |
+| `d30_riptide_r4.cjs`: an episode no copy has says so, with no "try again later" and no Try again (`noCopy` lifted out of app.js) | behaviour | fails: the old words, with Try again |
+| `test_guard_a_real_short_runtime_still_counts` | guard | fails only on the new signature and field |
+| `test_guard_a_direct_copy_must_be_well_shared_itself`, `test_guard_the_heavy_allowance_needs_a_lead_both_weak_and_converted_and_stays_bounded`, `test_guard_a_press_its_own_copy_won_is_left_to_its_own_answer`, `test_guard_a_pack_paused_by_someone_else_is_never_resumed_by_the_select_step`, the `.cjs` guard | guard | pass |
+
+### Validation (2026-12-03 11:25-12:02 UTC; the merge result = tip e82a451 + this change)
+
+- **CI's full tier on the Jetson** (`scripts/ci/jetson-pytest.sh --full`): 4035 passed, 1 failed, 136 skipped, 20
+  xfailed; ruff 0; node 0. The failure was the day-29 guard below, which this change's decision moved. With it updated,
+  that file and the copy-rank, stuck-copy and privacy files pass (66 passed).
+- **Node:** the whole web suite, 1743/1743, and the TV suite, 351/351. `d30_riptide_r4.cjs` was rerun after its
+  `noCopy` test was added: 4/4.
+- **Perf budget:** app.js 162,657 of 162,700 gzip (base 162,660) and 135,724 of 135,780 Brotli (base 135,732).
+- **The promise gate** on image `clearstream-nas:crp0-r4`, `--calm 6 --wait-slot 1800`, SBX_MAX=2. Evidence is in
+  `~/.local/state/clearstream/riptide-r4/gate/`. Every run is counted; there were no voids and no kit holds.
+
+  | Run | Result |
+  |---|---|
+  | Production's flags, promises 1, 2, 3, 6, 7, 8 | 6 kept, 0 broken. Promise 2's late checks weren't checked: they need the fake qBittorrent. Press → frame 3.19 s |
+  | Flags off, the same promises | 6 kept, 0 broken. 7 checks were taken above load 8 (flagged in the log) |
+  | Promise 2, `--slow-catalog 25`, production's flags | Kept. Press → frame 4.67 s. First key → frame 35.43 s (WARN), 27.56 s of it the slowed catalog |
+  | Promise 2, production's flags, 5 interleaved pairs against the live image | live 2.78, 7.70, 4.99, 6.94, 6.84 s (median 6.84); this change 6.64, 7.51, 5.93, 3.23, 6.82 s (median 6.64). Faster in 3 of 5 pairs: not slower. Both images split into about 3 s and about 7 s runs |
+
+One older guard changed with the decision: `test_d29_copy_rank_p0.py`'s converted-lead guard listed a 15-seeder copy
+that plays as it is as "fewer than the lead's 20". It now qualifies, so that case was removed (the 9-seeder one
+still guards the floor).
+
+### Next, ranked
+
+1. **The pack's first piece:** a race wake for an opening that doesn't grow while its copy downloads fast, narrower
+   than the replayed rule. For example, only for a pack copy, only after 15 s, only when the missing piece is the
+   file's first. The replay showed press 5444 losing 20-30 s and nothing else. Measure it with the race re-measure.
+2. **The library-health row** for a catalog runtime set aside (item 3).
+3. **Missing episodes before the press** (item 4a): offer an episode only when a copy's file list has it, which
+   needs the file lists at lookup time.
+
+### Riptide round 4: the merge desk's review (PR #347; fixed in the desk's follow-up PR)
+
+No blocker. Fixed by the desk: "No copy has this episode." fired on mixed failures (`noCopy`, app.js), because
+`told.endsWith("episode")` read only the last copy's reason: a single-episode file with a dead swarm, then a season pack
+without the episode, said "No copy has this episode." with no Try again — false, the first copy had it. Now only when
+every copy gave that reason (`tests/d30_riptide_r4.cjs`, fails before). Also: app.js's Brotli ceiling 135,780 → 135,860
+(#341 + #347 + this fix together measure 135,835; each alone fits), owed to the day-30 lean team with its 500 B.
+
+For the next round: the 20 → 10 seeder bar applies to every swap, not only "direct" (keep `min(lead, HEALTHY_SEEDERS)`
+unless the gains include "direct"); `_pack_paused` (watch.py ~1481) can resume a pack a member or the race paused after
+the select step's own pause, also from an automatic ready-ahead or Follow join (discard the digest on such a pause);
+the 30-minute sweep timer counts from the original keep, not the keeper's later join (watch.py ~1784); `note_race_won`
+runs in `observe` without a try; dropping `dlspeed` from `copyHasData` also makes a metadata-only copy "dead" after
+180 s (say so here).
+
+## Day 30: Riptide round 5
+
+The Riptide team, 2026-12-03, on 688d265 (production's app; the local `origin/main`; the
+task couldn't fetch). Evidence is the round-4 re-measure, `~/.local/state/clearstream/getplay-ce72ca9/`
+(`results.jsonl`, `race-log-raw.jsonl`, `analysis.md`) and REPORT.md's last section in `getplay-427ca0b/`: 33 of 34
+ready, median 22.0 s; rounds 3 and 4 together 1 of 69 failed (1.4 %). This round's own evidence is in
+`~/.local/state/clearstream/riptide-r5/`.
+
+### 1. The one dead press (8384 S1E3, 13:57, dead at 66 s)
+
+What the press saw (`results.jsonl` press 24, `notes` and `copies`): copy 1 (13 seeders) was dead at 19.6 s, with
+`phase: error` and `dead: no_peers`, so nobody was connected. Copy 2 (19 seeders) was connected but had no file
+details at 46 s, so it was given up at `PLAY_SWAP_AFTER`. Copy 3 was the race's partner `d2558c8b`. Its select step
+had logged `selected episode files: files 0` at 13:57:21 and paused it, so when the page added it at 66.3 s it was
+dead at once. Play's 3 tries were then spent. Its order was 13, 19, 14, 19 and 49 seeders, so the 49-seeder copy
+(rank 4, must be converted) was never tried.
+
+**The 0-file pack was a matcher miss, not a missing episode.** The local index still lists its file list (Bitmagnet's
+`torrent_files`, read only): 9 files, `E01. <episode name>.mkv` to `E09. …`, in a `<show> [S01] WEB-DL 1080p` folder.
+`watch.file_episodes` reads a season only from `S01E03`-style names or a folder named exactly "Season 1".
+`_bare_episodes` reads only bare numbers ("Title - 03", "03.Title", "[03]"). So every episode came back None.
+Replayed on the real file list in the CI image: before, episodes 1, 3 and 9 → None; after, files 0, 2 and 8.
+
+| Change | Where |
+|---|---|
+| An episode-marked number with no season ("E03", "EP03", "Ep 03", "Episode 3") counts as a bare number. It is trusted only as bare numbers are: pack-wide, one per file, 1..N with no gaps or repeats, and never in a pack whose names give a season | `watch._BARE` |
+| A pack Play asked one episode of that lacks it says so as `wait.dead: "no_episode"`, apart from the label | `watch.availability` |
+| A copy given up with no content whose `wait.dead` is set (`no_peers`: nobody at 20 s; `no_episode`) doesn't use one of Play's tries. At most 2 such free tries, so at most 5 copies; a press where every copy is unshared now says "No working copy found" after about 5 × 20 s instead of 3 × 20 s (the desk's review: a dead copy counts even with data, each copy once, only copies this press tried) | app.js `pressPlay`, `free`, `most()` |
+| After two copies given up without their file details (`wait.metadata: false`), the next copy is the best shared of the next three in Play's order, even one that must be converted | app.js `pressPlay`, `starved`, `first()` |
+
+**Why not every metadata death is free (a mismatch with the brief).** The brief asked that a copy dying at metadata
+use no try. `tests/gp_stuck.cjs` test 3 is the "Dune" dead swarm: every copy is connected to one peer and never gets
+its details. That test pins the 3-copy cap that makes such a press say so within 3 min (`PLAY_MAX_COPIES` was 4, "a
+dead swarm took 3 min to say so"). Making all of them free would take that press to about 4.3 min. Only the quick
+deaths are free: nobody connected at 20 s, or a 0-file pack (seconds). A connected copy with no details still uses
+its try after 45 s, and still counts toward the best-shared switch. The 13:57 press replayed
+(`tests/d30_riptide_r5.cjs`): tries tok-1 (free), tok-2, then the 49-seeder tok-5, which plays. Before the change it
+tried tok-3, the 0-file pack, at 67 s and failed, as production did at 66 s.
+
+**Mixed cases.** A 0-file death is no "metadata death" (it had its details), so alone it never switches the order.
+An episode no copy has now tries 5 packs, not 3, and still says "No copy has this episode." (round 4's words). The
+TV app (`apps/tv-web`, its own 3-copy `play_order`) is unchanged.
+
+**Greedy's warms gain too:** `greedy` picks a pack's file with the same `watch.episode_file`, so the 13:57 layout
+warms the right file now.
+
+**How wide the matcher change is.** Old against new `_bare_episodes` over 4,000 season packs from the local index
+(3+ files, names with a season): 24 packs gained a mapping and none lost one. Every gained mapping was read by eye on
+redacted names (`E01 - …`, `…E05.1080p…`, `EP01 [1080p]`, `Episode 01`, `S2 - E01`, `ep01 (848x480)`). Each was
+right. The scripts are `diff.py` (the sample) and `probe.py` (the 13:57 pack) in `~/.local/state/clearstream/riptide-r5/`.
+
+### 2. `/from-result`'s steps (`routers/torrents.AddSteps`, `play add steps`)
+
+Round 4's slow add was 5444 S4E2. Its lookup took 14.1 s (public sources), then `/from-result` took 13.4 s. It was the
+only `catalog_rackett` add of three that was slow. All 36 local-index adds took at most 0.3 s (median 0.06 s), as
+`added_s - add_at` in `results.jsonl` shows. A catalog `.torrent` link comes from Rackett's `/download`
+(`CatalogProvider.fetch_torrent`), shared with greedy's warm of the same copy (`_resolved`). So the fetch is the
+likely step, but the evidence doesn't prove it. **Not fixed:** each add now logs its steps, and the next re-measure
+will name the step.
+
+- **The line:** `play add steps` with `hash` (an 8-hex prefix, or "" when refused before a hash was known), `outcome`
+  (`added`, `joined`, or the HTTP status, e.g. `409`), `total_s`, and `steps`. The steps, in seconds, in order:
+  - `link`: the catalog's `.torrent` or magnet, or another provider's `.torrent`;
+  - `warm`: greedy's `claim`;
+  - `listed`: qBittorrent's list, for a join;
+  - `names`: the already-on-disk check;
+  - `space`: free space;
+  - `add`: the client's add;
+  - `race`: hand-over or note;
+  - `note`: the stages entry;
+  - `top`: topPrio;
+  - `audit`: the submission row, which may wait up to 20 s on a stalled writer.
+- **Names:** no title, file or account in it.
+- **The stages line** carries the same seconds as `add_steps`.
+- **The press's `get and play stages` line** carries `files`, the episode files its pack selected, so a 0-file pack
+  shows on the press's own line. The `selected episode files` line was already there.
+
+### 3. The 5444 series (64 s and 75 s): report only, no fix
+
+From the round-4 snapshots (`results.jsonl`, `snaps`):
+
+- **S4E2** (`9cd19007`, a single 720p file, 1 MiB pieces):
+  - The add took 13.4 s and the lookup 14.1 s (item 2).
+  - Then **1 seed was connected of 52 listed**, at 0.2-0.6 MB/s, with 22 of 22 deadlines overdue at 53 s.
+  - The opening needed 25 pieces; it had 3 at 53 s. Ready at 64 s.
+  - **Cause:** a thin swarm behind a slow add. Not a code fault.
+- **S4E3** (`0d1e2f3a`, a 7.6 GB season pack of 7 files, mp4):
+  - **32 MiB pieces**, and the mp4's index is at the end (`waits_at_from_end: 38`). The opening needs pieces 0-1 and
+    the last one.
+  - At 51 s it had 29 seeds, 5.2 MB/s and about 190 MB in, yet **0 of its 2 head pieces were done** (both
+    downloading) and 5 of 5 deadlines overdue: `held`.
+  - Copy 2 (8 MiB pieces, mkv) had 2 of its 4 head pieces at 59 s. The press was ready at 75 s, from a library file.
+  - Round 4 saw the same pack held 59.7 s.
+  - **Likely cause:** a 32 MiB piece completes only when every one of its 16 KiB blocks has arrived. Spread over many
+    peers, one slow peer holds the whole piece. This is a hypothesis: the engine logs no per-block or per-peer facts,
+    so it is not confirmed and not fixed.
+  - **Next:** log a held deadline piece's slowest peer and its block count, then decide between a race wake for
+    held 32 MiB packs and re-requesting the head blocks from faster peers.
+
+### 4. The desk's round-4 notes (`note_race_won`)
+
+- **Done:**
+  - `note_race_won` runs inside the race's `observe`, so inside a Play ask. It is now in a `try`, as
+    `note_play_candidates` is.
+  - A metadata-only copy is "dead" after 180 s (`downloadDead`, `PLAY_DEAD_ON_ARRIVAL`) once `copyHasData` dropped
+    `dlspeed` (round 4). That is as designed: nothing of it is on the NAS.
+- **Not done (not in this brief; ranked below):**
+  - the 20 → 10 seeder bar for every swap;
+  - `_pack_paused` resuming a pack someone else paused;
+  - the keep sweep's timer after the keeper's own join.
+
+### Tests (`tests/test_d30_riptide_r5.py`, `tests/d30_riptide_r5.cjs`)
+
+| Test | Kind | On 688d265 |
+|---|---|---|
+| `test_an_episode_marked_pack_in_a_season_folder_selects_its_episode` | behaviour | fails: None |
+| `test_a_pack_without_the_episode_says_no_episode_and_its_stages_line_counts_0_files` | behaviour | fails: `dead` None, no `files` |
+| `test_a_pack_with_the_episode_is_no_dead_copy_and_counts_1_file` | behaviour | fails: no `files` |
+| `test_from_result_logs_each_step_with_a_hash_prefix_and_no_name` | behaviour | fails: no line |
+| `test_a_refused_add_logs_its_steps_with_the_status` | behaviour | fails: no line |
+| `test_a_race_win_whose_stages_entry_is_broken_never_fails_the_ask` | behaviour | fails: KeyError |
+| `test_guard_episode_marked_numbers_are_still_trusted_only_pack_wide` | guard | passes |
+| `.cjs`: 13:57 replayed (free tries, then the best shared) | behaviour | fails: tok-1, tok-2, tok-3 |
+| `.cjs`: a 0-file pack and a copy nobody shares leave Play its three real tries | behaviour | fails: stops after 3 |
+| `.cjs`: the free tries stop at two; an episode no copy has still says so | behaviour | fails: 3 adds, not 5 |
+| `.cjs` guard: one copy without details keeps Play's order | guard | passes |
+
+`tests/gp_stuck.cjs` test 3, the "Dune" dead swarm (3 copies, ended under 180 s), is unchanged and passes: the guard
+for the free-try limit.
+
+### Bytes
+
+app.js's change is +99 B served gzip (counters, `most()`, `first()`). Seven rewrites with the same behaviour pay
+back 19 B. Each is `!!x && x.y === v` written `x?.y === v`, where `v` is never undefined:
+- `takeWarmStart`;
+- the title bar's `heading`;
+- `owned`;
+- the three `ours` checks;
+- `nextOurs`.
+
+The net is +80 B gzip and +156 B Brotli-10 on 688d265, which leaves the fixes room 5 B over. Helpers for the repeated
+`[...racing.keys(), ...others.keys()]` cost gzip more than they saved (+12), so they were reverted.
+
+The budget entry (`perf-budget.json`, 162,960 gzip and 136,080 Brotli) says **LEAD DECISION NEEDED**. It is owed to
+the day-30 lean payback row.
+
+### The re-measure's driver
+
+`press.py`, the re-measure's copy of app.js's try rule, needs the same change, or the next re-measure won't
+exercise it. A proposed patch (not applied: the driver is the lead's) is in
+`~/.local/state/clearstream/riptide-r5/press-py-r5.patch` (FREE_MAX, `most()`, the best-shared pick).
+
+### Validation
+
+2026-12-03, 14:20-16:30 UTC. Load was 3-9 (other teams' gates), and the family was active (not gated on, the
+owner's rule).
+
+- **Tests:**
+  - `tests/test_d30_riptide_r5.py`: 7/7 in the CI image, and 6 fail / 1 guard passes on an untouched copy of 688d265.
+  - With round 4's tests, `test_watch_pack_episode`, `test_d27_race`, `test_perf_budget` and the privacy-manifest scan:
+    65/65.
+  - `d30_riptide_r5.cjs`: 4/4, and 3 fail / 1 guard passes with `PLAYNOW_SOURCE` set to 688d265's app.js.
+  - The whole web node suite: 1760/1760. The TV suite: 351/351.
+  - ruff: clean.
+- **CI's full tier on the Jetson** (`jetson-pytest.sh --full`): 4078 passed, 1 failed, 138 skipped, 20 xfailed; ruff
+  0; node 0. The one failure was `test_perf_budget`: the copy was taken before the budget entry was added, and it
+  passes since.
+- **The promise gate**, run on the merge result: image `clearstream-nas:team-riptide-r5`, 688d265 plus this change
+  (before the `note_race_won` try, which is server-only). Settings: `--calm 6 --wait-slot 3600`, SBX_MAX=2. Evidence
+  is in `~/.local/state/clearstream/riptide-r5/gate/`. Every run is counted.
+
+  | Run | Result |
+  |---|---|
+  | Production's flags (`--deadline-engine`, RACE, GREEDY), promises 1, 2, 3, 6, 7, 8 | 6 kept, 0 broken. Promise 2's late checks weren't checked: they need the fake qBittorrent. Press → frame 3.51 s |
+  | Flags off, promises 1-8 | 7 kept, **1 broken: promise 1 in WebKit, "the browser's page stopped answering" +3.1 s after the press** (taken at load 8.8). The gate matched it to the named kit hold, its second kind (llvmpipe threads busiest) |
+  | Promise 2, `--slow-catalog 25`, production's flags | Kept. Press → frame 6.69 s; first key → frame 37.34 s, 27.57 s of it the slowed catalog |
+  | Promise 2, `--slow-catalog 25`, flags off | Kept. Press → frame 4.14 s; first key → frame 34.76 s |
+  | **Interleaved control** for the break: promise 1 in WebKit, 4 plays a side, alternating change, live, change, live | This change: 8 plays, 7 kept, 1 known start wedge (counted apart, kept), **0 hangs**. Live 688d265: 8 plays, 6 kept, **2 of the same hang** (+3.1 and +3.2 s, WebKit at 279-310 %). With the gate's run, 1 in 9 on the change against 2 in 8 on production: it isn't this change's |
+
+- **Perf budget:** app.js 162,955 of 162,960 gzip and 136,076 of 136,080 Brotli (the new entry).
+
+### Next, ranked
+
+1. **The re-measure with the patched driver:** whether presses like 13:57 now play, and `play add steps` for every
+   add (item 2's step).
+2. **The slow catalog add**, once the step is named. If it is `link`, two options: resolve a Rackett copy's link at
+   lookup time for the first two in Play's order (greedy resolves only its warm), or prefer its magnet when it has one.
+3. **32 MiB packs held at the head** (item 3): log the held piece's peers and blocks first.
+4. **The desk's round-4 notes** not done (item 4).
+5. **The TV app's tries:** the same free tries for `apps/tv-web`, if the re-measure shows the web gain.
+
+Round 6 (2026-12-03 evening) checked the re-measure's held first piece of a pack episode. The straddle hypothesis
+doesn't hold. Its round 2 changed the engine: an adopted warm is now a sequential Play copy, deadline pieces go back
+to the top priority after a file-priority change, and a held opening piece is logged once. All of it is in
+[OPENING-ENGINE.md "Day 30: Riptide round 6"](OPENING-ENGINE.md).
+
+## Day 31: Get & play preferences
+
+Settings → Library caretaker → "Get & play preferences" is the owner's "riptide configuration". It is the
+administrator's one choice for the household: Balanced (the default), Prefer smaller files, Prefer more sources, Prefer
+best quality, and "Prefer copies in <household language>".
+
+The choices are weights on the copy-rank rule above (`releases.group`'s `prefer` and `language`, set from the settings
+table at every start and on each change), not a new engine. Balanced is today's rule exactly:
+`tests/test_d31_caretaker.py::test_balanced_is_todays_ranking` pins the answers to 5f9a9bd's. The table of effects is in
+[LIBRARY-CARETAKER.md](LIBRARY-CARETAKER.md#get--play-preferences-releasesgroup).

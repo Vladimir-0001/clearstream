@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.engine_swarm import KiB, MiB, Running, Seeder, Tracker, make, needs_libtorrent, swarm, until
 
 pytestmark = needs_libtorrent
@@ -189,40 +191,95 @@ def test_a_play_adds_opening_and_index_come_before_the_middle(tmp_path):
         assert run.engine.infos({key}, None)[0]["deadlines"] >= 0
 
 
-def test_two_members_on_two_episodes_of_one_pack_both_keep_deadlines_and_neither_is_starved(tmp_path):
+@pytest.mark.parametrize("rebind", [False, True])
+def test_two_members_on_two_episodes_of_one_pack_both_keep_deadlines_and_neither_is_starved(tmp_path, rebind):
     """Round 2 (one window per file). A pack of three episodes, Play's sequential order behind the deadlines; member
     A waits on E2 and member B on E3, their calls interleaved as A's poll and B's are. Before, each focus naming
     the other file cleared every deadline, so whichever spoke last held them all. Now both windows stay, and both
-    openings are in before E1 (first in the sequential order) is whole."""
+    openings are in before E1 (first in the sequential order) is whole.
+
+    Day 29 round 10 (CI 3615, parallel run on arm64: "both openings waited for E1", passed alone): the test read the
+    pieces once a second and the seeder was there before the first focus. Under load, the poll that saw both openings
+    came seconds late, E1 whole by then; and libtorrent had queued E1's blocks before a late focus. Now the seeder
+    joins after both focuses, and the order libtorrent finished the pieces in (its piece alerts) decides, not when the
+    test looked. "Neither starved": each opening is whole before E1 is.
+
+    Day 29 follow-up (CI 3986, both attempts: "an opening never came: 0 pieces in", passed alone): the test's own
+    race. ``Running`` returns once ``kill.up`` is true, but the kill switch sets it before the tick applies its
+    "rebind", which sets the engine's settings again (``_settings``) and with them the engine's own alert mask. On
+    a loaded runner the test's piece-alert mask could come first and be undone, and then no piece alert ever came,
+    whatever was downloaded. Now the mask is part of ``_settings``, so a rebind keeps it. ``rebind=True`` applies
+    the kill switch's rebind after the mask, as the race did. (The "unreachable" lines in that log are the engine's
+    ``::1`` listen socket, which can't reach a v4 tracker: one per announce, in every run.) The engine also dials
+    the seeder itself once it joins: finding peers isn't what this test is about."""
+    import libtorrent as lt
+
     ep = 3 * MiB
-    with swarm(tmp_path, [ep, ep, ep], rate=MiB, name="Pack.S01", piece=64 * KiB) as (run, made, _s, _t):
-        key = run.engine.add(torrent=made.torrent, magnet=None, save_path="", category="", play=True)
+    piece = 64 * KiB
+    tracker = Tracker()
+    seeds = tmp_path / "seeds"
+    made = make(seeds, "Pack.S01", [ep, ep, ep], piece=piece)
+    run = Running(tmp_path / "engine", tracker)
+    seeder = None
+    try:
         e = run.engine
+        finished: list[int] = []  # piece indices in the order libtorrent finished them
+        real_alert = e._alert
+
+        def alert(a: Any) -> None:
+            if isinstance(a, lt.piece_finished_alert):
+                finished.append(int(a.piece_index))
+            real_alert(a)
+
+        e._alert = alert
+        engine_settings = e._settings
+
+        def settings() -> dict[str, Any]:  # (any later rebind keeps the piece alerts)
+            out = engine_settings()
+            return {**out, "alert_mask": out["alert_mask"] | lt.alert_category.piece_progress}
+
+        e._settings = settings
+        e.ses.apply_settings(e._settings())
+        if rebind:  # the kill switch's rebind, landing after the mask (``_tick``'s "rebind")
+            e.ses.apply_settings({"listen_interfaces": "", "outgoing_interfaces": ""})
+            e.ses.apply_settings(e._settings())
+        key = e.add(torrent=made.torrent, magnet=None, save_path="", category="", play=True)
         need = MiB
-        span = {f: (f * ep // (64 * KiB), (f * ep + need) // (64 * KiB)) for f in (1, 2)}  # each opening's pieces
+        span = {f: (f * ep // piece, (f * ep + need) // piece) for f in (1, 2)}  # each opening's pieces
 
         def ask(file: int) -> None:
-            e.focus(key, {"hash": key, "file": file, "index": [[ep - 64 * KiB, ep]], "need": need, "position": 0,
+            e.focus(key, {"hash": key, "file": file, "index": [[ep - piece, ep]], "need": need, "position": 0,
                           "bitrate": 256 * KiB, "playing": False})
 
-        opened: dict[int, float] = {}
-        t0 = time.monotonic()
-        while len(opened) < 2 and time.monotonic() - t0 < 60:
+        ask(1)
+        ask(2)
+        seeder = Seeder(seeds, made, rate=MiB, announce=[tracker.url])  # (after both focuses: nothing queued before)
+        e.entry(key).handle.connect_peer(("127.0.0.1", seeder.port))  # (never dialled before: at once)
+
+        def opened() -> bool:
+            got = set(finished)
+            return all(set(range(a, b)) <= got for a, b in span.values())
+
+        deadline = time.monotonic() + 60
+        while not opened() and time.monotonic() < deadline:
             ask(1)
             ask(2)
             have = _have(run, key)
-            for f, (a, b) in span.items():
-                if f not in opened and have and all(have[a:b]):
-                    opened[f] = time.monotonic() - t0
             dead = set(e.entry(key).deadlines.set)
             for f, (a, b) in span.items():  # both files' missing opening pieces hold deadlines, not just the last
                 missing = {p for p in range(a, b) if have and not have[p]}
                 assert missing <= dead, f"E{f + 1}'s opening lost its deadlines: {sorted(missing - dead)[:5]}"
             time.sleep(1)  # Play's wait asks every second or two (the timing ratchet: no sub-second sleeps)
-        assert set(opened) == {1, 2}, f"an opening never came: {opened}"
-        e1 = _have(run, key)[: ep // (64 * KiB)]
-        assert not all(e1), "both openings waited for E1: the windows weren't kept"
-        assert max(opened.values()) < 2.5 * min(opened.values()) + 2, opened  # neither starved
+        assert opened(), f"an opening never came: {len(finished)} pieces in"
+        e1 = set(range(ep // piece))
+        for f, (a, b) in span.items():
+            whole_at = max(finished.index(p) for p in range(a, b))
+            assert not e1 <= set(finished[:whole_at]), f"E{f + 1}'s opening waited for E1: the windows weren't kept"
+    finally:
+        run.close()
+        if seeder is not None:
+            seeder.close()
+        tracker.close()
 
 
 def test_an_mp4_moov_starting_3_pieces_before_the_end_is_fetched_before_the_middle(tmp_path):

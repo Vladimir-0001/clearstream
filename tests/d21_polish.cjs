@@ -26,6 +26,9 @@ const between = (from, to) => {
   assert.ok(end > at, `app.js has ${to} after ${from}`);
   return SOURCE.slice(at, end);
 };
+// Round 11: Settings' Devices card lives in settings.js (moved there as it was), run here the same way.
+const SETTINGS = fs.readFileSync('app/static/settings.js', 'utf8');
+const devicesCode = () => SETTINGS.slice(SETTINGS.indexOf('function deviceGroups('), SETTINGS.indexOf('// Round 11 (areas 11-14'));
 const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate); };
 
 // ---------- a small DOM (tests/d20_polish.cjs's): compound selectors, parents, isConnected, focus, listeners
@@ -65,6 +68,7 @@ function dom() {
     set disabled(v) { if (v) this.attrs.disabled = ''; else delete this.attrs.disabled; }
     get dataset() { return Object.fromEntries(Object.entries(this.attrs).filter(([k]) => k.startsWith('data-')).map(([k, v]) => [k.slice(5), v])); }
     get children() { return this.kids.filter((k) => k instanceof El); }
+    get childNodes() { return [...this.kids]; } // round 11: the sheet's one main button takes a redraw's words from them
     get textContent() { return this.kids.map((k) => (k instanceof El ? k.textContent : String(k))).join(''); }
     set textContent(v) { this.replaceChildren(...(v === '' || v == null ? [] : [String(v)])); }
     get isConnected() { return this.root || !!this.parent?.isConnected; }
@@ -431,6 +435,7 @@ function showCard(group) {
   });
   vm.runInContext(`${between('function fmtBytes(', 'function hueFor(')}
     ${between('function episodeCount(', 'function tag(')}
+    ${between('function plural(', '// A season pack')}
     ${between('function tag(', '\n}\n')}\n}
     ${between('function libraryPlayFile(', 'function collectionMovie(')}
     this.collectionShow = collectionShow;`, ctx);
@@ -460,8 +465,8 @@ function devices(rows) {
     toast: (m) => toasts.push(m), formDialog: (o) => { dialogs.push(o); }, signOut() {},
   });
   const dialogs = [];
-  vm.runInContext(`${between('const DATE_FORMAT = ', 'function fmtHours(')}
-    ${SOURCE.includes('function deviceGroups(') ? between('function deviceGroups(', '// ---------- accounts') : between('function devicesPanel(', '// ---------- accounts')}
+  vm.runInContext(`${between('const DATE_FORMAT = ', '// A small modal form')}
+    ${SOURCE.includes('function deviceGroups(') ? between('function deviceGroups(', '// ---------- accounts') : SOURCE.includes('function devicesPanel(') ? between('function devicesPanel(', '// ---------- accounts') : devicesCode()}
     this.devicesPanel = devicesPanel;`, ctx);
   return { panel: ctx.devicesPanel(), asked, toasts, dialogs };
 }
@@ -499,7 +504,7 @@ test('S. U21-8: one row per browser, with how many sign-ins; a group signs out i
   await d.dialogs[0].submit();
   assert.deepEqual(deletes().slice(7), rows.slice(1, 9).map((r) => `/api/auth/devices/${r.id}`), 'every sign-in it counted, never this device');
   assert.equal(d.toasts[1], 'Clearstream app on iPhone signed out (8 sign-ins).');
-  assert.match(between('function devicesPanel(', '// ---------- accounts'), /\(\$\{count\} \$\{count === 1 \? "sign-in" : "sign-ins"\}\)/,
+  assert.match(devicesCode(), /\(\$\{count\} \$\{count === 1 \? "sign-in" : "sign-ins"\}\)/,
     '"Sign out everywhere else" counts sign-ins, which is what the server signs out');
 });
 
@@ -525,7 +530,7 @@ test('S. review fix 2: two TVs with the same name are a row each, and Sign out s
 function downloadsPage(answers) {
   const { document, h } = dom();
   const el = {};
-  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats']) el[sel] = h('div', {});
+  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats', '#add-panel']) el[sel] = h('div', {});
   const page = h('section', {}, el['#torrent-list']);
   page.root = true;
   // The list's parent as a browser has it: insertBefore after the list.
@@ -585,7 +590,9 @@ test('D. PT-71: dismissed for this visit; a poll that says the same writes nothi
 });
 
 test('D. PT-71: the activity log says it in words, not "expire magnet"', () => {
-  const ACTIVITY = vm.runInContext(`${between('const ACTIVITY = {', 'const ACTIVITY_PAGE')}; ACTIVITY`, vm.createContext({}));
+  // The activity log is the administrator's own file since the lean pass (day 31).
+  const accounts = fs.readFileSync('app/static/accounts.js', 'utf8');
+  const ACTIVITY = vm.runInContext(`${accounts.slice(accounts.indexOf('const ACTIVITY = {'), accounts.indexOf('const ACTIVITY_PAGE'))}; ACTIVITY`, vm.createContext({}));
   assert.equal(ACTIVITY['expire-magnet']?.('Nosferatu (1922)'), 'added Nosferatu (1922), which never found its details in 30 min; it was removed');
   assert.equal(ACTIVITY['expire-magnet']?.(''), 'added a download, which never found its details in 30 min; it was removed');
 });

@@ -34,12 +34,12 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from app import jobs, subfinder, subtitle_ads, transcode
+from app import jobs, subfinder, subsync, subtitle_ads, transcode
 
 TEXT_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"}
 SIDECAR_SUFFIXES = {".srt", ".vtt", ".ass", ".ssa"}
@@ -209,11 +209,18 @@ def _release_like(text: str) -> bool:
     return bool(_RELEASE_WORDS.search(text)) or (" " not in text and len(re.findall(r"[._]", text)) >= 2)
 
 
+_FORMAT_TAG = re.compile(r"\s*[\[(]\s*(?:srt|subrip|pgs|sup|ass|ssa|vobsub|vob|idx|webvtt|vtt|utf-?8|text)\s*[\])]\s*",
+                         re.IGNORECASE)
+OUT_OF_SYNC = "may be out of sync"  # day 30: a found track whose timing fit stood out nowhere (app/subsync.py)
+
+
 def _label(language: str, title: str | None, forced: bool, hearing: bool) -> str:
     """"French (SDH)", "English (Forced)", or a short descriptive title such as "Spanish (Latin America)". A title that
     reads like a release name is left out; with no language either, the track is just "Subtitles"."""
     name = _LANGUAGES.get(language, "")
-    title = unicodedata.normalize("NFC", (title or "").strip())
+    # Day 30 (the Chrome debug agent): a format tag in the title ("English [SRT]", "Eng (PGS)") is the file's
+    # plumbing, not a name: dropped
+    title = _FORMAT_TAG.sub(" ", unicodedata.normalize("NFC", (title or "").strip())).strip(" -–")
     for native in _NATIVE.get(_code(language), ()):
         # "Español" is "Spanish"; "Español (Latinoamérica)" is "Spanish (Latinoamérica)". Castellano or Latino stay,
         # and so do "Español Latino" and "Español - Latino" (review: "Spanish Latino"): only a bracket may follow.
@@ -345,7 +352,7 @@ def _embedded_tracks(streams: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
         # Day 28: an untagged track's language from its title, else unknown ('').
         language = _code(tag) if tag and tag not in UNKNOWN_TAGS else from_title(title)
         forced = bool(disposition.get("forced")) or "forced" in str(title or "").lower()
-        hearing = bool(disposition.get("hearing_impaired")) or "sdh" in str(title or "").lower()
+        hearing = _hard_of_hearing(stream)
         label = _label(language, title, forced, hearing)
         if stream.get("codec_name") not in TEXT_CODECS:
             pictures.append({"id": f"i{index}", "language": "", "forced": False, "default": False,
@@ -402,8 +409,11 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
         out.append({"id": f"s{i}", "language": language, "forced": forced, "default": False,
                     "label": _label(language, None, forced, hearing)})
     for side in subfinder.fetched(path):  # day 28: found for it (app/subfinder.py), keyed by the path: no stat
+        label = _label(side.stem, None, False, False)
+        if subsync.record(side).get("status") == "unverified" and "fitted_at" in subsync.record(side):
+            label = f"{label} ({OUT_OF_SYNC})"  # day 30: made for another copy, and no fit stood out
         out.append({"id": _found_id(side), "language": side.stem, "forced": False, "default": False,
-                    "label": _label(side.stem, None, False, False)})
+                    "label": label})
     return _distinct(out + pictures)
 
 
@@ -535,7 +545,8 @@ def _work_dir(path: Path, st: Any, cache_root: Path) -> Path:
     return cache_root / f".extract-{_cache_name(path, st, 'all')[:16]}"
 
 
-_STAMP = re.compile(rb"^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})[ \t]+-->", re.M)
+# Day 31 (the fuzzer, docs/FUZZING.md): at most 9 digits of hours; a 4,400-digit one raised out of ``_blocks``.
+_STAMP = re.compile(rb"^(?:(\d{1,9}):)?(\d{1,2}):(\d{2})[.,](\d{3})[ \t]+-->", re.M)
 
 
 def _blocks(body: bytes, whole: bool) -> list[tuple[float, bytes]]:
@@ -1278,7 +1289,7 @@ async def vtt(path: Path, track: str, cache_root: Path, at: float | None = None,
         raise transcode.TranscodeUnavailable("ffmpeg is not installed on the server")
     if at is None or track[0] != "e":  # a sidecar is converted whole; ``at`` plays no part
         return await _clean(await _vtt(exe, path, track, cache_root, at, ahead, lambda: None, stored, owner,
-                                       media_root))
+                                       media_root), _hearing(path, track, stored, media_root))
     # Per file, not per track: one window read serves every text track of the file (round 5).
     lock, held = _choosing_lock(str(path)), [True]
 
@@ -1292,13 +1303,48 @@ async def vtt(path: Path, track: str, cache_root: Path, at: float | None = None,
         body = await _vtt(exe, path, track, cache_root, at, ahead, chosen, stored, owner, source=source, reach=reach)
     finally:
         chosen()
-    return await _clean(body)
+    return await _clean(body, _hearing(path, track, stored, media_root))
 
 
-async def _clean(body: bytes) -> bytes:
+async def _clean(body: bytes, hearing: Callable[[], Awaitable[bool]] | None = None) -> bytes:
     """Day 28: every answer without its advertisement cues (app/subtitle_ads.py). A partial answer or a window is not
-    the whole track, so its last cues are not the film's end."""
-    return await asyncio.to_thread(subtitle_ads.clean, body, PARTIAL_NOTE not in body[:64])
+    the whole track, so its last cues are not the film's end. Round 12: and without speakers' names ("RAY: …") unless
+    the track is one for the hard of hearing (``hearing``, asked only when a name is there)."""
+    unnamed = hearing is not None and bool(subtitle_ads.SPEAKER.search(body)) and not await hearing()
+    return await asyncio.to_thread(subtitle_ads.clean, body, PARTIAL_NOTE not in body[:64], unnamed)
+
+
+def _hard_of_hearing(stream: dict[str, Any]) -> bool:
+    """The menu's "(SDH)" rule for an embedded stream: its flag, or its title says so the way a sidecar's name does
+    ("SDH", "HI", "CC": ``_sidecar_language``), or "hearing" ("English (Hearing Impaired)")."""
+    title = str((stream.get("tags") or {}).get("title") or "").lower()
+    return (bool((stream.get("disposition") or {}).get("hearing_impaired")) or "hearing" in title
+            or bool({"sdh", "hi", "cc"} & set(re.split(r"[^a-z0-9]+", title))))
+
+
+def _hearing(path: Path, track: str, stored: Stored | None, media_root: Path | None) -> Callable[[], Awaitable[bool]]:
+    """Round 12: is ``track`` for the hard of hearing, by the same rules as its "(SDH)" label: an embedded stream's
+    flag or title (from the streams the playback probe kept; not known: its names stay, as before round 12), a
+    sidecar's name. A found track is not."""
+
+    async def ask() -> bool:
+        if track[0] == "e":
+            if stored is None:
+                return True
+            _, streams = await asyncio.to_thread(stored)
+            if streams is None:
+                return True
+            subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+            return int(track[1:]) < len(subs) and _hard_of_hearing(subs[int(track[1:])])
+        if track[0] == "s":
+            try:
+                side = await asyncio.to_thread(_source, path, track, media_root)
+            except LookupError:  # gone since its cues were read: its names stay, as before
+                return True
+            return _sidecar_language(side, path)[2]
+        return False
+
+    return ask
 
 
 async def _vtt(exe: str, path: Path, track: str, cache_root: Path, at: float | None, ahead: bool,

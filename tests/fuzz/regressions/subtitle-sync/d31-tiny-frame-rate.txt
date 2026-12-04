@@ -1,0 +1,1 @@
+Day 31, P1 (fixed: subsync.FPS_RANGE, MAX_STEPS). A file whose ffprobe r_frame_rate reads 1e-9 fps made the 25 fps ratio 2.5e10 and _bits a bitset of gigabytes (MemoryError, or the app's container killed).

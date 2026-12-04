@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import functools
 import html
 import itertools
@@ -35,6 +36,7 @@ ART_HOSTS = {
     "image.tmdb.org",
     "m.media-amazon.com",
     "images-na.ssl-images-amazon.com",
+    "assets.fanart.tv",  # day 29: Fanart.tv's logos and backdrops (app/artsource.py)
 }
 BASE_URL = "https://v3-cinemeta.strem.io"
 # Day 25 (docs/CATALOG.md "Day 25: newer films answered 502"): Cinemeta 307s newer titles to cinemeta-live; _fetch
@@ -209,6 +211,7 @@ class Episode(BaseModel):
     title: str
     released: str = ""
     overview: str = ""
+    still: str | None = None  # day 29: TMDB's picture of the episode (app/artsource.py), where a connector found one
 
 
 class Title(BaseModel):
@@ -219,6 +222,7 @@ class Title(BaseModel):
     description: str = ""
     poster: str | None = None
     backdrop: str | None = None
+    logo: str | None = None  # day 29: the title's logo, shown over the backdrop (app/artsource.py)
     rating: str = ""
     runtime: str = ""
     genres: list[str] = Field(default_factory=list)
@@ -433,6 +437,63 @@ def match(title: Title, query: str) -> Literal["exact", "prefix"] | None:
     return "prefix" if any(name.startswith(w + " ") for w in wanted) else None
 
 
+def named_like(names: set[str], query: str) -> bool:
+    """Whether one of ``names`` (same_name forms) is named like ``query`` as match() has it: exactly, or the typed words
+    then more ("Planet Earth II"). Day 30, review of #355: the other kind's namesakes stop a respell only then."""
+    typed = same_name(query)
+    wanted = [typed]
+    if dated := re.fullmatch(r"(.+) ((?:19|20)\d\d)", typed):  # (the desk: "bluey 2018", as match() reads a year)
+        wanted.append(dated[1])
+    return bool(typed) and any(n == w or n.startswith(w + " ") for n in names for w in wanted)
+
+
+# Round 13 (docs/PLAY-NOW.md "Round 13: a typo still finds the library copy"): a name read as the catalog's search reads
+# it, a letter off, its article left out or an accent missing. 0.85: "matrx" is 0.91 alike "matrix", "breaking bda"
+# 0.92 alike "breaking bad"; "harry" is 0.8 alike "larkspur", so it doesn't find Larkspur.
+NEAR_NAME = 0.85
+
+
+def name_has(query: str, name: str) -> bool:
+    """Whether ``name`` holds what was typed, compared like same_name(): "shogun" finds "Shōgun", "matrix" finds
+    "The Matrix"."""
+    typed = same_name(query)
+    return bool(typed) and typed in same_name(name)
+
+
+def near_name(query: str, name: str) -> bool:
+    """Whether ``name`` is what was typed give or take a typo (round 13): name_has(), else typo_of()."""
+    return name_has(query, name) or typo_of(query, name)
+
+
+def typo_of(query: str, name: str) -> bool:
+    """Whether what was typed is ``name`` with a typo (round 13): word by word a letter off, or at least NEAR_NAME
+    alike as a whole or as its start (a name typed part way, with a letter off). Four letters at least: a shorter
+    word is too near too many."""
+    typed, plain = same_name(query), same_name(name)
+    if len(typed) < 4:
+        return False
+    # Word by word, each a letter off at most (two letters swapped count as one: "matirx"), the last maybe part way.
+    # Only a word of five letters or more, from its first letter: "harry" isn't "larkspur", "lost" isn't "last".
+    said, have = typed.split(), plain.split()
+    if len(said) <= len(have) and all(
+        t == h or (len(h) > 4 and t[:1] == h[:1] and _one_off(t, h)) or (i == len(said) - 1 and h.startswith(t))
+        for i, (t, h) in enumerate(zip(said, have, strict=False))
+    ):
+        return True
+    return max(difflib.SequenceMatcher(None, typed, plain).ratio(),
+               difflib.SequenceMatcher(None, typed, plain[: len(typed)]).ratio()) >= NEAR_NAME
+
+
+def _one_off(a: str, b: str) -> bool:
+    """Whether ``a`` is ``b`` with one letter changed, added, dropped, or two neighbours swapped."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    i = next((k for k, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), min(len(a), len(b)))
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:] or (a[i + 2:] == b[i + 2:] and a[i:i + 2] == b[i:i + 2][::-1])
+    return a[i:] == b[i + 1:] if len(a) < len(b) else a[i + 1:] == b[i:]
+
+
 def by_standing(titles: list[Title], matches: dict[str, str | None]) -> list[Title]:
     """Same-name titles that matched the search alike, most popular first, within the places they already held:
     the 2024 "Shōgun" (Cinemeta popularity 1.1, 8.6 on IMDb) ahead of the 1980 "Shogun" (0.002) and any obscure
@@ -589,6 +650,8 @@ class EntertainmentCatalog:
         self._generation_lock = threading.Lock()
         # (kind, imdb id) -> a household title: in the title index, shown to every member (app/titleindex.py).
         self.household: Callable[[str, str], bool] | None = None
+        # Day 29: imdb id -> the artwork connectors' picks for a household title (app/artsource.py ArtSources.get).
+        self.art_picks: Callable[[str], dict[str, Any] | None] | None = None
 
     async def aclose(self) -> None:
         tasks = [*self._refreshes.values(), *self._revalidating.values(), *self._editorial_jobs]
@@ -691,6 +754,11 @@ class EntertainmentCatalog:
             return value
         out = {k: self.scrub(v) if isinstance(v, dict | list) else v for k, v in value.items()}
         identity = out.get("id")
+        # Day 29: and with the artwork connectors' picks (saved titles keep the images of the day they were saved).
+        picks = self.art_picks(identity) if self.art_picks and isinstance(identity, str) and "kind" in out else None
+        for field in ("poster", "backdrop", "logo"):
+            if picks and artwork(picks.get(field)) and (field if field != "logo" else "backdrop") in out:
+                out[field] = picks[field]
         hidden = self._hidden.get(identity) if isinstance(identity, str) and "kind" in out else None
         for field in hidden or ():
             if field in out:
@@ -699,15 +767,33 @@ class EntertainmentCatalog:
 
     def _normal(self, raw: dict[str, Any], kind: TitleKind) -> Title | None:
         """normalize() with the admin "Wrong artwork" overrides: a hidden image is dropped, and a seed entry an
-        admin cleared gets its upstream image back."""
+        admin cleared gets its upstream image back. Day 29: the artwork connectors' picks (``art_picks``) replace
+        Cinemeta's images where there are some; a mark still hides the image shown."""
         title = normalize(raw, kind)
-        if title is None or (title.id not in self._hidden and title.id not in SEED_HIDDEN):
+        if title is None:
             return title
-        hidden = self._hidden.get(title.id, frozenset())
+        # getattr: the sandbox kit's catalog patch (scripts/sandbox/sbx_serve.py) calls this on a stand-in catalog.
+        picks = (getattr(self, "art_picks", None) or (lambda _identity: None))(title.id)
+        if picks:
+            title = self._picked(title, picks)
+        if title.id not in self._hidden and title.id not in SEED_HIDDEN:
+            return title
+        hidden, picked = self._hidden.get(title.id, frozenset()), picks or {}
         return title.model_copy(update={
-            "poster": None if "poster" in hidden else artwork(raw.get("poster")),
-            "backdrop": None if "backdrop" in hidden else artwork(raw.get("background")),
+            "poster": None if "poster" in hidden else picked.get("poster") or artwork(raw.get("poster")),
+            "backdrop": None if "backdrop" in hidden else picked.get("backdrop") or artwork(raw.get("background")),
         })
+
+    @staticmethod
+    def _picked(title: Title, picks: dict[str, Any]) -> Title:
+        from app.artsource import still_url
+
+        stills = picks.get("stills") or {}
+        update: dict[str, Any] = {k: artwork(picks.get(k)) or getattr(title, k) for k in ("poster", "backdrop", "logo")}
+        if stills and title.episodes:
+            update["episodes"] = [ep.model_copy(update={"still": still_url(stills[f"{ep.season}:{ep.episode}"])})
+                                  if f"{ep.season}:{ep.episode}" in stills else ep for ep in title.episodes]
+        return title.model_copy(update=update)
 
     def _read_cache(self, path: str) -> Any:
         self._load_art()
@@ -1311,7 +1397,14 @@ class EntertainmentCatalog:
                 for raw in payload.get("metas", [])[:500]
                 if isinstance(raw, dict) and (t := self._normal(raw, kind)) is not None
             ]
-            if respell and (retry := await self._respell(kind, query, titles, account)) is not None:
+            # Review of #355 (docs/PLAY-NOW.md "Day 30: clean suggestions"): not while the other kind found a title
+            # named like what was typed (a show with no films: Movies respelled "pondly" as "pond" and the page
+            # headlined that above TV Shows' exact show). Its other titles don't count: "the ofice" finds ice titles
+            # in both kinds and is still "the office" (round 3). The same wait as its namesakes' below
+            # (NAMESAKE_SECONDS), asked only when a respell may follow.
+            if respell and not any(match(t, query) for t in titles if not t.adult) and not named_like(
+                    await self._namesakes(other, twin), query) and (
+                    retry := await self._respell(kind, query, titles, account)) is not None:
                 query, titles = retry
                 corrected = query
                 if disambiguate:

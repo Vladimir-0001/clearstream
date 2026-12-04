@@ -3,6 +3,10 @@
 // after it (0.8–1.2 s on a phone). app.js takes these responses once, by exact path, through takePrefetch() in api();
 // when this file arrives late or a path differs, app.js just fetches as before. Same-origin file: no CSP change.
 (() => {
+  // Day 29 round 9 (docs/UI.md): the launch animation plays once a session; a reload or a return in it starts warm.
+  try {
+    sessionStorage.csl ? document.documentElement.classList.add("warm") : (sessionStorage.csl = 1);
+  } catch { /* storage off: it plays, as a cold start */ }
   const get = (path) => {
     const response = fetch(path, { headers: { Accept: "application/json" }, credentials: "same-origin" });
     response.catch(() => {}); // An unused failure isn't an unhandled rejection; app.js still sees it if it takes it.

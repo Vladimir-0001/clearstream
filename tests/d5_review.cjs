@@ -255,6 +255,7 @@ test('R6. F8: Confirm moves the focus to that spot\'s Clear, Clear to the next s
   try {
     await b.open('#/settings');
     await b.waitFor(() => document.querySelectorAll('.health-spot').length === 2, { what: 'two spot rows' });
+    await b.click('.health-list summary'); // day 30: the rows sit behind "Files to look at"
     await b.click('[data-at="600"] button[aria-label^="Confirm"]');
     await b.waitFor(() => document.querySelector('[data-at="600"].is-confirmed'), { what: 'confirmed' });
     await b.waitFor(() => document.activeElement?.getAttribute('aria-label') === 'Clear the spot at 10:00', { what: `focus on its Clear (${await focused()})` });

@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart qBittorrent when its torrent engine loses the network behind a working VPN (Clearstream)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/clearstream/qbit-watchdog/qbit-watchdog.sh
+TimeoutStartSec=120

@@ -158,6 +158,7 @@ function dom() {
     set value(v) { this.attrs.value = String(v); }
     get selectedOptions() { return this.children.filter((o) => o.attrs.value === this.value); }
     get children() { return this.kids.filter((k) => k instanceof El); }
+    get childNodes() { return [...this.kids]; } // round 11: the sheet's one main button takes a redraw's words from them
     get textContent() { return this.kids.map((k) => (k instanceof El ? k.textContent : String(k))).join(''); }
     set textContent(v) { this.replaceChildren(...(v === '' || v == null ? [] : [String(v)])); }
     get isConnected() { return this.root || !!this.parent?.isConnected; }
@@ -225,6 +226,7 @@ function episodeRows({ local, health, show = SHOW }) {
   vm.runInContext(`${commonScript()}
     ${between('function startCost(', 'async function releaseChoices(')}
     ${between('const GET_WAIT', '// A release in a member')}
+    ${between('function plural(', '// A season pack')}
     const state = { admin: false };
     function rows(title, sheet, openChooser) {
       state.sheet = sheet;
@@ -283,11 +285,11 @@ test('D. the damaged episode\'s row says what the check found, with its own Find
 test('D. guards: a healthy copy, a member or a server without the health answer, and a missing episode are as before', () => {
   // Day 28 (docs/UI.md): a healthy row has no state line; its button (Play, Get & play) says which it is.
   const fine = episodeRows({ local: [copy(31, 1, 1)], health: [] });
-  assert.deepEqual(fine.look(1), { state: null, cls: null, buttons: ['Play S1 E1 One'] });
+  assert.deepEqual(fine.look(1), { state: 'Ready', cls: 'is-ready', buttons: ['Play S1 E1 One'] }); // round 10 area 5: a row here says so (one ▶ for all)
   const unknown = episodeRows({ local: [copy(31, 1, 1)], health: null }); // not loaded yet, or refused
-  assert.deepEqual(unknown.look(1), { state: null, cls: null, buttons: ['Play S1 E1 One'] });
+  assert.deepEqual(unknown.look(1), { state: 'Ready', cls: 'is-ready', buttons: ['Play S1 E1 One'] });
   const other = episodeRows({ local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, id: 99 }] }); // another file's problem
-  assert.equal(other.look(1).state, null);
+  assert.equal(other.look(1).state, 'Ready', 'its own copy is fine (round 10 area 5: a row here says so)');
   assert.equal(other.look(3).state, null);
   assert.ok(other.look(3).buttons.some((b) => /^Get and play S1 E3/.test(b)), other.look(3).buttons.join());
   assert.equal(other.replace(3), null);

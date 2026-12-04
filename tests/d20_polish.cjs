@@ -172,6 +172,7 @@ function showCard(group, { admin = false } = {}) {
   });
   vm.runInContext(`${between('function fmtBytes(', 'function hueFor(')}
     ${between('function episodeCount(', 'function tag(')}
+    ${between('function plural(', '// A season pack')}
     ${between('function tag(', '\n}\n')}\n}
     ${between('function libraryPlayFile(', 'function collectionMovie(')}
     this.collectionShow = collectionShow;`, ctx);
@@ -204,9 +205,9 @@ test('L. U20-7: missing episodes are a neutral tag; files and sizes are the admi
 
 const text = (node) => (node === null || node === undefined ? '' : typeof node === 'string' ? node
   : node.hidden ? '' : node.nodes.map(text).join(' ')).replace(/\s+/g, ' ').trim();
-function downloadsRow({ admin = false } = {}) {
+function downloadsRow({ admin = false, advanced = false } = {}) {
   const d = makeDocument();
-  const ctx = vm.createContext({ state: { admin, username: 'ana' }, Date, document: d.doc, h: d.h, $: d.$, $$: d.$$ });
+  const ctx = vm.createContext({ state: { admin, advanced, username: 'ana' }, Date, document: d.doc, h: d.h, $: d.$, $$: d.$$ });
   ctx.icon = (name) => d.h('svg', { class: `icon-${name}` });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), ctx);
   vm.runInContext(between('const STATE_LABEL = {', 'async function loadDownloads('), ctx);
@@ -220,15 +221,18 @@ const torrent = (extra) => ({ hash: 'a'.repeat(40), name: 'The.Godfather.1972.10
 test('D. U20-7: a member\'s row says how far in a plain percentage, and no size once it is in the library', () => {
   const { row, d } = downloadsRow();
   const coming = row(torrent());
-  assert.equal(d.$('.torrent-size', coming).textContent, '27%');
+  assert.equal(d.$('.torrent-size', coming).textContent, '27% saved'); // day 30 (DOWNLOADS.md): "saved"
   assert.doesNotMatch(text(d.$('.torrent-meta', coming)), /MB/);
-  const done = row(torrent({ state: 'stalledUP', progress: 1, media_id: 16, files: 1 }));
+  // Day 30: a finished row's words are the server's label (torrents.py READY_LABEL).
+  const done = row(torrent({ state: 'stalledUP', progress: 1, media_id: 16, files: 1, label: 'Ready to play' }));
   assert.doesNotMatch(text(d.$('.torrent-meta', done)), /MB/);
-  assert.match(text(d.$('.torrent-meta', done)), /In your library/);
+  assert.match(text(d.$('.torrent-meta', done)), /Ready to play/);
 });
 
-test('D. the administrator keeps the bytes (disk space is theirs to manage)', () => {
-  const { row, d } = downloadsRow({ admin: true });
+test('D. the administrator keeps the bytes (disk space is theirs to manage), behind Advanced since day 30', () => {
+  const quiet = downloadsRow({ admin: true });
+  assert.equal(quiet.d.$('.torrent-size', quiet.row(torrent())).textContent, '27% saved', 'Advanced off: the family\'s words');
+  const { row, d } = downloadsRow({ admin: true, advanced: true });
   assert.equal(d.$('.torrent-size', row(torrent())).textContent, '27.2% of 67 MB');
   assert.equal(d.$('.torrent-size', row(torrent({ state: 'stalledUP', progress: 1, media_id: 16, files: 1 }))).textContent, '67 MB');
 });
@@ -242,7 +246,7 @@ test('D. U20-7: pause and remove are icons beside the title; Play makes its own 
 function downloadsPage({ admin, torrents, transfer }) {
   const d = makeDocument();
   const el = {};
-  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats']) el[sel] = d.h('div', {});
+  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats', '#add-panel']) el[sel] = d.h('div', {});
   const ctx = vm.createContext({
     state: { admin }, h: d.h, $: (sel) => el[sel], emptyState: () => {}, renderTorrents: () => {},
     fmtSpeed: (n) => `${n} B/s`, downloadsActive: true, DOWNLOADS_BUSY_MS: 3000, DOWNLOADS_IDLE_MS: 15000,
@@ -412,5 +416,7 @@ test('S. U20-7: Settings says one plain sentence per panel, keeps the rights Rea
   assert.doesNotMatch(between('settingsGroup("About",', '  } catch (ex) {'), /Responsible use|Movie & TV metadata/);
   const notice = vm.runInContext(`${between('const MEMBER_NOTICE', 'async function loadSystem(')}; MEMBER_NOTICE`, vm.createContext({}));
   assert.equal(notice, 'Only download and watch what you have the right to.');
-  assert.doesNotMatch(between('function devicesPanel(', '// ---------- accounts'), /90 days/);
+  // Round 11: the Devices card is settings.js's now (moved as it was).
+  const settings = fs.readFileSync('app/static/settings.js', 'utf8');
+  assert.doesNotMatch(settings.slice(settings.indexOf('function devicesPanel('), settings.indexOf('export function devices(')), /90 days/);
 });

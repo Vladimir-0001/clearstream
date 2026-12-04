@@ -14,8 +14,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from app import titleindex
-from app.attribution import record, retire_owner
+from app import connectors, titleindex
+from app.attribution import record, record_done, retire_owner
 from app.deps import AdminCsrfDep, AdminDep, StateDep
 from app.display import display_title
 from app.qbit import QbitError
@@ -303,3 +303,50 @@ def delete_account(username: Username, state: StateDep, session: RecentAuthDep) 
     invalidate_downloads_view()
     record(state.db, session.username, "delete-account", username)
     return Response(status_code=204)
+
+
+# ---- Day 29: Settings → Connectors (app/connectors.py; docs/SECURITY.md "Day 29: connectors") ----------------------
+ConnectorName = Annotated[str, Path(pattern=f"^({'|'.join(connectors.SPECS)})$")]
+SecretValue = Annotated[str, Field(max_length=connectors.MAX_VALUE)]
+
+
+class ConnectorChange(BaseModel):
+    enabled: bool | None = None
+    fields: dict[str, SecretValue | None] = Field(default_factory=dict, max_length=4)  # "" or null clears a field
+
+
+def _connector_store(state: Any) -> connectors.Store:
+    return connectors.of(state)
+
+
+@router.get("/connectors")
+async def list_connectors(state: StateDep, _: AdminDep) -> dict[str, Any]:
+    """Each connector's switch and whether its fields are set: never a value (a key's last four characters only)."""
+    store = await asyncio.to_thread(_connector_store, state)
+    return {"connectors": store.view()}
+
+
+@router.put("/connectors/{name}")
+async def change_connector(name: ConnectorName, change: ConnectorChange, state: StateDep,
+                           session: AdminCsrfDep) -> dict[str, Any]:
+    """Turn a connector on or off, and replace or clear its secrets (write-only: the answer never holds them)."""
+    store = await asyncio.to_thread(_connector_store, state)
+
+    def write() -> None:
+        store.update(name, change.enabled, change.fields)
+        said = [] if change.enabled is None else ["on" if change.enabled else "off"]
+        said += [f"{field} {'set' if value else 'cleared'}" for field, value in sorted(change.fields.items())]
+        record_done(state.db, session.username, "connector.change", name, ", ".join(said) or None)
+
+    try:
+        await asyncio.to_thread(write)
+    except ValueError as exc:
+        raise HTTPException(422, "That connector has no such field") from exc
+    return {"connectors": store.view()}
+
+
+@router.post("/connectors/{name}/test")
+async def test_connector(name: ConnectorName, state: StateDep, _: AdminCsrfDep) -> dict[str, Any]:
+    """One call to the service with the stored key, from the server: OK or the kind of error."""
+    store = await asyncio.to_thread(_connector_store, state)
+    return await connectors.test(state, name, store)

@@ -59,6 +59,13 @@ _TAGS = re.compile(r"<[^<>]{0,200}>|\{[^{}]{0,200}\}")
 _STAMP = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})[ \t]+-->[ \t]+(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})",
                     re.M)
 
+# Round 12 (UX pass 2 area 18: the plain "English" track read "RAY: …"): a speaker's name in capitals at the start of
+# a line, which only a track for the hard of hearing should carry. Two or more characters, then ": " ("10:30" starts
+# with a digit, "I: …" is one letter); a dialogue dash before it stays. Only when the rest of the line has a small
+# letter: a line all in capitals is a sign or a title ("WARNING: HIGH VOLTAGE", "CHAPTER ONE: THE BEGINNING").
+SPEAKER = re.compile(rb"(?m)^(?:- ?)?[A-Z][A-Z0-9'. -]{0,24}[A-Z0-9.]: (?=[^\n]*[a-z])")
+_SPEAKER = re.compile(r"(?m)^(- ?)?[A-Z][A-Z0-9'. -]{0,24}[A-Z0-9.]: (?=[^\n]*[a-z])")
+
 _cache: OrderedDict[bytes, bytes] = OrderedDict()
 _cache_lock = threading.Lock()
 
@@ -124,22 +131,41 @@ def _seconds(groups: tuple[str | None, ...]) -> float:
     return hours * 3600 + minutes * 60 + seconds + millis / 1000
 
 
-def clean(body: bytes, whole: bool = True) -> bytes:
+def clean(body: bytes, whole: bool = True, unnamed: bool = False) -> bytes:
     """``body`` without its advertisement cues (WebVTT; notes and the header untouched). ``whole``: the body is the
     complete track, so its last cues are its end and a silence is a silence (a window or a partial answer has neither).
+    ``unnamed``: also without speakers' names (``SPEAKER``) in its cues, for a track not meant for the hard of hearing.
     Cached by the answer's digest."""
-    key = hashlib.blake2b(body, digest_size=16).digest() + (b"w" if whole else b"p")
+    key = hashlib.blake2b(body, digest_size=16).digest() + (b"w" if whole else b"p") + (b"u" if unnamed else b"")
     with _cache_lock:
         if key in _cache:
             _cache.move_to_end(key)
             return _cache[key]
     out = _clean(body, whole)
+    if unnamed:
+        out = _unnamed(out)
     with _cache_lock:
         _cache[key] = out
         # Round 3: bounded by bytes as well as entries (64 answers of up to 8 MB were half a gigabyte).
         while len(_cache) > CACHE_ENTRIES or (len(_cache) > 1 and sum(map(len, _cache.values())) > CACHE_BYTES):
             _cache.popitem(last=False)
     return out
+
+
+def _unnamed(body: bytes) -> bytes:
+    """The cues' lines without a leading speaker's name: only the lines after a cue's timing line (never the header,
+    a note or the timing itself). Only counts are logged."""
+    parts = body.decode("utf-8", "replace").replace("\r\n", "\n").split("\n\n")
+    names = 0
+    for i, part in enumerate(parts):
+        if (found := _STAMP.search(part, 0, 120)) and _SPEAKER.search(part, found.end()):
+            head, _, cue = part[found.end():].partition("\n")
+            cue, n = _SPEAKER.subn(r"\1", cue)
+            parts[i], names = f"{part[:found.end()]}{head}\n{cue}", names + n
+    if not names:
+        return body
+    log.info("subtitle speaker names dropped", extra={"lines": names})
+    return "\n\n".join(parts).encode()
 
 
 def _clean(body: bytes, whole: bool) -> bytes:

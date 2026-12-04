@@ -38,10 +38,9 @@ test("core: idle after 30 minutes, the same person within them, the tiles and th
     { tiles: [{ id: 4, name: "ana", current: false }, { id: null, name: "rowan", current: true }], focus: 1 },
     "a password sign-in on the TV is offered too, though it never joins the list");
   assert.deepEqual(CS.whoTiles(null, "", null).tiles, [], "nobody: the sign-in screen's case");
-  assert.equal(CS.initialOf("ana"), "A");
-  assert.equal(CS.initialOf("  _dylan"), "D");
-  assert.equal(CS.initialOf("élodie"), "É");
-  assert.equal(CS.initialOf(""), "?");
+  // Day 30: a tile's letter became the person's picture (catchup30.test.js).
+  assert.deepEqual(CS.faceOf("ana", "1:130"), [1, 130]);
+  assert.equal(CS.faceOf("", null)[0], 0);
 });
 
 test("a TV nobody chose lately asks who's watching before it shows anyone's rows", async () => {
@@ -50,7 +49,7 @@ test("a TV nobody chose lately asks who's watching before it shows anyone's rows
   assert.equal(t.H.screens.whos.el.querySelector("h1").textContent, "Who’s watching?");
   assert.deepEqual(names(t), ["Ana", "Viewer", "Add a person"], "day 21: the display form (CS.personName)");
   assert.equal(t.H.nav.current, tiles(t)[1], "the person signed in now has the focus");
-  assert.equal(tiles(t)[0].querySelector(".avatar").textContent, "A");
+  assert.ok(tiles(t)[0].querySelector(".avatar.pic"), "day 30: the person's picture, not the letter A");
   assert.equal(t.asked(/\/api\/playback/).length, 0, "no Continue watching, no pick-up asked for before a choice");
   assert.equal(t.asked(/\/api\/library/).length, 0);
 });

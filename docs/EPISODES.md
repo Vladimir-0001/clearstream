@@ -1,6 +1,6 @@
 # Episodes: what Play offers and what the list says
 
-Current P0: [Brannock S1 E1 webapp Up next](days/day29-brannock-up-next.md) documents the ready-file fallback,
+Current P0: [Brannock S1 E1 webapp Up next](days/archive/day29/day29-brannock-up-next.md) documents the ready-file fallback,
 failing reproduction, size decision and qualification state.
 
 Status: round 5b (episodes team, 2026-11-21). Not deployed. Production runs d100c7c.

@@ -8,6 +8,9 @@ The motivating case: the playback fuzzer (`scripts/vod_fuzz.py`) found that the 
 has an audio track that ends at 8:13 of a 48-minute file. Nothing in the app noticed. The health check now
 reports it as **bad: "Audio stops at 8:13 of 48:21"**.
 
+Day 31: what happens to the files these checks flag (remux, another copy, duplicates set aside with Undo) is the
+[Library caretaker](LIBRARY-CARETAKER.md).
+
 ## What is checked
 
 `health.check(path, kind)` runs a few bounded `ffprobe`/`ffmpeg` reads. It never decodes the whole file.
@@ -45,7 +48,7 @@ Result shape (stored as JSON and returned by the API):
   "checked_at": 1763262000.0,
   "version": 1,
   "duration": 2900.982,
-  "size": 649054006
+  "size": 648123456
 }
 ```
 
@@ -548,3 +551,216 @@ whole day-28 subtitle work, with beta's survey (25 of 284 files without usable E
 - **Finding them.** With a provider set up (app/subfinder.py), `find_pass` fetches what is missing after each pass,
   within the day's downloads (20), each file at most every 24 h. It runs from the sweep only, never from a member's
   playing (SECURITY.md "Day 28").
+
+## Day 31 P0: a missing drive never empties the library (2026-12-04)
+
+**The failure (headless inventory, day 31).**
+- `MediaIndexer.scan` skipped only a root that wasn't a folder.
+- A drive that is late at boot leaves its mount point as an **empty folder**. Production's film drive is ntfs-3g,
+  `nofail`, with a 30 s device timeout, and a stranger may bind the mount point itself. The scan then counted every
+  file of that root as gone and deleted its media rows.
+- `user_playback`, `user_tracks`, `media_health`, `media_finished` and `media_damage` reference `media(id)` with
+  `ON DELETE CASCADE` (`app/db.py`). So **every account's resume points and track choices went with them, for good**,
+  and nobody but the family would notice.
+
+**The rules now (`app/indexer.py`, `MediaIndexer.scan`, `_removable`):**
+
+| Case | What the scan does |
+|---|---|
+| A root that isn't a folder, or can't be read | keeps its rows: "missing" (as before) |
+| A root that walks to **no files** while it has rows | keeps its rows: "empty" (a bare mount point) |
+| Fewer than `HOLD_MIN` (10) files, or under `HOLD_SHARE` (25 %) of a root's rows, missing, **and** not half the root (below) | forgotten at once (a film deleted, a pack replaced), as before |
+| Half a root or more missing, at least `SMALL_MIN` (2) files, **at any size** (day 31 follow-up) | **held for the administrator** (as a big hold): a small library on a bare mount point with one new download kept nothing before (3 of 3 rows forgotten at the first scan). One file of a one- or two-file root still goes at once, so a fresh install's first deletion never waits. |
+| More missing at once | **held**. The same files are forgotten only when a scan at least `CONFIRM_SECONDS` (6 h) later still misses them. Files that come back in the meantime are never forgotten. |
+| The root was seen with its `.clearstream-library` marker and now has none (day 31 marker redesign) | keeps its rows: "unmarked" (the wrong drive, or the bare mount point) |
+| The administrator presses **Forget them** (Settings → Services → Library), after a confirmation naming the count | at once, exactly the held rows the page showed, only while their drive is there, readable, not empty and marked if it ever was (#401 review). Otherwise nothing. |
+| More than `HOLD_SHARE` of a root (at least 1 file) would go in 24 h in small removals | the rest are held for the administrator (#401 review S2: small removals can't add up to a wipe) |
+| A new, empty folder with no rows | just an empty library, not a missing drive |
+
+- Unavailable roots are counted per scan. A hold is kept in the settings table (`library.held`), so a restart keeps
+  its files, base size and whose word it waits for; only its 6 h count starts again (#401 S1).
+- A root removed from the settings still drops its rows, as before.
+- **Where the owner sees it:** `/api/system/status` carries `index.note`, in plain words (`MediaIndexer.note`):
+  - "A library drive looks disconnected or empty, so its titles and everyone's places are kept until it's back.
+    Check the drive is plugged in and mounted."
+  - or "N files went missing at once, so they're kept for 6 hours in case a drive dropped."
+
+  Settings' Library line shows it (+12 B served in `settings.js`), and so can the Health page (#377).
+- The app also logs `media root empty; keeping its entries` and `media root missing many files; keeping them for now`.
+- **An empty library on purpose:** if you really empty a drive, its titles stay listed (Play says the file is gone)
+  for good: there's no Forget for an empty or missing root (#401 B2). Put any file back in it, and the rest show as held
+  files the administrator can forget.
+- **Tests:** `tests/test_d31_library_root_guard.py`. They fail on the base for the behavioural reason: an empty mount
+  point deleted 12 of 12 rows and their places, and 30 of 40 missing went on the first scan. Guards: a few deleted
+  files still go at once, and a new empty folder is not "missing".
+- **Not covered:** two media folders whose order changes in `CLEARSTREAM_MEDIA_DIRS` shift root indexes (rows follow
+  the position); a drive that answers with I/O errors mid-file (Play fails, the rows stay).
+
+### The merge desk's review fixes (2026-12-04, carried as the P0's own PR)
+
+An independent review of #387 lost data three ways on a scratch copy; all three are closed, each with a test that
+fails on the first version:
+
+- **A bare mount point with one new file (B1).** A drive late at boot leaves the containers' bind mounts on the bare
+  mount point until they restart; the first Get & play download lands there, so the root is not empty and every other
+  row is "missing". Time alone then forgot them all (40 films → media 1, every place gone). Now a hold of
+  `CONFIRM_ONLY_SHARE` (half) or more of a root is never forgotten on time. (Here a marker let it go; the marker
+  redesign below replaced that with the administrator's **Forget them**.) Between `HOLD_SHARE` and
+  half, the 6-hour confirmation still applies. Settings' Library line says what is held and exactly how to confirm.
+- **A folder the walk can't read (S1).** `os.walk` skipped it silently, so its files looked deleted (a show's 8
+  episodes went at once, below the hold). The walk now records failed folders, and a root with any removes nothing.
+- **A file listed but unreadable (S2).** A failed `stat()` (or `lstat`) dropped it from what the scan saw; it is now
+  kept, not refreshed.
+- **A dead mount.** On Python 3.12 `is_dir()` raises on ENOTCONN/EIO; the root is now unavailable and the other roots
+  still update.
+- **A hold thinned out by downloads (the re-review).** The shares were of the root's current size, so downloads still
+  landing on the bare mount point grew it while the missing count stayed (40 films, a download every 10 minutes: all
+  40 gone at the 42nd). A hold now judges both shares against the root's size when it began.
+- Not covered: a subfolder whose type the filesystem doesn't report and whose stat then fails is treated as a file
+  by `os.walk` (no `onerror`); fine on ext4 and ntfs-3g.
+- The 6-hour count runs on the monotonic clock (a clock set right at boot can't skip it); the hold lives in memory, so
+  a restart starts the count again (the safe way round). `note()` copies the hold before reading it (a scan thread may
+  change it).
+
+### Day 31 follow-up: a small library is held too (2026-12-04)
+
+- **The gap.** The headless soak's F6b (a late drive, with one new download in the bare mount point) and the lead's
+  review of #388: `HOLD_MIN` (10) meant a root of under 10 files had no hold at all, so its rows and everyone's places
+  went at the first scan.
+- **The rule now (`_removable`):** losing half a root or more (`CONFIRM_ONLY_SHARE`) is held for the administrator at any size,
+  from `SMALL_MIN` (2) missing files.
+- **Why 2 and not 1.** With 1, deleting one film of a two-film library (a fresh install's first days, or a file
+  replaced) would leave a row waiting for a press, in exactly the days a stranger judges the app. With 2, a late
+  drive still holds every library of 2 or more files. A one-film root left empty is kept by the empty-root rule.
+- **Tests (`tests/test_d31_library_root_guard.py`):**
+  - The small-library case (2, 3 and 9 films plus one new file: nothing forgotten until Forget) and half of
+    4 deleted (held, then Forget) fail on f7a8eb94.
+  - The guard (one of 2 or 3, 2 of 5: gone at once) passes on both.
+
+
+### Day 31: the marker redesign (2026-12-04, the lead's review of #388)
+
+- **The flaw.** In #388 a present `.clearstream-library` switched the large-removal hold **off**. So a drive that was
+  there but whose files vanished (deleted by mistake, a filesystem fault, a half-synced share) was wiped, with
+  everyone's places, the moment the marker existed. (One had been placed on production; the lead removed it.)
+- **The marker now only says which folder is the real drive** (`MediaIndexer._marked`, `MARKED_KEY`):
+  - A root seen with its marker is remembered in the settings table, by its path.
+  - A later scan that finds that root without the marker treats it as unavailable, "unmarked" (the wrong drive, or
+    the bare mount point with a new download in it), and keeps every row.
+  - The marker never lets a removal go.
+- **Only a regular, empty file counts.** It's read with `lstat`, so a link never counts, nor a folder, nor a file with
+  bytes in it. Root 0 is qBittorrent's save path, so a download named `.clearstream-library` can't make a marker. At
+  worst a forged one makes the root "unmarked" later, which keeps rows; it can't wipe anything.
+- **Large removals go only by the administrator's word** (as fixed after the merge desk's review of #400/#401):
+  - **What it offers.** The status carries `index.forget`, the count, and `index.forget_token`, a hash of exactly
+    those rows (`MediaIndexer.forget_offer`; administrator only). It offers one root's held files at a time (one
+    confirmation per root), on a root the last scan read in full. It never offers:
+    - a root that is missing, empty or unmarked (the late-drive case shows no button);
+    - a root with a folder the scan couldn't read (`walk_failed`);
+    - half a folder or more on a folder never marked as the drive (#401 S3, the lead's decision). Its note says the
+      drive may be late or missing, and that if the files really are gone, the administrator puts the marker in the
+      folder; then Forget appears.
+  - **Root 0 learns a marker only when no torrent lists it** (#401 N1, revised). Root 0 is the downloads folder,
+    qBittorrent's save path, and on production it's the film drive itself.
+    - Before learning a marker there, the scan asks qBittorrent (`app/main.py` `marker_listed`) whether any torrent
+      lists that file. A single-file torrent's content, or a file in a torrent with no folder of its own, counts as
+      listed.
+    - Listed means ignored. If qBittorrent can't be asked that scan, no new mark is learned; an existing one is kept.
+    - Once learned, root 0's marker works like any other root's.
+  - **The press.** Settings → Services → Library shows **Forget them**, which first confirms "Forget N missing files
+    and everyone's places in them? This can't be undone." It then calls `POST /api/library/forget` with
+    `{"token", "count"}` (administrator plus CSRF).
+  - **What it removes.** At once, under the scan lock (`MediaIndexer.forget`; a running scan makes it wait up to
+    `FORGET_WAIT`, 10 s, then "busy", well inside Cloudflare's ~100 s; it never runs a scan), it removes exactly those rows, and only if:
+    - they're still the ones held (same token and count);
+    - their root is there, readable, not empty, and marked if it ever was;
+    - none of the files is back. "Gone" means `os.lstat` says "no such file"; any other error (a folder it may not
+      read, an I/O error) refuses, because the file may well be there (#401 B1).
+
+    Anything else answers 409 and removes nothing. Nothing is pending and nothing waits for a later scan. The answer
+    says how many it removed. On a 409 or a network error, the button shows "Try again" with the server's words; on
+    success the Library line says "N forgotten".
+  - **An unmarked root** has no Forget. Putting the marker back is what lets it be read again.
+  - The 25 %–50 % band still goes after its 6-hour confirmation, unless the rolling cap made it the administrator's.
+- **A hold survives a restart** (#401 S1). Its rows, the root's size when it began, and whether it waits for the
+  administrator are kept in the settings table (`library.held`, by root path). Only its 6-hour count starts again.
+- **A rolling 24 h cap** (#401 S2, `library.removed`):
+  - Small removals may take at most `HOLD_SHARE` (25 %) of a root's rows, and at least one file, in any 24 h.
+  - A 6-hour release (the 25 %–50 % band) counts too, against at most `CONFIRM_ONLY_SHARE` (half) of the root in any
+    24 h.
+  - Past either, the rest wait for the administrator, so removals a few at a time, or in waves just under half, can't
+    add up to a wipe. The note says so in its own words: "went missing over the last day …".
+  - A record dated in the future is read as now (and kept so), and a bad record is dropped, never raised.
+- **A hold whose files are all back ends** (#401 S1). What's missing then is judged afresh, never a frozen hold of
+  nothing.
+- **The downloads folder (root 0):**
+  - It uses the marker as above. A known mark whose file is gone reads "unmarked" (the late drive), as on any root.
+  - It reads "The downloads folder is empty for now." only when it's empty **and has no library rows**: a new
+    install, with no warning and no Forget (#401 S6, revised). One with rows that turns up empty is the late or
+    missing drive, and the "kept until it's back; check the drive" warning shows.
+- **The note** talks about one folder at a time, the one the button offers (#401 N6).
+- **Bytes:** `settings.js` 6,017 → 6,337 served (its budget raised to 6,360, with the reason in perf-budget.json; it
+  loads only when Settings opens). The button asks the session for its own CSRF token, so `app.js` is unchanged.
+- **Tests (`tests/test_d31_library_root_guard.py`):**
+  - The lead's probe: the marker placed on day one, then 30 of 40 vanish with the drive present, and nothing goes.
+  - An unmarked root with one new download keeps all 3 rows and offers no Forget.
+  - A folder, a link or a non-empty file is never a marker.
+  - The Forget route: refused without the CSRF token, or with a count that isn't what was shown (409); with both, the
+    3 rows go at once.
+  - #401's review probes:
+    - pressed while the drive is missing, nothing goes then or after an empty mount point appears (B1);
+    - 15 shown, 20 more vanish, the press takes exactly 15 (B1);
+    - a running scan makes it wait (B1);
+    - an empty mount point offers nothing (B2);
+    - a file back, or the drive gone at the press, forgets nothing (B2);
+    - a hold survives a restart with its base (S1);
+    - 6 + 6 of 40 in a day: the second 6 wait (S2).
+
+    They fail on #401's head (793751d4).
+  - B1's 40-film case: a marker added later forgets nothing, and Forget does.
+  - The small-library cases now confirm with Forget.
+  - 12 fail on 2cac6c0b, and 58 pass with test_media and the privacy manifest.
+
+### The re-review of round 3 (merge desk, 2026-12-04, on 61354a3f): data safety holds; the desk's small fixes
+
+**What the reviewer probed:** a folder three deep that can't be read; a folder that lists but can't be entered;
+EACCES, EIO and ENOTCONN on the root and on `lstat`; and production's case end to end (389 rows on root 0; a late
+drive before and after the marker; a real loss of 200; the 6 h band; the rolling cap). No case removed a row whose
+file is there. `marker_listed` maps qBittorrent's paths right for single-file torrents and for torrents without their
+own folder. It runs on the scan's thread, never the event loop, waits at most 20 s, and learns nothing when
+qBittorrent is down.
+
+**What the desk fixed on the carrier:**
+- **S-A:** `/api/system/status` built the library note and Forget's offer on the event loop. Those read the marked
+  roots from SQLite while a big hold lasts. They're now built in a worker thread.
+- **N1:** a 409 shows the server's words on the button ("Some of those files are back…", "…isn't readable…"), not
+  only in a tooltip that phones and the TV never show.
+- **N2:** the late-drive note asks for the marker only "once you can see your other files there". A marker put on a
+  bare mount point would be learned and offer "Forget" for the real drive's rows.
+- **N4:** a hold on a folder the scan couldn't read in full says so, and no longer says to press a button that isn't
+  there.
+- **N5:** a row whose folder has become a file (`NotADirectoryError`) counts as gone, so it no longer refuses
+  forever as "unreadable".
+
+**Left as noted:**
+- `marker_listed` asks only qBittorrent. Get & play's engine torrents also save there, but a top-level file needs a
+  single-file torrent, which can't be 0 bytes.
+- A qBittorrent timeout holds the scan lock for up to 20 s, so a Forget pressed meanwhile says "busy".
+- On root 0, a known marker that's gone ("unmarked") also stops scanning new downloads until it's back. That follows
+  from the design.
+
+**The lead's decision on root 0 (2026-12-04): "unmarked" protects removals only, never additions.** A root whose
+known marker is gone keeps every row. It removes nothing, offers no Forget and keeps its hold, but **it still indexes
+new files**. Production's films and Get & play's downloads share root 0, so new downloads must never stop appearing
+because the marker went missing. A download that lands on a bare mount point becomes one row that later goes
+missing: a small removal. The note names the folder: "The library marker (.clearstream-library) in <folder> is
+missing. Put it back once your files show there." Settings' Library line shows it, and so does the Health card,
+which reads the same note. Test: `test_401d_an_unmarked_downloads_folder_still_indexes_new_files_and_removes_none`
+fails on d5923984.
+
+## Day 31: not downloaded yet
+
+A file at least 8 MB long with fewer than 90% of its bytes on disk was never downloaded: a season pack's other
+episodes, or a download that stopped (`health.not_downloaded`). A bad verdict on one says "Not downloaded yet" first
+(`not_downloaded: true`) and keeps its status, so Play still goes to Get & play. Files to look at leave it out (the
+count `not_downloaded`), and the caretaker never acts on it. See LIBRARY-CARETAKER.md "Day 31: not downloaded yet".

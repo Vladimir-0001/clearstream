@@ -151,6 +151,7 @@ def test_b_s_press_does_the_same_work_whether_or_not_a_s_stuck_warm_is_of_its_co
         layer = greedy.of(client.app.state.cs)
         if layer is not None:
             layer._warms.clear()
+            layer._claimed.clear()  # day 29 P0: the run before's press holds its account's warms off that copy
         release, _warm_row = _stuck(client, fake_qbit)
         mine = release if same else {**release, "magnet_url": "magnet:?xt=urn:btih:" + "cd" * 20 + "&dn=Another.Film",
                                      "title": "Another film's copy"}

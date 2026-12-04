@@ -101,7 +101,7 @@ function page(t) {
     toast() {}, report() {}, clearResponses() {}, forgetHomeSnapshot() {}, stopDownloadsPolling() {}, closeMenu() {},
     setChrome() {}, showLock() {}, stopCardPreview() {}, abortRouteRequests() {}, setupBrowse() {}, loadBrowse() {},
     savedBrowseShown: () => 0, loadWatchlist() {}, loadLibrary() {}, startDownloadsPolling() {},
-    showCatalogs: async () => {}, loadProviders() {}, loadSystem() {}, loadAccounts() {}, showLink() {},
+    showCatalogs: async () => {}, loadProviders() {}, loadSystem() {}, loadAccounts() {}, openLink() {},
     requestAnimationFrame() {}, openPlayer() {},
     loadHome: () => seen.push([ctx.state.username, 'home']),
     // As app.js's loadSearch begins: both boxes, the heading and the tab's title say the words.

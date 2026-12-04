@@ -325,7 +325,7 @@ def test_closing_the_press_before_a_winner_removes_its_partners(net, fake_qbit) 
     assert _until(lambda: len(fake_qbit.torrents) == 3, then=lambda: _ask(net.client, own))
     assert net.client.post(f"/api/torrents/{own}/keep").status_code == 204  # Play closed with data: kept
     assert _until(lambda: set(fake_qbit.torrents) == {own}), "the race's own copies go with the press"
-    assert fake_qbit.torrents[own]["state"] == "stoppedDL", "the page's own copy stays as Play left it"
+    assert not fake_qbit.torrents[own]["state"].startswith("stopped"), "day 29: the page's own copy goes on downloading"
 
 
 def test_unknown_quality_and_far_tiers_never_race(net, fake_qbit) -> None:  # noqa: F811

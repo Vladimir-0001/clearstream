@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit the browser-side probe used by docs/days/day29-jellyfin-streaming-comparison.md.
+"""Emit the browser-side probe used by docs/days/archive/day29/day29-jellyfin-streaming-comparison.md.
 
 Run `python3 scripts/jellyfin-ab.py SELECTOR`, evaluate its output in the prepared
 page, then click the selected normal Play button with browser automation. Read

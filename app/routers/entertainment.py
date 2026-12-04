@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel
 
-from app import artwork, greedy, race, readyahead, recommend, titleindex
+from app import artwork, grab, greedy, race, readyahead, recommend, titleindex
 from app.attribution import record
 from app.deps import AdminCsrfDep, AdminDep, CsrfDep, SessionDep, StateDep
 from app.entertainment import BROWSE_MAX_SKIP, GENRES, MEMBERS_KEPT, Title, TitleKind, TitleNotFound, known_genre
@@ -57,6 +57,13 @@ async def catalog(
     own = titleindex.of(state).own(session.username) if q.strip() else None
     page = await state.entertainment.browse(kind, q.strip(), wanted, skip, sort, disambiguate=True,
                                             respell=not suggest, account=session.username)
+    # Day 30 (docs/PLAY-NOW.md "Day 30: clean suggestions"): a search that found nothing, respelled word by word too,
+    # may be answered for the title index's nearest name (_nearest_page), within NEAR_SECONDS; failed or late: the
+    # typed one's empty answer.
+    if own is not None and not (suggest or skip or page["items"]):
+        with contextlib.suppress(ProviderError, TimeoutError):
+            page = await asyncio.wait_for(_nearest_page(state, session.username, own, kind, q.strip(), wanted, sort,
+                                                        page), NEAR_SECONDS)
     artwork.prewarm(state, [t["backdrop"] for t in page["items"][:12]],
                     await artwork.member(state, session.username))  # platform's pre-encode hook
     # Day 24 (re-review of #116): a Browse page every account sees feeds the box's shared index; a search's answer
@@ -66,6 +73,30 @@ async def catalog(
     else:
         titleindex.of(state).learn(page["items"], skip if sort == "default" else None)
     return page
+
+
+# Day 30 review of #355: the twin kind's search (cached: ``browse`` asked it alongside) and the nearest name's, at most
+# this long; a cold Cinemeta search takes 0.7-0.9 s (STREAMING.md "Day 23: server").
+NEAR_SECONDS = 1.2
+
+
+async def _nearest_page(state: Any, username: str, own: titleindex.Own, kind: TitleKind, q: str, genre: str,
+                        sort: str, page: dict[str, Any]) -> dict[str, Any]:
+    """``page`` (an empty search) answered for the title index's nearest name of ``kind`` (one this account may be
+    offered, never another's), as a respelled search ("Showing results for “<that name>”"), or ``page`` as it is: no
+    name close, a library title matching what was typed, or the other kind finding a title named like it (review of
+    #355: a show with no films, "Pondly", was answered in Movies as "Pond" above TV Shows' exact show)."""
+    index = titleindex.of(state)
+    names = index.nearest(q, own, kind, 1)
+    if not names or index.suggest(q, own)["library"]:
+        return page
+    twin: TitleKind = "series" if kind == "movie" else "movie"
+    twins = (await state.entertainment.browse(twin, q, genre, 0, sort, respell=False, account=username))["items"]
+    if any(t["match"] for t in twins):  # round 3: its unrelated titles don't count
+        return page
+    near = await state.entertainment.browse(kind, names[0], genre, 0, sort, disambiguate=True, respell=False,
+                                            account=username)
+    return {**near, "corrected": names[0]} if near["items"] else page
 
 
 @router.get("/suggest")
@@ -87,11 +118,54 @@ async def suggest_titles(state: StateDep, session: SessionDep, q: str = Query(""
     }
 
 
+HERO_WATCHING_WAIT = 0.3  # day 30: seconds the hero waits for the account's Continue watching after a change to it
+
+
+def _retrieved(task: asyncio.Task[Any]) -> None:
+    """A read the hero stopped waiting for: its error is logged by its own path, never left unretrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _hero_not_watching(state: Any, username: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Day 30 (docs/ROADMAP.md "Lead decisions"; the UX pass: a film 3 min in was Continue watching's "Resume" and the
+    hero's "Play"): a slate is kept up to SLATE_TTL, so its hero could be a title pressed since. The hero is for
+    something new, so a title on this account's Continue watching gives its place to the first For you pick with art.
+    Round 2 (the review: up to 0.3 s on every Home answer, which the TV and Android wait for): the account's last
+    Continue watching answer, while no save, hide or restore changed it (``watching_known``), answers at once. Only
+    after such a change is Home's own read joined (``_watching`` shares one running for the account), for at most
+    HERO_WATCHING_WAIT; past it or on an error the hero stays as it was."""
+    from app.routers.playback import _watching, watching_known
+
+    hero = result.get("hero")
+    if not isinstance(hero, dict):
+        return result
+    items = watching_known(state, username)
+    if items is None:
+        read = asyncio.ensure_future(_watching(state, username))
+        read.add_done_callback(_retrieved)
+        try:
+            items = (await asyncio.wait_for(asyncio.shield(read), HERO_WATCHING_WAIT))[0]
+        except Exception as exc:  # noqa: BLE001 - a slow or failed read: the hero as it was
+            log.info("Continue watching not read for the hero", extra={"error": repr(exc)[:200]})
+            return result
+    watching = {(i.display or {}).get("title_id") for i in items}
+    if hero.get("id") not in watching:
+        return result
+    picks = list(result.get("for_you") or [])
+    swap = next((t for t in picks if t.get("id") not in watching and (t.get("backdrop") or t.get("poster"))), None)
+    return {**result, "hero": swap, "for_you": [t for t in picks if t is not swap]}
+
+
 @router.get("/recommendations")
 async def recommendations(state: StateDep, session: SessionDep) -> dict[str, object]:
     # Slates are stored: images marked wrong since (admin "Wrong artwork") are dropped on the way out.
-    result: dict[str, object] = state.entertainment.scrub(await recommend.recommendations(state, session.username))
-    shown = [result.get("hero"), *list(result.get("for_you") or [])[:8]]  # type: ignore[call-overload]
+    result: dict[str, Any] = state.entertainment.scrub(await recommend.recommendations(state, session.username))
+    result = await _hero_not_watching(state, session.username, result)
+    if setup := grab.hero(state, state.auth.is_admin(session.username)):
+        # Day 32 (docs/SOURCES.md): an install that can't grab yet never features a title it couldn't fetch.
+        result = {**result, "hero": None, "setup": setup}
+    shown = [result.get("hero"), *list(result.get("for_you") or [])[:8]]
     artwork.prewarm(state, [t.get("backdrop") for t in shown if isinstance(t, dict)],
                     await artwork.member(state, session.username))
     return result
@@ -99,7 +173,8 @@ async def recommendations(state: StateDep, session: SessionDep) -> dict[str, obj
 
 @router.post("/recommendations/refresh")
 async def refresh_recommendations(state: StateDep, session: SessionDep, _: CsrfDep) -> dict[str, object]:
-    return await recommend.recommendations(state, session.username, refresh=True)
+    return await _hero_not_watching(state, session.username,
+                                    await recommend.recommendations(state, session.username, refresh=True))
 
 
 @router.put("/recommendations/dismiss/{kind}/{identity}", status_code=204)
@@ -138,7 +213,8 @@ async def art(
         path = await artwork.cache(state).get(u, w, owner=artwork.owner_key(session),
                                               account=await artwork.member(state, session.username))
     except artwork.ArtUnavailable:
-        # The page still gets its picture, just the full-size original, which the CSP already admits.
+        # The page still gets its picture at once, the original, which the CSP already admits; the WebP is made
+        # behind it for the next request (day 29 round 3, the lead: a miss never waits on the NAS).
         return RedirectResponse(u, status_code=307, headers={"Cache-Control": "no-store"})
     return FileResponse(path, media_type="image/webp",
                         headers={"Cache-Control": "private, max-age=31536000, immutable"})

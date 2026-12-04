@@ -1,0 +1,1 @@
+Day 31, P1 (fixed: a SeekHead over HEADER_SCAN is skipped). A second SeekHead claiming 1 GiB was read whole into memory.

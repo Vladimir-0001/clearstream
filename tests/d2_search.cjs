@@ -112,7 +112,7 @@ test('a group that never answers holds the other only SEARCH_HOLD_MS', async () 
 // Day 30 (recovery): the day 29 family gate's promise 2 break. TV Shows answered "Paper club" 0.3 s before Movies
 // (920 ms and 1222 ms, release-b6313-c16 p2-late-chrome.log); a first-answer freeze put twelve namesake shows above
 // the film, and the press opened the 2021 series. The film must still lead when it answers inside the hold.
-const paper-club = {
+const PAPER_CLUB = {
   movie: [{ id: 'tt8100003', title: 'Paper club', match: 'exact', popularity: 40 }],
   series: [{ id: 'tt13707558', title: 'Paper club', match: 'exact', popularity: 0.05 },
     { id: 'tt1258908', title: 'Jurassic Paper club', match: null, popularity: 0.3 }],
@@ -121,10 +121,10 @@ const paper-club = {
 test('"paper club": shows that answer first wait for the film, which leads', async () => {
   let answerFilms;
   const films = new Promise((resolve) => { answerFilms = resolve; });
-  const { context, order, cards } = page({ ...paper-club, movie: films });
+  const { context, order, cards } = page({ ...PAPER_CLUB, movie: films });
   context.loadSearch('paper club');
   await settle(300);
-  answerFilms({ items: paper-club.movie, corrected: null });
+  answerFilms({ items: PAPER_CLUB.movie, corrected: null });
   await settle();
   assert.deepEqual(order(), ['Movies', 'TV Shows', 'In your library']);
   assert.ok(cards('Movies') && cards('TV Shows'));

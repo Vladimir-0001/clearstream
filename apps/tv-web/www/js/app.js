@@ -28,6 +28,15 @@
   function lsSet(key, value) {
     try { if (value == null) localStorage.removeItem(LS + key); else localStorage.setItem(LS + key, value); } catch (e) { /* optional */ }
   }
+  // Day 30 (the desk's review): the kept pictures of these names only.
+  function keepPics(names) {
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.indexOf(LS + "pic:") === 0 && names.indexOf(k.slice((LS + "pic:").length)) < 0) localStorage.removeItem(k);
+      }
+    } catch (e) { /* optional */ }
+  }
   // Every kept key that starts with `prefix` (day 9 review fixes: an account's soundtrack picks at sign-out).
   function lsForget(prefix) {
     try {
@@ -131,7 +140,24 @@
   }
 
   // ---------- server API ----------
-  let csrf = "", username = "";
+  let csrf = "", username = "", me = {};
+  // Every identity answer (the start's session, a sign-in, a switch, a code sign-in) comes through here. Day 30
+  // (clearstream-nas/docs/UI.md "Day 30: the TV catches up"): it carries the account's subtitle look ("l-box", put on
+  // <html data-sub> as the web does; tv.css sizes and backs the words by it) and its picture, which this TV keeps by
+  // name for Who's watching. The web's rule (SECURITY.md): never another account's pick from the NAS, only what this
+  // screen last saw.
+  // The desk's review: signed out, nothing of the last person stays on screen (their look, their answer).
+  function forgetAccount() {
+    me = {};
+    document.documentElement.setAttribute("data-sub", "");
+  }
+  function account(s) {
+    me = s;
+    csrf = s.csrf_token;
+    username = s.username;
+    document.documentElement.setAttribute("data-sub", s.subtitle_look || "");
+    lsSet("pic:" + username, s.avatar);
+  }
   function api(path, opts) {
     opts = opts || {};
     const method = opts.method || "GET";
@@ -1067,8 +1093,7 @@
   }
   function signIn(user, password, remember) {
     return api("/api/auth/login", { method: "POST", json: { username: user, password: password }, noAuthRedirect: true }).then((s) => {
-      csrf = s.csrf_token;
-      username = s.username;
+      account(s);
       who.chose(username); // day 20: whoever types their password is the one watching
       lsSet("user", user);
       // Opt-in: lets the TV sign itself in again when the 12-hour session ends (README: security trade-off).
@@ -1086,6 +1111,7 @@
     // unused). Whoever else linked this TV is still on Who's watching; with nobody, the sign-in as before.
     csrf = "";
     username = "";
+    forgetAccount();
     askWho().then((asked) => {
       const cred = asked ? null : remembered();
       if (asked) done();
@@ -1282,8 +1308,7 @@
   }
   function watchAs(session) {
     if (session.username !== username) forgetPerson();
-    csrf = session.csrf_token;
-    username = session.username;
+    account(session);
     lsSet("user", username);
     who.chose(username);
     show("home", {}, { reset: true });
@@ -1291,15 +1316,20 @@
   // A code sign-in went through (the sign-in screen, or Add a person): the list keeps the new person on this TV.
   function linked(session) {
     if (session.username !== username) forgetPerson();
-    csrf = session.csrf_token;
-    username = session.username;
+    account(session);
     return who.people().catch(() => null).then(() => watchAs(session));
+  }
+  // Day 30: a person's picture, the web's (its face on a glossy tile of its colour; CS.faceOf).
+  function avatar(name) {
+    const p = CS.faceOf(name, lsGet("pic:" + name)), hsl = (d, s, l) => "hsl(" + (p[1] + d) + "," + s + "%," + l + "%)";
+    return h("div", { class: "avatar pic", css: { background: "radial-gradient(circle at 30% 18%," + hsl(0, 95, 80) + "," + hsl(0, 85, 58) + " 50%," + hsl(35, 80, 40) + ")" } },
+      icon("face" + p[0]));
   }
   function personTile(tile, onPick) {
     // Day 21 (U21-7): the name in its display form ("Sbx member", not "sbx-member"); tile.name stays the account's.
     const shown = tile.add ? "Add a person" : CS.personName(tile.name);
     const el = f(h("div", { class: "person" + (tile.add ? " add" : ""), "aria-label": shown },
-      h("div", { class: "avatar" }, tile.add ? icon("plus") : h("span", { text: CS.initialOf(tile.name) })),
+      tile.add ? h("div", { class: "avatar" }, icon("plus")) : avatar(tile.name),
       h("div", { class: "person-name", text: shown })), onPick);
     el._tile = tile;
     return el;
@@ -1315,7 +1345,12 @@
     // Back from Add a person: the list again (a person removed from their phone meanwhile is gone).
     resume() {
       const self = this;
-      who.people().catch(() => null).then((listed) => self.paint(CS.whoTiles(listed, username, (who.kept() || {}).user)));
+      who.people().catch(() => null).then((listed) => {
+        // The desk's review: a person taken off this TV (or whose account went) leaves no picture behind for a name
+        // made again later. Only from a list the NAS gave: an unanswered ask forgets nothing.
+        if (listed) keepPics((listed || []).filter((p) => p && p.name).map((p) => String(p.name)).concat(username ? [username] : []));
+        self.paint(CS.whoTiles(listed, username, (who.kept() || {}).user));
+      });
     },
     paint(t) {
       const self = this;
@@ -1326,7 +1361,7 @@
     pick(tile) {
       const self = this;
       if (this.picking) return;
-      if (tile.current && username === tile.name) { watchAs({ username: username, csrf_token: csrf }); return; }
+      if (tile.current && username === tile.name) { watchAs(me); return; }
       this.picking = true;
       api("/api/auth/tv/switch", { method: "POST", json: { id: tile.id }, noAuthRedirect: true }).then((s) => {
         self.picking = false;
@@ -1445,7 +1480,10 @@
         const hits = both[0].items.concat(both[1].items).filter((t) => !seen[t.id]).map(entryFromTitle);
         // Day 9 follow-up (U9-5): a catalog hit the library holds goes under its library head. "mr halfway s" didn't
         // match the library's name "Mr Halfway", so its catalog card said "In library" under "Not downloaded yet".
-        self.paint({ local: byState(named, "ready").concat(byState(hits, "ready")),
+        // Day 30 (clearstream-nas/docs/UI.md "Day 30: the TV catches up"): the catalog answered a name close to the one
+        // typed (its `corrected`), said once above the groups as on the web.
+        const fixed = hits.length && (both[0].corrected || both[1].corrected);
+        self.paint({ fixed: fixed && "Showing results for “" + fixed + "”", local: byState(named, "ready").concat(byState(hits, "ready")),
           coming: byState(named, "downloading").concat(byState(hits, "downloading")), more: byState(hits, "") }, null, false);
       }).catch((e) => toast(e.message, true));
     },
@@ -1463,6 +1501,7 @@
         entries.forEach((e) => grid.appendChild(posterCard(e)));
       };
       if (groups.recent) section(recentLabel, groups.recent);
+      if (groups.fixed) grid.appendChild(h("div", { class: "section-label fixed", text: groups.fixed }));
       section("In your library", groups.local);
       section("Still downloading", groups.coming); // day 26: your own plays now (title page), not only once finished
       section("Not downloaded yet: Get & play on its page", (groups.more || []).slice(0, 30)); // day 27
@@ -3361,8 +3400,9 @@
         const greedy = greedyOn();
         fill(self.body,
           h("h2", { text: "Account" }),
-          // Day 21 (U21-6): the person in words; the NAS's address is in About (it read "127.0.0.1:20289" here).
-          h("div", { class: "setting static" }, "Signed in as " + (CS.personName(username) || "…")),
+          // Day 21 (U21-6): the person in words; the NAS's address is in About (it read "127.0.0.1:20289" here). Day 30:
+          // with their picture.
+          h("div", { class: "setting static" }, username && avatar(username), "Signed in as " + (CS.personName(username) || "…")),
           // Day 20: Who's watching? from here too (someone else sits down before the TV asks by itself).
           f(h("div", { class: "setting" }, icon("user"), " Switch person", h("span", { class: "sub", text: "Who’s watching?" })), () => askWho()),
           f(h("div", { class: "setting" }, icon("logout"), " Sign out", h("span", { class: "sub", text: "Takes " + (CS.personName(username) || "you") + " off this TV" })), () => {
@@ -3370,11 +3410,13 @@
             // Day 9 review fixes (apps): the shows this account picked a soundtrack for (audio:<user>:<show>, the
             // day-9 follow-up) said what it watched to whoever signs in next; the web forgets its own at sign-out too.
             if (username) lsForget("audio:" + username + ":");
+            lsSet("pic:" + username, null); // day 30: and the picture it kept for them
             // Day 20: the session ends, so the list drops this person; anyone else on this TV is asked for.
             api("/api/auth/logout", { method: "POST", noAuthRedirect: true }).catch(() => {}).then(() => {
               forgetPerson();
               csrf = "";
               username = "";
+              forgetAccount();
               who.chose(null);
               return askWho();
             }).then((asked) => { if (!asked) show("signin", {}, { reset: true }); });
@@ -3424,8 +3466,7 @@
       }
     }
     if (session.authenticated) {
-      csrf = session.csrf_token;
-      username = session.username;
+      account(session);
       // Day 20: the person chosen within CS.WHO_IDLE_MS is still watching: Home at once, as before (the list, in the
       // background, keeps a TV linked before day 20 on Who's watching). Otherwise ask who is.
       if (who.here()) {

@@ -2,3 +2,20 @@ node_modules/
 .expo/
 dist/
 *.log
+# Apple signing material never enters Git or an EAS upload (README "TestFlight").
+*.p8
+*.p12
+*.mobileprovision
+*.ipa
+# Keys and secrets never enter Git either (the merge desk's review of #393): the App Store Connect key lives in
+# ~/.config/clearstream-ios/ (0600), never here.
+.env
+.env.*
+credentials.json
+*.key
+*.pem
+AuthKey_*
+asc.env
+# Continuous Native Generation: EAS generates these at build time.
+/ios/
+/android/

@@ -1,0 +1,16 @@
+[Unit]
+Description=Clearstream host helper: health of the parts and the Health page's allowlisted fixes (Clearstream)
+Documentation=file://%h/projects/clearstream/clearstream-nas/docs/OPERATIONS.md
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %h/.config/clearstream/host-helper/clearstream_helper.py serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

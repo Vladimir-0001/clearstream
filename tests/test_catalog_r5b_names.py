@@ -29,7 +29,7 @@ def test_a_download_takes_the_catalog_title():
                        Title(id="tt0118480", kind="series", title="Larkspur", year="2018–2023"))
     assert download_title("the -matrix 1999 1080p BluRay x264", catalog) == "The Matrix (1999)"
     assert download_title("the.matrix.1999.2160p.UHD", catalog) == "The Matrix (1999)"
-    assert download_title("larkspur.s01e02.720p.web", catalog) == "Larkspur · S1 · E2"
+    assert download_title("larkspur.s01e02.720p.web", catalog) == "Larkspur · S1 E2"
     assert download_title("larkspur 2018 S01-S04 1080p", catalog) == "Larkspur · Seasons 1–4"
 
 

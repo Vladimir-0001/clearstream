@@ -12,6 +12,8 @@ Configuration (environment):
 - CLEARSTREAM_ENGINE_TRACKERS_FILE (the image's opening_engine/trackers.txt): the curated trackers (trackers.py).
 - CLEARSTREAM_ENGINE_DHT (1), CLEARSTREAM_ENGINE_GREEDY (0: the greedy layer's settings), CLEARSTREAM_ENGINE_STATE
   (/state), CLEARSTREAM_DOWNLOADS_DIR (/downloads).
+- CLEARSTREAM_ENGINE_DHT_STATE (1): the DHT's known nodes kept in the state folder's dht.json and added back after a
+  restart or a tunnel change (dhtstate.py); 0 starts the DHT from the routers only, as before day 30.
 - CLEARSTREAM_ENGINE_QBIT_URL (http://127.0.0.1:8080), CLEARSTREAM_ENGINE_QBIT_USER and
   CLEARSTREAM_ENGINE_QBIT_PASSWORD_FILE: the hand-over. Without a password file there is no automatic hand-over.
 """
@@ -54,6 +56,7 @@ def main() -> None:
                  announce_port=int(env("CLEARSTREAM_ENGINE_ANNOUNCE_PORT", "0")),
                  trackers=trackers.load(env("CLEARSTREAM_ENGINE_TRACKERS_FILE")),
                  dht=env("CLEARSTREAM_ENGINE_DHT", "1") == "1", qbit=qbit,
+                 dht_state=env("CLEARSTREAM_ENGINE_DHT_STATE", "1") == "1",
                  greedy=env("CLEARSTREAM_ENGINE_GREEDY", "0") == "1")
     log = logging.getLogger("opening_engine")
     bind = env("CLEARSTREAM_ENGINE_API_BIND")

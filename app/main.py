@@ -19,9 +19,14 @@ from starlette.exceptions import HTTPException
 
 from app import (
     __version__,
+    artsource,
+    caretaker,
+    diskguard,
     follow,
+    grab,
     greedy,
     health,
+    healthnotes,
     readyahead,
     saves,
     subfinder,
@@ -48,11 +53,15 @@ from app.middleware import (
     build_csp,
 )
 from app.providers import ProviderError, build_registry
+from app.qbit import ACCOUNT as QBIT_ACCOUNT
 from app.qbit import QbitAuthError, QbitClient, QbitRequestError, QbitUnavailable
 from app.ratelimit import RateLimiter
-from app.routers import admin, auth, entertainment, library, media, playback, search, system, torrents
+from app.routers import access as access_routes
+from app.routers import admin, auth, entertainment, firstrun, library, media, playback, search, system, torrents
+from app.routers import caretaker as caretaker_routes
 from app.routers import follow as follow_routes
 from app.routers import health as health_routes
+from app.routers import hosthealth as hosthealth_routes
 from app.routers import readyahead as readyahead_routes
 from app.security import AuthService
 from app.watch import ReleaseFinder
@@ -130,6 +139,10 @@ def build_state(
     return state
 
 
+# The routes that start a download someone asked for (Get & play, the chooser, Downloads' magnet and file).
+ADDS = frozenset({"/api/torrents/magnet", "/api/torrents/file", "/api/torrents/from-result"})
+
+
 def _error(request: Request, status_code: int, detail: object, headers: dict[str, str] | None = None) -> JSONResponse:
     return JSONResponse(
         {"detail": detail, "request_id": getattr(request.state, "request_id", request_id_var.get())},
@@ -148,6 +161,36 @@ async def _recover_engine(state: AppState) -> None:
         await engine.recover_soon(state)
     except Exception:  # start-up goes on; the router's own rules still hold for what happens next
         log.exception("opening engine recovery failed")
+
+
+def marker_listed(state: AppState, loop: asyncio.AbstractEventLoop, path: Path) -> bool | None:
+    """#401 N1 (revised, lead decision; indexer.py ``_not_a_download``): whether qBittorrent lists ``path``, the
+    downloads folder's marker, as one of a torrent's files. A single-file torrent's ``content_path`` is its file; a
+    torrent laid out without a folder of its own has the save path as ``content_path``, and its file list says. Called
+    from the scan's worker thread; None when qBittorrent can't be asked (or from the event loop itself)."""
+    with contextlib.suppress(RuntimeError):
+        asyncio.get_running_loop()
+        return None  # on the loop: blocking here would deadlock it
+
+    async def ask() -> bool:
+        qbit = getattr(state.qbit, "qbittorrent", state.qbit)
+        save, root = state.settings.qbit_save_path.rstrip("/"), str(path.parent).rstrip("/")
+
+        def here(p: str) -> str:  # qBittorrent's path as the app sees it
+            p = p.rstrip("/")
+            return root + p[len(save):] if p == save or p.startswith(save + "/") else p
+        for t in await qbit.torrents():
+            content = here(str(t.get("content_path") or ""))
+            if content == str(path):
+                return True
+            if content == root and t.get("hash") and any(
+                    str(f.get("name") or "") == path.name for f in await qbit.files(str(t["hash"]))):
+                return True
+        return False
+    try:
+        return asyncio.run_coroutine_threadsafe(ask(), loop).result(timeout=20)
+    except Exception:  # noqa: BLE001 - qBittorrent away, slow or refusing: it can't be asked this scan
+        return None
 
 
 def create_app(
@@ -169,16 +212,26 @@ def create_app(
         for d in (settings.config_dir, settings.data_dir):
             d.mkdir(parents=True, exist_ok=True)
         app_state.db.initialize(owner=app_state.settings.admin_username)
+        app_state.indexer.marker_listed = functools.partial(marker_listed, app_state, asyncio.get_running_loop())
         app_state.auth.ensure_bootstrap_token()
         app_state.auth.sync_admin_credential()  # a changed admin password signs the admin out everywhere
         app_state.auth.record_host_cookie_switch()  # day 10, PT-30: the __Host- switch is this deploy, if not marked
         transcode.clear_hls_cache(settings.hls_cache_dir)
         playback.replay_saves(app_state)  # day 23: resume points answered before a restart but not written then
+        # Day 29: Settings → Connectors (seeded from the *_FILE secrets on its first start) and the artwork picks it
+        # feeds the catalog (docs/CATALOG.md "Day 29: artwork connectors").
+        await asyncio.to_thread(artsource.of, app_state)
+        # Day 31: the household's Get & play preferences to the copy ranking (Settings → Library caretaker)
+        caretaker.apply(await asyncio.to_thread(caretaker.config, app_state.db), settings.household_language)
+        # Day 32 (docs/SOURCES.md): a public-domain source the administrator turned off (#407 N1: off the event loop)
+        await asyncio.to_thread(grab.apply_off, app_state)
         tasks: list[asyncio.Task[None]] = []
         if start_background or warm_catalog:
             # Browse's first page of films and shows, after startup (docs/CATALOG.md "Round 5"): never awaited here.
             tasks.append(asyncio.create_task(app_state.entertainment.warm()))
         if start_background:
+            tasks.append(asyncio.create_task(grab.probe_local(app_state)))  # day 32: a local index that isn't there
+            tasks.append(asyncio.create_task(grab.read_at_start(app_state)))  # #407: marks vpn_seen early
             tasks.append(
                 asyncio.create_task(
                     app_state.indexer.run_forever(settings.index_interval_seconds, settings.index_on_startup)
@@ -188,15 +241,21 @@ def create_app(
                 tasks.append(asyncio.create_task(readyahead.service(app_state).run_forever()))
                 tasks.append(asyncio.create_task(follow.service(app_state).run_forever()))
                 tasks.append(asyncio.create_task(watch.keep_sweeper(app_state)))  # copies Play kept on close
+                tasks.append(asyncio.create_task(diskguard.service(app_state).run_forever()))  # day 31: disk floor
+                # Day 31: the notes up now, for the host helper's phone alerts (health-notes.json; app/healthnotes.py)
+                tasks.append(asyncio.create_task(healthnotes.run_forever(app_state)))
                 tasks.append(asyncio.create_task(torrents.rewatch_metadata(app_state)))  # day 19: PT-60's guards again
                 # Day 27: warms left from before go at start-up whatever the flag; then, flag on, the layer's rounds
                 tasks.append(asyncio.create_task(greedy.service(app_state)))
+                # Day 31: fixes and tidies the library in its quiet hours (docs/LIBRARY-CARETAKER.md)
+                tasks.append(asyncio.create_task(caretaker.service(app_state).run_forever()))
                 if isinstance(app_state.qbit, EngineRouter):  # round 4: what the router knew before the restart
                     tasks.append(asyncio.create_task(_recover_engine(app_state)))
             else:  # beta: these change qBittorrent on their own (docs/OPERATIONS.md "Release channels")
                 log.info("qbittorrent automation off: ready-ahead, follow, kept-copy sweep and guard restarts not run")
             if settings.warmup_enabled:
                 tasks.append(asyncio.create_task(warmup.run_forever(app_state)))
+            tasks.append(asyncio.create_task(artsource.run_forever(app_state)))  # day 29: while a connector is on
             monitor = health.service(app_state)
             app_state.indexer.listeners.append(monitor.poke)
             tasks.append(asyncio.create_task(monitor.run_forever()))
@@ -264,6 +323,14 @@ def create_app(
     async def qbit_unavailable(request: Request, exc: QbitUnavailable) -> JSONResponse:
         log.warning("qbittorrent unavailable", extra={"error": str(exc)})
         request.state.refusal = type(exc).__name__
+        if request.method == "POST" and request.url.path in ADDS and await grab.refused(request.app.state.cs) == "vpn":
+            # Day 32 (docs/SOURCES.md): a download someone asked for while there is no VPN at all, said so as a 4xx the
+            # page shows (app.js friendlyError hides a 5xx's). #407 B1: only then; a client that is merely down (a
+            # restart, a reconnect) keeps the 503, so Get & play tries the next copy and offers Try again.
+            # #407 N6: a member can't open Connectors, so a member hears who to ask.
+            account = QBIT_ACCOUNT.get()
+            admin = bool(account) and request.app.state.cs.auth.is_admin(account)
+            return _error(request, 424, grab.VPN_WORDS if admin else grab.VPN_MEMBER)
         return _error(request, 503, "qBittorrent is unavailable. Check that the container is running.")
 
     @app.exception_handler(QbitAuthError)
@@ -283,10 +350,24 @@ def create_app(
     async def title_not_found(request: Request, exc: TitleNotFound) -> JSONResponse:
         return _error(request, 404, str(exc))
 
+    @app.exception_handler(OverflowError)
+    async def number_out_of_range(request: Request, exc: OverflowError) -> JSONResponse:
+        # Day 31 (the fuzzer, docs/FUZZING.md): a path's number past 64 bits (/api/media/99999999999999999999/hls,
+        # a device's or a download's id) overflowed SQLite's INTEGER: a 500 and a traceback on every route that
+        # takes one, for any signed-in account. No row has such an id: the request's own mistake, one quiet line.
+        # Only SQLite's own overflow (the merge desk's review): any other OverflowError (int(inf) from a probe, a
+        # date past its range) is the server's bug and stays a 500 that someone sees.
+        if "SQLite INTEGER" not in str(exc):
+            raise exc
+        log.info("number out of range in a request", extra={"path": request.url.path[:200]})
+        return _error(request, 422, "A number in this request is out of range.")
+
     for router in (
         system.router,
         auth.router,
         admin.router,
+        access_routes.router,
+        firstrun.router,
         entertainment.router,
         playback.router,
         search.router,
@@ -294,6 +375,8 @@ def create_app(
         readyahead_routes.router,
         follow_routes.router,
         health_routes.router,
+        caretaker_routes.router,
+        hosthealth_routes.router,  # day 30: Settings → Health
         media.router,
         library.router,
     ):

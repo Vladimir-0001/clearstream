@@ -66,6 +66,9 @@ class TrackSubtitle(BaseModel):
     id: str = Field(max_length=16, pattern=r"^[A-Za-z0-9_-]{1,16}$")
     language: str = Field(default="", max_length=16, pattern=r"^(?:[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*)?$")
     forced: bool = False
+    # Day 30 (owner: "opensub isn't syncing properly"): the viewer's Earlier/Later nudge for this file, seconds the
+    # lines are shown ahead of the film (negative: later), in 0.5 s steps
+    shift: float = Field(default=0.0, ge=-30.0, le=30.0, multiple_of=0.5)
 
 
 class TrackChoice(BaseModel):
@@ -88,6 +91,19 @@ CONTINUE_SHARE = 0.10
 # Past this share of the runtime a title counts as finished (the end credits), not in progress. Day 14 follow-up
 # (docs/STREAMING.md "Day 14 follow-up: server", item 1): not while its file is still downloading (``_downloading``).
 FINISHED_AT = 0.95
+# Day 30: a point on the Continue watching line, saved longer ago than this, is never replaced by one short of the line
+# (a short play from 0:00 lost a 3:45 place; ``save``). A playing screen saves every 5-15 s, so a newer point is the
+# same viewing seeking back, which replaces it as ever.
+SEEK_BACK = 60.0
+# Day 30 round 2 (the review: the title page's Start over, on every app, plays from 0:00 without saving first, so the
+# hand-off said 40:00 for two minutes): a run of refused saves that plays on this far from its first is a start over,
+# and its save is the new point. A run goes on while each save is later and at most RUN_SLACK past the time between
+# them (playing, or paused), within RUN_KEEP; anything else starts a new run there.
+START_OVER_RUN = 30.0
+RUN_SLACK = 5.0
+RUN_KEEP = 900.0
+RUNS_MAX = 1024
+_RUNS_LOCK = threading.Lock()
 # Day 17 (U17-5; docs/EPISODES.md "Day 17: finished at the credits"): an episode also counts as finished where the
 # player's Up next card appears (app.js ``upNextFrom``, the same numbers): at its closing credits (``credits.cached``,
 # never a new detection) when they start CREDITS_MIN_LEFT to CREDITS_MAX_LEFT seconds before the end, else in its last
@@ -112,9 +128,47 @@ NEXT_UP_SHOWS = 12
 WATCHING_REUSE_SECONDS = 8.0  # day-17 review: the Library's reuse of a finished read (``_watching``'s ``reuse``)
 
 
+def _continue_line(duration: float) -> float:
+    """Seconds watched before a point is listed in Continue watching (CONTINUE_AFTER, CONTINUE_SHARE)."""
+    return min(CONTINUE_AFTER, duration * CONTINUE_SHARE)
+
+
 def continuing_at(position: Any, duration: Any) -> bool:
     """Whether a resume point belongs in Continue watching."""
-    return bool(duration and min(CONTINUE_AFTER, duration * CONTINUE_SHARE) <= (position or 0) < duration * FINISHED_AT)
+    return bool(duration and _continue_line(duration) <= (position or 0) < duration * FINISHED_AT)
+
+
+def _kept_point(state: Any, conn: Any, username: str, media_id: int) -> tuple[float, float, float] | None:
+    """(position, duration, updated_at) of this account's point in the file as ``GET /api/playback/{id}`` reads it
+    back: one not written yet (``saves``), else the stored one; None without one."""
+    row = conn.execute("SELECT position, duration, updated_at FROM user_playback WHERE username=? AND media_id=?",
+                       (username, media_id)).fetchone()
+    waiting = _saves(state).pending((username, media_id))
+    if waiting is not None and (row is None or waiting.updated_at >= float(row[2])):  # GET's rule
+        return waiting.position, waiting.duration, waiting.updated_at
+    return (float(row[0]), float(row[1]), float(row[2])) if row else None
+
+
+def _started_over(state: Any, username: str, media_id: int, position: float, at: float) -> bool:
+    """Whether this refused save (``position`` seen at ``at``) ends a run that played START_OVER_RUN from its first
+    refused save: a start over, whose save is then written. Kept per account and file (``state._short_runs``)."""
+    with _RUNS_LOCK:
+        runs: dict[tuple[str, int], tuple[float, float, float]] | None = getattr(state, "_short_runs", None)
+        if runs is None:
+            runs = state._short_runs = {}
+        key = (username, media_id)
+        run = runs.get(key)
+        if run is None or not (run[2] <= at <= run[2] + RUN_KEEP and run[1] <= position <= run[1] + at - run[2]
+                               + RUN_SLACK):
+            if len(runs) >= RUNS_MAX:
+                runs.clear()
+            runs[key] = (position, position, at)
+            return False
+        if position - run[0] >= START_OVER_RUN:
+            del runs[key]
+            return True
+        runs[key] = (run[0], position, at)
+        return False
 
 
 def _finish_point(state: Any, media_id: int, position: float, duration: float) -> float:
@@ -351,6 +405,14 @@ async def next_episode_points(state: Any, username: str) -> dict[int, dict[str, 
     items, _upcoming = await _watching(state, username, reuse=WATCHING_REUSE_SECONDS)
     return {int(i.media.id): {"position": i.position, "duration": i.duration, "up_next": i.up_next,
                               "played_at": i.played_at} for i in items if i.up_next}
+
+
+def watching_known(state: Any, username: str) -> list[ContinueItem] | None:
+    """Day 30 round 2: the account's last Continue watching answer (``_watching_last``, this view) while nothing has
+    changed it since (no save, hide or restore: ``_forget``), at once; else None."""
+    got = (getattr(state, "_watching_last", None) or {}).get((username, MEMBER_VIEW.get() == username))
+    gen = (getattr(state, "_watching_gen", None) or {}).get(username, 0)
+    return got[2][0] if got is not None and got[0] == gen else None  # type: ignore[no-any-return]
 
 
 def _forget(state: Any, username: str) -> None:
@@ -726,16 +788,25 @@ def choose_tracks(media_id: int, body: TrackChoice, state: StateDep, session: Cs
     """Day 28 round 2: the soundtrack and/or subtitles this account picked in this file, for its other screens'
     hand-off and resume. Only this account's; a field left out keeps what was kept."""
     audio = json.dumps(body.audio.model_dump()) if body.audio else None
-    subtitle = json.dumps(body.subtitle.model_dump()) if isinstance(body.subtitle, TrackSubtitle) else body.subtitle
+    # Day 30: the nudge only when there is one, so a pick without reads back as it was sent
+    subtitle = json.dumps(body.subtitle.model_dump(exclude=set() if body.subtitle.shift else {"shift"})) \
+        if isinstance(body.subtitle, TrackSubtitle) else body.subtitle
     with state.db.connect() as conn:
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
+    keep_tracks(state.db, session.username, media_id, audio, subtitle)
+    return Response(status_code=204)
+
+
+def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtitle: str | None) -> None:
+    """This account's picks in this file (JSON, or "off"; None keeps what was kept). Day 30 round 4: also the found
+    track after the administrator's Find from the player (``media._find_track``). Blocking."""
+    with db.connect() as conn:
         conn.execute(
             "INSERT INTO user_tracks(username, media_id, audio, subtitle, updated_at) VALUES(?,?,?,?,?) "
             "ON CONFLICT(username, media_id) DO UPDATE SET audio=COALESCE(excluded.audio, user_tracks.audio), "
             "subtitle=COALESCE(excluded.subtitle, user_tracks.subtitle), updated_at=excluded.updated_at",
-            (session.username, media_id, audio, subtitle, time.time()))
-    return Response(status_code=204)
+            (username, media_id, audio, subtitle, time.time()))
 
 
 def _subtitle_kept(raw: str | None) -> dict[str, Any] | str | None:
@@ -765,6 +836,15 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     with state.db.connect() as conn:
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
+        kept = None if point >= _continue_line(body.duration) else _kept_point(state, conn, session.username, media_id)
+    if (kept is not None and kept[0] > point and continuing_at(kept[0], kept[1]) and kept[2] < updated_at - SEEK_BACK
+            and not _started_over(state, session.username, media_id, point, updated_at)):
+        # Day 30 (docs/STREAMING.md "Day 30: a short play keeps the place"): a play short of the Continue watching
+        # line never replaces a point on it further on, saved over SEEK_BACK earlier (a seek back to the opening in the
+        # same viewing follows a save moments before); once it has played START_OVER_RUN on, it does (a start over)
+        log.info("a short play kept the earlier resume point",
+                 extra={"media_id": media_id, "kept": round(kept[0], 1), "sent": round(point, 1)})
+        return Response(status_code=204)
     params = (session.username, media_id, point, body.duration, updated_at, 0 if sure else 1, session.digest,
               session.username, 1 if session.username == state.settings.admin_username else 0, session.username)
     record = {"key": [session.username, media_id], "position": point, "duration": body.duration,

@@ -39,8 +39,9 @@ test('focus on a row survives a poll, and an unchanged poll writes nothing', () 
   context.renderTorrents(list, [torrent('d'), ...first.map(t => ({ ...t, progress: 0.5 }))]);
   assert.equal(dom.doc.activeElement, pause);
   assert.deepEqual(list.children.map(r => r.dataset.hash[0]), ['d', 'a', 'b', 'c']);
-  // Day 20 (U20-7, BRAND.md "Day 20: feels bought, not built"): a member reads how far, "50%"; bytes are the admin's.
-  assert.match(dom.$('.torrent-size', list.children[2]).textContent, /^50%$/);
+  // Day 20 (U20-7, BRAND.md "Day 20: feels bought, not built"): a member reads how far; bytes are the admin's. Day 30:
+  // "50% saved" (DOWNLOADS.md "Day 30: Downloads in family words").
+  assert.match(dom.$('.torrent-size', list.children[2]).textContent, /^50% saved$/);
 });
 
 test('active and finished downloads get their own headings, and a row that finishes moves once', () => {

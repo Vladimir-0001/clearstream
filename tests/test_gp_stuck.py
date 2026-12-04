@@ -24,13 +24,12 @@ def _fresh(client) -> None:
     client.app.state.cs.qbit._read_cache.clear()  # qbit.py's one-second read cache
 
 
-def test_keep_pauses_your_own_copy_and_refuses_anyone_elses(authed, family, fake_qbit) -> None:  # noqa: F811
-    # The administrator's own fresh add (THEIRS): kept, paused, recorded.
+def test_keep_keeps_your_own_copy_downloading_and_refuses_anyone_elses(authed, family, fake_qbit) -> None:  # noqa: F811
+    # The administrator's own fresh add (THEIRS): kept and recorded. Day 29 (owner P0): it goes on downloading.
     assert authed.post(f"/api/torrents/{THEIRS}/keep").status_code == 204
-    assert fake_qbit.torrents[THEIRS]["state"] == "stoppedDL" and THEIRS in fake_qbit.torrents
+    assert fake_qbit.torrents[THEIRS]["state"] == "downloading" and THEIRS in fake_qbit.torrents
     assert [(r["username"], r["detail"]) for r in _audit(authed, torrents.KEPT)] == [("admin", THEIRS)]
-    # A member may not keep (pause) someone else's download, joined or not, nor a finished one.
-    fake_qbit.torrents[THEIRS]["state"] = "downloading"
+    # A member may not keep someone else's download, joined or not, nor a finished one.
     _fresh(authed)
     assert family.post(f"/api/torrents/{THEIRS}/keep").status_code == 409
     assert fake_qbit.torrents[THEIRS]["state"] == "downloading"
@@ -60,8 +59,10 @@ def test_front_moves_a_queued_download_up_for_anyone_waiting_on_it(authed, famil
 
 
 def _kept_copy(authed, fake_qbit, *, ago: float) -> float:
-    """THEIRS kept by its adder (the administrator) ``ago`` seconds ago; returns that moment."""
+    """THEIRS kept by its adder (the administrator) ``ago`` seconds ago, and paused at once (day 29: the keep no longer
+    pauses; a copy kept paused before day 29, or paused since); returns that moment."""
     assert authed.post(f"/api/torrents/{THEIRS}/keep").status_code == 204
+    fake_qbit.torrents[THEIRS]["state"] = "stoppedDL"
     at = time.time() - ago
     with authed.app.state.cs.db.connect() as conn:  # the add came a minute before the keep
         conn.execute("UPDATE audit SET created_at=? WHERE action=?", (at, torrents.KEPT))
@@ -119,7 +120,7 @@ def test_availability_marks_your_own_kept_copy_so_play_again_takes_it_back(authe
     assert family.post(f"/api/torrents/{MINE}/keep").status_code == 204
     _fresh(authed)
     rows = {r["hash"]: r for r in family.get(AVAILABILITY).json()["downloads"]}
-    assert rows[MINE].get("kept") is True and rows[MINE]["phase"] == "paused"
+    assert rows[MINE].get("kept") is True and rows[MINE]["phase"] == "downloading"  # day 29: never paused by Back
     assert not any(r.get("kept") for h, r in rows.items() if h != MINE)  # someone else's never
     # The administrator sees it downloading for that member, but it isn't the administrator's own keep.
     assert not any(r.get("kept") for r in authed.get(AVAILABILITY).json()["downloads"])

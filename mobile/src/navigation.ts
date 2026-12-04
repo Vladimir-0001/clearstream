@@ -1,59 +1,19 @@
-// The shell talks to exactly one of these at a time (README "Main by default; Beta for checks we ask for").
-export const SERVERS = {
-  main: "https://nas.example.ts.net:8451",
-  beta: "https://nas.example.ts.net:21339",
-} as const;
-export type Server = keyof typeof SERVERS;
-// Main keeps the owner's progress and the hand-off between screens; beta's database is replaced nightly.
-export const DEFAULT_SERVER: Server = "main";
-export const SERVER_LABEL: Record<Server, string> = {
-  beta: "Beta",
-  main: "Main",
-};
-// Only beta is labelled in the shell's chrome; the everyday server needs no word.
-export const serverBadge = (server: Server): string | null =>
-  server === "beta" ? SERVER_LABEL.beta : null;
-export const isServer = (value: unknown): value is Server =>
-  value === "beta" || value === "main";
-export const otherServer = (server: Server): Server =>
-  server === "beta" ? "main" : "beta";
-// The shell's own storage for the choice; App.tsx backs it with a file in the app's documents.
-export type ChoiceStore = { read(): string | null; write(value: string): void };
-export function loadServer(store: ChoiceStore): Server {
-  try {
-    const saved = store.read()?.trim();
-    return isServer(saved) ? saved : DEFAULT_SERVER;
-  } catch {
-    return DEFAULT_SERVER;
-  }
-}
-export function saveServer(store: ChoiceStore, server: Server): void {
-  try {
-    store.write(server);
-  } catch {
-    // The switch still applies now; only the next launch falls back to main.
-  }
-}
-// Beta is for checks the team asks for: when it fails, offer the one way back instead of a blank page.
-export function unreachable(server: Server): {
-  title: string;
-  text: string | null;
-  action: string;
-  switchTo: Server | null;
-} {
-  return server === "beta"
-    ? {
-        title: "Beta isn’t answering.",
-        text: null,
-        action: "Open Main",
-        switchTo: "main",
-      }
-    : {
-        title: "Can’t reach Clearstream",
-        text: "Check that Tailscale is connected and your NAS is online, then try again.",
-        action: "Try again",
-        switchTo: null,
-      };
+import { isOrigin, Origin, Server } from "./servers";
+export type { Origin } from "./servers";
+export { isOrigin } from "./servers";
+
+// The shell talks to exactly one server at a time (src/servers.ts). When it doesn't answer, say so in its name and
+// offer the other saved server, if there is one, instead of a blank page.
+export function unreachable(
+  server: Server,
+  other: Server | null,
+): { title: string; text: string; action: string; switchTo: Server | null } {
+  return {
+    title: `Can’t reach ${server.name}`,
+    text: "Check that Tailscale is connected (if you use it) and the server is on, then try again.",
+    action: "Try again",
+    switchTo: other,
+  };
 }
 export const ROUTES = [
   "home",
@@ -69,7 +29,6 @@ export const ROUTES = [
 export type Route = (typeof ROUTES)[number];
 export const isRoute = (value: unknown): value is Route =>
   typeof value === "string" && (ROUTES as readonly string[]).includes(value);
-export type Origin = (typeof SERVERS)[Server];
 // Every check takes the chosen origin, so the other server is never trusted at the same time.
 export function trustedPage(value: string, origin: Origin): boolean {
   try {
@@ -161,9 +120,6 @@ export function backScript(origin: Origin): string {
   if (!isOrigin(origin)) throw new Error("Unknown server");
   return `if(location.origin===${JSON.stringify(origin)} && location.pathname==='/'){window.__clearView?.back();}true;`;
 }
-export const isOrigin = (value: unknown): value is Origin =>
-  value === SERVERS.beta || value === SERVERS.main;
-
 // Recovery must remain available if a failed WebView last reported an open modal.
 export const canReload = (modal: boolean, failed: boolean): boolean =>
   failed || !modal;

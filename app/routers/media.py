@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import json
 import logging
 import math
 import mimetypes
+import os
 import time
 from collections.abc import AsyncIterator, Collection, Iterable
 from contextvars import ContextVar
@@ -194,6 +197,16 @@ RESOLVE_TTL = 60.0
 _resolved: dict[tuple[str, str], tuple[float, Path]] = {}
 
 
+
+def _root_answers(root: Path) -> bool:
+    """A media root that is there and lists something: an unmounted drive leaves an empty folder (or none, or an I/O
+    error), the library's own sign of a drive that dropped (app/indexer.py)."""
+    try:
+        with os.scandir(root) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
 def _resolve(state: StateDep, media_id: int, *, poster: bool = False) -> tuple[Path, dict[str, object]]:
     with state.db.connect() as conn:
         row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
@@ -215,8 +228,17 @@ def _resolve(state: StateDep, media_id: int, *, poster: bool = False) -> tuple[P
     except UnsafePathError as exc:
         log.warning("unsafe media path rejected", extra={"media_id": media_id, "reason": str(exc)})
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found") from exc
-    if not path.is_file():
+    try:
+        there = path.is_file()
+    except OSError:  # a dead mount (ENOTCONN, EIO)
+        there = False
+    if not there:
         _resolved.pop(key, None)
+        if not _root_answers(roots[r["root_index"]]):
+            # Day 31 (the merge desk's review of the Play P0): a drive that dropped is not a missing file. A 404
+            # sent the web player to fetch a fresh copy of something still on the NAS; a 503 says try again.
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "Your library drive isn’t answering. Try again soon.", headers={"Retry-After": "30"})
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File is missing; try re-indexing")
     if len(_resolved) > 4096:
         _resolved.clear()
@@ -1036,12 +1058,40 @@ def _media_root(state: StateDep, row: dict[str, object]) -> Path:
 
 
 @router.get("/{media_id}/subtitles", dependencies=[MemberMedia])
-async def subtitle_tracks(media_id: int, state: StateDep, session: SessionDep) -> list[dict[str, object]]:
+async def subtitle_tracks(media_id: int, request: Request, state: StateDep,
+                          session: SessionDep) -> list[dict[str, object]]:
     """Text subtitle tracks inside the file and sidecar subtitle files next to it. Day 28: ``auto`` on the tracks that
-    come on by themselves for this account (``_auto``)."""
+    come on by themselves for this account (``_auto``). Day 30: the account's language first, and ``_finding``'s
+    entry when the file has no full subtitles in it."""
     found = await _subtitle_list(media_id, state)
     lang = await asyncio.to_thread(language.account, state.db, session.username, state.settings.household_language)
-    return _auto(found, lang)
+    tracks = sorted(_auto(found, lang), key=lambda t: (bool(t.get("unavailable")), t.get("language") != lang))
+    return tracks + _finding(tracks, lang, state, administers(request, session, state))
+
+
+FIND_TRACK = "find"  # day 30: the track id that finds subtitles when picked (subtitle_file)
+
+
+def _finding(tracks: list[dict[str, object]], lang: str, state: StateDep, admin: bool) -> list[dict[str, object]]:
+    """Day 30 (the Chrome debug agent: a picture-only film's menu had "no way out"): with a subtitle provider set up
+    and no full text track in the account's language, the administrator's menu offers "Find English subtitles" as a
+    track; picking it finds them (``subtitle_file``) and plays them, with the player's own loading and failure words,
+    so app.js needs no change. A member's menu says the sweep looks for them instead: a member's press would tell the
+    other accounts what they opened (docs/SECURITY.md "Day 28: finding subtitles"; "Day 30")."""
+    from app import connectors, subfinder
+
+    if any(t.get("language") == lang and not t.get("forced") and not t.get("unavailable") for t in tracks):
+        return []
+    if subfinder.provider_from(state.settings, connectors.peek(state)) is None:
+        return []
+    name = subtitles._LANGUAGES.get(lang, lang.upper())
+    if admin:
+        # Round 4 (the desk's BLOCKER): an action, not a language track: no language for a player's own rules to
+        # match (a remembered "en"), and ``action`` keeps it out of automatic picks and warm-ahead (app.js)
+        return [{"id": FIND_TRACK, "language": "", "forced": False, "default": False, "action": "find",
+                 "label": f"Find {name} subtitles"}]
+    return [{"id": "i-find", "language": "", "forced": False, "default": False,
+             "label": f"No {name} subtitles yet", "unavailable": "Library health looks for them every day"}]
 
 
 def _auto(found: list[dict[str, object]], lang: str) -> list[dict[str, object]]:
@@ -1108,12 +1158,14 @@ def _subtitle_reach(state: StateDep, path: Path, mime: str) -> subtitles.Reach:
 
 
 @router.get("/{media_id}/subtitles/{track}.vtt", dependencies=[MemberMedia])
-async def subtitle_file(media_id: int, track: str, state: StateDep, session: SessionDep,
+async def subtitle_file(media_id: int, track: str, request: Request, state: StateDep, session: SessionDep,
                         at: float | None = Query(None, ge=0, le=10_000_000, allow_inf_nan=False,
                                                  description="The playhead in seconds: answer at once with the "
                                                              "cues around it while the rest is read"),
                         ahead: bool = Query(False, description="Warm the window around `at` only (low priority)"),
                         ) -> Response:
+    if track == FIND_TRACK:
+        track = await _find_track(media_id, request, state, session, pressed=not ahead and at is not None)
     path, row = await asyncio.to_thread(_resolve, state, media_id)
     root = (state.settings.cache_dir or state.settings.data_dir / "cache") / "subtitles"
     stamp = (int(row["size"]), float(row["mtime"]))
@@ -1139,8 +1191,58 @@ async def subtitle_file(media_id: int, track: str, state: StateDep, session: Ses
     # A partial answer (a cold file still being read) must not be cached: the player asks again for the rest. The
     # mark follows the header, so only the start is looked at (a whole track can be megabytes).
     partial = subtitles.PARTIAL_NOTE in body[:64].lstrip(b"\xef\xbb\xbf")
-    cache = "no-store" if partial else "private, max-age=3600"
+    cache = "no-store" if partial or request.path_params.get("track") == FIND_TRACK else "private, max-age=3600"
     return Response(body, media_type="text/vtt; charset=utf-8", headers={"Cache-Control": cache})
+
+
+async def _find_track(media_id: int, request: Request, state: StateDep, session: Any, pressed: bool) -> str:
+    """Day 30: the "Find … subtitles" track picked (``_finding``): the administrator's Find subtitles, run now
+    (``health.find_for``), and the id of the found track to serve in its place. Every failure is a 4xx with words the
+    player shows as they are (its ``subFailed``): nothing found, used up, the service refusing. Same-site only: the
+    session cookie is SameSite and a cross-site ``Sec-Fetch-Site`` is refused, so another site can't spend the day's
+    downloads through an administrator's browser."""
+    from app import health, subfinder
+    from app.routers.health import _nothing_found, _title
+
+    if not administers(request, session, state):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Administrator access required")
+    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Find subtitles from Clearstream itself")
+    if not pressed:  # round 4 (the desk's BLOCKER): a warm-ahead (``ahead``) or a fetch with no playhead isn't a press
+        raise HTTPException(status.HTTP_409_CONFLICT, "Find subtitles runs only when picked")
+    lang = await asyncio.to_thread(language.account, state.db, session.username, state.settings.household_language)
+    try:
+        kept = await health.find_for(state, media_id)
+    except HTTPException:
+        raise
+    except subfinder.NothingFound as exc:
+        raise HTTPException(422, await asyncio.to_thread(_nothing_found, state, media_id, exc.languages,
+                                                          exc.fitting)) from exc
+    except (subfinder.NotConfigured, subfinder.OutOfDownloads) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except subfinder.ProviderError as exc:
+        log.warning("subtitle search failed", extra={"media_id": media_id, "error": "ProviderError",
+                                                     "status": exc.status, "detail": str(exc)})
+        raise HTTPException(422, "The subtitle service is busy. Try again in a few minutes." if exc.status == 429
+                            else "The subtitle service didn’t answer. Try again later.") from exc
+    except (OSError, health.CheckFailed) as exc:  # round 4: said, never a 500 the player hides
+        log.warning("subtitle find failed", extra={"media_id": media_id, "error": type(exc).__name__})
+        raise HTTPException(422, "The file couldn’t be read to find subtitles. Try again later.") from exc
+    path, _row = await asyncio.to_thread(_resolve, state, media_id)
+    have = [side.stem for side in await asyncio.to_thread(subfinder.fetched, path)]
+    pick = lang if lang in have else (kept[0] if kept else None)
+    if pick is None:  # all there already (another screen found them a moment ago): the account's own, else any
+        pick = have[0] if have else None
+    if pick is None:
+        raise HTTPException(422, await asyncio.to_thread(_nothing_found, state, media_id, [lang], False))
+    record_done(state.db, session.username, "found-subtitles-for", _title(state, media_id), ",".join(kept) or "none")
+    # Round 4: the found track is kept as this account's pick for the file (the player never saves "find"), so the
+    # next open, here or on another screen, picks it by its id
+    from app.routers.playback import keep_tracks
+
+    await asyncio.to_thread(keep_tracks, state.db, session.username, media_id, None,
+                            json.dumps({"id": f"f{pick}", "language": pick, "forced": False}))
+    return f"f{pick}"
 
 
 @router.get("/{media_id}/poster", response_class=FileResponse, dependencies=[MemberMedia])
@@ -1487,8 +1589,9 @@ async def playback_diagnostic(media_id: int, report: PlaybackDiagnostic, request
     fields["agent"] = fields["agent"][:160]
     # Day 7: a reload after leaving the app and Picture in Picture's own steps are no fault; a refused PiP is.
     # Day 9: a quality step is no fault either; a low that wasn't played is.
-    quiet = report.event in ("start", "left_reload", "resume") or (report.event == "pip" and report.pip != "refused") or (
-        report.event == "quality" and report.quality != "low_failed")
+    quiet = (report.event in ("start", "left_reload", "resume")
+             or (report.event == "pip" and report.pip != "refused")
+             or (report.event == "quality" and report.quality != "low_failed"))
     level = logging.INFO if quiet else logging.WARNING
     log.log(level, "player diagnostic", extra={"media_id": media_id, **{f"diag_{k}": v for k, v in fields.items()}})
     counted = "left_reload" if report.event == "left_reload" else "pip_refused" if report.pip == "refused" else None
@@ -1502,8 +1605,10 @@ async def playback_diagnostic(media_id: int, report: PlaybackDiagnostic, request
         try:
             # Who reported it (day-4 review): one account's report warns only that account until a second one, or
             # the administrator, reports the spot too (health._PLAYED_VISIBLE). Day 7: whether it was the sound.
+            start = report.reason == "unplayable" and report.damaged_at <= health.PLAYED_START_SECONDS
             await asyncio.to_thread(health.report_played, state.db, media_id, report.damaged_at, session.username,
-                                    state.auth.is_admin(session.username), sound=report.trigger == "sound")
+                                    state.auth.is_admin(session.username), sound=report.trigger == "sound",
+                                    start=start)
         except LookupError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found") from exc
     if report.event == "copy_refused" and transcode.apple_client(request.headers.get("user-agent")):
@@ -1611,6 +1716,8 @@ def _qbit_timed_out(exc: QbitUnavailable) -> bool:
 ARRIVING_MIN_S = 8.0  # `arriving` compares with a look at least this old (a look a moment ago says nothing)
 ARRIVING_KEEP_S = 60.0  # looks kept per torrent; past this with no older look, `arriving` is None (not known)
 MOTION_LIST_WAIT = 1.0  # seconds playback-info waits for qBittorrent's torrent list, for `speed` only
+# Day 31 P0: said of a finished copy that can't be read once a press has listed it in Library health (report_played)
+UNPLAYABLE_LISTED = " It’s now listed in Library health, so it can be replaced."
 INDEX_WAIT = 0.5  # day 29 P0: seconds playback-info waits for a direct MP4's index size (`index_bytes`)
 INDEX_BOXES = 16  # top-level boxes walked for it (a QuickTime file can have a few before its moov)
 
@@ -1754,6 +1861,11 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
             return {"mode": "direct", "reason": str(exc), "duration": None, "audio": [], "video": None,
                     "convertible": False}
         info = {"video": None}
+        if exc.transient:  # no proof the copy is bad (a timeout, an I/O error): try again; never marked, never fetched
+            return {"mode": "unreadable", "still_downloading": None, "duration": None, "audio": [], "video": None,
+                    "convertible": False,
+                    "reason": ("Your NAS couldn’t read this file just now. If its drive is waking up, "
+                               "try again in a moment.")}
     if row["kind"] == "video" and info["video"] is None:
         # A partially downloaded file is mostly zeros until its first pieces arrive. Only a file a download is still
         # writing gets that excuse (user team day 3, U5: a finished, damaged file said "It may still be downloading").
@@ -1763,10 +1875,20 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
                 _still_downloading(state, path, row), deadline - time.monotonic())
         except asyncio.TimeoutError:
             still = None  # day 22: within playback-info's qBittorrent wait, as `unknown`
+        # Day 31 P0 (docs/PLAY-NOW.md "Day 31: a copy that can't play"; owner: "idc i pressed play therefore we get
+        # and play"): a finished copy that can't be read is the copy's fault. A press (``play``) records it as a spot
+        # at 0:00 in Library health, as a player's own report would (``report_played``: this account's until a second
+        # one or the administrator reports it), so this account's next Play goes straight to Get & play
+        # (``health.wont_start``) and the caretaker sees it. The web player fetches a fresh copy instead of showing
+        # these words; an app that shows them says what is true and what happens next, never "corrupt".
+        listed = False
+        if still is False and play:
+            with contextlib.suppress(LookupError):
+                listed = await asyncio.to_thread(health.report_played, state.db, media_id, 0, session.username,
+                                                 state.auth.is_admin(session.username), start=True)
         reason = ("This file isn’t playable yet. It may still be downloading." if still
-                  else "This file can’t be read (it may be damaged or in an unsupported format)." if still is False
-                  else "This file can’t be read. If it is still downloading, try again later; otherwise it may be "
-                       "damaged or in an unsupported format.")
+                  else f"This copy can’t be played.{UNPLAYABLE_LISTED if listed else ''}" if still is False
+                  else "This copy can’t be played right now. If it is still downloading, try again in a moment.")
         return {"mode": "unreadable", "reason": reason, "still_downloading": still,
                 "duration": None, "audio": [], "video": None, "convertible": False}
     result = {k: v for k, v in info.items() if k not in ("copy_video", transcode.APPLE_REFUSED)} | {"convertible": True}
@@ -2158,6 +2280,9 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
         seen["error"] = exc.detail
         if pf is not None:
             seen["waited_at"] = partial.gate_for(state).waited_at(pf, 2 * transcode.PROBE_TIMEOUT)
+        if exc.transient:  # the probe never judged the data (the merge desk's review): try again, never the 422 proof
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Your NAS couldn’t read this file just now.",
+                                headers={"Retry-After": "10"}) from exc
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     if force:
         info = info | transcode.FORCED

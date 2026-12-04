@@ -106,7 +106,8 @@ test('P (family path): past the cap, the next copy (a .torrent link, no cap) pla
 // ---------- S: openCompletionPlan's adds
 
 // addRelease moved next to Play's own add (day 27b: Play's add carries `play`), so it is taken from there.
-const sheetBlock = slice('async function openCompletionPlan(', '\nlet activeCardPreview') + slice('function addRelease(', '\nfunction playCandidates(');
+const sheetBlock = slice('async function openCompletionPlan(', '\nlet activeCardPreview') + slice('function addRelease(', '\nfunction playCandidates(')
+  + slice('function plural(', '// A season pack'); // day 29 lean: the page's count helper
 
 function sheetSetup({ rows: count, cap }) {
   const timers = [], adds = [], requests = [], nodes = [], events = new Map();

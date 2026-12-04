@@ -55,7 +55,7 @@ function measure(width, buttons, small = []) {
 const px = (n) => Math.round(n);
 
 test('at 390 px the primary button is alone and full width; the others share one row under it', { skip: !CHROME && 'no Chromium' }, () => {
-  for (const names of [['Get & play', 'My List', 'Trailer'], ['Play S1 E1', 'My List', 'Follow', 'Trailer']]) {
+  for (const names of [['Get & play', 'My List', 'Trailer']]) { // a show's hero, its Auto-get read from the app: below
     const m = measure(390, names);
     const [primary, ...rest] = m.buttons;
     assert.ok(Math.abs(primary.width - m.row.width) <= 1, `${names[0]}: ${px(primary.width)} of ${px(m.row.width)} px (before: half, beside My List)`);
@@ -72,15 +72,15 @@ test('at 390 px a lone "Choose a version" starts under its heading, not centred'
 });
 
 test('guard: at 1440 px the buttons are one row, as before', { skip: !CHROME && 'no Chromium' }, () => {
-  const m = measure(1440, ['Play S1 E1', 'My List', 'Follow', 'Trailer']);
+  const m = measure(1440, ['Play S1 E1', 'My List', 'Trailer']);
   assert.ok(m.buttons.every((b) => Math.abs(b.top - m.buttons[0].top) <= 1), 'one line on a desktop');
   assert.ok(m.buttons[0].width < 300, 'the primary keeps its own width');
 });
 
 test('the desk\'s review: at 320-390 px no button\'s words spill out of it ("Following", a fourth button)', { skip: !CHROME && 'no Chromium' }, () => {
   for (const width of [320, 360, 390]) {
-    for (const [names, small] of [[['Play S1 E1', 'My List', 'Following', 'Trailer'], []],
-      [['Resume S3 E4', 'My List', 'Following', 'Trailer'], ['Start over']],
+    for (const [names, small] of [[['Play S1 E1', 'My List', 'Trailer'], []],
+      [['Resume S3 E4', 'My List', 'Trailer'], ['Start over']],
       [['Get & play', 'My List', 'Trailer'], ['Check again']]]) {
       const m = measure(width, names, small);
       assert.deepEqual(m.spill, [], `${width} px, ${[...names, ...small].join(', ')}: words spill out of ${m.spill.join(', ')}`);
@@ -139,3 +139,46 @@ test('round 2: at 1440 px a show\'s episodes take the sheet\'s width, with order
   assert.ok(Math.abs(m.buttons[0].right - m.buttons[1].right) < 1, 'available and missing episode actions align');
   assert.equal(m.sticky, 'sticky', 'the season picker stays in reach while the list scrolls');
 });
+
+// Round 10 area 5 (lead, Batch D): a show's hero in the app itself, Auto-get as setFollowState draws it (its words and
+// name read from the page, never written here), off and on, at 320, 375 (iPhone SE/mini) and 390 px: Play alone, the
+// rest on one row under it, no words spilling. At 380 px and under Auto-get is its icon alone, named.
+const { launch, chrome } = require('./sheet_browser.js');
+const SHOW = { id: 'tt0000060', kind: 'series', title: 'Layout Show', year: '2020', description: '', poster: null, backdrop: null,
+  rating: '', runtime: '50 min', genres: [], cast: [], directors: [], trailer: 'https://example.test/trailer',
+  episodes: [{ season: 1, episode: 1, title: 'Pilot', released: '2020-01-01T00:00:00Z', overview: '', still: null }] };
+const NOTHING = { local: [], downloads: [], downloads_error: null, indexing: false, checked_at: 0, version: 'v1', episodes: [], summary: null };
+for (const following of [false, true]) {
+  test(`a show's hero at 320, 375 and 390 px, Auto-get ${following ? 'on' : 'off'} as the app draws it: one row under Play`,
+    { skip: !chrome() && 'no Chrome or Chromium' }, async () => {
+      for (const width of [320, 375, 390]) {
+        const b = await launch({ viewport: { width, height: 800 }, mobile: true, answers: {
+          [`/api/entertainment/title/series/${SHOW.id}`]: SHOW, [`/api/entertainment/availability/series/${SHOW.id}`]: NOTHING,
+          '/api/follows': following ? [{ title_id: SHOW.id, title: SHOW.title, kind: 'series', quality: 'auto', backfill: false, followed_at: 1764720000 }] : [],
+        } });
+        try {
+          await b.open(`#/title/series/${SHOW.id}`);
+          const m = await b.waitFor((on) => {
+            const row = document.querySelector('#title-dialog[open] .hero-actions');
+            const follow = row?.querySelector('.btn-follow');
+            if (!follow || row.querySelector('.is-pending') || follow.ariaLabel !== (on ? 'Auto-get: on' : 'Auto-get new episodes')) return null;
+            const box = (el) => { const r = el.getBoundingClientRect(); return { top: Math.round(r.top), left: r.left, right: r.right, width: r.width }; };
+            const buttons = [...row.querySelectorAll('.btn')];
+            return { row: box(row), buttons: buttons.map(box), words: follow.textContent.trim(), shown: follow.scrollWidth,
+              spill: buttons.filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.textContent.trim()) };
+          }, { what: `the hero at ${width} px with Auto-get ${following ? 'on' : 'off'}` }, following);
+          const [primary, ...rest] = m.buttons;
+          assert.equal(rest.length, 3, 'My List, Auto-get, Trailer');
+          assert.ok(rest.every((x) => x.top === rest[0].top) && rest[0].top > primary.top,
+            `${width} px: one row under Play (tops ${rest.map((x) => x.top).join('/')}; before: Trailer on a third row at 375 px)`);
+          assert.ok(rest.every((x) => x.left >= m.row.left - 1 && x.right <= m.row.right + 1), `${width} px: within the row`);
+          assert.deepEqual(m.spill, [], `${width} px: words spill out of ${m.spill.join(', ')}`);
+          assert.equal(m.words, 'Auto-get', 'the words in the page (the icon alone shows them at no size)');
+          if (width <= 380) assert.ok(rest[1].width <= 44, `${width} px: Auto-get is its icon alone (${rest[1].width} px)`);
+          else assert.ok(rest[1].width > 60, `${width} px: Auto-get shows its words`);
+        } finally {
+          await b.close();
+        }
+      }
+    });
+}

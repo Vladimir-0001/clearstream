@@ -26,6 +26,7 @@ async function episode({ catalog = async () => title, display = named } = {}) {
     pressPlay: async (...args) => played.push(args),
   } });
   vm.runInContext(harness.between('const UP_NEXT_SECONDS', '// A show\'s episodes on disk in words'), t.ctx);
+  vm.runInContext(harness.between('// Season, then episode order', '// An episode row'), t.ctx); // nextEpisodeAfter's sort
   const api = t.ctx.api;
   t.ctx.api = (url, opts) => url.endsWith('/display') ? Promise.resolve(display)
     : url.endsWith('/credits') ? Promise.resolve({ start: credits, duration }) : api(url, opts);

@@ -91,7 +91,8 @@ presses of ▶ are one +50 s seek, not five restarts.
   render first; the recommendation rows join when the catalog answers.
 - **Grids** for Films, Series and My List.
 - **Search.** On-screen keyboard plus live results (350 ms after the last key): matches in
-  the library first, then catalog titles under "Not downloaded yet: Get & play on its page" (day 27).
+  the library first, then catalog titles under "Not downloaded yet: Get & play on its page" (day 27). Day 30: when the
+  catalog answered a respelled name (`corrected`), "Showing results for “…”" above the groups.
 - **Title page.** Backdrop, title, meta line, overview, cast and director; Play / Resume
   (with the episode and time), Start over, Versions (several files), My List; library
   health warnings (`/api/media/{id}/health`); for series, season chips and an episode rail
@@ -111,14 +112,15 @@ presses of ▶ are one +50 s seek, not five restarts.
   of the film drawn as a lighter band, a target marker and a bubble ("1:07 · On this TV ·
   instant" when the target is stored), Play/Pause, ∓10 s, Audio, Subtitles, Start over,
   Next episode, and a status line ("3:12 ahead on this TV · 196 MB · hls.js + greedy
-  cache"). Subtitles are WebVTT from the server rendered in large type. Near the end of an
+  cache"). Subtitles are WebVTT from the server rendered in large type, in the account's look from Settings (size
+  S/M/L, background none/shadow/box; day 30, [UI.md "Day 30: the TV catches up"](../../docs/UI.md)). Near the end of an
   episode, an "Up next" card counts down 10 s (Next episode / Watch credits).
   Day 9: a measured slow link says so ("Your connection is slower than this film needs (350 kbit/s of 1.2 Mbit/s)…"),
   Auto steps down once to the NAS's lower quality after 15 s of such waiting within a minute, and a Quality button
   (Auto / Lower) is the way back ([PLAY-NOW.md](../../docs/PLAY-NOW.md) "Day 9: apps"). A Lower the NAS can't start,
   Auto's or the viewer's, goes on at the film's own quality at the same spot and the menu says Auto ("Day 9 review
   fixes (apps)").
-- **Settings.** Account and sign-out (it also forgets this account's soundtrack picks per show), greedy cache on/off, space for downloaded video
+- **Settings.** Account with the person's picture (day 30, as on Who's watching) and sign-out (it also forgets this account's soundtrack picks per show and its kept picture), greedy cache on/off, space for downloaded video
   (Automatic, 0.5–8 GB), what is stored now, what the TV offers, Clear downloaded video,
   player engine (hls.js or the TV's own HLS player), the last press-to-picture time, version.
 
@@ -165,7 +167,7 @@ local server the repo's Python requirements and ffmpeg. Nothing is installed int
 ```sh
 cd clearstream-nas/apps/tv-web
 npm install                      # acorn, for the old-Chromium syntax test
-npm test                         # node --test tests/*.test.js: 342 tests on day 27 (+10 in getplay27.test.js, Get & play from the TV); 139 tests on day 10 (day 10: +4 in leave10.test.js, the session parked as the TV leaves the app with the film paused and the leave's words on return; +8 in resume10.test.js, the show's Play by the web sheet's rule, its episode readable on the teal button, and the first focus on Play under a still pointer (clearstream-nas/docs/EPISODES.md "Day 10: resuming a show"); day 9 review fixes: +2 in quality9 and followup9.test.js, a Lower the viewer chose that the NAS refuses, and Sign out forgetting the account's soundtrack picks; day 9 follow-up: +12 in followup9.test.js, the user team's search heads and badges, the soundtrack carried to the next episode, the player's words and clock, Resume on the title page; day 9: +10 in quality9 and next9.test.js, a lower quality on a slow link and the server's next: null; day 8: +12 in screens8, signin8 and next8.test.js, Play here instead, device sign-in in a disk stall, the server's next episode; day 7: +8 in day7.test.js, outside pauses and the damage report; day-6 review fixes: +3 in encoder.test.js), 9 of them pause.test.js (day 6, U6-1: a paused film stays paused after a restart; docs/PLAY-NOW.md) (acorn for compat.test.js: NODE_PATH=~/.cache/clearstream-apps/tv-web/tools/node_modules)
+npm test                         # node --test tests/*.test.js: 362 tests on day 30 (+11 in catchup30.test.js, the account's subtitle look and picture, search's respelled line, Home's spill); 342 tests on day 27 (+10 in getplay27.test.js, Get & play from the TV); 139 tests on day 10 (day 10: +4 in leave10.test.js, the session parked as the TV leaves the app with the film paused and the leave's words on return; +8 in resume10.test.js, the show's Play by the web sheet's rule, its episode readable on the teal button, and the first focus on Play under a still pointer (clearstream-nas/docs/EPISODES.md "Day 10: resuming a show"); day 9 review fixes: +2 in quality9 and followup9.test.js, a Lower the viewer chose that the NAS refuses, and Sign out forgetting the account's soundtrack picks; day 9 follow-up: +12 in followup9.test.js, the user team's search heads and badges, the soundtrack carried to the next episode, the player's words and clock, Resume on the title page; day 9: +10 in quality9 and next9.test.js, a lower quality on a slow link and the server's next: null; day 8: +12 in screens8, signin8 and next8.test.js, Play here instead, device sign-in in a disk stall, the server's next episode; day 7: +8 in day7.test.js, outside pauses and the damage report; day-6 review fixes: +3 in encoder.test.js), 9 of them pause.test.js (day 6, U6-1: a paused film stays paused after a restart; docs/PLAY-NOW.md) (acorn for compat.test.js: NODE_PATH=~/.cache/clearstream-apps/tv-web/tools/node_modules)
 
 # Local server with synthetic media (own venv, nice 19, port from appdir):
 python3 -m venv ~/.cache/clearstream-apps/tv-web/venv && \

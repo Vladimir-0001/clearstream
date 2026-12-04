@@ -1,0 +1,1 @@
+Day 31, P2 (fixed: catalog._ascii_int). str.isdigit passed it, int() refused it: the whole indexer answer lost.

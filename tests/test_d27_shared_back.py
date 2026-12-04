@@ -118,15 +118,17 @@ def test_back_on_a_copy_kept_alone_never_pauses_it_once_b_resumes_it(show, fake_
     _ask(a, digest)
     _settle(a)
     assert a.post(f"/api/torrents/{digest}/keep").status_code == 204
-    assert fake_qbit.torrents[digest]["state"] == "stoppedDL", "kept alone: paused as before"
+    # Day 29 (owner P0): kept alone, it goes on downloading (it was paused)
+    assert not fake_qbit.torrents[digest]["state"].startswith(("stopped", "paused")), "kept alone: still downloading"
     _, joined = _press(b, fake_qbit, media_root)
     assert joined["joined"] is True
     assert b.post(f"/api/torrents/{digest}/resume").status_code == 204
     since = _since(fake_qbit)
     _ask(b, digest)
     _settle(b)
-    assert _work(fake_qbit, since) == ["force on"], "forced for B's wait, and never paused again"
-    assert fake_qbit.torrents[digest]["state"] == "forcedDL"
+    # Review (merge desk): exact, so a force on followed by a force off or a stop fails too (B's /resume forced it)
+    assert _work(fake_qbit, since) == [], "already forced for B's wait, and never paused or released"
+    assert fake_qbit.torrents[digest].get("force_start") is True  # (the fake's /start reads "downloading")
     fake_qbit.per_read = 2
     assert _ready(b, digest) is not None
 
@@ -178,13 +180,13 @@ def test_member_a_b_back_does_the_same_for_a_and_nothing_to_b_with_caps_at_1(
     shared = keep(digest)
     assert watch._play_stages(state)[digest] == entry, "B's wait is as it was"
     assert shared[2] == [], "no work on B's copy"
-    # The same keep with nobody else on the copy: the same answer, and the pause.
+    # The same keep with nobody else on the copy: the same answer. Day 29: no pause either, so the same work (none).
     with state.db.connect() as conn:
         conn.execute("DELETE FROM submissions WHERE username='member-b'")
     torrents.invalidate_downloads_view()
     _fresh(a)
     alone = keep(digest)
-    assert alone[2] == ["stop"]
+    assert alone[2] == []
     assert (shared[0], shared[1], shared[3]) == (alone[0], alone[1], alone[3][:1]) == (
         204, b"", [("member-a", torrents.KEPT)])
 

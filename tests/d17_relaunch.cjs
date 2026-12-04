@@ -341,7 +341,8 @@ const larchmere = (position) => ({ media: media(7, '9 Larchmere Road.mp4'), posi
 const snapshot = (over = {}) => ({ v: 1, user: 'owner', at: NOW - 60000, hero: { id: 'tt8100018', kind: 'movie', title: 'Hollow Part Two' },
   continue: [larchmere(5820)], ups: [], picks: { for_you: [{ id: 'tt1', kind: 'movie', title: 'A Pick' }], personalized: true }, ...over });
 
-function app({ inApp = true, hash = '', stored = {}, username = null } = {}) {
+// `warm`: a start again in the same session (boot.js's "warm" on <html>, day 29 round 9); false is a cold start.
+function app({ inApp = true, hash = '', stored = {}, username = null, warm = true } = {}) {
   const ids = ['boot', 'appbar', 'tabbar', 'main', 'view-home', 'view-movies', 'continue-shelf', 'home-shelves', 'home-hero', 'login-error'];
   const els = Object.fromEntries(ids.map((id) => [`#${id}`, new El(id, id.startsWith('view-') ? `view ${id}` : '')]));
   els['#appbar'].hidden = els['#tabbar'].hidden = els['#view-home'].hidden = els['#view-movies'].hidden = true;
@@ -360,7 +361,9 @@ function app({ inApp = true, hash = '', stored = {}, username = null } = {}) {
     location: { hash }, localStorage: local, sessionStorage: session, Date: { now: () => NOW },
     history: { state: null, replaceState(state, _t, url) { this.state = state; ctx.location.hash = url; calls.replace.push(url); } },
     window: { scrollY: 0, addEventListener: listen('window:'), removeEventListener: unlisten('window:') },
-    document: { hidden: false, body, addEventListener: listen(''), removeEventListener: unlisten('') },
+    document: { hidden: false, body, addEventListener: listen(''), removeEventListener: unlisten(''),
+      documentElement: { classList: { contains: (c) => c === 'warm' && warm } } },
+    launchDone: () => { calls.launched = (calls.launched || 0) + 1; },
     navigator: { onLine: true },
     // The session check's surroundings (startApp): the real ones are tested in their own files.
     refreshSession: async () => { const a = ctx.sessionAnswer; if (a instanceof Error) throw a; return a; },
@@ -405,11 +408,21 @@ function app({ inApp = true, hash = '', stored = {}, username = null } = {}) {
 const cards = (root) => root.all('card');
 const meta = (card) => card.querySelector('.card-meta').textContent;
 
+test('R9. a cold relaunch plays the launch over the remembered Home: it ends with the session check, at most 1.2 s', () => {
+  const a = app({ stored: { 'clearstream.home-snapshot': snapshot() }, warm: false });
+  assert.equal(a.painted(), 'owner', 'the remembered Home is painted beneath, as before');
+  assert.ok(!a.els['#boot'].removed, 'before: the splash was taken away at once, so a cold start had no launch');
+  const cap = a.calls.timers.find((t) => t.ms === 1200);
+  assert.ok(cap, 'at most 1.2 s: a slow answer still shows Home');
+  cap.fn();
+  assert.equal(a.calls.launched, 1);
+});
+
 test('a relaunch paints the remembered Home at once, inert and saying "Updating…" until the server answers', () => {
   const a = app({ stored: { 'clearstream.home-snapshot': snapshot() } });
   // paintSnapshot ran as app.js was evaluated (bootPainted), before the session check is even asked for.
   assert.equal(a.painted(), 'owner');
-  assert.ok(a.els['#boot'].removed, 'no splash, no skeleton');
+  assert.ok(a.els['#boot'].removed, 'no splash, no skeleton (a warm start: the launch played already this session)');
   assert.deepEqual([a.els['#appbar'].hidden, a.els['#tabbar'].hidden, a.els['#view-home'].hidden, a.els['#view-movies'].hidden], [false, false, false, true]);
   assert.equal(a.nav[0].attrs['aria-current'], 'page');
   assert.deepEqual([a.els['#main'].inert, a.els['#appbar'].inert, a.els['#tabbar'].inert], [true, true, true], 'nothing can be pressed yet');

@@ -506,7 +506,7 @@ def match_release(
         return Rejection("wrong_episode", "Individual episode, not a season pack")
     if episodes:
         if seasons != [target.season] or target.episode not in episodes:
-            label = f"S{seasons[0]:02d}E{episodes[0]:02d}" if seasons else "another episode"
+            label = f"S{seasons[0]} E{episodes[0]}" if seasons else "another episode"  # round 13: one form
             return Rejection("wrong_episode", f"Different episode ({label})")
         return Match("episode" if len(episodes) == 1 else "multi", seasons, episodes, confidence, reason, quality,
                      year_differs=odd_year)
@@ -666,49 +666,86 @@ def original_language(country: str) -> str | None:
     return COUNTRY_LANGUAGE.get(country.split(",")[0].strip()) if country else None
 
 
-def _pick_order(r: dict[str, Any], original: str | None) -> tuple[bool, bool, bool, int]:
-    """Watchable language first, then someone sharing it, then 5+ sharing, then the smallest file."""
+# Day 32, round 2 of the stranger walkthrough: "Recommended" for Night of the Living Dead (1968) was "[colorised, 4k,
+# 60FPS]" (its "4k" the only resolution among the Internet Archive's plain copies), and a 58 GB copy waited behind it.
+# A copy tagged as made into something else (colourised, upscaled, frame-interpolated, "AI enhanced") goes after the
+# film as made, from any source. A frame rate alone is no tag (#412 review N2: Gemini Man, The Hobbit and Billy Lynn
+# were made at 60, 48 and 120 fps).
+ALTERED = re.compile(r"(?<![a-z])(colou?ri[sz](ed|ation)|upscal\w*|interpolat\w*|ai[ ._-]?(enhanced|upscaled?))"
+                     r"(?![a-z])", re.IGNORECASE)
+# The size rule is the bundled public-domain sources' only (#412 review S1, the lead): an archive.org item is every
+# format of the film in one torrent, so its size says little about its picture. An indexer's 60-95 GB UHD remux is a
+# real disc and keeps its place. Never when the runtime is unknown (a guess makes any remux look huge).
+HUGE_MBPS = 80.0
+
+
+def altered(r: dict[str, Any], prefer: str = "balanced", runtime: str = "") -> bool:
+    """A copy tagged colourised, upscaled or interpolated; or, from a bundled public-domain source with a known runtime
+    and except for "Prefer best quality", one above HUGE_MBPS."""
+    if ALTERED.search(str(r.get("title") or "")):
+        return True
+    if prefer == "quality" or runtime_minutes(runtime, r.get("kind") or "") is None:
+        return False
+    from app.grab import bundled_ids  # here: app.grab reads the sources at its import
+
+    rate = bitrate(r, runtime) if r.get("provider") in bundled_ids() else None
+    return rate is not None and rate > HUGE_MBPS
+
+
+def _pick_order(r: dict[str, Any], original: str | None, prefer: str = "balanced",
+                ours: str | None = None) -> tuple[bool, bool, bool, int]:
+    """Watchable language first, then someone sharing it, then 5+ sharing, then the smallest file. Day 31 (``prefer``,
+    ``ours``: Settings' Get & play preferences, ``preferences``): the last place is the most shared, or the biggest file
+    (best quality), instead; a copy tagged with the household's language (``ours``) is watchable too."""
     seeds = r["seeders"]
-    understood = r["english"] or (original is not None and original in r.get("languages", []))
-    return (not understood, seeds == 0, not (seeds or 0) >= GOOD_SEEDERS, r["size_bytes"] or 1 << 62)
+    understood = r["english"] or (original is not None and original in r.get("languages", [])) or (
+        ours is not None and ours in r.get("languages", []))
+    size = r["size_bytes"] or 1 << 62
+    last = -(seeds or 0) if prefer == "seeders" else -(r["size_bytes"] or 0) if prefer == "quality" else size
+    return (not understood, seeds == 0, not (seeds or 0) >= GOOD_SEEDERS, last)
 
 
-WEAK_SEEDERS = 10  # day 27 lead decision: a Recommended copy with fewer sharing it than this ...
-HEALTHY_TIMES, HEALTHY_SEEDERS = 5, 20  # ... gives way to one with 5 times as many and at least 20
-LIGHTER_TIMES, LIGHTER_SHARE = 3, 0.6  # day 29: or 3 times as many (and 20) on a file at most 60 % of its size
+# Day 31 (docs/LIBRARY-CARETAKER.md "Get & play preferences"; owner: "maybe even add riptide configuration or quick
+# settings like prefer size prefer seeders prefer x"): the administrator's one choice for the household, kept in the
+# settings table by app/caretaker.py and set here at start and on each change. "balanced" is the rule above, unchanged
+# (tests/test_d31_caretaker.py's guard). ``language``: the household's language, or None (English, or the choice off);
+# English adds nothing, as an untagged copy already counts as English.
+PREFERENCES = ("balanced", "smaller", "seeders", "quality")
+_RESOLUTION_BY = {"smaller": ["720", "1080", "sd", "2160", "unknown"],
+                  "quality": ["2160", "1080", "720", "sd", "unknown"]}
+LANGUAGE_NAMES = {"fr": "French", "de": "German", "it": "Italian", "es": "Spanish", "hi": "Hindi", "ru": "Russian",
+                  "ja": "Japanese", "ko": "Korean", "pl": "Polish", "pt": "Portuguese", "tr": "Turkish",
+                  "sv": "Swedish", "da": "Danish", "zh": "Chinese", "ar": "Arabic", "nl": "Dutch"}
+preferences: dict[str, str | None] = {"prefer": "balanced", "language": None}
 
 
-def _far_healthier(r: dict[str, Any], lead: dict[str, Any], weak: int) -> bool:
+def prefer(choice: str, language: str | None) -> None:
+    """Set the household's Get & play preference (``PREFERENCES``) and language code (None: none)."""
+    preferences.update(prefer=choice if choice in PREFERENCES else "balanced",
+                       language=LANGUAGE_NAMES.get(language or ""))
+
+
+# Day 27 lead decision: a Recommended copy with fewer sharing it than this is weak. Day 29 P0: exactly 10 is not weak
+# (films whose first copy had 10-19 seeders were ready in a median 30.2 s, as with 20+; 5-9 took 50.1 s).
+WEAK_SEEDERS = 10
+HEALTHY_TIMES, HEALTHY_SEEDERS = 5, 20  # a weak lead gives way to one with 5 times as many and at least 20 ...
+LIGHTER_TIMES, LIGHTER_SHARE = 3, 0.6  # day 29: or 3 times as many (and 20) on a file at most 60 % of its size ...
+SAME_SIZE = 1.1  # ... day 29 P0: or of its own tier at most 10 % bigger (smallest-first led by a few MB)
+
+
+def _far_healthier(r: dict[str, Any], lead: dict[str, Any], same_tier: bool) -> bool:
     """Day 29 (docs/GET-AND-PLAY.md "Day 29: the lighter healthy copy"): the owner saw Riptide pick "bigger files with
     less seeders". The real-download measures agree: a 2.0 GB 1080p with 6 seeders led over a 0.83 GB 720p with 25,
-    and took 61-162 s. A smaller file needs fewer bytes for the same seconds of film, so it counts as seeders do."""
-    seeds = r["seeders"] or 0
+    and took 61-162 s. A smaller file needs fewer bytes for the same seconds of film, so it counts as seeders do. Day 29
+    P0: a copy of the lead's tier and about its size is the same bytes at the same quality, so 3 times the seeders do
+    (a 1.85 GB 1080p with 7 led a 1.86 GB one with 26)."""
+    seeds, weak = r["seeders"] or 0, lead["seeders"] or 0
     if seeds < HEALTHY_SEEDERS:
         return False
     size, heavy = r["size_bytes"], lead["size_bytes"]
     return seeds >= HEALTHY_TIMES * weak or (
-        bool(size and heavy) and seeds >= LIGHTER_TIMES * weak and size <= LIGHTER_SHARE * heavy)
-
-
-def _healthier(choices: list[dict[str, Any]], best: dict[str, Any], original: str | None) -> dict[str, Any]:
-    """Day 27 (docs/GET-AND-PLAY.md "Day 27: Get & play speed", cause 3; ROADMAP lead decisions): production's
-    Recommended copy twice had 5-7 seeders and died, over a copy with 72-143 that then started in 22-24 s. When the
-    lead has fewer than WEAK_SEEDERS, a copy in the same tier or the one just below (TIER_ORDER, never unknown or a
-    cam) that is far healthier (``_far_healthier``) leads instead: fast before perfect (PRODUCT.md, 2).
-    Returns the choice to recommend, with that copy as its release."""
-    lead = best["release"]
-    weak = lead["seeders"] or 0
-    if weak >= WEAK_SEEDERS:
-        return best
-    # Lead decision (day 27): a copy of unknown quality is never swapped in, nor a cam: it may be junk or a cam
-    below = TIER_ORDER[TIER_ORDER.index(best["tier"]) + 1] if best["tier"] in TIER_ORDER[:-3] else None
-    pool = [(c, r) for c in choices if c["tier"] in (best["tier"], below) and c["tier"] not in ("unknown", "cam")
-            for r in (c["release"], *c["alternates"])
-            if _far_healthier(r, lead, weak) and not _pick_order(r, original)[0]
-            and not (r.get("confidence") or {}).get("year_differs")]
-    if not pool:
-        return best
-    return _promote(*max(pool, key=lambda cr: (cr[1]["seeders"], cr[0] is best)))
+        bool(size and heavy) and seeds >= LIGHTER_TIMES * weak
+        and size <= (SAME_SIZE if same_tier else LIGHTER_SHARE) * heavy)
 
 
 def _promote(choice: dict[str, Any], r: dict[str, Any]) -> dict[str, Any]:
@@ -725,40 +762,129 @@ def _promote(choice: dict[str, Any], r: dict[str, Any]) -> dict[str, Any]:
 HEAVY_MBPS = 4.5  # a lead above this (2x the typical 1080p) ...
 LIGHT_SHARE = 0.5  # ... gives way to an HD copy at most this share of its bitrate (and not heavy itself)
 LIGHT_FLOOR_MBPS = 0.6  # review: nor below this (a 0.15 GB "720p" film with 500 seeders is a fake or a cut rip)
+WEAK_CONVERTED_MBPS = 2 * HEAVY_MBPS  # day 30: a weak, converted lead's far healthier as-is copy may be this heavy
 HD = ("1080", "720")  # good quality: never sd, unknown or a cam (day 27), nor 4K (start cost; 0 of 3 measured wins)
 FALLBACK_MINUTES = {"movie": 103, "episode": 49}  # production's catalog medians (470 films, 134 shows), runtime unknown
 
 
+_ISO_RUNTIME = re.compile(r"P(?:\d+D)?T(?:(\d+)H)?(?:(\d+)M)?(?:\d+(?:\.\d+)?S)?$", re.I)
+_CLOCK_RUNTIME = re.compile(r"(\d+):([0-5]\d)(?::[0-5]\d)?$")
+_UNIT_RUNTIME = re.compile(r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)(?![a-z])", re.I)
+_HOURS_THEN_BARE = re.compile(r"(\d+)\s*(?:hours?|hrs?|h)\s*(\d{1,2})$", re.I)  # "1h50": its minutes unmarked
+
+
+# Day 30 (Riptide round 4): a runtime outside this range for its kind is the catalog's mistake, not the film's. A series
+# read "1 min" in production (getplay-d12528f BUG-runtime-1min.md): every copy then looked 49 times heavier.
+PLAUSIBLE_MINUTES = {"movie": (10, 600), "episode": (3, 300)}
+
+
+def runtime_minutes(runtime: str, kind: str = "") -> int | None:
+    """The catalog's runtime in whole minutes, or None when it gives none, or (``kind`` "movie" or "episode", day 30)
+    a number outside PLAUSIBLE_MINUTES. Production's catalog writes "154 min" (603 of
+    623 cached titles on 2026-12-02; 2 series write "16S min"), but a source may write "1h 50min", "2h", "1:50" or ISO
+    "PT1H50M". Day 29 P0 round 2: only the first number was read, so "1h 50min" was 1 minute, and every copy of that
+    title looked 110 times heavier to ``_lead`` and to the race's bitrate (``watch``). Seconds are dropped. Only the
+    first of several runtimes ("90 min / 1h 30min", "100 min, 110 min") is read (the desk's NIT: they were added up)."""
+    text = re.split(r"[/,;|(]", runtime or "", maxsplit=1)[0].strip()
+    if m := _ISO_RUNTIME.match(text):
+        minutes = int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+    elif m := _HOURS_THEN_BARE.match(text) or _CLOCK_RUNTIME.match(text):
+        minutes = int(m.group(1)) * 60 + int(m.group(2))
+    elif units := _UNIT_RUNTIME.findall(text):
+        minutes = round(sum(float(n) * (60 if u[0].lower() == "h" else 1) for n, u in units))
+    else:
+        minutes = int(m.group(1)) if (m := re.match(r"(\d+)", text)) else 0
+    low, high = PLAUSIBLE_MINUTES.get(kind, (1, 1 << 30))
+    return minutes if low <= minutes <= high else None
+
+
 def bitrate(r: dict[str, Any], runtime: str = "") -> float | None:
-    """A film's or one episode's Mbit/s: its size over the catalog's runtime ("103 min"), or FALLBACK_MINUTES. None
-    for a pack, several episodes in one file, or no size."""
+    """A film's or one episode's Mbit/s: its size over the catalog's runtime (``runtime_minutes``, a plausible one), or
+    FALLBACK_MINUTES. None for a pack, several episodes in one file, or no size."""
     minutes = FALLBACK_MINUTES.get(r.get("kind") or "")
     if not r.get("size_bytes") or minutes is None:
         return None
-    if (m := re.match(r"\s*(\d+)", runtime or "")) and int(m.group(1)) > 0:
-        minutes = int(m.group(1))
+    minutes = runtime_minutes(runtime, r.get("kind") or "") or minutes
     return r["size_bytes"] * 8 / (minutes * 60) / 1e6
 
 
-def _lighter(choices: list[dict[str, Any]], best: dict[str, Any], original: str | None,
-             runtime: str) -> dict[str, Any]:
-    """A heavy HD lead (above HEAVY_MBPS) gives way to the best HD copy at most LIGHT_SHARE of its bitrate that starts
-    without converting and is shared by at least as many (5 at least, 20 at most needed), the best shared. (A light
-    copy of the lead's own tier with 5+ seeders led it already.) The owner's "bigger files with less seeders": a 17 GB
-    1080p with 9 seeders took 75-256 s."""
+def _slow(r: dict[str, Any], runtime: str) -> list[str]:
+    """What makes a copy start slowly: ``weak`` (fewer than WEAK_SEEDERS sharing it), ``heavy`` (above HEAVY_MBPS) and
+    ``converted`` (``start_cost``: converted at play, or above 1080p)."""
+    rate = bitrate(r, runtime)
+    return [why for why, yes in (("weak", (r["seeders"] or 0) < WEAK_SEEDERS),
+                                 ("heavy", rate is not None and rate > HEAVY_MBPS),
+                                 ("converted", start_cost(r) > 0)) if yes]
+
+
+def _sooner(r: dict[str, Any], tier: str, lead: dict[str, Any], lead_tier: str, slow: list[str],
+            runtime: str) -> list[str]:
+    """Why ``r`` (of ``tier``) starts sooner than the slow tier lead, or [] when it doesn't. It must be no slower in any
+    way: as well shared (5 at least, 10 at most needed), no costlier to start, and neither heavy nor below
+    LIGHT_FLOOR_MBPS (a fake or a cut rip). And it must cure one of the lead's slownesses: ``healthier`` than a weak
+    lead (``_far_healthier``), ``lighter`` than a heavy one (LIGHT_SHARE of its bitrate at most), or ``direct``: it
+    plays as it is where the lead must be converted, and is well shared itself (WEAK_SEEDERS). Only ``healthier``
+    reaches below HD (a weak 720p's SD copy, as on day 27)."""
+    seeds, rate = r["seeders"] or 0, bitrate(r, runtime)
+    # Day 30: at most WEAK_SEEDERS needed (was 20): films were ready in a median 30.2 s with 10-19 seeders and 33-35 s
+    # with 20+, so a 12-seeder episode that plays as it is starts as soon as a 21-seeder one that must be converted
+    # (getplay-d12528f: 3 of 11 pack episodes kept such a converted lead).
+    if seeds < max(GOOD_SEEDERS, min(lead["seeders"] or 0, WEAK_SEEDERS)) or start_cost(r) > start_cost(lead):
+        return []
+    healthier = "weak" in slow and _far_healthier(r, lead, tier == lead_tier)
+    # Day 30 (the lead): a lead both weak and converted is the slowest start; a far healthier copy that plays as it is
+    # may replace it though heavy, up to WEAK_CONVERTED_MBPS (3064: 2.39 GB, 6 seeders, converted, against 7.75 GB,
+    # 57 seeders, 8.1 Mbit/s, as it is). A remux-sized copy stays out.
+    ceiling = (WEAK_CONVERTED_MBPS if healthier and {"weak", "converted"} <= set(slow) and start_cost(r) == 0
+               else HEAVY_MBPS)
+    if rate is not None and not LIGHT_FLOOR_MBPS <= rate <= ceiling:
+        return []
+    gains = ["healthier"] if healthier else []
+    if tier in HD and rate is not None:  # desk review: no size or a pack: nothing says it isn't heavy or a fake
+        heavy = bitrate(lead, runtime)
+        if "heavy" in slow and heavy is not None and rate <= LIGHT_SHARE * heavy:
+            gains.append("lighter")
+        if start_cost(r) < start_cost(lead) and seeds >= WEAK_SEEDERS:
+            gains.append("direct")
+    return gains
+
+
+def _lead(choices: list[dict[str, Any]], best: dict[str, Any], original: str | None, runtime: str,
+          prefer: str = "balanced", ours: str | None = None) -> dict[str, Any]:
+    """The copy-rank rule (docs/GET-AND-PLAY.md "Day 29 P0: one copy-rank rule"): fast start first, within good
+    quality. The tier lead (``best``) stays Recommended unless it starts slowly (``_slow``: weak, heavy or converted)
+    and a copy of acceptable quality starts sooner (``_sooner``): its tier or the one just below (never unknown or a
+    cam: day 27), watchable audio, not another year. Of those, the first enough shared (HEALTHY_SEEDERS: above it the
+    swarm isn't the bottleneck), then the least start cost, the better tier, the most shared. One pass from the tier
+    lead, so no swap is counted from another swap's pick (a heavy 1080p never ends as SD). The choice records ``why``
+    (``tier``, or the swap's gains joined by "+") and, when the tier lead was slow, ``slow``, for the press's stages
+    line (``watch.note_play_candidates``). Returns the choice to recommend, with that copy as its release. Day 31:
+    "Prefer best quality" (``prefer``) never gives way to a lower tier."""
     lead = best["release"]
-    heavy = bitrate(lead, runtime)
-    if best["tier"] not in HD or heavy is None or heavy <= HEAVY_MBPS:
-        return best
-    need = max(GOOD_SEEDERS, min(lead["seeders"] or 0, HEALTHY_SEEDERS))
-    pool = [(c, r) for c in choices if c["tier"] in HD for r in (c["release"], *c["alternates"])
-            if (rate := bitrate(r, runtime)) is not None
-            and LIGHT_FLOOR_MBPS <= rate <= min(HEAVY_MBPS, LIGHT_SHARE * heavy)
-            and (r["seeders"] or 0) >= need and start_cost(r) == 0 and not _pick_order(r, original)[0]
-            and not (r.get("confidence") or {}).get("year_differs")]
-    if not pool:
-        return best
-    return _promote(*max(pool, key=lambda cr: cr[1]["seeders"] or 0))
+    slow = _slow(lead, runtime)
+    below = None if prefer == "quality" else TIER_ORDER[TIER_ORDER.index(best["tier"]) + 1] if best[
+        "tier"] in TIER_ORDER[:-3] else None
+    pool = [(c, r, gains) for c in choices if slow and c["tier"] in (best["tier"], below)
+            and c["tier"] not in ("unknown", "cam") for r in (c["release"], *c["alternates"])
+            if r is not lead and not _pick_order(r, original, prefer, ours)[0]
+            and not (r.get("confidence") or {}).get("year_differs") and not altered(r, prefer, runtime)
+            and (gains := _sooner(r, c["tier"], lead, best["tier"], slow, runtime))]
+    choice, why = best, "tier"
+    if pool:
+        c, r, gains = max(pool, key=lambda p: (min(p[1]["seeders"] or 0, HEALTHY_SEEDERS), -start_cost(p[1]),
+                                                -RESOLUTION_PREFERENCE.index(p[0]["tier"]), p[1]["seeders"] or 0,
+                                                p[0] is best))
+        choice, why = _promote(c, r), "+".join(gains)
+    choice["why"] = why
+    if slow:
+        choice["slow"] = "+".join(slow)
+    # Day 30: the Recommended copy's Mbit/s (a heavy pick shows), and a catalog runtime set aside as implausible
+    if (rate := bitrate(choice["release"], runtime)) is not None:
+        choice["mbps"] = round(rate, 2)
+    kind = lead.get("kind") or ""
+    if runtime_minutes(runtime) is not None and runtime_minutes(runtime, kind) is None and kind in PLAUSIBLE_MINUTES:
+        choice["runtime_ignored"] = True
+    return choice
 
 
 def start_cost(r: dict[str, Any]) -> int:
@@ -767,36 +893,59 @@ def start_cost(r: dict[str, Any]) -> int:
         1 if ((r.get("quality") or {}).get("resolution") or 0) > 1080 else 0)
 
 
-def _play_key(r: dict[str, Any], original: str | None) -> tuple[bool, bool, int, int, int, float]:
+def _play_key(r: dict[str, Any], original: str | None, prefer: str = "balanced",
+              ours: str | None = None) -> tuple[bool, bool, int, int, int, float]:
     """Day 27b (docs/GET-AND-PLAY.md "Day 27: the partner copy, held state and the add's force start"): the order Get
     & play tries the copies after the Recommended one in, its partner (the copy started alongside a held or slow one)
     first. Production's re-measure (getplay-d27b, 23 partners): picked by start cost and size alone, 6 had one listed
     seeder, and one sent nothing in 245 s. So the healthy-copy rule's line (``WEAK_SEEDERS``, as ``_healthier``):
     watchable audio, not a cam, then a copy at least that well shared before a weak one; then, as before, the one that
     starts soonest and the smaller file. Weak copies go best shared first. A copy whose source lists no seeder count
-    (desk review) is neither: it goes after the well shared and before the weak, as nothing says it is weak."""
+    (desk review) is neither: it goes after the well shared and before the weak, as nothing says it is weak. Day 31
+    (``prefer``): "Prefer more sources" tries the most shared first after that line, "Prefer best quality" the
+    bigger file first."""
     seeds = r["seeders"]
     weak = seeds is not None and seeds < WEAK_SEEDERS
     share = 2 if weak else 1 if seeds is None else 0
     size = r["size_bytes"]
-    return (_pick_order(r, original)[0], r["tier"] == "cam", share, start_cost(r), -seeds if weak else 0,
-            float("inf") if size is None else size)
+    cost, more = start_cost(r), -seeds if weak else 0
+    if prefer == "seeders":
+        cost, more = -(seeds or 0), cost
+    last = float("inf") if size is None else -size if prefer == "quality" else size
+    return (_pick_order(r, original, prefer, ours)[0], r["tier"] == "cam", share, cost, more, last)
 
 
 def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str = "",
-          runtime: str = "") -> list[dict[str, Any]]:
+          runtime: str = "", prefer: str | None = None, language: str | None = None) -> list[dict[str, Any]]:
     """One choice per quality tier, each led by its easiest-to-watch release. The recommendation:
 
     1. skip cams, releases nobody is sharing, and audio in neither English nor the film's language;
     2. if some have 5+ seeders, only consider those;
     3. take the best resolution up to 1080p (4K only when nothing else is left);
     4. of those, the smallest file, because it starts soonest;
-    5. a heavy lead gives way to a light HD copy (``_lighter``, by the catalog's ``runtime``), a weak one to a far
-       healthier copy (``_healthier``).
+    5. a lead that starts slowly (weak, heavy by the catalog's ``runtime``, or converted) gives way to a copy of
+       acceptable quality that starts sooner (``_lead``).
+
+    Day 31: ``prefer`` and ``language`` (a language's name, ``LANGUAGE_NAMES``), the household's Get & play preferences
+    when None (``preferences``): "smaller" takes 720p before 1080p; "seeders" the most shared of a tier; "quality" the
+    best resolution and the biggest file of it; a copy tagged with ``language`` goes first among copies as watchable,
+    alive and well shared (round 2, the desk's S3: never ahead of a difference in those, so a dead copy in the
+    household's language can't lead a tier).
     """
+    prefer = prefer or preferences["prefer"] or "balanced"
+    ours = language if language is not None else preferences["language"]
     original = original_language(country)
+    ranks = _RESOLUTION_BY.get(prefer, RESOLUTION_PREFERENCE)
+
+    def mine(r: dict[str, Any]) -> bool:
+        return ours is not None and ours not in r.get("languages", [])
+
     tiers: dict[str, list[dict[str, Any]]] = {}
-    for r in sorted(releases, key=lambda r: _pick_order(r, original)):
+    def pick(r: dict[str, Any]) -> tuple[Any, ...]:
+        order = _pick_order(r, original, prefer, ours)
+        return (*order[:2], altered(r, prefer, runtime), order[2], mine(r), order[3])
+
+    for r in sorted(releases, key=pick):
         tiers.setdefault(r["tier"], []).append(r)
     choices = []
     for tier in TIER_ORDER:
@@ -811,16 +960,12 @@ def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str
             "count": len(items),
         })
     # Each tier's lead is its best candidate, so ranking the leads ranks everything.
-    order = {c["tier"]: _pick_order(c["release"], original) for c in choices}
+    order = {c["tier"]: _pick_order(c["release"], original, prefer, ours) for c in choices}
     candidates = [c for c in choices if c["tier"] != "cam" and order[c["tier"]][:2] == (False, False)]
+    candidates = [c for c in candidates if not altered(c["release"], prefer, runtime)] or candidates  # day 32
     healthy = [c for c in candidates if not order[c["tier"]][2]] or candidates
     if healthy:
-        best = min(healthy, key=lambda c: RESOLUTION_PREFERENCE.index(c["tier"]))
-        # Review (day 29): once the lighter rule swapped, the seeders rule isn't run on its pick: its "one tier lower"
-        # would count from that 720p, and a heavy 1080p ended as SD.
-        lead = best["release"]
-        lighter = _lighter(choices, best, original, runtime)
-        best = lighter if lighter is not best or lighter["release"] is not lead else _healthier(choices, best, original)
+        best = _lead(choices, min(healthy, key=lambda c: ranks.index(c["tier"])), original, runtime, prefer, ours)
         best["recommended"] = True
         # The chooser lists choices in this order: 4K sat above the Recommended one (round-2 audit).
         choices.sort(key=lambda c: not c.get("recommended"))
@@ -828,6 +973,11 @@ def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str
     # (``playCandidates``) and the TV (``entertainment.play_order``) sort by it, so the rule lives here once.
     lead = next((c["release"] for c in choices if c.get("recommended")), None)
     listed = [r for c in choices for r in (c["release"], *c["alternates"])]
-    for rank, r in enumerate(sorted(listed, key=lambda r: (r is not lead, _play_key(r, original)))):
+    def play(r: dict[str, Any]) -> tuple[Any, ...]:
+        key = _play_key(r, original, prefer, ours)
+        # watchable, not a cam, the film as made (day 32: ``altered``), well shared; then the language
+        return (r is not lead, *key[:2], altered(r, prefer, runtime), key[2], mine(r), *key[3:])
+
+    for rank, r in enumerate(sorted(listed, key=play)):
         r["play_rank"] = rank
     return choices

@@ -21,14 +21,29 @@ from typing import Any
 
 import libtorrent as lt
 
-from opening_engine import API_VERSION, FOCUS_MODE, adopt, handover, lease, logs, plan, trackers, vpn, warm
+from opening_engine import (
+    API_VERSION,
+    FOCUS_MODE,
+    adopt,
+    dhtstate,
+    handover,
+    held,
+    lease,
+    logs,
+    plan,
+    trackers,
+    vpn,
+    warm,
+)
 from opening_engine.errors import Conflict, NoMetadata, Unknown, VpnDown
 
 log = logging.getLogger("opening_engine")
 
 TICK = 0.5
+TOP_PRIORITY = 7  # libtorrent's top piece priority, the one ``set_piece_deadline`` gives (``Engine._raise``)
 RESUME_EVERY = 60.0
 HANDOVER_RETRY = 60.0
+DHT_SEED_ONCE = 5.0  # day 30 (the desk's review of #359): one add of the known nodes per rebind, not one per socket
 ADOPT_MOVE_WAIT = 1.0  # s an adopt's answer waits for its move (under the app's 2 s bound on the call)
 FRESH_WAIT = 30.0  # round 5: s an adopted finished warm waits for resume data at its new path (``Engine._fresh``)
 # The greedy layer (docs/OPENING-ENGINE.md "The greedy layer", 1 and 2), CLEARSTREAM_ENGINE_GREEDY=1. Defaults in the
@@ -96,6 +111,7 @@ class Config:
     announce_port: int = 0
     trackers: list[str] = field(default_factory=list)  # the curated list (trackers.txt), appended per trackers.py
     dht: bool = True
+    dht_state: bool = True  # day 30: the DHT's known nodes kept across restarts and tunnel changes (dhtstate.py)
     greedy: bool = False  # the greedy layer's settings (GREEDY); phase 4 measures them on against off
     qbit: handover.Qbit | None = None  # None: no automatic hand-over (the prototype, tests)
     sysfs: Path = Path("/sys/class/net")
@@ -128,6 +144,8 @@ class Entry:
     fresh: str = ""
     fresh_until: float = 0.0
     adopted_to: str = ""  # round 7: the save path (a realpath) its adopt took it to, a warm no more
+    redial: bool = False  # round 10: resumed after a pause; the tick adds it again so it dials its peers at once
+    holds: dict[int, held.Held] = field(default_factory=dict)  # day 30 Riptide r6: each file's held opening piece
 
 
 class Engine:
@@ -149,9 +167,24 @@ class Engine:
         self._peers_at = 0.0
         self.parked: dict[str, adopt.Decision] = {}  # held back at start (adopt.decide "wait"), decided again later
         self._parked_at = time.monotonic()
+        # Round 10 (the desk's MAJOR): a hand-over a restart cut short, being finished in qBittorrent (no entry, not
+        # parked): its job, so a member's delete can cancel it (``_remove_finishing``)
+        self._finishing: dict[str, handover.Job] = {}
+        # Round 10 (the desk's MAJOR): one thread pops and dispatches libtorrent's alerts at a time (an alert is valid
+        # only until the next ``pop_alerts``), even when shutdown's join of a busy tick times out
+        self._alerts_lock = threading.Lock()
         self._stop = threading.Event()
         # Day 28 ("Slow first lookups"): the trackers' and DHT routers' names kept resolved while the tunnel is up
         self.warmer = warm.Warmer(warm.hosts(cfg.trackers, warm.DHT_BOOTSTRAP if cfg.dht else ()))
+        # Day 30 (dhtstate.py): the DHT nodes known last run, added back when a listen socket comes up; the node
+        # count logged 30 s and 120 s after the tunnel comes up, so the warm-up is measured in production
+        self._dht_file = cfg.state / dhtstate.FILE
+        self._dht_known = dhtstate.load(self._dht_file) if cfg.dht and cfg.dht_state else []
+        self._dht_seeded = -DHT_SEED_ONCE  # monotonic time of the last _dht_seed
+        self._dht_saved_at = time.monotonic()
+        self._dht_report: list[tuple[float, int]] = []  # (when, seconds after the tunnel came up)
+        if self._dht_known:
+            log.info("dht: %d nodes known from the last run", len(self._dht_known))
         self._restore()
         self._thread = threading.Thread(target=self._loop, name="engine-loop", daemon=True)
         self._thread.start()
@@ -217,10 +250,14 @@ class Engine:
         was = self.parked.get(key)
         try:
             self._adopt(key, retry=retry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - logged by type: its text may hold a path (the desk's NIT)
             if was != failed:  # (said once, not every minute)
-                log.exception("restart: %s not restored; it waits", key[:8])
-            self.parked[key] = failed
+                log.error("restart: %s not restored (%s); it waits", key[:8], type(exc).__name__)
+            with self.lock:
+                # Round 10 (the desk's MINOR): parked again only while it is the record this try started from and no
+                # live copy: a member's delete meanwhile (it took the record and the state) is never undone
+                if self.parked.get(key) is was and key not in self.entries:
+                    self.parked[key] = failed
 
     def _adopt(self, key: str, *, retry: bool = False) -> None:
         """One torrent of the state folder, at the engine's start or (``retry``) a parked one's minute retry."""
@@ -235,8 +272,8 @@ class Engine:
         # call below) took the record and the state, and this retry then does nothing: a delete is never undone.
         seen = self.parked.get(key)
 
-        def still() -> bool:  # (under self.lock)
-            return key not in self.entries and self.parked.get(key) is seen
+        def still() -> bool:  # (under self.lock; round 10: and never once shutdown has begun)
+            return key not in self.entries and self.parked.get(key) is seen and not self._stopping
 
         local = adopt.read_local(self.cfg.state, key)
         if local.meta.get("warm"):  # day 28: a warm never outlives the engine run that held it (lease.py)
@@ -271,12 +308,21 @@ class Engine:
                     self.parked.pop(key, None)
                     adopt.forget(self.cfg.state, key)
                     return
-                self.parked.pop(key, None)  # (its hand-over goes on in qBittorrent; a failure parks it again)
+                # (its hand-over goes on in qBittorrent; a failure parks it again.) Round 10 (the desk's MAJOR): its
+                # job is kept, so a member's delete cancels it (``_remove_finishing``) instead of answering "not found"
+                job = handover.Job(key, local.torrent or b"", local.save_path or self.cfg.downloads,
+                                   str(meta.get("category") or ""), local.unwanted, decision.how,
+                                   pads=_pads(_checked_info(local.torrent, key)))  # round 6: libtorrent's pad files
+                self.parked.pop(key, None)
+                self._finishing[key] = job
         if decision.action == "finish_handover":  # qBittorrent lists it, so the .torrent isn't added again
-            job = handover.Job(key, local.torrent or b"", local.save_path or self.cfg.downloads,
-                               str(meta.get("category") or ""), local.unwanted, decision.how,
-                               pads=_pads(_checked_info(local.torrent, key)))  # round 6: libtorrent's pad files
-            threading.Thread(target=self._finish_hand_over, args=(key, job), daemon=True).start()
+            try:
+                threading.Thread(target=self._finish_hand_over, args=(key, job), daemon=True).start()
+            except RuntimeError:  # (no thread: parked again, tried next minute)
+                with self.lock:
+                    if self._finishing.get(key) is job:
+                        del self._finishing[key]
+                        self.parked[key] = decided
             return
         if decision.action == "resume":
             try:
@@ -312,6 +358,8 @@ class Engine:
             atp.flags &= ~lt.torrent_flags.paused  # libtorrent's default flags pause it (resume data keeps its own)
             self._curated(atp)  # resume data keeps the trackers it had; a bare .torrent needs them again
         atp.flags &= ~lt.torrent_flags.auto_managed
+        if meta.get("play"):  # (the desk's review: a Play copy, an adopted warm too, stays sequential after a restart)
+            atp.flags |= lt.torrent_flags.sequential_download
         with self.lock:
             if not still():
                 # Round 7: the app's add came first while this was decided: that one is the copy. Round 9 (the desk's
@@ -320,7 +368,7 @@ class Engine:
                 if key in self.entries:
                     self.parked.pop(key, None)
                 else:
-                    log.info("restart: %s not restored: deleted meanwhile", key[:8])
+                    log.info("restart: %s not restored: deleted meanwhile, or shutting down", key[:8])
                 return
             self.parked.pop(key, None)
             h = self.ses.add_torrent(atp)
@@ -338,12 +386,25 @@ class Engine:
         the start, the wait for "done"); the engine never loads it again."""
         assert self.cfg.qbit is not None
         try:
+            if job.cancelled:
+                return  # round 10: deleted before this thread began (``_remove_finishing``): never to qBittorrent
             self.cfg.qbit.login()
             result = handover.hand_over(self.cfg.qbit, job)
-            adopt.forget(self.cfg.state, key)
+            with self.lock:
+                # Round 10 (the desk's MAJOR): only while it is still this job: a member's delete took it (and the
+                # state) already, and a copy the app added again meanwhile keeps its own state
+                if self._finishing.get(key) is job:
+                    del self._finishing[key]
+                    adopt.forget(self.cfg.state, key)
             log.info("hand-over finished after the restart %s: %s", key[:8], result)
         except handover.QbitError as exc:
-            self.parked[key] = adopt.Decision("wait", f"the hand-over's rest failed: {str(exc)[:120]}")
+            with self.lock:
+                # Round 10 (the desk's MAJOR): parked again only while it is this job, not cancelled: before, a
+                # delete during the wait (it answered "not found", and the app deleted the copy in qBittorrent) was
+                # parked again after the 600 s, and the next retry resumed the deleted copy
+                if self._finishing.get(key) is job and not job.cancelled:
+                    del self._finishing[key]
+                    self.parked[key] = adopt.Decision("wait", f"the hand-over's rest failed: {str(exc)[:120]}")
             log.warning("finishing the hand-over of %s failed; retrying: %s", key[:8], str(exc)[:200])
 
     def _save_meta(self, key: str, entry: Entry, **extra: Any) -> None:
@@ -387,12 +448,6 @@ class Engine:
         hashes = atp.ti.info_hashes() if atp.ti is not None else atp.info_hashes
         if not hashes.has_v1():  # qBittorrent's libtorrent 1.2 couldn't take it over at completion
             raise ValueError("a v2-only torrent can't be handed over to qBittorrent")
-        held = self.entries.get(str(hashes.v1))
-        if held is not None and (warming is not None or held.warm is not None):
-            # Day 28 (lease.py): a warm is never added over a torrent, and no add ever takes over a warm's data: the
-            # app removes a warm before another add of its copy; one it lost track of is refused here (its lease ends
-            # it), so that add goes to qBittorrent.
-            raise ValueError("a warm holds this torrent" if held.warm is not None else "this torrent is held")
         atp.save_path = save_path or self.cfg.downloads
         if not _inside(atp.save_path, self.cfg.downloads):  # (round 9: not /downloads2)
             raise ValueError("save path outside the downloads folder")
@@ -407,10 +462,23 @@ class Engine:
             # this), nor (round 4) a warm whose file the app picks, until its focus names the file
             atp.flags |= lt.torrent_flags.upload_mode
         named = self._curated(atp)
-        h = self.ses.add_torrent(atp)
-        key = str(h.info_hash())
         with self.lock:
-            if key not in self.entries:
+            # Day 29 P0 (docs/OPENING-ENGINE.md "Round 11: two adds of one copy at once"): the look for a held torrent
+            # and the session's add happen together under the lock (the session is called under it elsewhere too).
+            # Before, the look ran first and outside it, so a warm and a Play add of one copy at the same moment both
+            # passed it, and libtorrent gave the second the first one's handle: answered "Ok." with no entry (a Play
+            # add then waited 20 s unlisted behind a warm), or, when the second took the lock first, its entry built on
+            # the first one's handle and flags (a Play entry on a warm's upload-mode handle: a press that downloads
+            # nothing).
+            held = self.entries.get(str(hashes.v1))
+            if held is not None and (warming is not None or held.warm is not None):
+                # Day 28 (lease.py): a warm is never added over a torrent, and no add ever takes over a warm's data:
+                # the app removes a warm before another add of its copy; one it lost track of is refused here (its
+                # lease ends it), so that add goes to qBittorrent.
+                raise ValueError("a warm holds this torrent" if held.warm is not None else "this torrent is held")
+            h = self.ses.add_torrent(atp)
+            key = str(h.info_hash())
+            if held is None:
                 entry = Entry(h, category, int(time.time()), play, save_path=atp.save_path,
                               trackers_pending=atp.ti is None and not set(named) <= set(self.cfg.trackers),
                               warm=warming)
@@ -442,7 +510,8 @@ class Engine:
 
     def remove(self, key: str, *, delete_files: bool) -> None:
         key = key.lower()
-        if key not in self.entries and self._remove_parked(key, delete_files=delete_files):
+        if key not in self.entries and (self._remove_finishing(key, delete_files=delete_files)
+                                        or self._remove_parked(key, delete_files=delete_files)):
             return
         entry = self.entry(key)
         # A hand-over in flight stops, from its claim on (round 4: also before its Job exists); qBittorrent's copy,
@@ -462,6 +531,21 @@ class Engine:
                 # the lock too, as ``add`` writes a copy's state, so a press adding the same hash at this moment never
                 # has its meta and .torrent deleted
                 self._forget(key)
+
+    def _remove_finishing(self, key: str, *, delete_files: bool) -> bool:
+        """Round 10 (the desk's MAJOR): a member's delete of a copy whose hand-over a restart is finishing in
+        qBittorrent (``_finish_hand_over``: no entry, not parked). Before, it answered "not found"; the app deleted the
+        copy in qBittorrent, and the thread, waiting for qBittorrent to finish it, parked it again after 600 s: the next
+        retry resumed the deleted copy. Now the job is cancelled (``hand_over`` stops, and never adds it to qBittorrent
+        again) and the engine's state goes. The files are qBittorrent's (it lists the copy): the app's delete there
+        removes them. False: not such a copy."""
+        with self.lock:
+            if key in self.entries or (job := self._finishing.pop(key, None)) is None:
+                return False
+            job.cancelled, job.delete_files = True, delete_files
+            self._forget(key)
+        log.info("hand-over %s cancelled by a delete", key[:8])
+        return True
 
     def _remove_parked(self, key: str, *, delete_files: bool) -> bool:
         """Round 8: a member's delete of a copy that is parked (no live handle: its restore or its re-add failed,
@@ -483,23 +567,28 @@ class Engine:
         with self.lock:
             if key in self.entries or key not in self.parked:
                 return False  # (live again, or another delete took it, while qBittorrent was asked)
-            local = adopt.read_local(self.cfg.state, key)
             self.parked.pop(key, None)
-            ti = _checked_info(local.torrent, key)
-            # Round 9 (the desk's MINOR): the resume data's save path, the copy's own after a late move (the meta's
-            # can still name the warm folder); the desk's NIT: a parked warm's files go, as any warm's do
-            resumed = (local.resume or {}).get(b"save_path")
-            save = resumed.decode() if isinstance(resumed, bytes) else (local.save_path or self.cfg.downloads)
-            delete_files = (delete_files or bool(local.meta.get("warm"))) and not qbit_may_hold
-            if delete_files and ti is not None and _inside(save, self.cfg.downloads):
-                atp = lt.add_torrent_params()
-                atp.ti, atp.save_path = ti, save
-                atp.flags = (atp.flags | lt.torrent_flags.paused) & ~lt.torrent_flags.auto_managed
-                try:
-                    self.ses.remove_torrent(self._add_handle(atp), lt.session.delete_files)
-                except RuntimeError as exc:
-                    log.warning("parked %s: its files not removed: %s", key[:8], type(exc).__name__)
-            self._forget(key)
+            try:
+                local = adopt.read_local(self.cfg.state, key)
+                ti = _checked_info(local.torrent, key)
+                # Round 9 (the desk's MINOR): the resume data's save path, the copy's own after a late move (the
+                # meta's can still name the warm folder); the desk's NIT: a parked warm's files go, as any warm's do.
+                # Round 10 (the desk's MINOR): ``fsdecode``, as the OS names it (a path that isn't UTF-8 raised here)
+                resumed = (local.resume or {}).get(b"save_path")
+                save = os.fsdecode(resumed) if isinstance(resumed, bytes) else (local.save_path or self.cfg.downloads)
+                delete_files = (delete_files or bool(local.meta.get("warm"))) and not qbit_may_hold
+                if delete_files and ti is not None and _inside(save, self.cfg.downloads):
+                    try:
+                        atp = lt.add_torrent_params()
+                        atp.ti, atp.save_path = ti, save
+                        atp.flags = (atp.flags | lt.torrent_flags.paused) & ~lt.torrent_flags.auto_managed
+                        self.ses.remove_torrent(self._add_handle(atp), lt.session.delete_files)
+                    except (RuntimeError, ValueError) as exc:  # (round 10: a path libtorrent can't take, too)
+                        log.warning("parked %s: its files not removed: %s", key[:8], type(exc).__name__)
+            finally:
+                # Round 10 (the desk's MINOR): always, as ``remove`` does: the record is gone, so state left on disk
+                # would bring the deleted copy back at the next restart
+                self._forget(key)
             log.info("parked %s removed by a delete", key[:8])
             return True
 
@@ -548,7 +637,8 @@ class Engine:
                 taken = [i for i in range(fs.num_files()) if os.path.lexists(os.path.join(save_path, fs.file_path(i)))]
                 if taken:
                     raise Conflict(f"{len(taken)} of its files already exist in the save path")
-            picked = entry.warm.file if entry.warm.pick else None
+            pick = entry.warm.pick
+            picked = entry.warm.file if pick else None
             if h.status().is_finished:
                 # Round 4 (found on real libtorrent): a warm whose opening was all in was "finished"; libtorrent then
                 # disconnected its seeds ("torrent finished") and, wanting pieces again after the adopt, never dialled
@@ -563,6 +653,16 @@ class Engine:
             # A warm magnet waits in upload mode until it is shaped; adopted before its metadata, nothing shapes it
             # any more, so the mode goes here (the greedy slow-catalog gate, 10:20 UTC: it never downloaded).
             h.unset_flags(lt.torrent_flags.upload_mode)
+            # Day 30 Riptide r6 (docs/OPENING-ENGINE.md "Day 30: Riptide round 6"): the press's copy is a Play copy
+            # from now on, as a Play add is: sequential behind its deadlines, and kept so by a swap or a restart (meta
+            # "play"). A warm is added with play false, so 33 of round 5's 34 first copies fetched by rarest-first;
+            # the rig: the opening 2.7 s sooner. A warm never adopted stays as it was, taking no bandwidth in order.
+            h.set_flags(lt.torrent_flags.sequential_download)
+            entry.play = True
+            entry.holds.clear()  # (the desk's review: a hold is timed from the press, never from the warm's focus)
+            # A pick warm's file is the app's to name (round 4): adopted before its metadata, the engine's own guess
+            # (the largest file, another episode of the pack) would only take bandwidth until the app's focus.
+            entry.told = entry.told or pick
             if h.status().has_metadata:
                 # Every piece back to libtorrent's default; round 4: for a warm whose file the app picked (a pack's
                 # episode), only that file, every other at 0: the selection the press itself makes for a Get & play
@@ -652,6 +752,8 @@ class Engine:
                  else list(entry.handle.get_file_priorities())) if has_metadata else []
         if has_metadata:
             atp.file_priorities = prios  # the same accepted intent for normal add and fallback recheck
+        if entry.play:  # day 30 Riptide r6: a Play copy stays sequential (an adopted warm's resume data may predate it)
+            atp.flags |= lt.torrent_flags.sequential_download
         named = [t["url"] for t in entry.handle.trackers()]  # (round 7, the desk's NIT: for ``_recheck_handle``)
         hashes = entry.handle.info_hashes()
         self.ses.remove_torrent(entry.handle, 0)
@@ -768,7 +870,16 @@ class Engine:
     def pause(self, key: str, stop: bool) -> None:
         entry = self.entry(key)
         with entry.lock:  # round 7 (the desk's MINOR 4): as ``set_file_priority``
-            entry.handle.pause() if stop else entry.handle.resume()
+            if stop:
+                entry.handle.pause()
+                return
+            was_paused = bool(entry.handle.status().flags & lt.torrent_flags.paused)
+            entry.handle.resume()
+            # Round 10 (the P0 resume team): the pause closed every peer's connection, and libtorrent dials a peer it
+            # was connected to only ``min_reconnect_time`` later (60 s; 10 s greedy), re-announce and ``connect_peer``
+            # or not: a copy with one seeder got nothing for that long (the race's reserve woken, Play again after
+            # Back). Added again from its resume data, as after a tunnel change, it dials at once (``_tick``).
+            entry.redial = entry.redial or was_paused
 
     # --- deadlines ---
     def focus(self, key: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -826,10 +937,58 @@ class Engine:
             if entry.warm is not None:  # day 28: never a deadline past a warm's opening (lease.Warm.only)
                 wanted = entry.warm.only(wanted)
             sets, resets = entry.deadlines.diff(wanted, have, now)
+            dead = dict(entry.deadlines.set)
+            due = self._holds(entry, spans, have, now, moving=bool(st.download_rate) and entry.warm is None)
         for p in resets:
             h.reset_piece_deadline(p)
         for p, ms in sets:
             h.set_piece_deadline(p, ms)
+        self._raise(h, dead, have)
+        for file, piece, span, since in due:
+            self._log_held(entry, h, st, file, piece, span, now - since, dead.get(piece), now)
+
+    @staticmethod
+    def _holds(entry: Entry, spans: dict[int, plan.Span], have: list[bool], now: float,
+               moving: bool) -> list[tuple[int, int, plan.Span, float]]:
+        """Day 30 Riptide r6 (``held.py``): each window's first missing opening piece, timed; the ones to log now
+        (file, piece, span, since). Under the entry's lock: ``focus`` refreshes from the API's thread too."""
+        for f in [f for f in entry.holds if f not in entry.windows]:
+            del entry.holds[f]
+        due = []
+        for f, focus in entry.windows.items():
+            hold = entry.holds.setdefault(f, held.Held())
+            piece = held.first_missing(plan.opening(spans[f], focus), have)
+            if hold.note(piece, moving, now) and piece is not None:
+                due.append((f, piece, spans[f], hold.since))
+        return due
+
+    @staticmethod
+    def _raise(h: Any, dead: dict[int, float], have: list[bool]) -> None:
+        """Day 30 Riptide r6: a deadline piece back at the top priority. libtorrent applies a file priority on its disk
+        thread and then sets every piece's priority from the files again, so a pack's selection (or an adopt's) landing
+        after ``set_piece_deadline`` left the opening at 4, one more piece to the ordinary picker, and ``Deadlines``
+        never sends a deadline twice. Never a piece at 0: its file is unwanted, and libtorrent dropped its deadline."""
+        if not dead:
+            return
+        prios = h.get_piece_priorities()
+        for p in dead:
+            if p < len(have) and not have[p] and p < len(prios) and 0 < prios[p] < TOP_PRIORITY:
+                h.piece_priority(p, TOP_PRIORITY)
+
+    def _log_held(self, entry: Entry, h: Any, st: Any, file: int, piece: int, span: plan.Span, held_s: float,
+                  deadline: float | None, now: float) -> None:
+        """The held opening piece's one line (``held.line``): what libtorrent knew of it then, numbers only."""
+        try:
+            counts, holders = held.blocks(h.get_download_queue(), piece)
+            peers = [((str(p.ip[0]), int(p.ip[1])), int(p.payload_down_speed)) for p in h.get_peer_info()]
+            log.info("%s", held.line(
+                str(h.info_hash()), piece=piece, file=file, offset=span.offset, piece_length=span.piece_length,
+                held_s=held_s, priority=int(h.piece_priority(piece)),
+                overdue_s=None if deadline is None else now - deadline, counts=counts,
+                holder_kbps=held.rates(holders, peers), copy_bps=int(st.download_rate), peers=len(peers),
+                sequential=bool(st.flags & lt.torrent_flags.sequential_download), adopted_warm=bool(entry.adopted_to)))
+        except RuntimeError as exc:  # (a handle removed meanwhile): a log line is never worth a tick
+            log.warning("held opening piece: not logged (%s)", type(exc).__name__)
 
     # --- the loop: alerts, kill switch, deadlines, resume data, hand-overs ---
     def _loop(self) -> None:
@@ -845,6 +1004,8 @@ class Engine:
             if action == "pause":
                 self.ses.pause()
             elif action == "rebind":
+                self._dht_keep(write=False)  # day 30: the re-bind empties the DHT's table; its nodes come back
+                self._dht_seeded = -DHT_SEED_ONCE  # (the desk: a re-bind soon after the last add still adds them back)
                 self.ses.apply_settings({"listen_interfaces": "", "outgoing_interfaces": ""})
                 self.ses.apply_settings(self._settings())
                 if self.kill.changes:
@@ -856,8 +1017,8 @@ class Engine:
                 # the tunnel came back. So: again when the socket is up (listen_succeeded_alert), and at 3 s and 10 s.
                 start = time.monotonic()
                 self._announce_due = [start, start + 3.0, start + 10.0]
-        for alert in self.ses.pop_alerts():
-            self._alert(alert)
+                self._dht_report = [(start + 30.0, 30), (start + 120.0, 120)] if self.cfg.dht else []
+        self._pump()
         self._expire_warms(time.monotonic())  # day 28: tunnel up or down, a warm's lease ends on time
         if not self.kill.up:
             return
@@ -865,6 +1026,13 @@ class Engine:
         if self._announce_due and now >= self._announce_due[0]:
             self._announce_due.pop(0)
             self._announce_all()
+        if self._dht_report and now >= self._dht_report[0][0]:
+            after = self._dht_report.pop(0)[1]
+            log.info("dht: %d nodes %d s after the tunnel came up (%d known from before)", self.ses.status().dht_nodes,
+                     after, len(self._dht_known))
+        if now - self._dht_saved_at > dhtstate.SAVE_EVERY:
+            self._dht_saved_at = now
+            self._dht_keep(write=True)
         save = now - self._last_resume > RESUME_EVERY
         if save:
             self._last_resume = now
@@ -874,8 +1042,19 @@ class Engine:
         if self.parked and now - self._parked_at > HANDOVER_RETRY:
             self._parked_at = now
             for key in list(self.parked):
+                if self._stopping:
+                    return  # round 10 (the desk's MAJOR): shutdown waits for the tick; each retry may ask qBittorrent
                 self._adopt_safely(key)
         for key, entry in list(self.entries.items()):
+            if entry.redial and not entry.claim.busy and not self._stopping:
+                entry.redial = False  # round 10 (``pause``): once, and not in a hand-over (``_readd`` skips it)
+                try:
+                    if self._readd(key, entry, "resume"):
+                        self._announce(key, entry)  # (its trackers and the DHT told at once, too)
+                except Exception as exc:  # noqa: BLE001 - one copy's failure never stops the tick; logged by type
+                    log.error("resume %s: not added again (%s); its handle stays", key[:8], type(exc).__name__)
+                if self.entries.get(key) is not entry:
+                    continue  # (parked by a failed re-add, or removed meanwhile)
             self._refresh(entry)
             if save:
                 entry.handle.save_resume_data()
@@ -884,6 +1063,13 @@ class Engine:
                     entry.claim, completed=bool(entry.completion_on), playing=any(w.playing for w in told),
                     idle_s=(now - max(w.position_at for w in told)) if told else None,
                     retry_ok=now >= entry.handover_after):
+                if self.entries.get(key) is not entry:
+                    # Round 10 (CI 3617's "handed over once" failure): this loop's list was taken before a hand-over
+                    # thread let the copy go, and that thread gives its claim back only after the removal, so the
+                    # claim was free again here. A second thread then met "not found", or, with the hash added
+                    # again meanwhile, paused the new copy (``release``). Its claim goes back; no thread.
+                    entry.claim.give()
+                    continue
                 try:
                     threading.Thread(target=self._hand_over, args=(key, entry), daemon=True).start()
                 except RuntimeError:  # (desk review: no thread, so the claim goes back for the next tick)
@@ -895,38 +1081,44 @@ class Engine:
         Jetson a torrent kept through the re-bind made no outgoing connection at all for 1-2 minutes, not even for
         ``connect_peer``. Its uTP connections went through the old listen socket. A fresh torrent dials at once."""
         for key, entry in list(self.entries.items()):
+            if self._stopping:
+                return  # round 10 (the desk's MAJOR): shutdown waits for the tick; each copy may wait 5 s
             try:
                 self._readd(key, entry)
             except Exception:  # round 7 (the desk's MAJOR 1): one copy's failure never leaves the rest stalled
                 log.exception("tunnel change: %s not added again; its handle stays", key[:8])
 
-    def _readd(self, key: str, entry: Entry) -> None:
-        """``_readd_all``'s step for one torrent."""
+    def _readd(self, key: str, entry: Entry, what: str = "tunnel change") -> bool:
+        """``_readd_all``'s step for one torrent (round 10: and a resume's, ``what``). Returns whether it was added
+        again."""
         if entry.claim.busy:
             # Round 4 (the desk's review): its hand-over has it paused while qBittorrent takes or rechecks the
             # same files. Re-added unpaused, two clients would write one file. It stays as it is, paused.
-            log.info("tunnel change: %s kept paused (hand-over in flight)", key[:8])
-            return
+            log.info("%s: %s kept paused (hand-over in flight)", what, key[:8])
+            return False
         event = threading.Event()
         self._resume_waiters[key] = event
         entry.handle.save_resume_data(lt.save_resume_flags_t.flush_disk_cache)
         deadline = time.monotonic() + 5.0
         while not event.is_set() and time.monotonic() < deadline:
-            for alert in self.ses.pop_alerts():
-                self._alert(alert)
+            if self._stopping:
+                return False  # round 10 (the desk's MAJOR): shutdown's own pump and save take it from here
+            self._pump()
             time.sleep(0.02)
         path = self._path("resume", key, "resume")
         if not path.exists():
-            return  # nothing to come back from: keep the old handle
+            return False  # nothing to come back from: keep the old handle
         atp = lt.read_resume_data(path.read_bytes())
         atp.flags &= ~lt.torrent_flags.auto_managed
         _with_info(atp, entry.handle)
         with self.lock, entry.lock:  # round 6: as ``_fresh``, so an API call that met the old handle waits it out
             # Round 7 (the desk's MAJOR 1): still the engine's own copy, outside a hand-over, with a live handle; a
-            # member's delete or a hand-over that removed it meanwhile is never undone by a ghost handle
-            if self.entries.get(key) is not entry or entry.claim.busy or not entry.handle.is_valid():
-                log.info("tunnel change: %s skipped (removed or handed over meanwhile)", key[:8])
-                return
+            # member's delete or a hand-over that removed it meanwhile is never undone by a ghost handle. Round 10
+            # (the desk's MAJOR): and never once shutdown has paused the session for the exit (``_fresh``'s rule)
+            if (self.entries.get(key) is not entry or entry.claim.busy or not entry.handle.is_valid()
+                    or self._stopping):
+                log.info("%s: %s skipped (removed, handed over or shutting down meanwhile)", what, key[:8])
+                return False
             # Day 28 (the race's safety round): a copy paused on purpose (the race's reserve, a member's pause) comes
             # back paused; not one libtorrent paused itself on an error (a NAS drop, a full disk). Round 7 (the desk's
             # MINOR 4): read the pause here, just before removal. Day 29: _swap carries accepted file-priority
@@ -934,19 +1126,55 @@ class Engine:
             st = entry.handle.status()
             paused = bool(st.flags & lt.torrent_flags.paused) and not st.errc.value()
             atp.flags = atp.flags | lt.torrent_flags.paused if paused else atp.flags & ~lt.torrent_flags.paused
-            self._swap(key, entry, atp, entry.save_path, paused, "tunnel change")  # round 8: never a dead handle
+            return self._swap(key, entry, atp, entry.save_path, paused, what)  # round 8: never a dead handle
 
     def _announce_all(self) -> None:
-        flags = lt.reannounce_flags_t.ignore_min_interval
         for key, entry in list(self.entries.items()):
-            entry.handle.force_reannounce(0, -1, flags)
-            if self.cfg.dht:
-                entry.handle.force_dht_announce()
-            # The peers we had dialled, dialled again now: the cut counted as a failed connection to each, and
-            # libtorrent would wait min_reconnect_time (60 s) per failure before trying them, even when a tracker
-            # names them again.
-            for ip in self._dialled.get(key, ()):
-                entry.handle.connect_peer(ip)
+            self._announce(key, entry)
+
+    def _announce(self, key: str, entry: Entry) -> None:
+        entry.handle.force_reannounce(0, -1, lt.reannounce_flags_t.ignore_min_interval)
+        if self.cfg.dht:
+            entry.handle.force_dht_announce()
+        # The peers we had dialled, dialled again now: the cut counted as a failed connection to each, and libtorrent
+        # would wait min_reconnect_time (60 s) per failure before trying them, even when a tracker names them again.
+        # (Round 10, measured: on a handle that was connected to them, ``connect_peer`` waits that out too; only a
+        # handle added again, as ``_readd``'s, dials at once.)
+        for ip in self._dialled.get(key, ()):
+            entry.handle.connect_peer(ip)
+
+    def _pump(self) -> None:
+        """libtorrent's alerts, popped and handled by one thread at a time (round 10, the desk's MAJOR: an alert is
+        valid only until the next ``pop_alerts``; shutdown's join of a busy tick can time out)."""
+        with self._alerts_lock:
+            for alert in self.ses.pop_alerts():
+                self._alert(alert)
+
+    # --- day 30: the DHT's known nodes (dhtstate.py) ---
+    def _dht_keep(self, *, write: bool) -> None:
+        """The table's nodes now kept in memory (and, with ``write``, in the state folder), unless a smaller table
+        would replace a bigger list (``dhtstate.worth_saving``). Never fatal: the DHT then starts from the routers."""
+        if not (self.cfg.dht and self.cfg.dht_state):
+            return
+        try:
+            nodes = dhtstate.merge(dhtstate.from_state(self.ses.save_state(lt.save_state_flags_t.save_dht_state)),
+                                   self._dht_known)
+            if not dhtstate.worth_saving(nodes, self._dht_known):
+                return
+            self._dht_known = nodes
+            if write:
+                dhtstate.save(self._dht_file, nodes)
+        except Exception as exc:  # noqa: BLE001 - the DHT's list is a speed-up, never a reason to stop
+            log.warning("dht: nodes not saved (%s)", type(exc).__name__)
+
+    def _dht_seed(self) -> None:
+        """The known nodes added to the DHT (``session.add_dht_node``): libtorrent asks them and keeps the live ones."""
+        # The desk's review: listen_succeeded fires once per socket (TCP, UDP, ...): the nodes are added once a rebind.
+        if time.monotonic() - self._dht_seeded < DHT_SEED_ONCE:
+            return
+        self._dht_seeded = time.monotonic()
+        for node in self._dht_known if self.cfg.dht else ():
+            self.ses.add_dht_node(node)
 
     def _remember_peers(self) -> None:
         for key, entry in list(self.entries.items()):
@@ -961,6 +1189,7 @@ class Engine:
             with held.lock:  # day 28: a warm magnet is shaped at its metadata (lease.py)
                 self._shape(held, alert.handle.torrent_file())
         if isinstance(alert, lt.listen_succeeded_alert) and self.kill.up:
+            self._dht_seed()  # day 30: the socket's DHT starts from the nodes known before, not from nothing
             self._announce_all()  # the new tunnel's socket is up: tell trackers and the DHT now
         elif isinstance(alert, lt.save_resume_data_alert):
             buf = lt.write_resume_data_buf(alert.params)
@@ -1052,6 +1281,7 @@ class Engine:
             how = handover.mode(all_pieces=done["all_pieces"], wanted_done=done["wanted_done"])
             if how is None:
                 entry.handle.resume()
+                entry.redial = True  # round 10: release() closed its peers' connections (``pause``)
                 entry.handover_after = time.monotonic() + HANDOVER_RETRY  # not every tick
                 return
             prios = entry.handle.get_file_priorities()
@@ -1102,10 +1332,12 @@ class Engine:
             events.append(event)
         deadline = time.monotonic() + wait
         while events and time.monotonic() < deadline:
-            for alert in self.ses.pop_alerts():
-                self._alert(alert)
+            self._pump()
             events = [e for e in events if not e.is_set()]
             time.sleep(0.05)
+        # Day 30: the next start's DHT begins with these nodes. After the resume data (the desk's review of #359): a
+        # stalled disk delays this write, never the copies' resume data before the 30 s stop_grace_period.
+        self._dht_keep(write=True)
 
     def close(self) -> None:
         """Stop for good, as SIGTERM does, then let the state folder go: a restart (tests, ``adopt``) may take it."""

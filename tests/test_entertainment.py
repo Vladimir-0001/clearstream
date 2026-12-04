@@ -124,9 +124,15 @@ def test_sorting_happens_before_pagination(authed, upstream):
     assert data["has_more"] is True
 
 
-def test_default_sources_are_entertainment_only():
+def test_default_sources_are_the_public_domain_films_and_empty_means_none(monkeypatch):
+    """Day 32 (docs/SOURCES.md): a fresh install has the Internet Archive's curated public-domain films; an explicit
+    empty value (production's and beta's) still loads none (#407 B2)."""
     from app.config import Settings
-    assert Settings().providers_enabled == []
+    monkeypatch.delenv("CLEARSTREAM_PROVIDERS_ENABLED", raising=False)
+    assert Settings().providers_enabled == ["internet_archive"]
+    for empty in ("", ",", " , ,"):
+        monkeypatch.setenv("CLEARSTREAM_PROVIDERS_ENABLED", empty)
+        assert Settings().providers_enabled == []
 
 
 def test_expired_metadata_returns_immediately_and_deduplicates_refresh(tmp_path):

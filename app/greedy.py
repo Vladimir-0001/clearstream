@@ -64,6 +64,7 @@ DUMMY = "0" * 40  # the hash a press removes when no other account's warm of its
 TEND = 2.0
 GONE_WAIT = 5.0  # a removal waits this long for qBittorrent to stop listing the warm
 MOVE_WAIT = 5.0  # an adoption waits this long for the warm's data to reach the save path
+CLAIM_HOLD = 60.0  # day 29 P0 (desk review): no warm of a copy its own account's press claimed starts for this long
 
 
 @dataclass
@@ -251,6 +252,9 @@ class Greedy:
         # Day 28 warm-cleanup: hashes of warms that go WITHOUT their files (a move into the save path was asked, or
         # is under way) and that qBittorrent still lists: ``tend`` asks again, ``claim`` before an add of that copy.
         self._kept: set[str] = set()
+        # Day 29 P0 (desk review): account -> (the copy its own press last claimed, when): its own ``_start`` skips
+        # that copy for CLAIM_HOLD; one per account, replaced by its own next, never read for another account.
+        self._claimed: dict[str, tuple[str, float]] = {}
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -294,6 +298,11 @@ class Greedy:
         if self._locks is None or self._locks[0] is not loop:
             self._locks = (loop, asyncio.Lock())
         return self._locks[1]
+
+    def _claimed_by(self, account: str, info_hash: str) -> bool:
+        """``account``'s own press claimed ``info_hash`` less than CLAIM_HOLD ago (only its own entry is read)."""
+        claimed = self._claimed.get(account)
+        return claimed is not None and claimed[0] == info_hash and time.monotonic() - claimed[1] < CLAIM_HOLD
 
     def _others(self, account: str | None) -> bool:
         """Another account has a warm, or one being added."""
@@ -384,9 +393,18 @@ class Greedy:
         account's warm of it goes first, so the add finds none (that account's press then joins this download, as any
         press of a copy someone added does). A member's add does the same qBittorrent work either way: without such a
         warm, ``DUMMY`` is removed instead (SECURITY.md "Day 27: presence channels", channel G3). ``account`` None
-        (ready-ahead, Follow: no member waits on the answer): only a warm of that copy goes, and no dummy."""
+        (ready-ahead, Follow: no member waits on the answer): only a warm of that copy goes, and no dummy.
+
+        Day 29 P0 (docs/GET-AND-PLAY.md "Day 29 P0: the warm that took the press's copy"): this account's warm still
+        being started (its link resolving outside the lock) is overtaken, as ``browse`` overtakes another account's:
+        its ``_start`` adds nothing. Before, it could land between this look and the press's own add, and take the copy
+        the press was adding (production: a press dead, a first copy lost). The desk's review: and no later start of
+        this account warms this copy for CLAIM_HOLD (``_claimed_by``: a sheet still polling after Play offers again)."""
         digest = info_hash.lower()
         async with self._lock():
+            if account is not None:
+                self._starting.pop(account, None)
+                self._claimed[account] = (digest, time.monotonic())
             rows = await self._rows(fresh=True)  # every add looks once, so an untracked copy is found too
             # Day 28: and once at the engine while it takes warms, whoever's warms it holds (renewing them: G3's work
             # is the same with or without one), this copy's hash included: an untracked warm of it (a removal that
@@ -446,6 +464,8 @@ class Greedy:
             async with self._lock():
                 if not mine():
                     return
+                if self._claimed_by(account, info_hash):
+                    return  # its own press claimed this copy: the press adds it (day 29 P0, the desk's review)
                 present = {str(t.get("hash", "")).lower() for t in await self.state.qbit.torrents()}
                 if (info_hash in present or info_hash in self._kept or info_hash in await self._rows()
                         or any(w.info_hash == info_hash for w in self._warms.values())):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import hmac
 import logging
@@ -12,7 +13,7 @@ import secrets
 import sqlite3
 import time
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Annotated, Any
@@ -23,7 +24,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Respon
 from fastapi import Path as PathParam
 from pydantic import BaseModel, Field
 
-from app import greedy, partial, race
+from app import diskguard, greedy, partial, race
 from app.attribution import record, record_done, shown_owner
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.display import catalog_names, download_title, library_files
@@ -38,6 +39,7 @@ from app.watch import (
     STAGES,
     _relative,
     forcing,
+    note_add_steps,
     note_play_add,
     note_play_candidates,
     play_released,
@@ -72,6 +74,9 @@ class Torrent(BaseModel):
     added_by: str | None = None  # admin: the account ("Removed account" once deleted); members: "you" or null
     can_manage: bool = False  # this viewer may pause, resume and remove it (see may_manage)
     title: str = ""  # what the library would call it ("Nosferatu (1922)"), not the release name
+    # Round 13 (docs/DOWNLOADS.md "Round 13: one row per title"): the title it belongs to, without its episode or season
+    # ("Larkspur" for "Larkspur · S1 E2"): Downloads lays copies of one title out as one row.
+    group: str = ""
     media_id: int | None = None  # finished, one library video: Downloads offers Play
     files: int = 0  # finished: library videos it became (a pack has several)
     stuck: bool = False  # is_stuck: nobody is sharing this copy right now
@@ -209,6 +214,10 @@ STUCK_AFTER = 180.0  # seconds without file details or a single source before a 
 NO_SOURCE_AFTER = 1800.0
 STARTED = time.time()  # last_activity predates a restart of this app (and the NAS's reboot): its clock starts here
 READY_LABEL = "Ready to play"  # a primed ready-ahead opening: the title sheet's words (watch.py availability)
+# Day 30 (docs/DOWNLOADS.md "Day 30: Downloads in family words"): a finished download's chip, READY_LABEL once its
+# library files are found (Play is beside it), this until then; never on an errored one, whose state says what is wrong.
+ADDING_LABEL = "Adding to your library"
+ERROR_STATES = {"error", "missingFiles"}
 STUCK_LABEL = "Not available"  # a stuck row's chip (its panel says why: "No one is sharing this copy right now.")
 _resumed: dict[str, float] = {}  # hash -> when /resume restarted it: its old last_activity says nothing about now
 
@@ -329,6 +338,29 @@ def is_stuck(raw: dict[str, Any], now: float) -> bool:
     return now - since > NO_SOURCE_AFTER
 
 
+def _shown(view: DownloadsView, me: str, admin: bool, digest: str, done: bool) -> bool:
+    """Whether the viewer's Downloads lists this download: the administrator every one; a member their own, those
+    Play joined, and the finished ones, never one hidden from them (``_hide``)."""
+    if admin:
+        return True
+    mine = (view.adds.get(digest) or {}).get("username") == me
+    if not mine and not done and (me, digest) not in view.joins:
+        return False  # someone else's download in progress: theirs to watch, not the family's
+    return (me, digest) not in view.hidden  # day 27 round 2: paused or removed here while others held it
+
+
+async def active_count(state: Any, username: str) -> int:
+    """How many downloads the viewer's Downloads would count as under way (not finished, not paused): the header
+    badge on every page (day 29 P0, docs/DOWNLOADS.md "Day 29: the badge on every page"), by the list's own rule."""
+    raw = await state.qbit.torrents()
+    view, admin = await asyncio.to_thread(downloads_view, state), is_admin(state, username)
+    return sum(
+        1 for t in raw
+        if float(t.get("progress", 0) or 0) < 1 and str(t.get("state", "")) not in PAUSED_STATES
+        and _shown(view, username, admin, str(t.get("hash", "")).lower(), False)
+    )
+
+
 @router.get("", response_model=TorrentList)
 async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
     """Every download for the administrator. A member sees their own (added or joined through Play) and the
@@ -359,12 +391,11 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         owner = (view.adds.get(digest) or {}).get("username")
         mine = owner == me
         done = digest in finished
-        if not admin and not mine and not done and (me, digest) not in view.joins:
-            continue  # someone else's download in progress: theirs to watch, not the family's
-        if not admin and (me, digest) in view.hidden:
-            continue  # day 27 round 2: paused or removed here while others held it (``_hide``): gone from this view
+        if not _shown(view, me, admin, digest, done):
+            continue
         t.can_manage = admin or mine
         t.title = download_title(t.name, catalog)
+        t.group = t.title.split(" · ")[0]
         t.stuck = digest in stuck
         if t.stuck:
             t.label = STUCK_LABEL
@@ -374,6 +405,8 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
             t.label = READY_LABEL
         ids = files.get(finished.get(digest, ""), [])
         t.files, t.media_id = len(ids), ids[0] if len(ids) == 1 else None
+        if done and t.state not in ERROR_STATES:
+            t.label = READY_LABEL if t.files else ADDING_LABEL  # day 30: a finished row's words, said here
         if admin:
             t.added_by = shown_owner(owner, view.removed)
         else:
@@ -386,6 +419,8 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
     removed = [RemovedDownload(title=download_title(g["name"], catalog) if g["name"] else "A download",
                                removed_at=g["created_at"], message=NEVER_FOUND)
                for g in view.gone if g["username"] == me]
+    # Day 30 (privacy rule 9): the NAS's speeds are everyone's downloads at once, so a member's answer has none. Their
+    # page never showed them; the answer still said, to the second, when someone else's download moved.
     return TorrentList(
         torrents=torrents,
         removed=removed,
@@ -393,7 +428,7 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
             dl_info_speed=int(info.get("dl_info_speed", 0)),
             up_info_speed=int(info.get("up_info_speed", 0)),
             connection_status=str(info.get("connection_status", "unknown")),
-        ),
+        ) if admin else TransferInfo(),
     )
 
 
@@ -1000,7 +1035,7 @@ async def _guard_until_checked(state: Any, info_hash: str, username: str, restar
 # .removed``, NEVER_FOUND). Kept when another account added or joined it since (it is theirs too). An administrator's
 # magnets get no guard and are never removed: theirs to keep or remove on Downloads, which marks them stuck.
 EXPIRED_MAGNET = "expire-magnet"
-NEVER_FOUND = "No one was sharing this copy, so it was removed."  # day 22 (U22-6): the stuck row's words
+NEVER_FOUND = "No one was sharing this copy, so it was removed."  # day 22 (U22-6): a removed magnet's words
 EXPIRE_TRIES = 3  # qBittorrent not answering the removal: tried again each METADATA_POLL, then left for the next start
 REMOVED_SHOWN = 86400.0  # seconds the member's Downloads names a magnet removed this way
 
@@ -1104,9 +1139,64 @@ async def fetch_remote_torrent(http: httpx.AsyncClient, url: str, allowed: set[s
     raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Too many redirects fetching torrent")
 
 
+@dataclass
+class AddSteps:
+    """Day 30, Riptide round 5 (docs/GET-AND-PLAY.md "Day 30: Riptide round 5"): where one ``/from-result``'s seconds
+    go. Round 4's one 13.4 s add (and day 29's 14.4 s and 6.0 s) had no step to blame; each step's seconds now go on
+    a ``play add steps`` line (hash prefix only, never a name) and on the press's stages line (``add_steps``)."""
+
+    at: float = field(default_factory=time.monotonic)
+    began: float = field(default_factory=time.monotonic)
+    took: dict[str, float] = field(default_factory=dict)
+    digest: str = ""
+    joined: bool = False  # already there: nothing of its own was added
+
+    def __call__(self, name: str) -> None:
+        now = time.monotonic()
+        self.took[name] = round(self.took.get(name, 0.0) + now - self.at, 3)
+        self.at = now
+
+
+_ADD_STEPS: contextvars.ContextVar[AddSteps | None] = contextvars.ContextVar("add_steps", default=None)
+
+
+def _step(name: str) -> None:
+    """The seconds since the last step of this ``/from-result``, as ``name`` (ready-ahead's and Follow's adds: none)."""
+    if (steps := _ADD_STEPS.get()) is not None:
+        steps(name)
+
+
+@contextlib.contextmanager
+def _timed_add(state: Any) -> Iterator[AddSteps]:
+    steps, outcome = AddSteps(), ""
+    token = _ADD_STEPS.set(steps)
+    try:
+        yield steps
+        outcome = "joined" if steps.joined else "added"
+    except HTTPException as exc:
+        outcome = str(exc.status_code)
+        raise
+    except BaseException:
+        outcome = "failed"
+        raise
+    finally:
+        _ADD_STEPS.reset(token)
+        total = round(time.monotonic() - steps.began, 3)
+        log.info("play add steps", extra={"hash": steps.digest[:8], "outcome": outcome, "total_s": total,
+                                          "steps": steps.took})
+        if not steps.joined:  # the desk's review of #364: a join's ~0 s steps never replace the add's own
+            note_add_steps(state, steps.digest, steps.took)
+
+
 @router.post("/from-result", response_model=Submitted, status_code=201)
 async def add_from_result(body: FromResultRequest, request: Request, state: StateDep, session: CsrfDep) -> Submitted:
     """Add a search result: prefer the official .torrent from the provider's own host, else its magnet."""
+    with _timed_add(state) as steps:
+        return await _add_from_result(body, request, state, session, steps)
+
+
+async def _add_from_result(body: FromResultRequest, request: Request, state: Any, session: Any,
+                           steps: AddSteps) -> Submitted:
     _require_attestation(body.attest_rights)
     # What someone asked for never queues behind fetch-ahead: a new add starts at the front of the queue (``top``),
     # and topPrio moves a download that was already there (joined). For a new magnet topPrio alone could miss: it
@@ -1121,22 +1211,28 @@ async def add_from_result(body: FromResultRequest, request: Request, state: Stat
         if member is None and exc.status_code == status.HTTP_409_CONFLICT and exc.detail == ALREADY_ON_DISK:
             raise HTTPException(status.HTTP_409_CONFLICT, ADMIN_ON_DISK) from exc  # round 2: their own words
         raise
+    steps.digest = added.info_hash.lower()
     if race.enabled(state):  # day 27, CLEARSTREAM_RACE (app/race.py; docs/GET-AND-PLAY.md)
         if added.joined and await race.hand_over(state, session.username, added.info_hash.lower()):
             added.joined = False  # a copy this account's race added for this press: the page's own add now
         elif not added.joined:  # raced from the press if its Play wait asks about it
             race.note_add(state, session.username, added.info_hash.lower(),
                           body.model_dump(include={"provider", "title", "torrent_url", "magnet_url"}))
+        steps("race")
     if not added.joined:
         # Day 22: its stages are logged from the wait's availability asks; day 27b: forced in the add (``forced``)
         note_play_add(state, added.info_hash, forced=added.forced)
         if body.play:  # day 29: the copies it was chosen from, on its stages line
             note_play_candidates(state, session.username, added.info_hash, body.model_dump())
+        steps("note")
     await state.qbit.top_priority([added.info_hash])
+    steps("top")
     # A join is recorded as "joined", so it never counts as this account having added the download.
     # Off the event loop: the audit write may wait up to 20 s for a stalled writer.
     await asyncio.to_thread(_audit, state, request, session.username, "joined" if added.joined else added.kind,
                             added.source, added.info_hash, added.name, added.provider, body.license_name or None)
+    steps("audit")
+    steps.joined = added.joined
     return Submitted(info_hash=added.info_hash, name=added.name, joined=added.joined)
 
 
@@ -1235,8 +1331,11 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
             magnet = validate_magnet(magnet_url)
         except InvalidTorrentError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        _step("link")
         adopted = await _warmed(state, magnet.info_hash)
+        _step("warm")
         joined = not adopted and await _present(state, magnet.info_hash)
+        _step("listed")
         if not joined and not adopted:
             await _add_magnet(state, magnet_url.strip(), magnet.info_hash, top=top, tag=tag, guard=member)
         return Added(magnet.info_hash, magnet.name or title or None, "provider-magnet", magnet_url.strip(), provider.id,
@@ -1245,10 +1344,13 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
 
     if isinstance(provider, CatalogProvider):
         content = await provider.fetch_torrent(torrent_url, s.max_remote_torrent_bytes)
+        _step("link")  # the catalog's .torrent or magnet (round 4's suspect for the 13.4 s add)
         if isinstance(content, str):
             magnet = validate_magnet(content)
             adopted = await _warmed(state, magnet.info_hash)
+            _step("warm")
             joined = not adopted and await _present(state, magnet.info_hash)
+            _step("listed")
             if not joined and not adopted:
                 # Day 28: a source's magnet with no name says its names only with its metadata, so a member's gets the
                 # guard (and PT-68's cap) a page-sent one gets; a named one is checked by its name before the add.
@@ -1260,9 +1362,12 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
         content = await fetch_remote_torrent(
             state.http, torrent_url, provider.allowed_torrent_hosts, s.max_remote_torrent_bytes
         )
+        _step("link")
     meta = _validate(content, s.max_remote_torrent_bytes)
     adopted = await _warmed(state, meta.info_hash)
+    _step("warm")
     joined = not adopted and await _present(state, meta.info_hash)
+    _step("listed")
     if not joined and not adopted:
         # Day 28, any account: file by file (round 2), and its own leftovers don't count (``_own_leftovers``, proven
         # by its own file list, round 3)
@@ -1270,10 +1375,13 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
         if hits is None or (hits and not await _own_leftovers(state, meta.info_hash, hits,
                                                               await asyncio.to_thread(_torrent_files, content))):
             raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+        _step("names")
         await asyncio.to_thread(_require_space, state, meta.total_size)
+        _step("space")
         filename = re.sub(r"[^A-Za-z0-9._-]", "_", meta.name)[:150] + ".torrent"
         await state.qbit.add_torrent_file(filename, content, save_path=s.qbit_save_path, category=s.qbit_category,
                                           top=top, forced=tag)
+        _step("add")
     return Added(meta.info_hash, meta.name, "provider", torrent_url, provider.id, joined,
                  bool(tag) and not joined and not adopted, adopted)
 
@@ -1283,13 +1391,16 @@ async def _add_magnet(state: Any, uri: str, info_hash: str, *, top: bool, tag: s
     any account, day 28), else added; ``guard``: the member whose ``guard_metadata`` watches it, in PT-68's cap."""
     if await _magnet_lands_on_existing(state, uri, info_hash):
         raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+    _step("names")
     s = state.settings
     await asyncio.to_thread(_require_space, state)
+    _step("space")
     if guard:
         _guard_room(state, guard)  # PT-68: a guarded magnet counts
     try:
         await state.qbit.add_magnet(uri, save_path=s.qbit_save_path, category=s.qbit_category, trackers=True, top=top,
                                     forced=tag)
+        _step("add")
         if guard:
             guard_metadata(state, info_hash, guard)
     finally:
@@ -1627,6 +1738,7 @@ async def pause(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Respo
         if await _held_for_others(state, session.username, info_hash, raw):
             return await _hide(state, session.username, info_hash, raw)
     await state.qbit.pause([info_hash])
+    diskguard.service(state).released(info_hash)  # #399 S1: the person's pause wins over the disk guard's resume
     await asyncio.to_thread(_audit_others, state, session.username, "paused-download", info_hash)
     return Response(status_code=204)
 
@@ -1993,19 +2105,23 @@ def _prune_hides(db: Any, before: float, stale: list[int]) -> None:
 # ---------------------------------------------------------------- Play's stuck, queued and closed copies
 # docs/PLAY-NOW.md "Stuck, queued and slow copies".
 
-KEEP_SECONDS = 1800.0  # a copy Play kept on close waits this long, paused, for Play to be pressed again
+KEEP_SECONDS = 1800.0  # a kept copy paused since (not by the keep: day 29) and idle this long is removed unplayed
 KEPT = "kept-download"  # audit action of a kept copy; KEEP_EXPIRED when the sweep removed it unplayed
 KEEP_EXPIRED = "expire-download"
 
 
 @router.post("/{info_hash}/keep", status_code=204, response_class=Response)
 async def keep(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Response:
-    """Play closed before the picture, on a copy this account just started that already has data: pause it and keep
-    it, instead of cancelling it with its data (production 2026-11-21: Nightdesk pressed at 13:07, 13:19 and 13:21,
-    each from zero). Pressing Play again finds it and resumes it (``resume``). ``watch.sweep_kept`` deletes it, as
-    ``cancel`` would, once it has sat KEEP_SECONDS paused with nothing downloaded since. Same rule as ``cancel``:
-    only this account's own recent, unfinished add. Day 27 P0 (SECURITY.md "Day 27: Back on a shared copy"): one
-    another account added, joined or plays since is left downloading, with the same answer (rule 9)."""
+    """Play closed before the picture, on a copy this account just started that already has data: keep it, instead
+    of cancelling it with its data (production 2026-11-21: Nightdesk pressed at 13:07, 13:19 and 13:21, each from
+    zero). Same rule as ``cancel``: only this account's own recent, unfinished add. Day 27 P0 (SECURITY.md "Day 27:
+    Back on a shared copy"): one another account added, joined or plays since is left as it is (rule 9).
+
+    Day 29 owner P0 (GET-AND-PLAY.md "Day 29: leaving the wait keeps downloading"): the copy goes on downloading as an
+    ordinary download. Its force start goes (``play_released``), so it waits in qBittorrent's queue like any other.
+    Before, it was paused here: the family saw "Downloading", left, came back to "Paused" and took it for broken, and
+    ``watch.sweep_kept`` deleted 10 of 17 such copies unplayed. That sweep now only meets a kept copy someone paused
+    since. Pressing Play again finds it (``kept``) and waits on it as its own."""
     raw = await _find(state, info_hash)
     if raw is None or not await asyncio.to_thread(cancellable, state, session.username, info_hash, raw):
         # Day 28: the press's own copy may be gone because its race removed it as a loser; Back still reaches the
@@ -2013,8 +2129,7 @@ async def keep(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Respon
         race.let_go(state, session.username, info_hash.lower(), back=True)
         raise HTTPException(status.HTTP_409_CONFLICT, "Not a download this account just started")
     if not await asyncio.to_thread(_others_took_part, state, session.username, raw, history=False):
-        play_released(state, info_hash)  # day 27 review M1: the wait's end must not switch force start off
-        await state.qbit.pause([info_hash])
+        play_released(state, info_hash)  # its force start goes (``sweep_forced``); another's wait keeps theirs
     invalidate_downloads_view()
     race.let_go(state, session.username, info_hash.lower(), back=True)  # day 27: Play closed: its race's copies go
     await asyncio.to_thread(record, state.db, session.username, KEPT, str(raw.get("name") or info_hash),

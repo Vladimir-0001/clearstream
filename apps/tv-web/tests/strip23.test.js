@@ -59,11 +59,17 @@ for (const [rel, sourceType] of FILES) {
     const a = tokens(file.original, sourceType);
     const b = tokens(file.served, sourceType);
     assert.equal(b.length, a.length);
+    let joined = 0;
     for (let i = 0; i < a.length; i++) {
-      if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][2] !== b[i][2]) {
+      // Day 29 (FRONTEND-PERFORMANCE.md "Day 29: lean"): only a closing bracket may lose the line break before it.
+      // No ASI hangs on that break: "}" ends a statement either way, and a ";" before ")" or "]" never parses.
+      const lost = a[i][2] && !b[i][2] && ["}", ")", "]"].includes(a[i][1]);
+      if (lost) joined++;
+      if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || (a[i][2] !== b[i][2] && !lost)) {
         assert.fail(`token ${i} differs: ${JSON.stringify(a[i])} -> ${JSON.stringify(b[i])}`);
       }
     }
+    if (rel.endsWith(".js") && !rel.endsWith("boot.js")) assert.ok(joined > 0, "a line of closing brackets joined the one above");
   });
 }
 

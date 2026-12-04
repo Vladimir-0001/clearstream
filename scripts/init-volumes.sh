@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
-# Create the host volume directories with the right owner BEFORE the first `docker compose up`.
+# Create the host volume directories with the right owner, by hand. Day 32: `docker compose up` does this itself (the
+# `init` service, app/volumes_init.py), so a new install needs neither; this stays for a host step or an old compose.
 # (If Docker creates a missing bind-mount directory itself, it is owned by root and the
 # non-root containers cannot write to it.)
 set -eu
@@ -12,9 +13,14 @@ DOWNLOADS_ROOT="${DOWNLOADS_ROOT:-./volumes/downloads}"
 CACHE_ROOT="${CACHE_ROOT:-./volumes/cache}"
 
 for d in "$CONFIG_ROOT/clearstream" "$CONFIG_ROOT/qbittorrent" "$CONFIG_ROOT/jellyfin" \
-         "$DATA_ROOT" "$DOWNLOADS_ROOT" "$CACHE_ROOT/jellyfin"; do
+         "$DATA_ROOT" "$DOWNLOADS_ROOT" "$CACHE_ROOT/jellyfin" "$CONFIG_ROOT/tailscale" \
+         "$DATA_ROOT/secrets/access/vpn" "$DATA_ROOT/secrets/access/vpn-candidate" \
+         "$DATA_ROOT/secrets/access/cloudflare" "$DATA_ROOT/secrets/access/tailscale"; do
   mkdir -p "$d"
 done
+# Day 31 (docs/CONNECTORS.md): the connectors' secrets. The app writes them; gluetun and the sidecars read them.
+chmod 700 "$DATA_ROOT/secrets" "$DATA_ROOT/secrets/access" "$DATA_ROOT/secrets/access/vpn" \
+  "$DATA_ROOT/secrets/access/vpn-candidate" "$DATA_ROOT/secrets/access/cloudflare" "$DATA_ROOT/secrets/access/tailscale"
 if [ "$(id -u)" = "0" ]; then
   chown -R "$PUID:$PGID" "$CONFIG_ROOT" "$DATA_ROOT" "$DOWNLOADS_ROOT" "$CACHE_ROOT"
 else

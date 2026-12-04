@@ -26,8 +26,9 @@ Code: `app/follow.py` (service), `app/routers/follow.py` (API), the "following s
 - **Home → New episodes**: a row right after Continue watching with every followed episode that arrived since
   the follow, in the last 30 days, and that this account hasn't started (more than 5 s watched). Each card plays
   the episode directly. Starting an episode removes it from the row.
-- **Settings → Followed shows**: every followed show with what is happening ("2 new · 1 downloading · 1 waiting
-  for a copy · since 10 Jan 2025"), quality and size controls, and unfollow (with Undo). The name opens the show.
+- **Settings → Auto-get shows** (was "Followed shows"; the family's word for following is "Auto-get" since UI round
+  10, and every message says it since round 12, UI.md "Round 12"; the card is drawn by settings.js): every followed show with what is happening ("2 new · 1 downloading · 1 waiting
+  for a copy · since 10 Jan 2025"), quality and size controls, and "Stop auto-get" (with Undo). The name opens the show.
 
 ## How it decides what to download
 

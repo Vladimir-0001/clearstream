@@ -1,0 +1,1 @@
+Day 31, P2 (fixed: catalog._published catches OverflowError). One item's date made the whole answer an exception.

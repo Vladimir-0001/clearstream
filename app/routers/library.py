@@ -7,17 +7,19 @@ import logging
 import re
 import time
 import weakref
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel, Field
 
-from app import titleindex
-from app.attribution import Attribution
-from app.deps import SessionDep, StateDep
-from app.entertainment import Title
+from app import grab, titleindex
+from app.attribution import REMOVED_ACCOUNT, Attribution
+from app.deps import AdminCsrfDep, SessionDep, StateDep
+from app.entertainment import Title, name_has, near_name
+from app.indexer import ForgetRefused
 from app.providers import ProviderError
 from app.qbit import QbitError
 from app.releases import GOOD_SEEDERS, Match, match_release, normalize
@@ -26,9 +28,12 @@ from app.watch import _local_match, availability, catalog_episodes, file_episode
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 log = logging.getLogger(__name__)
-MARKER = re.compile(r"(?i)(?:\bs\d{1,2}[ ._-]*e\d{1,3}|\b\d{1,2}x\d{2,3}|\bseason[ ._-]*\d+)")
+# Day 30 (docs/PLAY-NOW.md "Day 30: clean suggestions"): "s02ep4" too, as watch._FILE_SE reads it; such a file was
+# typed a film under its raw name ("<Show> s02ep4 · Movie" in search).
+MARKER = re.compile(r"(?i)(?:\bs\d{1,2}[ ._-]*ep?\d{1,3}|\b\d{1,2}x\d{2,3}|\bseason[ ._-]*\d+)")
 QUALITY = re.compile(r"(?i)\b(?:\d{3,4}p|bluray|web[ ._-]*dl|webrip|hdtv|remastered|x26[45]|h26[45])\b")
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+PROBE_ACCOUNT = re.compile(r"(?:postdeploy-)?probe-")  # the team's measuring accounts: never in the "Added by" filter
 LOOKUP_SECONDS = 15.0  # longest wait for one release lookup in a completion plan
 PLAN_SECONDS = 45.0  # the whole plan; lookups not started by then are left for "check again"
 NAME_SECONDS = 2.0  # a member's catalog name for another account's download (PT-93), else its parsed name
@@ -577,6 +582,18 @@ class Fetching:
         return min((f for f in found if f is not None), key=lambda f: f[0], default=None)
 
 
+GET_AND_PLAY = "Search for a film and press Get & play"
+
+
+def empty_words(admin: bool, downloads: str) -> str:
+    """The empty library's words (docs/SETUP.md "Play a film you already have"): a file and Scan library work with no
+    VPN; Get & play only once downloads can start (app/grab.py)."""
+    own = "put a film file in the downloads folder (volumes/downloads), then press Scan library"
+    if downloads == "ok":
+        return f"{GET_AND_PLAY}, or {own}." if admin else f"{GET_AND_PLAY}."
+    return f"{own[0].upper()}{own[1:]}. {grab.VPN_OFF}." if admin else grab.VPN_MEMBER
+
+
 @router.get("")
 async def collection(
     state: StateDep,
@@ -768,21 +785,34 @@ async def collection(
         "missing": sum(g["summary"]["missing"] for g in items),
         "files": len(rows),
         "size": sum(r["size"] for r in rows),
-        "contributors": sorted({u for g in items for u in g["added_by"]}),
+        # Day 32, round 2: "Download a film or show to get started" was a dead end on an install without a VPN. #412
+        # review N1: the Library's own qBittorrent read answered, so downloads work now (a VPN added since); else Home's
+        # last reading. Never an ask of its own (the #412 follow-up): Home and the start reading keep it fresh.
+        "empty": (empty_words(admin, "ok" if not torrents_error else grab.downloads_known(state))
+                  if not rows else None),
+        # Day 30 (docs/DOWNLOADS.md "Day 30: Downloads in family words"): the filter names people, not "Removed
+        # account"; round 12 (UX pass 2 area 18): nor the team's measuring accounts (`probe-getplay-…`, …).
+        "contributors": sorted(u for u in {u for g in items for u in g["added_by"]} - {REMOVED_ACCOUNT}
+                               if not PROBE_ACCOUNT.match(u)),
     }
-    filtered = [
-        g
-        for g in items
-        if (not kind or g["kind"] == kind)
-        and (not q or q.casefold() in g["name"].casefold())
-        and (not added_by or added_by in g["added_by"])
-        and (
-            status == "all"
-            or (status == "missing" and g["summary"]["missing"] > 0)
-            or (status == "complete" and (g["summary"]["complete"] or (g["kind"] != "series" and g["files"])))
-            or (status == "watching" and g["resume"])
+    def wanted(g: dict[str, Any], named: Callable[[str, str], bool]) -> bool:
+        return (
+            (not kind or g["kind"] == kind)
+            and (not q or named(q, g["name"]))
+            and (not added_by or added_by in g["added_by"])
+            and (
+                status == "all"
+                or (status == "missing" and g["summary"]["missing"] > 0)
+                or (status == "complete" and (g["summary"]["complete"] or (g["kind"] != "series" and g["files"])))
+                or (status == "watching" and g["resume"])
+            )
         )
-    ]
+
+    # Round 13 (docs/PLAY-NOW.md "Round 13: a typo still finds the library copy"): the name as people type it (accents,
+    # the article, punctuation), and when nothing holds it, the names a typo away, as the catalog's search forgives.
+    filtered = [g for g in items if wanted(g, name_has)]
+    if q and not filtered:
+        filtered = [g for g in items if wanted(g, near_name)]
     filtered.sort(
         key=lambda g: g["name"].casefold() if sort == "title" else -g["size"] if sort == "size" else -g["mtime"]
     )
@@ -1010,3 +1040,22 @@ async def completion_plan(
         "errors": list(dict.fromkeys(errors)),
         "note": "Season and series packs may include episodes you already have. Future episodes are excluded.",
     }
+
+
+class ForgetRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=64)
+    count: int = Field(ge=1)
+
+
+@router.post("/forget")
+async def forget_missing(body: ForgetRequest, state: StateDep, session: AdminCsrfDep) -> dict[str, int]:
+    """Day 31 (docs/LIBRARY-HEALTH.md "The marker redesign", #401 review): Settings' "Forget them", after a
+    confirmation that names the count. At once and under the scan lock, it removes exactly the held rows the page
+    showed (``token``, ``count``), only while their drive is there and readable; anything else answers 409 and removes
+    nothing. The administrator's word only, never a file's."""
+    try:
+        removed = await asyncio.to_thread(state.indexer.forget, body.token, body.count)
+    except ForgetRefused as exc:  # #401 S5: busy is "try again" (503); changed or unreadable is "look again" (409)
+        code = status.HTTP_503_SERVICE_UNAVAILABLE if exc.code == "busy" else status.HTTP_409_CONFLICT
+        raise HTTPException(code, str(exc)) from exc
+    return {"forgotten": removed}

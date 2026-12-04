@@ -17,21 +17,15 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import * as ScreenOrientation from "expo-screen-orientation";
 import { File, Paths } from "expo-file-system";
+import { setAudioModeAsync } from "expo-audio";
+import * as SplashScreen from "expo-splash-screen";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { WebView } from "react-native-webview";
 import {
   backScript,
   canReload,
-  ChoiceStore,
-  loadServer,
-  otherServer,
   PageState,
   Route,
-  saveServer,
-  Server,
-  serverBadge,
-  SERVER_LABEL,
-  SERVERS,
   navigationPolicy,
   parseState,
   routeScript,
@@ -40,20 +34,43 @@ import {
   unreachable,
 } from "./src/navigation";
 import { bridgeScript } from "./src/bridge";
+import { AUDIO_MODE, splashDone } from "./src/media";
+import {
+  addServer,
+  currentServer,
+  loadServers,
+  parsePresets,
+  removeServer,
+  saveServers,
+  Server,
+  serverBadge,
+  ServerList,
+  TextStore,
+} from "./src/servers";
+import { ConnectScreen } from "./src/ConnectScreen";
+import { ServersSheet } from "./src/ServersSheet";
 
-// Read synchronously at launch, so the first page already comes from the saved server.
-const choiceFile = () => new File(Paths.document, "clearstream-server.txt");
-const choiceStore: ChoiceStore = {
+// Picture in Picture and sound out of sight (src/media.ts). A failure only loses those; the app still plays.
+SplashScreen.preventAutoHideAsync().catch(() => {});
+setAudioModeAsync(AUDIO_MODE).catch(() => {});
+
+// Read synchronously at launch, so the first page already comes from the saved server. The saved servers live in
+// clearstream-servers.json; clearstream-server.txt is the old "main"/"beta" choice, read once (src/servers.ts).
+const fileStore = (name: string): TextStore => ({
   read: () => {
-    const file = choiceFile();
+    const file = new File(Paths.document, name);
     return file.exists ? file.textSync() : null;
   },
   write: (value) => {
-    const file = choiceFile();
+    const file = new File(Paths.document, name);
     if (!file.exists) file.create();
     file.writeSync(value);
   },
-};
+});
+const listStore = fileStore("clearstream-servers.json");
+const legacyStore = fileStore("clearstream-server.txt");
+// The build's own servers, if any (README "Connect the app to your server"): never in Git.
+const PRESETS = parsePresets(process.env.EXPO_PUBLIC_DEFAULT_SERVERS);
 
 const TABS: {
   route: Route;
@@ -75,15 +92,26 @@ const INITIAL = {
   landscape: false,
   authenticated: false,
 } as PageState;
-function Shell() {
+function Shell({
+  server,
+  other,
+  badge,
+  onSwitch,
+  onServers,
+}: {
+  server: Server;
+  other: Server | null;
+  badge: string | null;
+  onSwitch: (next: Server) => void;
+  onServers: () => void;
+}) {
   const web = useRef<WebView<{}>>(null);
   const [page, setPage] = useState(INITIAL);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [keyboard, setKeyboard] = useState(false);
   const [documentBack, setDocumentBack] = useState(false);
-  const [server, setServer] = useState<Server>(() => loadServer(choiceStore));
-  const origin = SERVERS[server];
+  const origin = server.origin;
   const bridge = useMemo(() => bridgeScript(origin), [origin]);
   const currentUrl = useRef<string>(origin + "/");
   // The website's player is full-bleed; native header, tabs and status bar step aside for it.
@@ -130,7 +158,10 @@ function Shell() {
       setLoading(false);
     }, 25000);
     return () => clearTimeout(timer);
-  }, [loading, server]);
+  }, [loading]);
+  useEffect(() => {
+    if (splashDone(loading, error)) SplashScreen.hideAsync().catch(() => {});
+  }, [loading, error]);
   const reloadEnabled = canReload(page.modal, error);
   const retry = () => {
     if (!reloadEnabled) return;
@@ -138,21 +169,7 @@ function Shell() {
     setLoading(true);
     web.current?.reload();
   };
-  // Like Reload, a switch never interrupts a dialog or the player. The WebView is keyed by server, so
-  // the other server's page, history and bridge are gone before the new one loads.
-  const switchServer = (next: Server) => {
-    if (!reloadEnabled || next === server) return;
-    saveServer(choiceStore, next);
-    Keyboard.dismiss();
-    currentUrl.current = SERVERS[next] + "/";
-    setPage(INITIAL);
-    setDocumentBack(false);
-    setError(false);
-    setLoading(true);
-    setServer(next);
-  };
-  const down = unreachable(server);
-  const badge = serverBadge(server);
+  const down = unreachable(server, other);
   const external = (url: string) => {
     if (navigationPolicy(url, origin) !== "external") return;
     Alert.alert("Open in browser?", new URL(url).hostname, [
@@ -239,7 +256,6 @@ function Shell() {
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <WebView<{}>
-          key={server}
           ref={web}
           style={s.web}
           source={{ uri: origin + "/#/home" }}
@@ -321,13 +337,20 @@ function Shell() {
             {down.text && <Text style={s.errorText}>{down.text}</Text>}
             <Pressable
               accessibilityRole="button"
-              onPress={() =>
-                down.switchTo ? switchServer(down.switchTo) : retry()
-              }
+              onPress={retry}
               style={s.retry}
             >
               <Text style={s.retryText}>{down.action}</Text>
             </Pressable>
+            {down.switchTo && (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => down.switchTo && onSwitch(down.switchTo)}
+                style={s.secondary}
+              >
+                <Text style={s.secondaryText}>Open {down.switchTo.name}</Text>
+              </Pressable>
+            )}
           </View>
         )}
       </KeyboardAvoidingView>
@@ -365,16 +388,18 @@ function Shell() {
               </Pressable>
             );
           })}
-          {/* One tap opens the other server; only Beta is named (stays usable while a page fails). */}
+          {/* The saved servers: switch, add, remove. Only a server other than the first is named (stays usable
+              while a page fails; like Reload, never over a dialog or the player). */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={
-              badge ? `Using ${badge}` : `Open ${SERVER_LABEL.beta}`
-            }
-            accessibilityHint={`Opens ${SERVER_LABEL[otherServer(server)]}`}
+            accessibilityLabel={badge ? `Servers, using ${badge}` : "Servers"}
+            accessibilityHint="Switch, add or remove a server"
             accessibilityState={{ disabled: !reloadEnabled }}
             disabled={!reloadEnabled}
-            onPress={() => switchServer(otherServer(server))}
+            onPress={() => {
+              Keyboard.dismiss();
+              onServers();
+            }}
             style={[s.server, !reloadEnabled && s.disabled]}
           >
             <View style={s.tabIcon}>
@@ -395,10 +420,65 @@ function Shell() {
     </SafeAreaView>
   );
 }
+// The saved servers and which one is open. No server (a build without presets, or every server removed): the
+// Connect screen. The Shell is keyed by server, so a switch drops the other server's page, history and bridge before
+// the new one loads.
+function Root() {
+  const [list, setList] = useState<ServerList>(() =>
+    loadServers(listStore, PRESETS, legacyStore),
+  );
+  const [adding, setAdding] = useState(false);
+  const [sheet, setSheet] = useState(false);
+  const change = (next: ServerList) => {
+    saveServers(listStore, next);
+    setList(next);
+  };
+  const server = currentServer(list);
+  useEffect(() => {
+    if (!server) SplashScreen.hideAsync().catch(() => {});
+  }, [server]);
+  if (!server || adding)
+    return (
+      <ConnectScreen
+        onConnected={(added) => {
+          setAdding(false);
+          change(addServer(list, added));
+        }}
+        onCancel={server ? () => setAdding(false) : undefined}
+      />
+    );
+  const other = list.servers.find((x) => x.origin !== server.origin) ?? null;
+  return (
+    <>
+      <Shell
+        key={server.origin}
+        server={server}
+        other={other}
+        badge={serverBadge(list)}
+        onSwitch={(next) => change({ ...list, current: next.origin })}
+        onServers={() => setSheet(true)}
+      />
+      <ServersSheet
+        visible={sheet}
+        list={list}
+        onSelect={(origin) => {
+          setSheet(false);
+          if (origin !== list.current) change({ ...list, current: origin });
+        }}
+        onRemove={(origin) => change(removeServer(list, origin))}
+        onAdd={() => {
+          setSheet(false);
+          setAdding(true);
+        }}
+        onClose={() => setSheet(false)}
+      />
+    </>
+  );
+}
 export default function App() {
   return (
     <SafeAreaProvider>
-      <Shell />
+      <Root />
     </SafeAreaProvider>
   );
 }
@@ -452,6 +532,8 @@ const s = StyleSheet.create({
     borderRadius: 24,
   },
   retryText: { color: "#09271f", fontWeight: "700" },
+  secondary: { paddingVertical: 12, paddingHorizontal: 22 },
+  secondaryText: { color: "#a9b0c1", fontWeight: "600" },
   tabs: {
     flexDirection: "row",
     paddingTop: 6,

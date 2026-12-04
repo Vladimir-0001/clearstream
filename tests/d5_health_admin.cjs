@@ -34,8 +34,11 @@ const SPOTS = [
 
 async function settings(b) {
   await b.open('#/settings');
-  return b.waitFor(() => document.querySelector('.health-list .health-row') || document.querySelector('.settings-group'),
-    { what: 'Settings' });
+  await b.waitFor(() => document.querySelector('.settings-group'), { what: 'Settings' });
+  if (!await b.evaluate(() => !!document.querySelector('.health-list'))) return; // a member: no Library health
+  // Day 30: the rows sit behind "Files to look at"; the administrator opens it (it stays open across redraws)
+  await b.waitFor(() => document.querySelector('.health-list details'), { what: 'the health list' });
+  return b.click('.health-list summary');
 }
 
 test('1. the administrator sees each spot and confirms or clears one', { skip }, async () => {
@@ -81,7 +84,8 @@ test('1. the administrator sees each spot and confirms or clears one', { skip },
     const clear = b.requests.find((r) => r.method === 'DELETE' && r.path === '/api/media/42/health/played');
     assert.equal(clear.query, '?at=600');
     assert.deepEqual(await b.errors(), []);
-    assert.deepEqual(b.unanswered.filter((u) => u.includes('/health')), []);
+    // Library health's own requests (day 30: Settings → Health's /api/admin/health is health.js's, tested in Python)
+    assert.deepEqual(b.unanswered.filter((u) => u.includes('/health') && !u.includes('/api/admin/health')), []);
   } finally { await b.close(); }
 });
 

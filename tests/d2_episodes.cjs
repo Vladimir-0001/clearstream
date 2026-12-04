@@ -16,6 +16,7 @@ const slice = (from, to) => {
 const ctx = vm.createContext({});
 vm.runInContext(slice('function isResumable(', 'function playButton('), ctx);
 vm.runInContext(slice('function primaryTarget(', 'function tag('), ctx);
+vm.runInContext(slice('function plural(', '// A season pack'), ctx); // day 29 lean: episodeCount's helper
 vm.runInContext(slice('function libraryPlayFile(', 'function completionMeter('), ctx);
 
 // A library group's file as /api/library sends it (app/routers/library.py collection()).

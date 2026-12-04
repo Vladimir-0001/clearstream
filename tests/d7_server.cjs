@@ -89,6 +89,7 @@ async function healthWith(files, viewport) {
   const b = await launch({ answers, viewport });
   await b.open('#/settings');
   await b.waitFor(() => document.querySelector('.health-list .health-row'), { what: 'the health list' });
+  await b.click('.health-list summary'); // day 30: the rows sit behind "Files to look at"
   return b;
 }
 

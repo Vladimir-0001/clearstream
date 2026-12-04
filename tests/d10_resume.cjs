@@ -55,8 +55,9 @@ vm.runInContext(slice('function isResumable(', 'function episodeSeen('), button)
 vm.runInContext(slice('function playButton(', '// A slow action says so'), button);
 const labelLine = slice('const label = target ? epShort(target.season, target.episode) : "";', '\n');
 // (Day 16: the slice ends before web 2's damaged-copy lines; replaceChildren(btn) is no longer the first line after.)
-const buttonLines = slice('const btn = playButton(have, {', '      // Day 16, web 2 (U16-7)');
-vm.runInContext(`function primaryButton(target, have) {\n${labelLine}\n${buttonLines}\nreturn btn; }`, button);
+// (Round 11 area 11: the new button is `nb`, whose attributes and words the sheet's one button then takes.)
+const buttonLines = slice('const nb = playButton(have, {', '      // Day 16, web 2 (U16-7)');
+vm.runInContext(`function primaryButton(target, have) {\n${labelLine}\n${buttonLines}\nreturn nb; }`, button);
 const shown = (target, have) => {
   const btn = button.primaryButton(target, { media: { title: 'Sandbox.Show.S02E01.mkv' }, ...have });
   return { words: btn.kids.find((k) => k.tag === 'span').kids.join(''), name: btn.attrs['aria-label'], title: btn.title };

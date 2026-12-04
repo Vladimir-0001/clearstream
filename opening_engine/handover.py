@@ -294,6 +294,8 @@ def hand_over(q: Qbit, job: Job, *, wait: float = 600.0, poll: float = 0.5,
         q.form("/api/v2/torrents/recheck", {"hashes": job.key})
         sleep(1.0)
         while str((q.info(job.key) or {}).get("state", "")).startswith("checking"):
+            if job.cancelled and job.delete_files:  # round 10: a member's delete meanwhile (the app deletes it there)
+                return {"outcome": "cancelled"}
             if time.monotonic() - started > wait:
                 raise QbitError("qBittorrent's recheck took too long")
             sleep(poll)
@@ -306,6 +308,8 @@ def hand_over(q: Qbit, job: Job, *, wait: float = 600.0, poll: float = 0.5,
         row = q.info(job.key) or {}
         if float(row.get("progress") or 0) >= 1.0 and row.get("state") in DONE_STATES:
             break
+        if job.cancelled:  # round 10: removed meanwhile; the engine no longer waits to let go of it
+            return {"outcome": "cancelled"}
         if time.monotonic() - started > wait:
             raise QbitError(f"qBittorrent hasn't finished taking it ({row.get('state')})")
         sleep(poll)

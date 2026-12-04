@@ -96,7 +96,7 @@ function downloadsPage() {
     '#torrent-list': dom.h('ul', { class: 'torrent-list' }),
     '#downloads-status': dom.h('p', { class: 'page-sub', role: 'status' }),
     '#speed-down': dom.h('span'), '#speed-up': dom.h('span'), '#active-count': dom.h('span'),
-    '#view-downloads .stats': dom.h('div'),
+    '#view-downloads .stats': dom.h('div'), '#add-panel': dom.h('details'),
   };
   const holder = dom.h('div');
   holder.append(ids['#torrent-list']);
@@ -119,7 +119,7 @@ function downloadsPage() {
     ${between('// Rows are keyed by hash and updated in place', 'function playDownload(')}
     this.start = startDownloadsPolling;`, ctx);
   if (!stale) vm.runInContext('var statusAt = 0, STATUS_SOON_MS = 10000;', ctx);
-  const row = { hash: 'a'.repeat(40), name: 'Pulp Fiction', title: 'Pulp Fiction (1994)', progress: 0.91, size: 3e9,
+  const row = { hash: 'a'.repeat(40), name: 'Harbor Lights', title: 'Harbor Lights (1994)', progress: 0.91, size: 3e9,
     dlspeed: 102400, eta: 56, paused: false, added_by: 'you', files: 0, num_seeds: 0, num_leechs: 0, state: 'downloading' };
   const answer = (t = row) => asks.shift().resolve({ torrents: [t], removed: [], transfer: { dl_info_speed: t.dlspeed, up_info_speed: 0 } });
   return {
@@ -153,7 +153,7 @@ test('S. U23-3: a list that stops answering says its rows are last known, "updat
   assert.match(p.status(), /aren’t answering/);
   // It answers again: the row is the list's once more.
   await p.c.advance(6000);
-  p.answer({ hash: 'a'.repeat(40), name: 'Pulp Fiction', title: 'Pulp Fiction (1994)', progress: 0.93, size: 3e9,
+  p.answer({ hash: 'a'.repeat(40), name: 'Harbor Lights', title: 'Harbor Lights (1994)', progress: 0.93, size: 3e9,
     dlspeed: 204800, eta: 20, paused: false, added_by: 'you', files: 0, num_seeds: 0, num_leechs: 0, state: 'downloading' });
   await p.c.advance(0);
   assert.equal(p.speed(), '200 KB/s · about 20s left');

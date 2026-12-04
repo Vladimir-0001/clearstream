@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="grain">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
@@ -92,6 +92,10 @@
       <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" /><path d="M21 3v5h-5" /></symbol>
       <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5M21 12H9" /></symbol>
       <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></symbol>
+      <symbol id="i-face0" viewBox="0 0 24 24"><circle cx="8" cy="10" r="1.6" fill="currentColor" stroke="none" /><circle cx="16" cy="10" r="1.6" fill="currentColor" stroke="none" /><path d="M7 15q5 4 10 0" /></symbol>
+      <symbol id="i-face1" viewBox="0 0 24 24"><path d="M5.5 10.5q2.5-3 5 0M13.5 10.5q2.5-3 5 0" /><path d="M6 13.5h12q-6 8-12 0" fill="currentColor" /></symbol>
+      <symbol id="i-face2" viewBox="0 0 24 24"><circle cx="8" cy="10" r="1.6" fill="currentColor" stroke="none" /><path d="M14 10h4M8 15.5q4 2.5 8-1" /></symbol>
+      <symbol id="i-face3" viewBox="0 0 24 24"><circle cx="8" cy="10" r="2.2" fill="currentColor" stroke="none" /><circle cx="16" cy="10" r="2.2" fill="currentColor" stroke="none" /><circle cx="12" cy="15.5" r="1.8" /></symbol>
       <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /></symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></symbol>
       <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></symbol>
@@ -105,7 +109,7 @@
 
     <!-- Shown by HTML and CSS alone while the session check runs; app.js removes it (setChrome). -->
     <div class="boot" id="boot" role="status" aria-label="Loading Clearstream">
-      <svg class="boot-wordmark" aria-hidden="true"><use href="#i-wordmark" /></svg>
+      <span class="boot-mark"><svg class="boot-wordmark" aria-hidden="true"><use href="#i-wordmark" /></svg></span>
       <span class="boot-bar" aria-hidden="true"></span>
     </div>
 
@@ -137,22 +141,21 @@
             <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>
             <span class="badge" id="active-count" hidden></span>
           </a>
-          <button class="avatar-btn" type="button" popovertarget="account-menu" aria-label="Account and settings">
-            <svg class="icon" aria-hidden="true"><use href="#i-user" /></svg>
-          </button>
+          <button class="avatar-btn" type="button" popovertarget="account-menu" aria-label="Account and settings"></button>
           <div class="menu" id="account-menu" popover>
             <div class="menu-identity">
-              <span class="menu-avatar" id="menu-avatar" aria-hidden="true"></span>
+              <button class="menu-avatar" id="menu-avatar" type="button" aria-label="Choose your picture" aria-controls="avatar-pick"></button>
               <div><strong id="menu-username">Signed in</strong><small id="menu-role"></small></div>
               <button id="account-close" class="icon-btn" type="button" aria-label="Close account menu"><svg class="icon" aria-hidden="true"><use href="#i-x" /></svg></button>
             </div>
+            <div id="avatar-pick" role="radiogroup" aria-label="Choose your picture" hidden></div>
             <div class="menu-status">
               <span class="status-dot" id="server-dot"></span>
               <div><strong>Clearstream</strong><small id="server-label">Connecting…</small></div>
             </div>
             <div id="menu-switch"></div>
             <a href="#/downloads" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>Downloads</a>
-            <a href="#/connections" class="menu-item" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-plug" /></svg>Connections</a>
+            <a href="#/connections" class="menu-item" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-plug" /></svg>Sources</a>
             <a href="#/accounts" class="menu-item" id="menu-accounts" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-users" /></svg>Accounts</a>
             <a href="#/system" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-settings" /></svg>Settings</a>
             <button id="logout-btn" type="button" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>Sign out</button>
@@ -182,7 +185,7 @@
         <form id="setup-form" class="auth-card" novalidate>
           <svg class="auth-wordmark" role="img" aria-label="Clearstream"><use href="#i-wordmark" /></svg>
           <h1>Set up Clearstream</h1>
-          <p class="muted">Enter the bootstrap token from your NAS to create your account.</p>
+          <p class="muted">Open the file <code>bootstrap-token</code> in <code>volumes/config/clearstream</code>, next to Clearstream's docker-compose.yml, and paste what it says: it proves this is your server.</p>
           <div class="field">
             <label for="setup-token">Bootstrap token</label>
             <input id="setup-token" required autocomplete="off" aria-describedby="setup-error" />
@@ -201,6 +204,9 @@
       </section>
 
       <section class="view view-home" id="view-home" hidden aria-label="Home">
+        <nav class="chips home-chips" aria-label="Genres">
+          <a class="chip" href="#/movies?genre=Action">Action</a><a class="chip" href="#/movies?genre=Comedy">Comedy</a><a class="chip" href="#/movies?genre=Sci-Fi">Sci-Fi</a><a class="chip" href="#/movies?genre=Animation">Animation</a><a class="chip" href="#/movies?genre=Horror">Horror</a>
+        </nav>
         <div id="home-hero" class="hero is-loading" aria-busy="true">
           <div class="hero-content">
             <div class="sk sk-line sk-short"></div>
@@ -211,7 +217,8 @@
         </div>
         <div class="page home-rows">
           <div id="continue-shelf"></div>
-          <div id="home-shelves" aria-live="polite"></div>
+          <div id="home-shelves"></div>
+          <div class="home-sk" aria-hidden="true"><div class="sk sk-line sk-short"></div><div class="rail-wrap"><div class="rail rail-wide"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div><div class="sk sk-line sk-short"></div><div class="rail-wrap"><div class="rail"><div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div></div>
         </div>
       </section>
 
@@ -365,12 +372,13 @@
             <h1 id="downloads-heading">Downloads</h1>
             <p class="page-sub" id="downloads-status" role="status"></p>
           </div>
-          <div class="stats" title="NAS download and upload speed (everyone’s downloads)">
+          <div class="stats">
             <span class="stat"><svg class="icon" aria-hidden="true"><use href="#i-arrow-down" /></svg><span class="visually-hidden">NAS download speed</span><strong id="speed-down">–</strong></span>
             <span class="stat"><svg class="icon" aria-hidden="true"><use href="#i-arrow-up" /></svg><span class="visually-hidden">NAS upload speed</span><strong id="speed-up">–</strong></span>
           </div>
+          <label class="check" data-admin hidden><input type="checkbox" id="dl-adv" autocomplete="off" />Advanced</label>
         </header>
-        <details class="panel disclosure" id="add-panel" data-admin hidden>
+        <details class="panel disclosure" id="add-panel" hidden>
           <summary>
             <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
             <span>Add a magnet link or torrent file</span>
@@ -406,7 +414,7 @@
       <section class="view page" id="view-connections" hidden aria-labelledby="connections-heading">
         <header class="page-header">
           <div>
-            <h1 id="connections-heading">Connections</h1>
+            <h1 id="connections-heading">Sources</h1>
             <p class="page-sub">Manage release sources.</p>
           </div>
         </header>
@@ -555,7 +563,7 @@
       <a href="#/library" data-nav="library"><svg class="icon" aria-hidden="true"><use href="#i-library" /></svg><span>Library</span></a>
     </nav>
 
-    <dialog id="title-dialog" class="sheet title-sheet" aria-labelledby="title-dialog-heading">
+    <dialog id="title-dialog" class="sheet title-sheet" aria-labelledby="title-dialog-heading" tabindex="-1">
       <div class="sheet-bar">
         <span class="sheet-bar-title" id="title-bar-title" aria-hidden="true"></span>
         <button class="icon-btn icon-btn-float dialog-close" type="button" data-close aria-label="Close">

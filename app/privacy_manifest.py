@@ -30,6 +30,7 @@ D26 = "tests/test_d26_privacy_catalog.py::"
 D27 = "tests/test_d27_privacy_debt.py::"
 GREEDY = "tests/test_d27_greedy.py::"
 PRESENCE = "tests/test_d27_presence.py::"
+D29 = "tests/test_d29_connectors.py::"
 
 STORES: dict[str, dict[str, object]] = {
     # ------------------------------------------------------------------ the catalog (Cinemeta) and its caches
@@ -100,7 +101,15 @@ STORES: dict[str, dict[str, object]] = {
         "test": ["tests/test_d24_suggest.py::test_d24_one_accounts_search_is_suggested_to_it_never_to_another",
                  "tests/test_d24_suggest.py::test_d24_one_accounts_opens_and_searches_never_change_another_accounts_order"]},
     "app/titleindex.py:TitleIndex._tasks": {"scope": "server", "reason": "the index's background saves; no keys"},
+    # ------------------------------------------------------------------ day 32: what the install can grab (app/grab.py)
+    "state._grab_downloads": {"scope": "server", "reason": "the download client's reading (ok, no VPN, down) and when "
+                              "it was taken: the server's own state, the same for every account; never a request"},
+    "state._grab_reading": {"scope": "server", "reason": "the background task re-reading _grab_downloads"},
+    "state._grab_fails": {"scope": "server", "reason": "failed download-client readings in a row (#407 B1), the server's"},
+    "state._grab_refused": {"scope": "server", "reason": "why the download client last refused an add (vpn or down) and "
+                            "when: the server's own state, the same for every account (#407 S2)"},
     "state._titles": {"scope": "household", "reason": "the TitleIndex itself (its entries are classified above)"},
+    "state._switch_lock": {"scope": "server", "reason": "a lock: one VPN Switch at a time (admin only, no data)"},
     "app/artwork.py:ArtCache._making": {
         "scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
         "reason": "encodes running, by ArtCache.key(url, account): each member's own copy (PT-88)"},
@@ -115,6 +124,28 @@ STORES: dict[str, dict[str, object]] = {
                                                             D26 + "test_b_gets_no_backdrop_a_search_pre_encoded"],
                            "reason": "account -> its art salt (account_activity.created_at), so a name made again "
                                      "starts with no images; forgotten with the account (PT-88b)"},
+    # Day 29: artwork connectors (docs/SECURITY.md "Day 29: connectors"). The picks are filled only by the server's own
+    # sweep over household titles; a member's request never starts, joins or changes a lookup (D29 tests).
+    "app/artsource.py:ArtSources.picks": {
+        "scope": "household",
+        "reason": "imdb id -> the connectors' picks for a household title (library, Browse) or one in every genre's "
+                  "popular top 40, which the server asks for itself; written only by the sweep "
+                  "(" + D29 + "test_a_members_browsing_never_starts_or_changes_a_connector_lookup)"},
+    "app/artsource.py:ArtSources.calls": {
+        "scope": "server", "reason": "counts of the sweep's upstream calls per service; no title, no account"},
+    "state._artsources": {"scope": "household", "reason": "the ArtSources itself (its picks are classified above)"},
+    "app/connectors.py:Store._data": {
+        "scope": "server", "reason": "the administrator's connector switches and keys (0600 file); no member data"},
+    "app/connectors.py:Store.tested": {
+        "scope": "server", "reason": "each connector's last Test result (ok or an error kind) for the administrator"},
+    "state._connectors": {"scope": "server", "reason": "the connectors Store itself (classified above)"},
+    # Day 31: the ways in and the VPN (docs/SECURITY.md "Day 31: access and VPN connectors").
+    "app/access.py:_seen": {
+        "scope": "server",
+        "reason": "door (cloudflare, tailnet) -> when a visit last came in by it and the address it named: the "
+                  "server's own ways in for the administrator's Connectors page; no account, path or title "
+                  "(tests/test_d31_access_connectors.py::test_the_door_record_holds_no_account_or_path)"},
+    "state._access": {"scope": "server", "reason": "the connectors' files (0600 secrets, the administrator's choices)"},
     "state._lookup_limiter": {
         "scope": "member", "test": D27 + "test_b_check_again_is_never_refused_for_a_s_presses",
         "reason": "'Check again' and new-search buckets per member (refresh:title:<title>@<account>, day 27), plus "
@@ -234,7 +265,8 @@ STORES: dict[str, dict[str, object]] = {
     "state._availability_holds": {
         "scope": "server", "reason": "open held asks per account: a cap, counts only"},
     "state._play_stages": {"scope": "server", "reason": "Get & play stage times by hash, and day 29 the press's top 5 "
-                                                        "copies (hash prefix, tier, GB, seeders; no names), for a "
+                                                        "copies (hash prefix, tier, GB, seeders; no names), day 30 the "
+                                                        "pack's selected-file count and the add's step seconds, for a "
                                                         "log line only"},
     "state._races": {
         "scope": "member", "test": ["tests/test_d27_race.py::test_b_never_sees_drives_or_loses_to_a_s_race",
@@ -262,8 +294,33 @@ STORES: dict[str, dict[str, object]] = {
     "state._pack_selections": {
         "scope": "server", "reason": "per download, the file selection last sent to qBittorrent (not an answer)"},
     "state._pack_raised": {"scope": "server", "reason": "per download, the files this process raised in priority"},
+    "state._pack_paused": {"scope": "server", "reason": "day 30: packs this process paused for lacking the asked "
+                                                        "episode, resumed by an ask that finds its file there; no "
+                                                        "answer reads it, and the resume is the asking press's own"},
     "state._front_limiter": {"scope": "server", "reason": "front:<account> buckets: a per-account cap"},
     "state._ready_ahead": {"scope": "server", "reason": "the ready-ahead service itself (its rows: table:ready_ahead)"},
+    "state._diskguard": {"scope": "server", "reason": "day 31: the downloads disk guard; it pauses every account's "
+                                                      "downloads alike under the free-space floor and resumes only "
+                                                      "those it paused; its note names no account or title"},
+    "app/diskguard.py:DiskGuard.fetching_seen": {"scope": "server", "reason": "day 31 (#390 S4): downloads fetching "
+                                                                              "at the last look, so only those the "
+                                                                              "full disk stopped count"},
+    "app/diskguard.py:DiskGuard.forced_seen": {"scope": "server", "reason": "#390 re-review S5: of those, the "
+                                                                            "force-started (Play) copies"},
+    "app/diskguard.py:DiskGuard.errored_seen": {"scope": "server", "reason": "#390 re-review: downloads qBittorrent "
+                                                                             "had stopped at the last look"},
+    "app/diskguard.py:DiskGuard.full": {"scope": "server", "reason": "#390 re-review: downloads the full disk "
+                                                                     "stopped, resumed with room (also in "
+                                                                     "table:settings); a member hears no count"},
+    "app/diskguard.py:DiskGuard.forced": {"scope": "server", "reason": "#390 re-review S5: Play copies to "
+                                                                       "force-start again with room"},
+    "app/diskguard.py:DiskGuard.paused": {"scope": "server", "reason": "day 31: the downloads the disk guard paused "
+                                                                       "(also in table:settings), to resume exactly "
+                                                                       "those; no answer reads it"},
+    "app/diskguard.py:DiskGuard.engine_paused": {"scope": "server", "reason": "day 31 (safe updates): the opening "
+                                                                              "engine's copies paused under the floor, "
+                                                                              "every account's alike (also in "
+                                                                              "table:settings); no answer reads it"},
     "state._follow": {"scope": "server", "reason": "the follow service itself (its rows: table:user_follows)"},
     "app/readyahead.py:ReadyAhead._missing": {
         "scope": "server", "reason": "hash -> when qBittorrent's list first left it out (the service's own bookkeeping)"},
@@ -428,6 +485,8 @@ STORES: dict[str, dict[str, object]] = {
     "state._hls_account_limiter": {"scope": "server", "reason": "HLS starts per account: a cap (PT-41, PT-43)"},
     "state._diagnostics_limiter": {"scope": "server", "reason": "diagnostics reports per account: a cap"},
     "state._health_check_limiter": {"scope": "server", "reason": "member file checks per account: a cap"},
+    "state._health_fix_limiter": {"scope": "server", "reason": "day 30: Settings → Health's fixes per administrator: a cap"},
+    "state._health_recheck_limiter": {"scope": "server", "reason": "day 30: Health's Check again per administrator: a cap"},
     "app/routers/media.py:_resolved": {
         "scope": "household", "reason": "[library file] media id -> its resolved path on disk, 60 s"},
     "app/routers/media.py:_subtitle_tracks": {
@@ -446,6 +505,9 @@ STORES: dict[str, dict[str, object]] = {
     "state._watching_last": {
         "scope": "member", "reason": "(account, library) -> its last Continue watching answer",
         "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
+    "state._short_runs": {
+        "scope": "member", "reason": "day 30: (account, file) -> its run of short saves a kept place refused",
+        "test": "tests/test_d30_resume_place.py::test_b_another_account_s_short_run_never_counts_toward_a_s_start_over"},
     "state._saves": {
         "scope": "member", "reason": "the resume-point writer, keyed by account and film",
         "test": "tests/test_d23_review_server.py::test_replay_skips_a_journal_another_account_owns"},
@@ -502,6 +564,12 @@ STORES: dict[str, dict[str, object]] = {
     "app/greedy.py:Greedy._starting": {
         "scope": "server", "reason": "account -> the token of its warm being added; another account's Play lookup "
                                      "drops every token but its own, whatever they warm (no answer reads it)"},
+    "app/greedy.py:Greedy._claimed": {
+        "scope": "member", "test": ["tests/test_d29_copy_rank_p0.py::"
+                                    "test_a_press_s_claim_holds_only_its_own_account_s_warms_of_that_copy"],
+        "reason": "day 29 P0: account -> the copy its own press last claimed, and when: only that account's own warm "
+                  "start skips that copy for CLAIM_HOLD; one per account, replaced by its own next, never evicted by "
+                  "another's, and the claim's work is the same (G3)"},
     "app/greedy.py:Greedy._tasks": {"scope": "server", "reason": "the layer's background adds and lookups"},
     "app/greedy.py:Greedy._locks": {"scope": "server", "reason": "the layer's lock, per loop"},
     "app/warmup.py:_warmed": {"scope": "household", "reason": "[library file] files read into the page cache lately"},
@@ -551,6 +619,7 @@ STORES: dict[str, dict[str, object]] = {
     "state._status_items": {"scope": "server", "reason": "how many library files there are"},
     "state._volume_usage": {"scope": "server", "reason": "disk free space, 30 s"},
     "app/config.py:get_settings()": {"scope": "server", "reason": "the configuration"},
+    "app/grab.py:bundled_ids()": {"scope": "server", "reason": "the source ids the app ships (app/sources/*.json)"},
     "app/health.py:_low_priority()": {"scope": "server", "reason": "the low-priority command prefix"},
     "app/assets.py:_ENCODED": {"scope": "server", "reason": "compressed static files by digest"},
     "app/assets.py:_STRIPPED": {"scope": "server", "reason": "stripped static files by name and digest"},
@@ -560,6 +629,17 @@ STORES: dict[str, dict[str, object]] = {
     "app/db.py:slow_writes": {"scope": "server", "reason": "slow write timings for tests and sandbox reports"},
     "app/indexer.py:MediaIndexer._tasks": {"scope": "server", "reason": "the indexer's tasks"},
     "app/indexer.py:MediaIndexer.listeners": {"scope": "server", "reason": "callbacks after an index pass"},
+    "app/indexer.py:MediaIndexer.unavailable": {"scope": "server", "reason": "day 31 P0: which media roots the last "
+                                                                            "scan found missing or empty (no account)"},
+    "app/indexer.py:MediaIndexer.empty_roots": {"scope": "server", "reason": "#401 S6: root indexes the last scan "
+                                                                            "found empty with no rows"},
+    "app/indexer.py:MediaIndexer.walk_failed": {"scope": "server", "reason": "#401 review: root indexes the last scan "
+                                                                            "couldn't fully read (never offered to "
+                                                                            "Forget)"},
+    "app/indexer.py:MediaIndexer.held": {"scope": "household", "reason": "[library file] day 31 P0: library files a "
+                                                                         "scan missed in bulk, kept 6 h or until the "
+                                                                         "administrator's Forget (also in "
+                                                                         "table:settings); only their count is said"},
     "app/logging_setup.py:_listener": {"scope": "server", "reason": "the log queue listener"},
     # ------------------------------------------------------------------ SQLite tables
     "table:users": {"scope": "server", "reason": "accounts (the administrator's to manage)"},
@@ -580,9 +660,12 @@ STORES: dict[str, dict[str, object]] = {
                           "test": "tests/test_download_permissions.py::test_someone_elses_ready_ahead_opening_stays_theirs"},
     "table:user_ready_ahead": {"scope": "member", "reason": "each account's ready-ahead opt-in, read by its account",
                                "test": D27 + "test_b_never_sees_or_changes_a_s_follows_or_ready_ahead"},
-    "table:user_language": {"scope": "member", "reason": "day 28: each account's language, read and set by its account; "
-                                                        "Library health sees the set of languages, never whose",
+    "table:user_language": {"scope": "member", "reason": "day 28: each account's language (day 30: and subtitle look), read "
+                                                        "and set by its account; Library health sees the set of languages, never whose",
                             "test": "tests/test_d28_subtitles.py::test_b_never_sees_or_changes_a_s_language"},
+    "table:user_avatar": {"scope": "member", "reason": "day 30 P0: the picture each account chose, read and set by "
+                                                      "that account only",
+                          "test": "tests/test_d30_avatar.py::test_nobody_sets_or_reads_another_accounts_picture"},
     "table:user_tracks": {"scope": "member", "reason": "day 28 round 2: the soundtrack and subtitles each account "
                                                       "picked in a file, read only by that account",
                           "test": "tests/test_d28_subtitles.py::test_b_never_sees_or_changes_a_s_tracks"},
@@ -609,6 +692,20 @@ STORES: dict[str, dict[str, object]] = {
     "table:media_finished": {"scope": "household", "reason": "[library file] finished sightings of library files"},
     "table:media_health": {"scope": "household", "reason": "[library file] each file's last check"},
     "table:media_damage": {"scope": "household", "reason": "[library file] spots a player couldn't play through"},
+    # Day 31, the Library caretaker (docs/LIBRARY-CARETAKER.md; SECURITY.md "Day 31: the Library caretaker"). Its
+    # settings and its quiet-hour counters (24 hours with anyone present, never who: caretaker:config, caretaker:quiet)
+    # are rows of table:settings; tests/test_d31_caretaker.py::test_quiet_hours_are_the_same_whoever_was_present.
+    "table:caretaker_actions": {"scope": "household", "reason": "[library file] copies the caretaker remuxed, set aside or "
+                                "asked again for, for the administrator's Settings card (members get 403)"},
+    "app/caretaker.py:Caretaker._skip": {"scope": "server", "reason": "media id -> when the caretaker looks at a file it "
+                                         "couldn't read again; never answers a request"},
+    "state._caretaker": {"scope": "server", "reason": "the caretaker's background task"},
+    "app/caretaker.py:Caretaker._facts": {"scope": "household", "reason": "[library file] (id, size, mtime) -> a copy's "
+                                          "picture size and soundtrack languages, for the administrator's tidying"},
+    "app/caretaker.py:Caretaker._decided": {"scope": "server", "reason": "library groups the caretaker can't tidy until "
+                                            "a copy changes (ids, sizes, mtimes); never answers a request"},
+    "app/releases.py:preferences": {"scope": "server", "reason": "the administrator's Get & play preference for the "
+                                    "household (configuration, the same for every account)"},
     "table:probe_cache": {"scope": "household", "reason": "[library file] ffprobe plans across restarts"},
 }
 

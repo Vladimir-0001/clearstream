@@ -9,12 +9,12 @@ from playwright.sync_api import sync_playwright
 
 mobile = Path(__file__).resolve().parents[1]
 static = mobile.parent / 'app/static'
+origin = 'https://clearstream.example:8451'  # day 31: any saved server's origin; no real one in the repository
 bridge = subprocess.check_output([
     'node', '--import', 'tsx', '--input-type=module', '-e',
-    'import {bridgeScript} from "./src/bridge.ts"; import {SERVERS} from "./src/navigation.ts";'
-    ' console.log(JSON.stringify(bridgeScript(SERVERS.main)));'
+    'import {bridgeScript} from "./src/bridge.ts";'
+    f' console.log(JSON.stringify(bridgeScript({json.dumps(origin)})));'
 ], cwd=mobile, text=True)
-origin = 'https://nas.example.ts.net:8451'
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={'width': 390, 'height': 844})

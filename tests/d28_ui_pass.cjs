@@ -27,7 +27,7 @@ class El {
   constructor(tag, attrs = {}) {
     this.tag = tag; this.attrs = {}; this.kids = []; this.classes = new Set(); this.dataset = {}; this.hidden = false;
     this.listeners = {};
-    this.style = { setProperty: () => {} };
+    this.style = { setProperty: () => {}, removeProperty: () => {} };
     this.classList = { add: (c) => this.classes.add(c), remove: (c) => this.classes.delete(c),
       toggle: (c, on) => (on ?? !this.classes.has(c)) ? this.classes.add(c) : this.classes.delete(c),
       contains: (c) => this.classes.has(c) };
@@ -78,7 +78,7 @@ function hero(title, opts) {
   const ctx = vm.createContext({ h, icon: (name) => h('svg', { class: `icon-${name}` }), $: () => node, openTitle() {},
     ownedTitles: async () => new Set(), savedKey: (t) => `${t.kind}/${t.id}`,
     artAttrs: (src) => ({ src }), dismissPick() {}, toast() {}, watchButton: () => h('button', { class: 'btn', 'aria-label': 'Add to My List' }, 'My List') });
-  vm.runInContext(`${between('function rating(', '\n}\n')}${between('function metaLine(', '\n}\n')}
+  vm.runInContext(`${between('function rating(', '\n}\n')}${between('function runLength(', '\n}\n')}${between('function metaLine(', '\n}\n')}
     ${between('function renderFeature(', '\n}\n')}this.renderFeature = renderFeature;`, ctx);
   ctx.renderFeature(title, opts);
   return node;
@@ -93,7 +93,7 @@ test('H. Home\'s hero has no "Featured series" line over the title; its watch ac
   // Guard: the kind is still said once, in the meta line.
   assert.equal(node.byClass('tag')[0].textContent, 'Series');
   // A title from the library: no "From your library" line, and no Not interested (as before).
-  const lib = hero({ kind: 'movie', id: 'tt2', title: 'Kilnfire', year: '1995' }, { library: true });
+  const lib = hero({ kind: 'movie', id: 'tt2', title: 'Kilnfire', year: '1995' }, { library: 'Play' }); // round 12: its word
   assert.deepEqual(lib.byClass('overline'), []);
   assert.deepEqual(lib.all((e) => e.tag === 'button').map((b) => b.getAttribute('aria-label') ?? b.textContent), ['Play', 'Add to My List', 'More info']);
 });
@@ -103,10 +103,12 @@ function device(storage = {}) {
   const el = {}, calls = [], focused = [];
   const $ = (sel) => (el[sel] ??= Object.assign(h('div', { id: sel }), { value: '', focus: () => focused.push(sel) }));
   const off = new Proxy({}, { get() { throw new Error('storage off'); }, set() { throw new Error('storage off'); } });
-  const ctx = vm.createContext({ h, $, $$: () => [], icon: (n) => h('svg', { class: `icon-${n}` }), state: {}, JSON,
+  // day 30: setIdentity puts the account's subtitle look on <html data-sub>
+  const ctx = vm.createContext({ h, $, $$: () => [], icon: (n) => h('svg', { class: `icon-${n}` }), state: {}, JSON, document: { documentElement: { dataset: {} } },
     api: (url) => { calls.push(url); return Promise.resolve({}); }, closeMenu: () => calls.push('close menu'),
     signOut: async () => { calls.push('sign out'); return true; }, localStorage: storage === null ? off : storage });
-  vm.runInContext(`${between('function setIdentity(', '\n}\n')}${between('function deviceAccounts(', '\n}\n')}
+  vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('function picks(', '\n}\n')}${between('function avatar(', '\n}\n')}
+    ${between('function setIdentity(', '\n}\n')}${between('function deviceAccounts(', '\n}\n')}
     ${between('async function switchAccount(', '\n}\n')}this.setIdentity = setIdentity;`, ctx);
   return { ctx, el, calls, focused };
 }
@@ -116,22 +118,23 @@ test('R4. Switch account: B sees A\'s name and nothing else of A; switching sign
   const shared = {};
   const a = device(shared);
   a.ctx.setIdentity({ username: 'ana', csrf_token: 'x', admin: false });
-  assert.deepEqual(a.el['#menu-switch'].kids, [], 'only herself on this device: no switcher');
+  assert.deepEqual(a.el['#menu-switch'].all((e) => e.tag === 'button').map((r) => r.textContent), ['Someone else…'],
+    'only herself on this device: Someone else (round 10 area 8), no name');
   const b = device(shared); // the same browser, later: Ben signs in
   b.ctx.setIdentity({ username: 'ben', csrf_token: 'y', admin: false });
   const rows = b.el['#menu-switch'].all((e) => e.tag === 'button');
-  assert.deepEqual(rows.map((r) => r.getAttribute('aria-label')), ['Switch to ana'], 'before: no way to switch but Sign out');
-  assert.deepEqual(rows.map((r) => r.textContent), ['ana'], 'her name only: no counts, no titles');
+  assert.equal(rows[0].getAttribute('aria-label'), 'Switch to ana', 'before: no way to switch but Sign out');
+  assert.deepEqual(rows.map((r) => r.textContent), ['ana', 'Someone else…'], 'her name only: no counts, no titles');
   assert.deepEqual(JSON.parse(shared['clearstream.accounts']), ['ben', 'ana'], 'the device keeps names only');
   assert.deepEqual(b.calls, [], 'drawing the switcher asks the server nothing');
   await rows[0].listeners.click[0]();
   assert.deepEqual(b.calls, ['close menu', 'sign out'], 'Ben is signed out first; nothing of Ana is loaded');
   assert.equal(b.el['#login-user'].value, 'ana');
   assert.deepEqual(b.focused, ['#login-pass'], 'her password is asked');
-  // Guard: storage off (a private window): no switcher, no error.
+  // Guard: storage off (a private window): no name, no error; only Someone else (round 10 area 8).
   const none = device(null);
   none.ctx.setIdentity({ username: 'cy', csrf_token: 'z', admin: false });
-  assert.deepEqual(none.el['#menu-switch'].kids, []);
+  assert.deepEqual(none.el['#menu-switch'].all((e) => e.tag === 'button').map((r) => r.textContent), ['Someone else…']);
 });
 
 test('R4. Ready to watch ribbons come from the library\'s own facts: this week\'s arrivals, a complete show; nothing else', () => {
@@ -148,7 +151,7 @@ test('R4. Ready to watch ribbons come from the library\'s own facts: this week\'
 
 function downloads(admin) {
   const el = {};
-  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats'])
+  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats', '#add-panel'])
     el[sel] = h('div', {});
   const said = [];
   Object.defineProperty(el['#downloads-status'], 'textContent', { get: () => said.at(-1) ?? '', set: (v) => said.push(v) });
@@ -172,10 +175,10 @@ test('D. Downloads with nothing in it says so once; a member is not told to "cho
   assert.equal(member.empty[0].title, 'No downloads');
   assert.equal(member.empty[0].text ?? null, null, 'before: "Open a film or show and choose Download." (there is no Download button)');
   assert.equal(member.empty[0].action.textContent, 'Browse movies');
-  // Guard: the administrator keeps the magnet hint.
+  // Day 30 (DOWNLOADS.md "Day 30: Downloads in family words"): the magnet box is behind Advanced, so its hint went too.
   const admin = downloads(true);
   await admin.ctx.run({ controller: new AbortController() });
-  assert.equal(admin.empty[0].text, 'Browse titles or add a magnet link.');
+  assert.equal(admin.empty[0].text ?? null, null);
 });
 
 test('S. the Options Speed row shows its name and current value; accessible and visible labels follow a change', async () => {

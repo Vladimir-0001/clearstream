@@ -135,7 +135,10 @@ class FakeQbit:
         if path == "/api/v2/app/version":
             return httpx.Response(200, text="v5.1.0")
         if path == "/api/v2/torrents/info":
-            return httpx.Response(200, json=list(self.torrents.values()))
+            # Encoded leniently: a fuzzed name with a lone surrogate ("\ud800") made httpx's json= raise inside the
+            # fake, which the fuzzer read as the app's 500 (real qBittorrent sends valid UTF-8). The merge desk.
+            body = json.dumps(list(self.torrents.values()), ensure_ascii=False).encode("utf-8", "replace")
+            return httpx.Response(200, content=body, headers={"content-type": "application/json"})
         if path == "/api/v2/transfer/info":
             return httpx.Response(200, json={"dl_info_speed": 2048, "up_info_speed": 512, "connection_status": "connected"})
         if path == "/api/v2/torrents/add":
@@ -344,6 +347,7 @@ def settings(tmp_path: Path, media_root: Path) -> Settings:
         providers_enabled=["internet_archive", "linux_distros", "archlinux_releases"],
         local_index_url="",  # tests/test_local_index.py turns the local index on where it is tested
         min_free_bytes=0,
+        data_min_free_bytes=0,  # day 31: a CI tmpfs has under 1 GB free; tests/test_d31_headless_gaps.py sets its own
         log_json=False,
         log_level="WARNING",
         rate_limit_login_per_minute=1000,

@@ -46,7 +46,8 @@ test('a library answer still naming films is asked once more in place, and its f
   } });
   try {
     await b.open('#/search?q=am%C3%A9lie');
-    await b.waitFor((sel) => /No titles in your library match/.test(document.querySelector(sel)?.textContent ?? ''),
+    // Day 30: an empty group is hidden (was "No titles in your library match …").
+    await b.waitFor((sel) => document.querySelector(sel)?.hidden === true,
       { what: 'the first, partial answer drawn' }, LIB);
     // Before round 2: one ask, and the film never showed (the partial answer was the last word for 30 s).
     await b.waitFor((sel) => /Amélie/.test(document.querySelector(sel)?.textContent ?? ''),

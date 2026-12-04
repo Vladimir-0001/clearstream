@@ -432,7 +432,8 @@ audit rows by `attribution.removed_accounts`).
 **What members get from `/api/torrents`** (CONTRACTS.md "Members' view of downloads: implemented"): their own
 downloads, ones their Play joined, and everyone's finished downloads. Not others' in-progress rows, so the app-bar
 badge counts only theirs. Rows they can't change carry an opaque, stable 24-character id instead of the info hash;
-`added_by` is "you" or null; `save_path` is null; `name` is the display title; swarm numbers are zero.
+`added_by` is "you" or null; `save_path` is null; `name` is the display title; swarm numbers are zero. Since day 30
+`transfer` (the NAS's speeds, everyone's downloads at once) is zero too ("Day 30: Downloads in family words").
 
 **Resume.** Anyone may resume an unfinished download, because Play resumes a paused download before the player
 opens. (A first version required an earlier Play join or playback save; the integration review found that this
@@ -580,7 +581,7 @@ and resumes the rest.
 
 The opening of a show's S1 E1 grew to 3.5 GB instead of about 200 MiB.
 - **The download.** A season pack (`…S01.COMPLETE…`, hash `2b087c45`) with only S01E01 selected: one MKV of
-  4,833,657,965 bytes. qBittorrent shows it `stoppedDL` at 73.3%. Its `ready_ahead` row is `primed`. The file holds
+  4,833,700,000 bytes. qBittorrent shows it `stoppedDL` at 73.3%. Its `ready_ahead` row is `primed`. The file holds
   3,539,312,640 bytes on disk.
 - **Where the bytes are.** One 4 KB sample per MiB of the file, read in the container: 0 to 3,322 MiB is contiguous,
   plus most of the last 2%. So sequential download and the first/last-piece order worked, and the file selection
@@ -701,6 +702,8 @@ added a swarm that fetches 1% at each end side by side first.
   ("Ready-ahead openings (day 26)").
 - `tests/test_releases.py::test_header_and_connections_read_one_health_model` and
   `test_status_reports_failing_sources`; `tests/test_catalogs.py` (the `failing` field).
+- `tests/test_d30_private_download_rows.py`, `tests/downloads_page.cjs`: the family's words, Advanced, and what member
+  A learns of member B ("Day 30: Downloads in family words").
 
 ## Day 27: Settings says when free space pauses it
 
@@ -761,3 +764,155 @@ rule".
   4.3-5.7): `--only 1,2,3 --calm 6`, 3 of 3 runs, 9 of 9 promises kept, 0 broken, 0 voids, 0 WebKit wedges.
   `--only 2 --slow-catalog 25` was kept, with first key → first frame 34.64 s: the catalog's 25 s (1f13173 gives
   34.52 s). Evidence: `~/.local/state/clearstream/p0keep-d27/r2-*`.
+
+## Day 29: the badge on every page
+
+The owner, verbatim: "download counters on the downloads page button thing only populate when that page is active and
+then persists after page is left and only updates when the page is reopened".
+
+- **Cause:** only the Downloads page's own 3 s list poll (`updateDownloads`) wrote the header's count
+  (`#active-count`). The poll runs only while that page is open, so the badge was empty until Downloads was opened,
+  then kept its last number after you left.
+- **Fix, with no new poller:** `GET /api/system/status`, which every page already asks (`refreshStatus`: at sign-in,
+  every 2 min, paused while the tab is hidden), now carries `downloading`. That's the asker's own downloads under way
+  (not finished, not paused), counted by the Downloads list's own rule (`torrents._shown`, shared with `list_torrents`
+  so the two can't disagree). A member never gets the household's count: their own adds and joins, minus any hidden
+  from them. The administrator sees every download, as on Downloads. The count reads the 1 s shared qBittorrent list
+  within the status's 2 s bound and stores nothing. It's `null` if qBittorrent failed a moment ago, fails or is slow,
+  and then the page keeps the count it shows.
+- **Freshness:**
+  - Every page, from the first load.
+  - While something is under way, the status is asked every 30 s instead of 2 min, so a finish shows within 30 s. A
+    hidden tab still asks nothing.
+  - A page change asks again once the last answer is 30 s old. A Get & play started on the title page (or on
+    another device) is in the badge when you close the player.
+  - The Downloads page still updates it every 3 s while it's open. One writer (`showActive`) serves both.
+- **Apps:** the phone and desktop web share the header button. The phone's tab bar has no Downloads tab. Android and
+  iPhone wrap the web app, so they get the fix. The TV web and Roku apps have no Downloads badge.
+- **Bytes (app.js, served):**
+  - gzip 162,101 of 162,200: 2 B under tip 3623bf1b's 162,103.
+  - Brotli 135,348 of 135,400: 44 B under the tip's 135,392.
+  - The addition is paid for by trims:
+    - `h()` appends a non-Node child directly, which already makes it text.
+    - `fmtEta`'s dead "∞" line (its one caller asks only for 0 < s < 8640000).
+    - The dead `state.downloadsTimer = null` and a repeated `clearTimeout` in `markDownloadsStale`.
+    - A doubled condition in the System page's skeleton.
+    - Shorter number literals in the status and Downloads constants.
+- **Tests:**
+  - `tests/test_d29_downloads_badge.py` (CI image): 3 fail on 3623bf1b (no `downloading`), 3 pass.
+  - `tests/d29_downloads_badge.cjs`: 4 fail on 3623bf1b, 6 pass. The failures give the stated reasons: "the badge
+    stayed empty until the Downloads page was opened", "asked again in 30 s, not 2 min" (the badge after leaving),
+    "the badge waited for the 2-minute status (or Downloads) to see the new download", and one writer. The 2 guards
+    pass on both: a hidden tab asks nothing, and an unknown count keeps the count shown.
+- **The merge result's gate:** image `p0badge-0e9f4e5` (`git archive` of 0e9f4e50 = 3623bf1b + this change),
+  2026-12-02 UTC, `--only 1,2,3,6 --calm 10 --wait-slot 1800`, 2 runs counted, 0 broken, 0 voids, 0 WebKit wedges:
+  - **Production's flags** (`--deadline-engine`, `CLEARSTREAM_GREEDY`, `CLEARSTREAM_RACE`), 21:47-21:51, load
+    2.0-2.8: 4 of 4 kept. Press → first frame 3.02 s. Promise 2's late checks were not run (they need the fake
+    qBittorrent).
+  - **Flags off**, 21:51-21:55, load 2.6-3.8: 4 of 4 kept, nothing unchecked. Press → first frame 4.23 s; the late
+    checks were 11.35 s (Chrome) and 11.79 s (WebKit).
+
+## Day 30: Downloads in family words
+
+The UX audit of 2026-12-03 (`~/.local/state/clearstream/ux-audit/20261203/notes.md` "Downloads", "Other pages"; done
+as the administrator) found Downloads full of plumbing: release names ("The.Lake.S01.720p.Ru.Group"), "0 seeds · 0
+peers", the account that added each row and an "Add a magnet link or torrent file" box. The Library's filter offered
+"Added by: Removed account". PRODUCT.md: "The family never sees indexers, trackers, codecs"; "not a media server".
+
+**The member view, audited first** (sandbox of production 688d265, two members and the administrator, each with a
+download in progress and one finished; SECURITY.md "Day 30: what a member's Downloads and Library show of others"):
+a member already saw none of it. Their own rows and everyone's finished ones, by title, "Added by you" on their own,
+no magnet box, "Added by anyone / you" in the Library. Nobody saw another member's download in progress. The one leak
+was in the answer, not the page: `/api/torrents` sent members the NAS's speeds. It now sends zeros.
+
+**What changed** (ROADMAP "Lead decisions" 2026-12-03, "private download rows"):
+- **Everyone reads the family's row**, the administrator included: the title ("Larkspur · Season 1", `download_title`),
+  one chip and how far. A finished row's chip is the server's (`list_torrents`: `READY_LABEL` "Ready to play" once its
+  library file is found, with Play beside it; `ADDING_LABEL` "Adding to your library" until then; nothing on an
+  errored one, whose state says what is wrong). A row on its way reads "18% saved".
+- **Advanced** (`#dl-adv`, beside the page's heading, the administrator's only, off on every visit and stored
+  nowhere): the release name, sizes in bytes ("18.2% of 4 GB"), seeds, peers and ratio, the seeding "⋯" menu, other
+  accounts' names, the NAS's speeds and the magnet/torrent box. `updateTorrentRow` and `updateDownloads` read
+  `state.admin && state.advanced`, and `setIdentity` turns it off whenever the account changes (the desk's review: an
+  administrator-to-administrator switch kept it), so no other account on the same page inherits it.
+- **A copy nobody shares** (`is_stuck`) reads "Waiting for a source." with one button, "Find another
+  copy" (the search, then Get & play). The panel's "Remove" went: removing it stays the row's trash icon. The chip keeps
+  `STUCK_LABEL` "Not available", which the title sheet and the TV share.
+- **The Library's filter** never offers "Removed account" (`collection`: `stats.contributors`). The film's own card
+  still says it to the administrator.
+- The empty page no longer says "add a magnet link" (the box is behind Advanced), and the speeds lost their hover
+  title (their spoken names say it).
+
+**Tests:**
+- `tests/test_d30_private_download_rows.py` (CI image): 4 fail on 688d265 (no finished-row label, "Removed account" in
+  the filter, the NAS's speeds in a member's answer, the member's finished row without its label). 2 guards pass on
+  both: an errored or unfinished row keeps its own words, and member A's whole view (Downloads, Library, filter,
+  `?added_by=ben`, the header badge) is the same before and after member B's download in progress and B's cap (shrunk
+  to 1) is reached, with A's own add still accepted.
+- **Day 30 flake fixed** (the desk; failed 2 of #373's 4 CI runs): the first `/api/torrents` read of a finished
+  download starts `indexer.scan_soon()`, and `MediaIndexer.scan()` skips while one runs, so "Ready to play" came after
+  the test's second read. The test stubs `scan_soon` (asserting it was asked) and asserts its own scan ran; no sleeps.
+- Node: `downloads_page.cjs` (the administrator with Advanced off and on, the stuck row's one button),
+  `d20_polish.cjs`, `d26_stuck_downloads.cjs`, `d28_ui_pass.cjs`, `downloads_focus.cjs`, `catalog_r5b_search.cjs`:
+  8 fail on 688d265 for the reasons above. Five harnesses gained `#add-panel` in their element maps.
+
+**Bytes** (served, against production 688d265):
+- app.js gzip 162,877 of 162,920 (+2 B), Brotli 135,947 of 135,965 (+27 B).
+- index.html gzip 9,715 (−3 B), Brotli 8,304 (+8 B). styles.css unchanged.
+- Across the two files gzip is 1 B under the base. The additions (the switch, `adv`) are paid for by trims: the stuck
+  panel's Remove and its handler, the client's finished-row words (now the server's), the empty page's magnet hint and
+  the speeds' hover title.
+- Brotli 10 on app.js swings ±150 B with a one-line respelling here (one removal priced +183 B on its own). The
+  spelling kept is the one inside the budget; a merge-up will move it again, so the desk should re-measure the merge.
+
+**Hands-on** (the sandbox on production's image with only this change's four files, `up --only`; desktop 1440×900 and
+390×844 in Chromium; evidence `~/.local/state/clearstream/private-downloads-d30/shots-before/`, `shots-after/` and
+`shots-stuck/`):
+- Two members and the administrator. Members read as before, plus "Ready to play" and "18% saved".
+- The administrator's default view matches the members': no release names, swarm numbers, account names, magnet box
+  or speeds. Advanced brings each one back.
+- A stuck magnet (the fake's `no-peers` scenario) reads "Not available · Waiting for a source. [Find
+  another copy]".
+- After a sandbox account was deleted, the administrator's filter offered the two live accounts only, and Sintel's
+  card still said "Removed account".
+
+**The merge result's gate:** the tip was 688d265 (local `origin/main`; this task can't fetch),
+so the image is `clearstream-nas:pdl-688d265-*` (sha256:f3c31841…), `git archive` 688d265 plus this change.
+`promises.sh --calm 6 --wait-slot 1800`, 2 runs counted, 0 broken, 0 voids, 0 WebKit wedges:
+- **Production's flags** (`--deadline-engine`, `CLEARSTREAM_GREEDY`, `CLEARSTREAM_RACE`), 15:29-15:42 UTC, load
+  4.3-6.8: 8 of 8 kept. Press → first frame 6.14 s. Promise 2's late checks were not run (they need the fake
+  qBittorrent).
+- **Flags off**, 15:42-16:00 UTC, load 4.5-8.9 (5 checks taken above load 8): 8 of 8 kept, nothing unchecked. Press →
+  first frame 5.40 s; the late checks 11.55 s (Chrome) and 13.98 s (WebKit).
+
+### The merge desk's review (PR #335, 2026-12-02; shipped in 3d66958)
+
+No blocker. Checked: `active_count` applies `_shown` to the list's own `torrents()` read (hidden copies already
+dropped, `progress < 1`, `PAUSED_STATES` as `Torrent.paused`), so a member counts only their own adds and Play joins;
+the admin's TV / LAN member view holds (the contextvar reaches the gather task); signed-out callers are refused; the
+qBittorrent read is a shielded single-flight 1 s cache, `downloads_view` a thread with its 10 s TTL, a timeout answers
+`null`. Day 30 round for the badge team (the lead's call), ranked:
+
+1. **A tab you come back to keeps an old count for up to 2 minutes** (`app.js` ~1214): no `visibilitychange`
+   refresh; a hidden tab only wakes every 120 s. Refresh on `visibilitychange` when shown and the answer is over 30 s
+   old (`statusAt`).
+2. **A status call can land right at a press** (`app.js` ~1152, ~1202): `route()` drives the overlays, so opening
+   the title sheet or the player refreshes status once it is 30 s old. Skip the hash-change refresh while
+   `#player-dialog` is open, or refresh only when `state.view` changes.
+3. **A playing Get & play stream polls every 30 s** (it is a download under way): 4× the disk and count reads for a
+   whole film. Poll at 120 s while the player is open.
+
+Not covered by a test yet: an unattributed download for a member, and the admin's member view.
+
+## Round 13: one row per title (2026-12-04)
+
+**Symptom:** the same title showed as several Downloads rows: a film grabbed twice, a season's episodes one row each.
+
+**Fix:** the server says which title each download belongs to (`group`, its title without the episode or season:
+"Larkspur" for "Larkspur · S1 E2"; a member's rows carry only these words, as their title), and the page lays the copies of
+one title out as one row: its name and how many, a disclosure opening onto each copy's own row with its progress and
+actions as before (still keyed by hash, so focus and an open disclosure survive the 3 s poll). A title with one copy
+is its row as before; Active and Finished group apart.
+
+**Tests:** `tests/d31_downloads_group.cjs` (Chrome: six downloads, three rows; open, three copies each with its bar
+and buttons; still open after a poll); `tests/test_r13_typo.py` (the server's `group`).

@@ -48,6 +48,64 @@ def until(check: Callable[[], Any], timeout: float = 30.0, every: float = 0.1, w
         time.sleep(every)
 
 
+def quiet_tick(engine: Any) -> None:
+    """Stop the engine's tick (its alert pump) and its name-warming thread (both watch ``_stop``), as ``shutdown``
+    does, for a test that calls ``Engine._fresh`` by hand.
+    Day 30 (KNOWN-FLAKES.md, CI 4048): ``adopt_warm`` asks libtorrent for two resume saves, and the second's alert
+    could reach the tick's ``_alert`` after the test set ``entry.fresh`` itself; the tick then made the fresh handle
+    first ("refused: the old handle"). ``close`` still pumps what is left."""
+    engine._stop.set()
+    engine._thread.join(5)
+    assert not engine._thread.is_alive(), "the tick stopped"
+
+
+def net_facts(engine: Any, key: str) -> str:
+    """What a copy's announces could reach, for a timeout's message. Day 30 (KNOWN-FLAKES.md, CI 4061): a restarted
+    engine's every announce was "skipping tracker announce (unreachable)" for 10 s and more on the CI runner (the Jetson
+    never shows one); this says whether the session was listening and what each tracker's endpoints said."""
+    try:
+        facts: dict[str, Any] = {"kill_up": engine.kill.up, "listening": engine.ses.is_listening(),
+                                 "listen_port": engine.ses.listen_port(),
+                                 "listen_interfaces": engine.ses.get_settings().get("listen_interfaces")}
+        entry = engine.entries.get(key)
+        if entry is not None and entry.handle.is_valid():
+            # (the desk's review: libtorrent 2.0.11 leaves ``message`` empty; the error is in ``last_error``; no
+            # endpoint at all is a finding too)
+            facts["trackers"] = [{"url": t.get("url"), "fails": t.get("fails"), "message": t.get("message"),
+                                  "last_error": t.get("last_error"),
+                                  "endpoints": [(str(e.get("local_address")), e.get("fails"), e.get("message"),
+                                                 e.get("last_error")) for e in t.get("endpoints", [])] or "none"}
+                                 for t in entry.handle.trackers()]
+        return repr(facts)
+    except Exception as exc:  # noqa: BLE001 - only a failure's message
+        return f"(no net facts: {exc!r})"
+
+
+def copy_facts(engine: Any, key: str) -> str:
+    """What a copy itself looked like, for a download timeout's message. Day 30 (KNOWN-FLAKES.md, CI 4125): the
+    contract's adopted warm once took 61.6 s against its usual 5-6 s, and the message said only "the download", so
+    nothing told a swarm that went quiet from a copy that stopped asking. Plus ``net_facts``."""
+    try:
+        import libtorrent as lt
+
+        entry = engine.entries.get(key)
+        if entry is None or not entry.handle.is_valid():
+            return f"(no copy) {net_facts(engine, key)}"
+        h = entry.handle
+        st = h.status(lt.status_flags_t.query_pieces)
+        flags = {name: bool(st.flags & getattr(lt.torrent_flags, name))
+                 for name in ("paused", "sequential_download", "upload_mode", "auto_managed")}
+        facts = {"missing": sum(1 for p in st.pieces if not p), "of": len(st.pieces), "state": str(st.state),
+                 "finished": st.is_finished, "peers": st.num_peers, "seeds": st.num_seeds,
+                 "connections": st.num_connections, "rate": st.download_rate, "flags": flags,
+                 "file_prios": list(h.get_file_priorities()), "warm": entry.warm is not None, "fresh": entry.fresh,
+                 "adopted": bool(entry.adopted_to), "deadlines": len(entry.deadlines.set),
+                 "peer_list": [(int(p.ip[1]), p.payload_down_speed, p.download_queue_length) for p in h.get_peer_info()]}
+        return f"{facts!r} {net_facts(engine, key)}"
+    except Exception as exc:  # noqa: BLE001 - only a failure's message
+        return f"(no copy facts: {exc!r})"
+
+
 # --- the tracker (BEP 3, compact peers) ---
 
 
@@ -213,9 +271,29 @@ class Running:
         cfg = Config(downloads=str(self.downloads), state=self.state, torrent_interface="lo", torrent_port=0,
                      dht=False, qbit=qbit, sysfs=self.sysfs, trackers=[tracker.url] if tracker else [])
         self.engine = Engine(cfg)
+        # Day 30 Riptide r6: every loopback seeder is 127.0.0.1, and libtorrent's session takes one connection per IP
+        # by default, so a swarm of several ``Seeder``s connected only the first that dialled (a "slow peer holds the
+        # opening" probe measured a swarm of the slow seed alone). Tests only, kept by every later settings apply (the
+        # kill switch's rebind applies ``_settings`` again); ``connected`` checks each seeder is in.
+        engine_settings = self.engine._settings
+        self.engine._settings = lambda: {**engine_settings(), "allow_multiple_connections_per_ip": True}
+        self.engine.ses.apply_settings(self.engine._settings())
         self.server = api.UnixServer(self.socket, self.engine, TOKEN)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         until(lambda: self.engine.kill.up, 15, what="the kill switch sees lo up")
+
+    def connected(self, key: str, *seeders: Seeder, timeout: float = 20.0) -> None:
+        """Every one of ``seeders`` is a peer of ``key``'s copy (by its listen port), dialled now if it isn't yet:
+        a test about several peers fails here, not on a swarm that is quietly one peer."""
+        handle = self.engine.entry(key).handle
+        for s in seeders:
+            handle.connect_peer(("127.0.0.1", s.port))
+
+        def ports() -> set[int]:
+            return {int(p.ip[1]) for p in handle.get_peer_info()}
+
+        until(lambda: {s.port for s in seeders} <= ports(), timeout,
+              what=f"every seeder connected (ports {sorted(s.port for s in seeders)}, peers {sorted(ports())})")
 
     def link_up(self) -> None:
         (self.sysfs / "lo" / "ifindex").write_text(Path("/sys/class/net/lo/ifindex").read_text())

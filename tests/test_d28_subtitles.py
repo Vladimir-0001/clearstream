@@ -508,17 +508,18 @@ def test_a_download_that_isnt_subrip_is_never_kept(authed: TestClient, tmp_path:
     video = tmp_path / "x.mkv"
     video.write_bytes(b"\0" * 1024)
     wanted = subfinder.Wanted("0" * 16, 1024, None, None, None, ("en",))
-    assert asyncio.run(subfinder.find(db, Page(), video, wanted)) == []
+    with pytest.raises(subfinder.NothingFound) as none:  # day 30: said, with the reason (found, none fit)
+        asyncio.run(subfinder.find(db, Page(), video, wanted))
+    assert none.value.fitting
     assert subfinder.fetched(video) == []
 
 
 def test_the_login_answer_cannot_send_the_key_elsewhere() -> None:
     class Answer:
+        is_redirect, is_success = False, True  # day 29: read by OpenSubtitles._send
+
         def __init__(self, body: dict[str, Any]) -> None:
             self.body = body
-
-        def raise_for_status(self) -> None:
-            return None
 
         def json(self) -> dict[str, Any]:
             return self.body
@@ -527,7 +528,7 @@ def test_the_login_answer_cannot_send_the_key_elsewhere() -> None:
         def __init__(self, body: dict[str, Any]) -> None:
             self.body = body
 
-        async def post(self, *args: Any, **kwargs: Any) -> Answer:
+        async def request(self, method: str, url: str, **kwargs: Any) -> Answer:
             return Answer(self.body)
 
     for host, kept in (("evil.example.com", subfinder.OpenSubtitles.BASE),

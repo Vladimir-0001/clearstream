@@ -47,7 +47,7 @@ test("hand-off: the phone's point on the downloading film is the TV's Resume, an
 });
 
 test("a ready-ahead opening (primed, S1 E1 of a show) plays on the TV and says \"Ready to play\"", async () => {
-  const ep1 = { media: { id: 501, title: "Mr Halfway S01E01", kind: "video", rel_path: "Mr Halfway S01/Mr Halfway S01E01.mkv", size: 4833657965 },
+  const ep1 = { media: { id: 501, title: "Mr Halfway S01E01", kind: "video", rel_path: "Mr Halfway S01/Mr Halfway S01E01.mkv", size: 4833700000 },
     season: 1, episodes: [1], progress: 0.04, position: 0, duration: 0, label: "Ready to play", resume: "ab".repeat(20) };
   const lib = { key: "series:tt8100001", kind: "series", name: "Mr Halfway", year: "2018", title: SHOW, files: [], downloading: [ep1] };
   const catalog = [1, 2, 3].map((e) => ({ season: 1, episode: e, title: "Episode " + e, released: "2018-09-25", status: e === 1 ? "downloading" : "missing" }));

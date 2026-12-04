@@ -79,6 +79,7 @@ test('storage failures never break sign-in: the pause still holds for this page'
 // ---------- member-safe release words ----------
 function words() {
   const ctx = vm.createContext({ Intl, Date });
+  vm.runInContext(slice('function plural(', '// A season pack'), ctx); // day 29 lean: the page's count helper
   vm.runInContext(slice('function startCost(', 'async function releaseChoices('), ctx);
   vm.runInContext(`${slice('function firstSentence(', 'function releaseMeta(')}\nObject.assign(this, { seedersText, localName, fmtDay, GET_WAIT });`, ctx);
   return ctx;
@@ -295,7 +296,9 @@ test('a row is one Tab stop: arrows, Home and End move between cards; Delete off
 
 test('touch: web-owned controls are at least 44 px; the phone-landscape sheet is full screen', () => {
   const coarse = css.slice(css.indexOf('Touch: every web-owned control'));
-  for (const sel of ['.primary-nav a', '.brand', '.shelf-link', '.picks-refresh', '.hero-dismiss', '.account-actions > .btn']) assert.ok(coarse.slice(0, 900).includes(sel), sel);
+  for (const sel of ['.primary-nav a', '.brand', '.shelf-link', '.picks-refresh', '.hero-dismiss']) assert.ok(coarse.slice(0, 900).includes(sel), sel);
+  // The account cards' buttons: the administrator's own file since the lean pass (day 31).
+  assert.match(fs.readFileSync('app/static/accounts.js', 'utf8'), /@media \(pointer:coarse\)\{\.account \.account-actions>\.btn,\.account \.btn-sm\{min-height:44px\}\}/);
   const landscape = css.slice(css.indexOf('@media (max-height: 500px) and (orientation: landscape)'));
   assert.match(landscape.slice(0, 400), /\.title-sheet \{[^}]*height:\s*100dvh/);
   assert.match(landscape, /\.title-hero \{[^}]*min-height:\s*0/);
@@ -304,6 +307,7 @@ test('touch: web-owned controls are at least 44 px; the phone-landscape sheet is
 // ---------- Library ----------
 test('a show with extra copies says so instead of an unexplained file count', () => {
   const ctx = vm.createContext({});
+  vm.runInContext(slice('function plural(', '// A season pack'), ctx);
   vm.runInContext(slice('function filesNote', 'function collectionShow'), ctx);
   assert.equal(ctx.filesNote({ file_count: 37, metadata_available: true, summary: { ready: 32 } }), '37 files, incl. 5 extra copies of episodes you have');
   assert.equal(ctx.filesNote({ file_count: 33, metadata_available: true, summary: { ready: 32 } }), '33 files, incl. 1 extra copy of episodes you have');
@@ -348,7 +352,8 @@ test('the sheet\'s Availability block never prints "null", and hides its chooser
   // Seen in the round-2 check: append(…, null) printed the word "null" under "Not in your library yet."
   const local = slice('const renderLocal = () => {', 'const update = () => {');
   // Day 21 (U21-4, tests/d21_polish.cjs): and only while nothing is on its way (`coming`).
-  assert.match(local, /\.\.\.\(section\.hidden(?: && !coming\.length)? \? \[h\("button"/);
+  // Round 10 area 2: and only with something to choose (not "no sources" or "no copy").
+  assert.match(local, /\.\.\.\(section\.hidden(?: && !coming\.length)?(?: && \(!found \|\| others > 0 \|\| none\?\.choose\))? \? \[h\("button"/);
   assert.doesNotMatch(local, /section\.hidden \? h\(/);
   assert.match(slice('const openChooser = (target) => {', 'const renderStatus'), /renderLocal\(\)/);
 });

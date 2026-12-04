@@ -1,0 +1,6 @@
+[Script Info]
+Title: x
+
+[Events]
+Format: Layer, Start, End, Style, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi

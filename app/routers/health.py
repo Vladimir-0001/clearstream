@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
-from app import display, health, subfinder
+from app import connectors, display, health, subfinder
 from app.attribution import record_done
 from app.deps import AdminCsrfDep, CsrfDep, SessionDep, StateDep
 from app.qbit import QbitError
@@ -21,6 +22,7 @@ from app.routers.library import cached_titles
 from app.routers.media import MemberMedia, _downloading_for_others, _hidden_from
 
 router = APIRouter(tags=["health"])
+log = logging.getLogger(__name__)
 
 
 @router.get("/api/media/{media_id}/health", dependencies=[MemberMedia])
@@ -51,6 +53,27 @@ def clear_played(media_id: int, state: StateDep, session: AdminCsrfDep,
     record_done(state.db, session.username, "cleared-played-spots-of", _title(state, media_id),
                 f"{cleared} at {at} s" if at is not None else f"{cleared}, all")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _nothing_found(state: StateDep, media_id: int, languages: list[str], fitting: bool = False) -> str:
+    """Day 29 P0: what Find subtitles says when the provider has none: "No English subtitles found for this file.",
+    why its own can't be used when they are pictures (PGS, VobSub), and when to try again. Day 30 (``fitting``): some
+    were found but none fit this copy (made for a longer cut, or unreadable)."""
+    from app.subtitles import _LANGUAGES
+
+    names = " or ".join(_LANGUAGES.get(code, code.upper()) for code in languages) or "matching"
+    try:
+        with state.db.connect() as conn:
+            row = conn.execute("SELECT json_extract(result, '$.subtitles') AS subs FROM media_health "
+                               "WHERE media_id = ?", (media_id,)).fetchone()
+        facts = json.loads(row["subs"]) if row and row["subs"] else {}
+    except (sqlite3.Error, ValueError):
+        facts = {}
+    pictures = (" Its own subtitles are pictures, which the players can’t show."
+                if facts.get("pictures") and not facts.get("languages") else "")
+    what = f"No {names} subtitles that fit this copy were found." if fitting else \
+        f"No {names} subtitles found for this file."
+    return f"{what}{pictures} Try again tomorrow."
 
 
 def _title(state: StateDep, media_id: int) -> str:
@@ -136,7 +159,8 @@ async def summary(state: StateDep, session: SessionDep) -> dict[str, Any]:
     out the downloads that member can't reach (PT-13's rule), and so does ``checking``."""
     viewer = _viewer(state, session)
     hidden = await _unreachable(state, viewer) if viewer is not None else {}
-    counts, rows, checked = await asyncio.to_thread(health.summary_rows, state.db, viewer, set(hidden.values()))
+    counts, rows, checked = await asyncio.to_thread(health.summary_rows, state.db, viewer, set(hidden.values()),
+                                                    state.settings.media_roots)
     cached = await asyncio.to_thread(cached_titles, state)
     # Day 5: the administrator's list carries each player-reported spot (Settings' Clear and Confirm), and only the
     # administrator gets the file's path; a member sees catalog names (the day-4 server review).
@@ -190,24 +214,41 @@ async def _subtitle_gaps(state: StateDep, hidden: set[str], cached: Any, limit: 
                 "pictures": row["pictures"]}
 
     gaps["items"] = await asyncio.gather(*(item(row) for row in gaps["items"]))
-    return gaps | {"can_find": subfinder.provider_from(state.settings) is not None}
+    return gaps | {"can_find": subfinder.provider_from(state.settings, connectors.peek(state)) is not None}
 
 
 @router.post("/api/media/{media_id}/subtitles/find", dependencies=[MemberMedia])
 async def find_subtitles(media_id: int, state: StateDep, session: AdminCsrfDep) -> dict[str, Any]:
     """Day 28: the administrator's Find subtitles (Library health): fetch the subtitles this file lacks in the members'
-    languages now (app/subfinder.py). 503 when no provider is set up or today's downloads are used up. An
-    administrator's action, never a member's, so a lookup says nothing about anyone's viewing (docs/SECURITY.md)."""
+    languages now (app/subfinder.py). 503 when no provider is set up. An administrator's action, never a member's, so
+    a lookup says nothing about anyone's viewing (docs/SECURITY.md).
+
+    Day 29 P0: the page's error toast shows a 4xx answer's words and turns every 5xx into "The server had a problem"
+    (app.js ``friendlyError``), so the answers a person must read are 4xx: 404 nothing found, 409 the downloads used
+    up or the service refusing (busy, down)."""
     try:
         kept = await health.find_for(state, media_id)
     except HTTPException:
         raise  # _resolve's 404
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found") from exc
-    except (subfinder.NotConfigured, subfinder.OutOfDownloads) as exc:
+    except subfinder.NotConfigured as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    except subfinder.OutOfDownloads as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except subfinder.NothingFound as exc:
+        # Said, never a silent nothing; the row and its button stay for another try.
+        raise HTTPException(status.HTTP_404_NOT_FOUND,
+                            _nothing_found(state, media_id, exc.languages, exc.fitting)) from exc
+    except subfinder.ProviderError as exc:
+        log.warning("subtitle search failed", extra={"media_id": media_id, "error": "ProviderError",
+                                                     "status": exc.status, "detail": str(exc)})
+        busy = exc.status == 429
+        raise HTTPException(status.HTTP_409_CONFLICT, "The subtitle service is busy. Try again in a few minutes."
+                            if busy else "The subtitle service didn’t answer. Try again later.") from exc
     except Exception as exc:  # the provider's own failure, said plainly
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+        log.warning("subtitle search failed", extra={"media_id": media_id, "error": type(exc).__name__})
+        raise HTTPException(status.HTTP_409_CONFLICT,
                             "The subtitle service didn’t answer. Try again later.") from exc
     record_done(state.db, session.username, "found-subtitles-for", _title(state, media_id), ",".join(kept) or "none")
     return {"found": kept}

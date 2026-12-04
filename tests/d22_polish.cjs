@@ -76,10 +76,13 @@ test('D. U22-6: a removed magnet\'s line goes above the list, not under Finished
   assert.deepEqual(placed, [list], 'before: inserted after the list (list.nextSibling)');
 });
 
+// The Devices card's rules are settings.js's since the lean pass (day 31), written compactly there.
+const settings = fs.readFileSync('app/static/settings.js', 'utf8');
 const rule = (selector) => {
-  const at = css.indexOf(`${selector} {`);
-  assert.ok(at >= 0, `styles.css has ${selector}`);
-  return css.slice(at, css.indexOf('}', at));
+  let at = css.indexOf(`${selector} {`), from = css;
+  if (at < 0) [at, from] = [settings.indexOf(`${selector.replace(/ > /g, '>')}{`), settings];
+  assert.ok(at >= 0, `styles.css or settings.js has ${selector}`);
+  return from.slice(at, from.indexOf('}', at));
 };
 
 test('C. U22-5/6/8: Devices rows wrap under the name, "Added by you" stays whole, a show tile drops its name', () => {
@@ -93,7 +96,7 @@ test('C. U22-5/6/8: Devices rows wrap under the name, "Added by you" stays whole
 test('D. U22-6: the page\'s line says how many are waiting, not "2 downloading" over two rows at 0 B/s', async () => {
   const d = makeDocument();
   const el = {};
-  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats']) el[sel] = d.h('div', {});
+  for (const sel of ['#torrent-list', '#downloads-status', '#speed-down', '#speed-up', '#active-count', '#view-downloads .stats', '#add-panel']) el[sel] = d.h('div', {});
   const torrents = [{ progress: 0.2, paused: false, dlspeed: 0 }, { progress: 0.4, paused: false, dlspeed: 0 },
     { progress: 0.3, paused: false, dlspeed: 2e6 }, { progress: 0.1, paused: true, dlspeed: 0 }, { progress: 1, paused: false }];
   const ctx = vm.createContext({

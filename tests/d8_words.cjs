@@ -158,7 +158,8 @@ test('W2. the results page: titles in your library, then the downloads in progre
   assert.equal(coming.querySelector('h3').textContent, 'Downloading 1');
   assert.deepEqual(coming.querySelectorAll('.card').map((c) => c.textContent), ['The Matrix']);
 
-  // Only the download: "No titles in your library match", as its title page says "Not in your library yet".
+  // Only the download: none under the head, as its title page says "Not in your library yet" (day 30: no "No titles
+  // in your library match" line, an empty grid; the group shows for its download).
   const only = makeDocument();
   const ids2 = {};
   for (const id of ['search-results', 'global-q', 'search-page-q', 'search-heading']) ids2[`#${id}`] = only.h('div', {});
@@ -169,7 +170,8 @@ test('W2. the results page: titles in your library, then the downloads in progre
   await settle();
   await settle();
   const lib = ids2['#search-results'].children.find((s) => s.attrs['aria-label'] === 'In your library');
-  assert.equal(lib.children[1].textContent, 'No titles in your library match “matrix”.');
+  assert.equal(lib.hidden, false);
+  assert.equal(lib.children[1].children.length, 0);
   assert.deepEqual(lib.children[2].querySelectorAll('.card').map((c) => c.textContent), ['The Matrix']);
 });
 

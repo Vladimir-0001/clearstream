@@ -142,6 +142,7 @@ def test_a_fresh_handle_is_never_made_for_a_copy_that_is_no_longer_the_engine_s_
             run.engine.ses.remove_torrent(entry.handle, 0)
             until(lambda: not entry.handle.is_valid(), 10, what="the handle invalid")
         before = len(run.engine.ses.get_torrents())
+        engine_swarm.quiet_tick(run.engine)  # (day 30: only this test's own call makes or skips the fresh handle)
         entry.fresh, entry.fresh_until = str(Path(run.downloads).resolve()), time.monotonic() + 30
         run.engine._fresh(key, entry, buf, str(run.downloads))
         assert len(run.engine.ses.get_torrents()) == before, "no torrent added"
@@ -167,9 +168,14 @@ def test_a_fresh_handle_s_errors_never_leave_a_dead_handle(tmp_path: Path, monke
         resume = run.engine._path("resume", key, "resume")
         until(lambda: resume.exists(), 10, what="resume data")
         target = str(Path(run.downloads).resolve())
+        engine_swarm.quiet_tick(run.engine)
 
         old = entry.handle
         entry.fresh, entry.fresh_until = target, time.monotonic() + 30
+        # Day 30 (CI 4048): a save the adopt asked for, answered now. A live tick made the fresh handle from it
+        # behind the test's back (every time, with this 1 s); a quiet tick never handles it
+        entry.handle.save_resume_data()
+        time.sleep(1.0)
         run.engine._fresh(key, entry, b"not bencoded", str(run.downloads))
         assert entry.handle is old and old.is_valid() and run.engine.entries[key] is entry, "refused: the old handle"
 
@@ -219,6 +225,7 @@ def test_an_earlier_save_naming_the_warm_folder_makes_no_fresh_handle(tmp_path: 
         entry.fresh = ""
         resume = run.engine._path("resume", key, "resume")
         until(lambda: resume.exists(), 10, what="resume data")
+        engine_swarm.quiet_tick(run.engine)  # (day 30: only this test's own calls make or skip the fresh handle)
         old = entry.handle
         entry.fresh, entry.fresh_until = str(Path(run.downloads).resolve()), time.monotonic() + 30
         run.engine._fresh(key, entry, resume.read_bytes(), str(run.downloads / ".cs-warm" / "0"))

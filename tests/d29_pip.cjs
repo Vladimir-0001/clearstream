@@ -101,7 +101,7 @@ test('a phone: five quick taps on Options open the player diagnostics; four do n
     return panel.hidden ? null : Object.fromEntries([...panel.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling.textContent]));
   });
   const taps = async (n) => {
-    const at = await b.evaluate(() => { const r = document.querySelector('.player-options > .btn-quiet').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    const at = await b.evaluate(() => { const r = document.querySelector('.player-options > :last-child').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
     for (let i = 0; i < n; i++) {
       await b.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
       await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });

@@ -117,9 +117,14 @@ def test_pt65_the_tvs_code_sign_in_keeps_working_on_the_lan_port_and_nowhere_els
     assert as_host_cookie(app, linked["cookie"]).get("/api/media").status_code == 401
     # A TV session has no administrator access, so its answers don't say admin.
     assert linked["admin"] is False
-    assert tv.get("/api/auth/session").json() | {"csrf_token": None} == {
-        "authenticated": True, "setup_required": False, "username": "admin", "csrf_token": None, "admin": False,
-        "language": "en", "languages": list(language.CHOICES)}  # day 28: the account's language and Settings' list
+    # Day 31: the fields this test is about, not the whole answer (a new field is no failure here).
+    session, want = tv.get("/api/auth/session").json(), {
+        "authenticated": True, "setup_required": False, "username": "admin", "admin": False,
+        "language": "en", "languages": list(language.CHOICES),  # day 28: the account's language and Settings' list
+        "subtitle_look": None,  # day 30: and its subtitle look (never chosen)
+        "avatar": None,  # day 30 P0: never picked
+        "firstrun": False}  # day 31: a TV never opens the first-run guide (docs/SETUP.md)
+    assert {k: session.get(k) for k in want} == want
     # The phone that approved it is untouched.
     assert phone.get("/api/auth/session").json()["admin"] is True
 

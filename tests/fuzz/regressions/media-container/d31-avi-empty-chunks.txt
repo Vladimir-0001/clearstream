@@ -1,0 +1,1 @@
+Day 31, P1 (fixed: AVI_CHUNKS_WALKED). A RIFF header, then empty chunks: a read per 8 bytes of a 64 GiB file.

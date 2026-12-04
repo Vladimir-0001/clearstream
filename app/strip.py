@@ -3,7 +3,8 @@ lean — comments stripped when served").
 
 Not a minifier: every token, every name and every line break between tokens stays, so a stack trace from a phone
 still reads like the source. Only comments, leading indentation, trailing spaces and blank lines go, and in JS (day 27,
-docs/FRONTEND-PERFORMANCE.md "Day 27: lean") a space between two tokens that can't run together. A small lexer
+docs/FRONTEND-PERFORMANCE.md "Day 27: lean") a space between two tokens that can't run together, and (day 29, "Day
+29: lean") the line break before a line of closing brackets only ("}", "});"), which joins the line above. A small lexer
 (strings, template literals with nested ``${}``, regex literals told from division by the token before, comments)
 decides what is code. Anything it is not sure of raises ``Unsure`` and the file is served exactly as written.
 
@@ -30,6 +31,8 @@ class _Out:
         self.after_comment = False  # a removed comment already left a space here
         self.tight = tight  # JS (day 27): a space between two tokens that can't run together goes too
         self.number = False  # the last lexeme was a number ("1 .x" and "1. in" need their space)
+        self.line_start = 0  # where this output line's first lexeme is in `parts`
+        self.closers = False  # JS (day 29): this line so far is only closing brackets, then ";" and ","
 
     def space(self, text: str) -> None:
         if self.content and not (self.after_comment and self.pending):
@@ -43,12 +46,21 @@ class _Out:
 
     def newline(self) -> None:
         if self.content:
+            # Day 29 (docs/FRONTEND-PERFORMANCE.md "Day 29: lean"): a line of closing brackets only ("}", "});")
+            # joins the line above. A line break before "}", ")" or "]" never changes what JS runs: "}" ends a
+            # statement with or without one, and a ";" put before ")" or "]" could never parse.
+            if self.closers and self.line_start and self.parts[self.line_start - 1] == "\n":
+                del self.parts[self.line_start - 1]
             self.parts.append("\n")
         self.content, self.pending, self.after_comment = False, "", False
 
     def emit(self, text: str, number: bool = False) -> None:
         if self.content and self.pending and (not self.tight or _apart(self.parts[-1][-1], text[0], self.number)):
             self.parts.append(self.pending)
+        if not self.content:
+            self.line_start, self.closers = len(self.parts), self.tight and text in _CLOSERS
+        elif self.closers:
+            self.closers = text in _CLOSERS or text in {";", ","}
         self.parts.append(text)
         self.content, self.pending, self.after_comment, self.number = True, "", False, number
 
@@ -58,6 +70,7 @@ class _Out:
         return "".join(self.parts)
 
 
+_CLOSERS = frozenset({"}", ")", "]"})  # a template's "}`…" is one lexeme, so it is never one of these
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
 _OPERATOR_CHARS = frozenset("+-*/%&|^~!?:<>=.#@")
 

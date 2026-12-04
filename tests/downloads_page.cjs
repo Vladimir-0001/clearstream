@@ -11,9 +11,9 @@ const { makeDocument } = require('./downloads_dom.js');
 const text = node => node === null || node === undefined ? String(node) : typeof node === 'string' ? node
   : node.hidden ? '' : node.nodes.map(text).join('');
 
-function setup({ admin = false, username = 'ana' } = {}) {
+function setup({ admin = false, username = 'ana', advanced = false } = {}) {
   const dom = makeDocument();
-  const context = vm.createContext({ state: { admin, username }, Date, document: dom.doc, h: dom.h, $: dom.$, $$: dom.$$ });
+  const context = vm.createContext({ state: { admin, username, advanced }, Date, document: dom.doc, h: dom.h, $: dom.$, $$: dom.$$ });
   context.icon = name => dom.h('svg', { class: `icon-${name}` });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), context);
   vm.runInContext(between('const STATE_LABEL = {', 'async function loadDownloads('), context);
@@ -47,19 +47,35 @@ test('finished and paused rows never print "null"', () => {
 test('a member sees the title, Play, and nothing about seeding', () => {
   const { context, row } = setup();
   const r = row();
-  context.updateTorrentRow(r, torrent());
+  context.updateTorrentRow(r, torrent({ label: 'Ready to play' })); // day 30: the server's words (torrents.py READY_LABEL)
   assert.equal(r.parts['.torrent-name'].textContent, 'Nosferatu (1922)');
   assert.equal(r.parts['.torrent-release'].hidden, true, 'the release name is an admin detail');
   assert.equal(r.parts['[data-act=play]'].hidden, false);
   assert.equal(r.dataset.media, 7);
   assert.equal(r.parts['[data-act=toggle]'].hidden, true, 'no seeding toggle for members');
   const meta = r.parts['.torrent-meta'].children.map(text).join(' ');
-  assert.match(meta, /In your library/);
+  assert.match(meta, /Ready to play/);
   assert.doesNotMatch(meta, /seed|peer|ratio/i);
 });
 
-test('the admin gets the release name, swarm numbers and seeding in the "⋯" menu', () => {
-  const { context, row, dom } = setup({ admin: true, username: 'admin' });
+// Day 30 (docs/DOWNLOADS.md "Day 30: Downloads in family words"): the audit (ux-audit 20261203 notes.md "Downloads")
+// found the administrator's rows full of release names, "0 seeds · 0 peers" and account names. Off by default.
+test('the admin with Advanced off reads the family\'s row: no release name, swarm numbers, seeding or account names', () => {
+  const { context, row } = setup({ admin: true, username: 'admin' });
+  const r = row();
+  context.updateTorrentRow(r, torrent({ can_manage: true, added_by: 'ben', label: 'Ready to play' }));
+  assert.equal(r.parts['.torrent-release'].hidden, true, 'before: "www.UIndex.org - Nosferatu 1922 1080p BluRay x264"');
+  const meta = r.parts['.torrent-meta'].children.map(text).join(' ');
+  assert.match(meta, /Ready to play/);
+  assert.doesNotMatch(meta, /seed|peer|ratio|ben|GB/i, 'before: "Seeding (idle) · 3 seeds · 1 peers · ratio 0.4", "ben"');
+  assert.equal(r.parts['[data-act=more]'].hidden, true, 'seeding is an Advanced detail');
+  assert.equal(r.parts['[data-act=delete]'].hidden, false, 'removing stays the administrator\'s');
+  context.updateTorrentRow(r, torrent({ state: 'downloading', progress: 0.183, media_id: null, files: 0, added_by: 'admin' }));
+  assert.match(r.parts['.torrent-meta'].children.map(text).join(' '), /18% saved/);
+});
+
+test('the admin gets the release name, swarm numbers and seeding in the "⋯" menu, with Advanced on', () => {
+  const { context, row, dom } = setup({ admin: true, username: 'admin', advanced: true });
   const r = row();
   context.updateTorrentRow(r, torrent({ can_manage: true })); // the server's may_manage: true for the admin
   assert.equal(r.parts['.torrent-release'].hidden, false);
@@ -87,7 +103,7 @@ test('the admin gets the release name, swarm numbers and seeding in the "⋯" me
   assert.equal(r.parts['[data-act=seed]'].textContent, 'Resume seeding');
 });
 
-test('a download nobody shares says so and offers another version or removal; "0% of 0 B" never shows', () => {
+test('a download nobody shares says so and offers one thing, another copy; "0% of 0 B" never shows', () => {
   const { context, row } = setup();
   const r = row();
   // Day 26: the chip's words come with the row (torrents.py STUCK_LABEL), as the server sends them.
@@ -97,9 +113,13 @@ test('a download nobody shares says so and offers another version or removal; "0
   assert.match(meta, /Not available/);
   assert.match(meta, /Added by you/);
   assert.equal(r.parts['.torrent-stuck'].hidden, false);
-  assert.match(r.parts['.torrent-stuck'].textContent, /No one is sharing this copy right now/);
+  // Day 30: one plain sentence and one thing to do (PRODUCT.md); removing it is the row's own trash icon.
+  assert.match(r.parts['.torrent-stuck'].textContent, /^Waiting for a source\./);
+  assert.equal(r.parts['[data-act=another]'].textContent, 'Find another copy');
   assert.equal(r.parts['[data-act=another]'].href, '#/search?q=Nosferatu');
-  assert.equal(r.parts['[data-act=remove]'].hidden, false);
+  const stuck = r.parts['.torrent-stuck'];
+  assert.equal(stuck.querySelectorAll('a').length + stuck.querySelectorAll('button').length, 1, 'before: Try another version, Remove');
+  assert.equal(r.parts['[data-act=delete]'].hidden, false);
   context.updateTorrentRow(r, torrent({ state: 'metaDL', progress: 0, size: 0, media_id: null, files: 0, stuck: false }));
   assert.equal(r.parts['.torrent-stuck'].hidden, true);
   assert.match(text(r.parts['.status-chip']), /Getting file details/);

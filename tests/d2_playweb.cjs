@@ -126,12 +126,13 @@ test('F3. the sheet checks for that before it offers Get & play, and offers Chec
   // Day 20 (U20-5): the label is `${coming ? "Play" : "Get & play"}${label…}` (Play for a download already under way).
   const none = primary.indexOf('getUnavailable('), get = primary.indexOf('"Get & play"}${label');
   assert.ok(none > 0 && none < get, 'the unavailable branch comes first');
-  assert.match(primary, /disabled: true \}, none\.label/);
+  assert.match(primary, /disabled: !none\.choose \}, none\.label/); // round 11: one button, disabled unless it chooses
   assert.match(primary, /"Check again"/);
   assert.match(primary, /responses\.delete\(releaseUrl\(title, target\)\)/, 'Check again asks afresh, not the 5-minute answer');
   // The lookup the sheet starts on opening re-renders the button when it finds nothing, while that button is shown
   // (day 17, U17-1: a replaced button's answer returns first; tests/d17_web.cjs covers both orders).
-  assert.match(primary, /if \(!primarySlot\.contains\(btn\)\) \{[\s\S]*?return;\s*\}\s*if \(getUnavailable\(data\)\) return renderPrimary\(\);/);
+  // Round 11 area 11: the button stays, so "replaced" is "drawn again since" (`drawn`).
+  assert.match(primary, /if \(primaryFrom !== drawn\) \{[\s\S]*?return;\s*\}\s*if \(getUnavailable\(data\)\) return renderPrimary\(\);/);
 });
 
 // ---------- 6: release source labels

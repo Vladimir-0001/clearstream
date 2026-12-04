@@ -17,6 +17,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const { pinnedDate, pinnedIntl } = require('./fixed_locale.js'); // day 30: "airs Mar 4, 2099" in any locale (fixed_locale.js)
 const { clockLimit } = require('./virtual_clock.js');
 
 const SOURCE = fs.readFileSync('app/static/app.js', 'utf8');
@@ -108,8 +109,8 @@ function sheetPage({ title, local, downloads = [], display = () => ({ title: tit
   for (const id of ['#player-title', '#player-sub', '#player-slot', '#player-note', '#title-content']) nodes[id] = new El('div');
   nodes['#title-content'].root = true;
   const ctx = vm.createContext({
-    URLSearchParams, Promise, Map, Set, console: { warn() {}, log() {} }, Intl,
-    Date: class extends Date { constructor(...a) { super(...(a.length ? a : [clock])); } static now() { return clock; } },
+    URLSearchParams, Promise, Map, Set, console: { warn() {}, log() {} }, Intl: pinnedIntl(),
+    Date: class extends pinnedDate(Date) { constructor(...a) { super(...(a.length ? a : [clock])); } static now() { return clock; } },
     setTimeout: (fn, ms) => { clock += ms ?? 0; later(fn, clock); return 0; }, clearTimeout() {},
     localStorage: { getItem: (k) => stored[k] ?? null, setItem: (k, v) => { stored[k] = v; }, removeItem: (k) => { delete stored[k]; } },
     api: async (url, opts = {}) => {
@@ -206,7 +207,8 @@ test('R. U17-1: the lookup answers after askNext redrew the button: the newer bu
   const first = p.main();
   shown.resolve(status('missing')); // askNext's answer: the sheet redraws, and this button's lookup returns at once
   await flush();
-  assert.notEqual(p.main(), first, 'replaced');
+  // Round 11 area 11: drawn again, as the same button (its words and action change in place; it was a new one).
+  assert.equal(p.main(), first, 'one button for the sheet');
   assert.equal(p.hint(), 'S2 E5 isn’t on your NAS yet. Plays while it downloads.'); // day 28 words (docs/UI.md)
   looked.resolve(nothing); // the first button's lookup: nothing to fetch
   await flush();

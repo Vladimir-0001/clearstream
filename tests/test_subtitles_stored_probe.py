@@ -26,6 +26,8 @@ RAW = {
 }
 LISTED = [("e0", "en", False, True, "English (SDH)"), ("e2", "es", True, False, "Spanish (Latin America) (Forced)"),
           ("s0", "en", False, False, "English"), ("i1", "", False, False, f"French (Forced) – {subtitles.PICTURE_NOTE}")]
+# Day 30: the route lists the account's language (English here) first; ids keep their place in the file
+ROUTE = [LISTED[0], LISTED[2], LISTED[1], LISTED[3]]
 
 
 def _rows(found):
@@ -91,11 +93,11 @@ def test_the_list_after_playback_info_runs_no_ffprobe_also_after_a_restart(film,
     client, mid, _path, _stamp, _state = film
     assert client.get(f"/api/media/{mid}/playback-info?hevc=true").status_code == 200
     assert len(probes) == 1
-    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == LISTED
+    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == ROUTE
     assert len(probes) == 1, "the track list came from the playback probe"
     for cache in (transcode._probe_cache, media._subtitle_tracks, subtitles._track_memo):
         cache.clear()  # a restart: only SQLite remains
-    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == LISTED
+    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == ROUTE
     assert len(probes) == 1, "from the plan kept in SQLite"
 
 
@@ -108,7 +110,7 @@ def test_a_plan_stored_before_round_4_runs_ffprobe_once_then_keeps_the_streams(f
     transcode._store_plan(state.db, key, old)  # a row from production before this change
     transcode._probe_cache.clear()
     assert transcode.subtitle_streams(path, stamp, "video/mp4", state.db) is None
-    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == LISTED
+    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == ROUTE
     assert len(probes) == 2, "the old row fell back to ffprobe once"
     stored = transcode._load_plan(state.db, key)
     assert stored == old | {"subtitle_streams": transcode.plan(RAW, "video/mp4")["subtitle_streams"]}, \
@@ -116,7 +118,7 @@ def test_a_plan_stored_before_round_4_runs_ffprobe_once_then_keeps_the_streams(f
     assert transcode._load_plan(state.db, key[:4] + (True,)) is None, "no plan made up for a variant never probed"
     for cache in (transcode._probe_cache, media._subtitle_tracks, subtitles._track_memo):
         cache.clear()
-    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == LISTED
+    assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == ROUTE
     assert len(probes) == 2, "once only"
     assert "subtitle_streams" in client.get(f"/api/media/{mid}/playback-info").json() and len(probes) == 2
 

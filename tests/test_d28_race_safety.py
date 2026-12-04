@@ -465,12 +465,14 @@ def test_shutdown_never_waits_on_a_live_race_look(net, fake_qbit, monkeypatch) -
 @pytest.mark.parametrize("case", ["partner-won", "partner-won-own-removed", "own-won"])
 def test_back_after_a_win_reaches_the_winner(net, fake_qbit, case) -> None:  # noqa: F811
     """Play's Back (``/keep``: the page's own copy has data) after the race decided.
-    - partner-won: the 720p partner won, the page's own copy is the paused reserve. Before: the winner downloaded on
-      whole. Now it is paused and kept, as ``/keep`` keeps the page's own copy.
+    - partner-won: the 720p partner won, the page's own copy is the paused reserve. Before: nothing reached the
+      winner. Now it is kept (a ``kept-download`` row), as ``/keep`` keeps the page's own copy.
     - partner-won-own-removed: the page's own copy lost and was removed; ``/keep`` answers 409. Before: nothing
       reached the winner. Now it is kept the same way.
-    - own-won: the page's own copy won and ``/keep`` paused it. Before: the race read it as dead, handed the press
-      over to the reserve and force-started it. Now the reserve goes and nothing is resumed."""
+    - own-won: the page's own copy won and ``/keep`` kept it. Before: the race read it as dead, handed the press
+      over to the reserve and force-started it. Now the reserve goes.
+    Day 29 (owner P0, GET-AND-PLAY.md "Day 29: leaving the wait keeps downloading"): a kept copy goes on downloading;
+    day 28 paused it, and the family read the paused copy on their return as broken."""
     speeds = {"partner-won": {"1080": (8 * MB, 1), "720": (3 * MB, 3), "2160": (0.1 * MB, 3)},
               "partner-won-own-removed": {"1080": (0.1 * MB, 3), "720": (3 * MB, 3), "2160": (2.5 * MB, 1)},
               "own-won": {"1080": (8 * MB, 2), "720": (2 * MB, 3), "2160": (0.1 * MB, 3)}}[case]
@@ -493,10 +495,10 @@ def test_back_after_a_win_reaches_the_winner(net, fake_qbit, case) -> None:  # n
         assert _until(lambda: reserve not in fake_qbit.torrents or fake_qbit.torrents[reserve]["state"] != "stoppedDL",
                       then=lambda: _cs(net).qbit._read_cache.clear())
         assert reserve not in fake_qbit.torrents, f"the reserve goes: {fake_qbit.torrents.get(reserve)}"
-        assert fake_qbit.torrents[own]["state"] == "stoppedDL", "the page's kept copy stays paused"
+        assert not fake_qbit.torrents[own]["state"].startswith("stopped"), "the page's kept copy goes on downloading"
         return
-    assert _until(lambda: fake_qbit.torrents[winner]["state"] == "stoppedDL"), "the winner is paused"
-    assert _until(lambda: _audit(net, winner) == ["kept-download"]), "and kept, as Back keeps the page's own copy"
+    assert _until(lambda: _audit(net, winner) == ["kept-download"]), "the winner is kept, as Back keeps the page's own"
+    assert not fake_qbit.torrents[winner]["state"].startswith("stopped"), "and goes on downloading"
     assert not fake_qbit.torrents[winner].get("force_start")
     if case == "partner-won":
         assert fake_qbit.torrents[own]["state"] == "stoppedDL" and _deletes(fake_qbit, own) == [], \

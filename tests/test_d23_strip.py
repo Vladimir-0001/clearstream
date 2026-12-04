@@ -74,8 +74,7 @@ const c = (a + b) / 2, d = a
     assert strip_js(source) == """const a=1;
 const b=a / 2 / 3;
 function f(x){
-return /\\/\\/ not a comment/.test(x)?`x ${`y ${x}`} // in text`:"/* s */";
-}
+return /\\/\\/ not a comment/.test(x)?`x ${`y ${x}`} // in text`:"/* s */";}
 if(a) /re/g.exec("a");
 const c=(a+b) / 2,d=a
 +b
@@ -152,7 +151,7 @@ def test_the_tv_app_is_served_stripped_and_revalidates(
     monkeypatch.setattr(app.main, "TV_DIR", www)
     client = make_client(settings)
     script = client.get("/tv/js/app.js")
-    assert script.status_code == 200 and script.text == "function go(){\nreturn 1;\n}\n"  # day 27: tight
+    assert script.status_code == 200 and script.text == "function go(){\nreturn 1;}\n"  # day 27: tight; day 29: "}" joins
     assert script.headers["cache-control"] == "no-cache" and "javascript" in script.headers["content-type"]
     again = client.get("/tv/js/app.js", headers={"If-None-Match": script.headers["etag"]})
     assert again.status_code == 304
@@ -160,7 +159,7 @@ def test_the_tv_app_is_served_stripped_and_revalidates(
     # A new UI on disk is a new body and a new ETag at the next load.
     (www / "js" / "app.js").write_text("function go() {\n    return 22;\n}\n")
     fresh = client.get("/tv/js/app.js", headers={"If-None-Match": script.headers["etag"]})
-    assert fresh.status_code == 200 and fresh.text == "function go(){\nreturn 22;\n}\n"
+    assert fresh.status_code == 200 and fresh.text == "function go(){\nreturn 22;}\n"
     assert fresh.headers["etag"] != script.headers["etag"]
 
 
@@ -171,4 +170,6 @@ def test_stripping_is_done_once_per_body(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(assets_module, "_STRIPPED", {})
     Assets(STATIC_DIR)
     Assets(STATIC_DIR)
-    assert sorted(calls) == ["app.js", "base.css", "boot.js", "styles.css"]
+    assert sorted(calls) == ["accounts.js", "app.js", "base.css", "boot.js", "connectors.js", "firstrun.js", "link.js",
+                             "phone.js", "settings.js", "sources.js", "styles.css"]  # day 30: settings.js; day 31: app.js's
+    # other lazy pages, and settings.js's Connect your phone (phone.js)

@@ -1,0 +1,26 @@
+# NVIDIA GPU encoding for the app service (docs/GPU-ENCODING.md). Merge these keys into services.app of the
+# reviewed production Compose file (or pass this file as an extra `-f` override). Docker on the NAS has no
+# NVIDIA runtime, so the container gets the device nodes and a copy of the driver's user-space libraries
+# (deployment/gpu/install-nvidia-libs.sh) instead; nothing else about the hardened container changes.
+services:
+  app:
+    devices:
+      - /dev/nvidiactl:/dev/nvidiactl
+      - /dev/nvidia0:/dev/nvidia0
+      - /dev/nvidia-uvm:/dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools
+      - /dev/nvidia-modeset:/dev/nvidia-modeset
+    environment:
+      # ffmpeg dlopens libcuda.so.1, libnvidia-encode.so.1 and libnvcuvid.so.1 from here.
+      LD_LIBRARY_PATH: /usr/local/nvidia/lib
+      # Compiled scale_cuda kernels survive restarts here (otherwise every ffmpeg start recompiles, ~3.5 s).
+      CUDA_CACHE_PATH: /cache/cuda
+      # auto: use the GPU when the startup test encode passes, else libx264. off: always libx264.
+      CLEARSTREAM_GPU: auto
+    volumes:
+      - type: bind
+        source: ${NVIDIA_LIBS:-/home/user/.config/clearstream/nvidia-libs}
+        target: /usr/local/nvidia/lib
+        read_only: true
+        bind:
+          create_host_path: false

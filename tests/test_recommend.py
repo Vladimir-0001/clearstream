@@ -17,17 +17,17 @@ def film(identity: int, name: str, genres: list[str], *, directors: list[str] | 
 
 
 def test_ranks_by_shared_genres_and_people_and_skips_what_you_have() -> None:
-    interstellar = film(1, "Interstellar", ["Sci-Fi", "Drama"], directors=["Christopher Nolan"])
+    groundhog_day = film(1, "Groundhog Day", ["Sci-Fi", "Drama"], directors=["Christopher Nolan"])
     larkspur = film(2, "Larkspur", ["Comedy", "Crime"], kind="series")
-    seeds = [Seed(interstellar, 3.0, watched_at=100), Seed(larkspur, 2.0)]
+    seeds = [Seed(groundhog_day, 3.0, watched_at=100), Seed(larkspur, 2.0)]
     candidates = [
         film(10, "Tenet", ["Action", "Sci-Fi"], directors=["Christopher Nolan"]),
         film(11, "Arrival", ["Sci-Fi", "Drama"], rating="7.9"),
         film(12, "The Fine Gents", ["Comedy", "Crime"]),
         film(13, "Kinfall", ["Horror"], rating="8.5"),  # nothing in common: never recommended
-        interstellar,  # already in the library
+        groundhog_day,  # already in the library
     ]
-    picks = rank(seeds, candidates, exclude={interstellar.id, larkspur.id})
+    picks = rank(seeds, candidates, exclude={groundhog_day.id, larkspur.id})
     assert [p["title"] for p in picks] == ["Tenet", "Arrival", "The Fine Gents"]
     assert picks[0]["reason"] == "From Christopher Nolan"
     assert picks[1]["reason"] == "Sci-Fi · Drama"

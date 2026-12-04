@@ -1,0 +1,95 @@
+# Clearstream's fuzz dictionary (day 31; docs/FUZZING.md): words every harness may splice into its inputs, beside the
+# harness's own (h_*.py tokens=). One word per line; "\xNN" escapes are bytes. No family names, titles or secrets.
+# Release names
+S01E01
+S00E00
+S99E999
+1x01
+E01-E12
+Season 1
+Complete
+COMPLETE.SERIES
+1080p
+2160p
+720p
+480p
+x264
+x265
+HEVC
+AV1
+10bit
+HDR10
+DV
+REMUX
+WEB-DL
+BluRay
+CAM
+TS
+MULTi
+DUAL
+VOSTFR
+SUBBED
+.mkv
+.mp4
+.avi
+.ts
+.srt
+.vtt
+.ass
+.nfo
+# Identifiers and the API's own words
+tt0000001
+magnet:?xt=urn:btih:
+btih
+admin
+member
+csrf_token
+X-CSRF-Token
+media_id
+info_hash
+session_id
+identity
+movie
+series
+episode
+watchlist
+progress
+# Paths and encodings
+../
+..\
+..%2f
+%2e%2e/
+%00
+\x00
+\xc0\xae
+/etc/passwd
+/proc/self/environ
+/var/run/docker.sock
+file:///
+http://127.0.0.1/
+http://169.254.169.254/latest/meta-data/
+http://[::1]/
+http://localhost:8080/
+http://gluetun:3333/
+gopher://
+# Unicode trouble
+\xe2\x80\xae
+\xef\xbb\xbf
+\xed\xa0\x80
+\xf0\x9f\x8e\xac
+\xe2\x80\x8b
+# Numbers
+-1
+0
+2147483648
+9223372036854775808
+1e999
+NaN
+# JSON shapes
+{}
+[]
+null
+true
+"
+\\u0000
+{"__proto__":{}}

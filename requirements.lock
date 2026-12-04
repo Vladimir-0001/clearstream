@@ -1,5 +1,7 @@
 # Clearstream runtime lock: every package the image installs, exact versions and SHA-256 hashes, for
-# CPython 3.12 on linux x86_64 (the Docker base image). Installed with `pip install --require-hashes`.
+# CPython 3.12 on linux x86_64 and aarch64 (the Docker base image; day 31: a Raspberry Pi or Jetson NAS builds it too,
+# so brotli and pydantic-core carry their manylinux aarch64 wheel's hash beside the x86_64 one). Installed with
+# `pip install --require-hashes`.
 # Regenerate after changing requirements.txt; see docs/SECURITY.md "Dependencies". Versions = the tested venv.
 annotated-doc==0.0.6 \
     --hash=sha256:361ca0950cc7082f53fa69e9328409f40a62c61e57e0a47e1825a08078a58a53
@@ -8,7 +10,8 @@ annotated-types==0.8.0 \
 anyio==4.16.0 \
     --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
 brotli==1.2.1 \
-    --hash=sha256:4b9dd0173ca5e01d1eb307d3c184fe8c09bdc168ede560889b1018d216d38c61
+    --hash=sha256:4b9dd0173ca5e01d1eb307d3c184fe8c09bdc168ede560889b1018d216d38c61 \
+    --hash=sha256:875975f91870682cca4371260522ad3f22d636e845b5c5355c52bc045c0f75c8
 certifi==2026.10.23 \
     --hash=sha256:e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1
 click==8.5.1 \
@@ -28,7 +31,8 @@ idna==3.20 \
 pydantic==2.14.4 \
     --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
 pydantic-core==2.50.5 \
-    --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d
+    --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d \
+    --hash=sha256:07a62d44515d674d750cfd86b7ce1dd93111be870f378d7c27b37aeb78d0cb4a
 pydantic-settings==2.9.1 \
     --hash=sha256:59b4f431b1defb26fe620c71a7d3968a710d719f5f4cdbbdb7926edeb770f6ef
 python-dotenv==1.2.4 \

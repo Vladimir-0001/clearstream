@@ -1,0 +1,1 @@
+Day 31, P2 (fixed: paths._RANGE_RE takes at most 19 ASCII digits). int() digit limit: a 500 on /stream for one header.
