@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from app import diskguard, grab, health, race
+from app import diskguard, family, grab, health, race
 from app.attribution import RETIRED_PREFIX
 from app.entertainment import EntertainmentCatalog, Title
 from app.middleware import note_held
@@ -729,8 +729,12 @@ class Search:
             return None
         found = outcome if isinstance(outcome, list) else [(r, None) for r in outcome.results]
         self.queries.append({"provider": source.name, "query": description, "results": len(found), "error": None})
+        # docs/FAMILY-SAFE.md: never an adult copy, from any source, whoever asks (a catalog title is never adult, so
+        # one matching it is mislabelled): not a choice, not Get & play's pick, not a "Different titles" example.
+        kept = [(r, url) for r, url in found if not (r.adult or family.adult_name(r.title))]
+        family.counted("release lookup", len(found) - len(kept), source=provider.id)
         await self.judged.wait()
-        for result, url in found:
+        for result, url in kept:
             key = f"{source.key}:{result.id}"
             if key in self.entries:
                 continue

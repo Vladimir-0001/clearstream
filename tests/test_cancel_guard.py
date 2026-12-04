@@ -9,6 +9,7 @@ import time
 import httpx
 
 from tests.conftest import info_hash_of, login, make_torrent
+from tests.helpers import admin_search
 
 FEED = ('<rss><channel><item><title>Example Linux</title>'
         '<enclosure url="http://index.example/download"/></item></channel></rss>')
@@ -42,7 +43,7 @@ def test_joining_someone_elses_download_never_lets_play_delete_it(authed, upstre
     assert _add(authed, result).status_code == 201  # the owner's download
     fake_qbit.torrents[digest] = {"hash": digest, "name": "owner film", "progress": 0.4, "state": "downloading"}
     member = _member(authed, make_client, settings)
-    member_result = member.get("/api/search", params={"provider": "catalog_index"}).json()["results"][0]
+    member_result = admin_search(member, {"provider": "catalog_index"})[0]
     joined = _add(member, member_result)
     assert joined.status_code == 201 and joined.json()["joined"] is True
     assert member.post(f"/api/torrents/{digest}/cancel").status_code == 409
@@ -81,7 +82,7 @@ def test_a_download_readded_after_someone_removed_it_belongs_to_the_readder(auth
     result = _result(authed, upstream, torrent)
     _add(authed, result)  # the owner added it once, then removed it in Downloads
     member = _member(authed, make_client, settings, "readder")
-    readded = _add(member, member.get("/api/search", params={"provider": "catalog_index"}).json()["results"][0])
+    readded = _add(member, admin_search(member, {"provider": "catalog_index"})[0])
     assert readded.json()["joined"] is False
     fake_qbit.torrents[digest] = {"hash": digest, "name": "film", "progress": 0.01, "state": "downloading"}
     assert member.post(f"/api/torrents/{digest}/cancel").status_code == 204

@@ -62,6 +62,9 @@ class SessionInfo(BaseModel):
     # Day 31 (docs/SETUP.md "The first-run setup"): the administrator of a new install hasn't finished the first-run
     # guide (app/routers/firstrun.py), so the web app opens it. Never for an install that had its administrator before.
     firstrun: bool = False
+    # Day 32 (the merge desk's review of #418, N2): the iPhone app may play films in its own player
+    # (CLEARSTREAM_APP_PLAYER, on by default); false: the website's player plays them.
+    app_player: bool = True
 
 
 class LanguageChoice(BaseModel):
@@ -210,13 +213,14 @@ def _choices_of(state: StateDep, username: str, admin: bool = False) -> dict[str
     """The account's language, Settings' list, and (day 30) its subtitle look and picture, for every identity answer;
     day 31: ``firstrun`` when this answer administers (``administers``: not a TV, not the LAN port; the review of #394)
     and the first-run guide is pending."""
+    player = {"app_player": state.settings.app_player}  # day 32: the iPhone app's own player (N2)
     try:
         return {"language": language.account(state.db, username, state.settings.household_language),
                 "languages": list(language.CHOICES), "subtitle_look": language.look(state.db, username),
-                "avatar": _avatar_of(state, username), "firstrun": admin and firstrun.pending(state.db)}
+                "avatar": _avatar_of(state, username), "firstrun": admin and firstrun.pending(state.db)} | player
     except sqlite3.Error:  # a start never fails on it: the household's language until the next ask
         return {"language": state.settings.household_language, "languages": list(language.CHOICES),
-                "avatar": _avatar_of(state, username)}
+                "avatar": _avatar_of(state, username)} | player
 
 
 @router.put("/language", response_model=SessionInfo)

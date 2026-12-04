@@ -31,7 +31,8 @@ The public sources run only to top it up.
 - It is built by `build_registry()` from settings, not from `catalogs.json`. Its id is `catalog_local_index`, so
   `/api/torrents/from-result` and `/warm` find it like any other source.
 - Results carry magnets (Bitmagnet publishes info hashes, no `.torrent` links).
-- Items in Torznab category 6000–6999 (adult) are always dropped (`_adult`), whatever was asked.
+- Adult items are always dropped, whatever was asked (docs/FAMILY-SAFE.md). Bitmagnet files them under category 8000
+  with `<category>xxx</category>`, not Torznab's 6000–6999, so the old 6000-only rule missed them all until day 32.
 - Each answer is kept for 5 minutes and in-flight queries are shared (`LOCAL_ANSWER_SECONDS`, in `_torznab`).
   Every episode of a season asks the same query, so a plan's episode lookups cost nothing after the season lookup.
   Release lookups (`find`) and typed searches (`search`) both go through it (round 3; typed search used to bypass
@@ -88,7 +89,7 @@ The public sources run only to top it up.
 - Otherwise the public sources run as before, with the local index joining them if it is still answering. Results
   are de-duplicated by info hash.
 - A search without a media type sends Bitmagnet no category: it returns nothing when the category list includes
-  7000 (checked live). Adult items are dropped by `_adult` instead.
+  7000 (checked live). Adult items are dropped by the family filter instead (docs/FAMILY-SAFE.md).
 
 **Health.** The local index uses the existing model (`CatalogProvider.health()`: ok / slow / failing / down,
 CATALOG.md "Source health"). Its `slow` threshold is the 2 s budget, not 10 s.

@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from app.qbit import QbitClient
 from app.routers import torrents
 from tests.conftest import FAKE_QBIT_PASS, FAKE_QBIT_USER, FakeQbit
+from tests.helpers import admin_search
 from tests.test_d18_security import (  # noqa: F401 - fixture
     FILM,
     FILMS,
@@ -141,7 +142,7 @@ def test_pt68_a_member_has_at_most_ten_magnets_waiting_for_their_details(pack, f
     assert (r.status_code, r.json()["detail"]) == (429, _words(10)), "was 201: no limit but the request rate"
     assert r.headers["retry-after"] == "60"
     _catalog(admin)
-    magnet = rowan.get("/api/search", params={"provider": "catalog_fam", "q": "Family"}).json()["results"][0][
+    magnet = admin_search(rowan, {"provider": "catalog_fam", "q": "Family"})[0][
         "magnet_url"]
     r = _from_result(rowan, magnet)
     assert (r.status_code, r.json()["detail"]) == (429, _words(10))

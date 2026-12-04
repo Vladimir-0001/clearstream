@@ -146,9 +146,10 @@ class Assets(LookupFiles):
                  "fonts/InterLatinExt.woff2", "vendor/hls.light.min.js", "favicon.svg", "apple-touch-icon.png",
                  # day 30: app.js imports settings.js, so it comes first; day 31 (the review of #395, N2): and its
                  # other pages in their own files, served versioned, compressed and stripped like it, not as written;
-                 # settings.js imports phone.js (Connect your phone), so that comes before it
+                 # settings.js imports phone.js (Connect your phone), so that comes before it; day 32: native.js,
+                 # the iPhone app's player (mobile/README.md "Native player")
                  "grain.png", "base.css", "styles.css", "boot.js", "phone.js", "settings.js", "accounts.js",
-                 "connectors.js", "sources.js", "link.js", "firstrun.js", "app.js"]
+                 "connectors.js", "sources.js", "link.js", "firstrun.js", "native.js", "app.js"]
         # Day 17: the Home Screen app's manifest and startup images, versioned like every other URL the shell names
         # (tests/test_performance.py: only current URLs are immutable).
         names += ["manifest.webmanifest", *sorted(f"launch/{p.name}" for p in (directory / "launch").glob("*.png"))]

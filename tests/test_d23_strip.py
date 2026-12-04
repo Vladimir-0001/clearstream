@@ -171,5 +171,5 @@ def test_stripping_is_done_once_per_body(monkeypatch: pytest.MonkeyPatch) -> Non
     Assets(STATIC_DIR)
     Assets(STATIC_DIR)
     assert sorted(calls) == ["accounts.js", "app.js", "base.css", "boot.js", "connectors.js", "firstrun.js", "link.js",
-                             "phone.js", "settings.js", "sources.js", "styles.css"]  # day 30: settings.js; day 31: app.js's
-    # other lazy pages, and settings.js's Connect your phone (phone.js)
+                             "native.js", "phone.js", "settings.js", "sources.js", "styles.css"]  # day 30: settings.js;
+    # day 31: app.js's other lazy pages, and settings.js's Connect your phone (phone.js); day 32: native.js

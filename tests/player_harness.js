@@ -64,8 +64,10 @@ function slice(name) {
   return between(...SLICES[name]);
 }
 
+// Day 32: the slices' `import("/static/…")` (a lazy module, such as native.js) goes to the context's `__import` when it
+// has one: a vm context can't import without node's --experimental-vm-modules, which CI doesn't pass.
 function load(ctx, ...names) {
-  for (const name of names) vm.runInContext(slice(name), ctx);
+  for (const name of names) vm.runInContext(ctx.__import ? slice(name).replace(/\bimport\(/g, '__import(') : slice(name), ctx);
   return ctx;
 }
 
@@ -434,7 +436,7 @@ function player(options = {}) {
     info: infoOverride = {}, position = 0, saved = null, playlist = () => ({ ok: true, status: 200 }), session = null,
     watchdog = false, intervals = null, choose = null, apple = false, ignore = IGNORED, limit = 3600, context = {},
     item = { id: 1, title: 'Sandbox Broken Film', kind: 'video', mtime: 1 }, console: pageConsole = null,
-    mediaEvents = false, nas = null, recordClasses = false,
+    mediaEvents = false, nas = null, recordClasses = false, imports = null,
   } = options;
   // Day 9: the page's console. A vm context has none, so a console.warn in app.js threw a ReferenceError that the
   // player's own catch swallowed. Kept in `t.logs` ({ level, args }), silent; `console: console` prints it instead.
@@ -501,6 +503,9 @@ function player(options = {}) {
   });
   ctx.showOverlay ??= () => {};
   ctx.rightsRemembered ??= () => false; // day 29: a device that hasn't answered the rights question (autoplay's Get & play)
+  // Day 32: `imports`, the lazy modules the player imports, by path (load's `__import`); an unknown path fails as a
+  // module that didn't load does.
+  if (imports) ctx.__import = (spec) => (imports[spec] ? Promise.resolve(imports[spec]) : Promise.reject(new Error(`no module ${spec}`)));
   load(ctx, 'fmtClock', 'languages', 'trickplay', 'openPlayer');
   const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate); };
   const alert = () => elements.find((e) => e.attrs?.role === 'alert');

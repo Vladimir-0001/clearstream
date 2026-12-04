@@ -266,6 +266,10 @@ def kit_host_slots(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
 
     saved = os.environ.get("SBX_SLOTS")
     os.environ["SBX_SLOTS"] = str(tmp_path_factory.getbasetemp() / "host-slots")
+    # Day 31 (#420 review S2): a test's real `sandbox.sh down` never releases the host's App Directory names (an appdir
+    # that isn't there releases nothing); a test that wants one passes SBX_APPDIR itself.
+    saved_appdir = os.environ.get("SBX_APPDIR")
+    os.environ["SBX_APPDIR"] = str(tmp_path_factory.getbasetemp() / "no-appdir")
     mod = sys.modules.get("hostslots")
     nice19 = getattr(mod, "nice19", None)
     if mod is not None:
@@ -277,6 +281,10 @@ def kit_host_slots(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
         os.environ.pop("SBX_SLOTS", None)
     else:
         os.environ["SBX_SLOTS"] = saved
+    if saved_appdir is None:
+        os.environ.pop("SBX_APPDIR", None)
+    else:
+        os.environ["SBX_APPDIR"] = saved_appdir
 
 
 @pytest.fixture

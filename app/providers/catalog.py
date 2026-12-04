@@ -26,6 +26,7 @@ from xml.etree import ElementTree as ET
 import httpx
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
+from app import family
 from app.providers.base import Provider, ProviderError, RightsProvenance, SearchPage, SearchResult
 from app.torrentfile import InvalidTorrentError, validate_magnet
 
@@ -495,10 +496,11 @@ class CatalogProvider(Provider):
             if not title:
                 continue
             attrs = {a.get("name"): a.get("value", "") for a in item if a.tag.endswith("}attr")}
-            if self.local and _adult(item):
-                # Torznab 6000-6999 is adult: never offered from the local index, whatever was asked. A typed search
-                # without a media type sends no category (Bitmagnet answers nothing when the list includes 7000).
-                continue
+            # docs/FAMILY-SAFE.md: marked here, from every source (Torznab 6000-6999, Bitmagnet's "xxx", the name), and
+            # left out by ``find``/``search`` unless allowed. A typed search without a media type sends no category
+            # (Bitmagnet answers nothing when the list includes 7000), so its answer carries them.
+            categories = _categories(item)
+            adult = family.adult(title, categories)
 
             def number(value: str | None) -> int | None:
                 return _ascii_int((value or "").strip())
@@ -518,6 +520,8 @@ class CatalogProvider(Provider):
                         imdb_id=f"tt{int(digits):07d}" if digits and int(digits) else None,
                         indexer=(item.findtext("jackettindexer") or "")[:120] or None,
                         published=_published(item.findtext("pubDate")),
+                        adult=adult,
+                        unclassified=self.local and family.unclassified(categories),
                     ),
                     self.item_torrent(item),
                 )
@@ -534,11 +538,13 @@ class CatalogProvider(Provider):
     ) -> list[tuple[SearchResult, str | None]]:
         """Structured Torznab query (``t=movie|tvsearch|search`` with ids/season/ep). Links stay untokenized
         until the caller keeps a result, so discarded mismatches never evict valid download tokens.
-        ``indexer`` targets one indexer behind an aggregate so a slow source never delays the others."""
+        ``indexer`` targets one indexer behind an aggregate so a slow source never delays the others.
+        Never an adult result (docs/FAMILY-SAFE.md): release lookups are for catalog titles, which are never adult,
+        so an adult copy that matches one is mislabelled, and Get & play must never take it."""
         if not self.config.url:
             return []
         results, _total = await self._torznab(params, limit, timeout, indexer)
-        return results
+        return _family(results, False, self.id)
 
     async def _search_members(
         self, members: list[SubIndexer], params: dict[str, str], page: int, page_size: int
@@ -590,10 +596,11 @@ class CatalogProvider(Provider):
 
     async def search(
         self, query: str, *, media_type: str | None, page: int, page_size: int,
-        skip: Callable[[SubIndexer], bool] | None = None,
+        skip: Callable[[SubIndexer], bool] | None = None, adult: bool = False,
     ) -> SearchPage:
         """A typed search. ``skip`` leaves out indexers behind an aggregate (the local index's mirror, while the
-        local index itself answers: docs/LOCAL-INDEX.md)."""
+        local index itself answers: docs/LOCAL-INDEX.md). ``adult``: keep adult results (only an administrator with
+        "Show adult results" on, docs/FAMILY-SAFE.md); they are left out before any gets a download token."""
         if self.config.url:
             params = {"t": "search", "q": query, "offset": str((page - 1) * page_size)}
             categories = {"video": "2000,5000", "audio": "3000", "text": "7000", "software": "4000"}
@@ -614,6 +621,13 @@ class CatalogProvider(Provider):
                 found, total = await self._torznab(params, page_size, cap=SEARCH_SECONDS)
                 if total == len(found):
                     total = (page - 1) * page_size + len(found) + (1 if len(found) == page_size else 0)
+            kept = _family(found, adult, self.id)
+            if not adult and not media_type:
+                # Day 32 (lead): the local index's unclassified items stay out of a search without a media type.
+                unsure = [(r, url) for r, url in kept if not r.unclassified]
+                family.counted("unclassified", len(kept) - len(unsure), source=self.id)
+                kept = unsure
+            total, found = max(0, total - (len(found) - len(kept))), kept
             results = [r.model_copy(update={"torrent_url": self.register_download(url)}) for r, url in found]
             return SearchPage(
                 provider=self.id, results=results, total=total, page=page, page_size=page_size, notes=notes
@@ -626,6 +640,8 @@ class CatalogProvider(Provider):
                 except InvalidTorrentError:
                     continue
                 title = parse_qs(urlsplit(magnet).query).get("dn", [meta.info_hash])[0]
+                if not adult and family.adult_name(title):
+                    continue
                 if query.casefold() in title.casefold() and media_type is None:
                     results.append(self.result(title, meta.info_hash, magnet_url=magnet))
             total = len(results)
@@ -728,9 +744,22 @@ class LocalIndexProvider(CatalogProvider):
         return list(results), total
 
 
-def _adult(item: ET.Element) -> bool:
-    categories = [a.get("value") or "" for a in item if a.tag.endswith("}attr") and a.get("name") == "category"]
-    return any(6000 <= (_ascii_int(c) or 0) < 7000 for c in categories)
+def _categories(item: ET.Element) -> list[str]:
+    """An item's categories: Torznab's ``category`` attrs and its ``<category>`` elements (numbers from Jackett and
+    Prowlarr, the content type's name from Bitmagnet: "movie", "tv_show", "xxx")."""
+    found = [a.get("value") or "" for a in item if a.tag.endswith("}attr") and a.get("name") == "category"]
+    return found + [(c.text or "")[:40] for c in item.findall("category")]
+
+
+def _family(
+    found: list[tuple[SearchResult, str | None]], adult: bool, source: str
+) -> list[tuple[SearchResult, str | None]]:
+    """``found`` without its adult results unless ``adult`` (docs/FAMILY-SAFE.md); logs the count left out."""
+    if adult:
+        return list(found)
+    kept = [(r, url) for r, url in found if not r.adult]
+    family.counted("source", len(found) - len(kept), source=source)
+    return kept
 
 
 def _ascii_int(value: str) -> int | None:

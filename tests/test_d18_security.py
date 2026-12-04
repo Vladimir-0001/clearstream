@@ -22,6 +22,7 @@ import pytest
 from app.qbit import QbitRequestError
 from app.routers import torrents
 from tests.conftest import bencode
+from tests.helpers import admin_search
 from tests.test_accounts import create, member
 from tests.test_watch_member_view import _put
 
@@ -319,7 +320,7 @@ def test_review_get_and_play_from_a_search_result_is_unchanged_for_a_member(pack
     monkeypatch.setattr(torrents, "METADATA_POLL", 0.02)
     asked = _asked(state, monkeypatch)
     _catalog(admin)
-    found = rowan.get("/api/search", params={"provider": "catalog_fam", "q": "Family"}).json()["results"]
+    found = admin_search(rowan, {"provider": "catalog_fam", "q": "Family"})
     magnet = found[0]["magnet_url"]
     before, added = set(torrents._guarding), len(fake_qbit.added)
     r = _from_result(rowan, magnet)

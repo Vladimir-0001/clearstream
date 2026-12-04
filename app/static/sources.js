@@ -11,6 +11,15 @@ export default function sources(app) {
   }
   showCatalogs().catch((ex) => report($("#catalog-sources"), "Couldn’t load connections", ex.message, showCatalogs));
   loadProviders();
+  adultSwitch();
+}
+// docs/FAMILY-SAFE.md: "Show adult results", off unless the administrator turns it on; members never see them.
+async function adultSwitch() {
+  const d = await api("/api/admin/family").catch(() => null);
+  if (!d) return;
+  const box = h("input", { type: "checkbox", checked: d.show_adult, onchange: () => api("/api/admin/family", { method: "PUT", json: { show_adult: box.checked } }).catch((ex) => { box.checked = !box.checked; toast(ex.message, "error"); }) });
+  $("#adult-switch")?.remove();
+  $("#source-search-form").before(h("div", { id: "adult-switch" }, h("label", { class: "check" }, box, h("span", {}, "Show adult results")), h("p", { class: "muted small" }, d.words)));
 }
 function wire() {
   // Connections are setup, not the home screen.

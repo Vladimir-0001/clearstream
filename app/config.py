@@ -134,6 +134,10 @@ class Settings(BaseSettings):
     # Day 27 (docs/GET-AND-PLAY.md "Day 27: racing copies from the press"): CLEARSTREAM_RACE=true lets a Get & play
     # race up to 2 more copies from the press (app/race.py). Off by default: off, nothing of the race runs at all.
     race: bool = False
+    # Day 32 (mobile/README.md "Native player"; the merge desk's review of #418, N2): CLEARSTREAM_APP_PLAYER=false sends
+    # every film in the iPhone app (build 6 on) back to the website's own player, without an app release. On by
+    # default; every identity answer carries it (app_player), and app.js reads it before handing a film to the app.
+    app_player: bool = True
     # The library probe-ahead (app/warmup.py: probes, keyframe indexes, credits). Beta: false, it would read the NAS
     # drive while the family streams, for a copy that is replaced every night.
     warmup_enabled: bool = True

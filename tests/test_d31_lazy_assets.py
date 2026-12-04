@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 from app.assets import Assets
 from app.main import STATIC_DIR
 
-LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js")  # #394: the first-run guide too
+# #394: the first-run guide too; day 32: the iPhone app's player (native.js)
+LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js", "native.js")
 
 
 @pytest.mark.parametrize("name", LAZY)

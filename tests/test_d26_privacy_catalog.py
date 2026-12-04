@@ -401,20 +401,31 @@ def test_b_release_lookup_costs_the_same_with_or_without_a_s(make_client: Any, s
 def test_b_typed_search_asks_the_local_index_whether_or_not_a_searched_the_same(make_client: Any, settings: Any,
                                                                                 upstream: Any) -> None:
     """PT-88b: the local index's recent answers (5 min, by query) were shared, so B's typed search, or B's lookup of
-    a season, that A had just made came back without the index's wait."""
+    a season, that A had just made came back without the index's wait. Day 32 (docs/FAMILY-SAFE.md): the typed search
+    route is the administrator's alone (a member gets 403), so the per-account answers are asked of the provider
+    itself under each account's ``ASKING``, as a member's lookups ask it."""
+    from app.providers.catalog import ASKING, LOCAL_INDEX_ID
+
     net = make_net(make_client, settings, upstream)
     create(net.client, "kid")
     kid = member(net.client, "kid")
+    assert kid.get("/api/search", params={"q": "inception", "scope": "local"}).status_code == 403
+    local = net.client.app.state.cs.registry.providers[LOCAL_INDEX_ID]
 
-    def local_asks(client: TestClient, q: str) -> int:
+    def local_asks(who: str, q: str) -> int:
         before = len(net.asked("local"))
-        assert client.get("/api/search", params={"q": q, "scope": "local"}).status_code == 200
+
+        async def ask() -> None:
+            ASKING.set(who)
+            await local.search(q, media_type=None, page=1, page_size=24)
+
+        net.client.portal.call(ask)
         return len(net.asked("local")) - before
 
-    alone = local_asks(kid, "sintel")
-    assert local_asks(net.client, "inception") == 1
-    assert local_asks(net.client, "inception") == 0  # A's own repeat
-    assert local_asks(kid, "inception") == alone == 1
+    alone = local_asks("kid", "sintel")
+    assert local_asks("admin", "inception") == 1
+    assert local_asks("admin", "inception") == 0  # A's own repeat
+    assert local_asks("kid", "inception") == alone == 1
 
 
 def test_b_search_is_never_respelled_into_a_title_only_a_opened(authed: TestClient, upstream: Any) -> None:

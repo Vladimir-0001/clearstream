@@ -707,6 +707,10 @@ STORES: dict[str, dict[str, object]] = {
     "app/releases.py:preferences": {"scope": "server", "reason": "the administrator's Get & play preference for the "
                                     "household (configuration, the same for every account)"},
     "table:probe_cache": {"scope": "household", "reason": "[library file] ffprobe plans across restarts"},
+    # Day 32, family-safe sources (docs/FAMILY-SAFE.md): "Show adult results" is a row of table:settings
+    # (family.show_adult), the administrator's own configuration: it changes what only an administrator's Sources
+    # search shows, never a member's answer (tests/test_family_safe.py::test_members_never_see_adult_results_even_on).
+    # No cache: each search reads it, and only counts of what was left out are logged.
 }
 
 # The member-unproven stores: follow-up work, each for its own PR (card rule 9), ranked by family harm (what one

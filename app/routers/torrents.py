@@ -24,7 +24,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Respon
 from fastapi import Path as PathParam
 from pydantic import BaseModel, Field
 
-from app import diskguard, greedy, partial, race
+from app import diskguard, family, greedy, partial, race
 from app.attribution import record, record_done, shown_owner
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.display import catalog_names, download_title, library_files
@@ -166,6 +166,18 @@ def _to_torrent(raw: dict[str, Any]) -> Torrent:
 def _require_attestation(attest: bool) -> None:
     if not attest:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, ATTEST_ERROR)
+
+
+ADULT_REFUSED = ("Clearstream doesn’t add adult releases. An administrator can allow them for themselves under "
+                 "Connections → “Show adult results”; members never can.")
+
+
+async def _family_safe(state: Any, username: str, names: Iterable[str | None]) -> None:
+    """docs/FAMILY-SAFE.md: a pasted link, a .torrent or a result whose name marks it adult is refused, unless an
+    administrator turned "Show adult results" on. By name only (what an add carries); a count is logged, never it."""
+    if any(family.adult_name(n) for n in names) and not await asyncio.to_thread(family.allowed, state, username):
+        family.counted("add", 1)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, ADULT_REFUSED)
 
 
 def _require_space(state: StateDep, extra_bytes: int = 0) -> None:
@@ -470,6 +482,7 @@ async def add_magnet(body: MagnetRequest, request: Request, state: StateDep, ses
         meta = validate_magnet(body.magnet)
     except InvalidTorrentError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    await _family_safe(state, session.username, (meta.name,))
     await _warmed(state, meta.info_hash, adopt=False)  # day 27: a warm of it goes first (a pasted link isn't Play)
     joined = await _joins(state, session.username, meta.info_hash)
     member = not joined and not is_admin(state, session.username)
@@ -509,6 +522,7 @@ async def add_torrent_file(
     if len(content) > s.max_torrent_file_bytes:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Torrent file is too large")
     meta = _validate(content, s.max_torrent_file_bytes)
+    await _family_safe(state, session.username, (meta.name, filename))
     safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", filename)[:200]
     await _warmed(state, meta.info_hash, adopt=False)  # day 27: a warm of it goes first
     joined = await _joins(state, session.username, meta.info_hash)
@@ -1198,6 +1212,10 @@ async def add_from_result(body: FromResultRequest, request: Request, state: Stat
 async def _add_from_result(body: FromResultRequest, request: Request, state: Any, session: Any,
                            steps: AddSteps) -> Submitted:
     _require_attestation(body.attest_rights)
+    magnet_name = None
+    with contextlib.suppress(InvalidTorrentError):
+        magnet_name = validate_magnet(body.magnet_url).name if body.magnet_url else None
+    await _family_safe(state, session.username, (body.title, magnet_name))
     # What someone asked for never queues behind fetch-ahead: a new add starts at the front of the queue (``top``),
     # and topPrio moves a download that was already there (joined). For a new magnet topPrio alone could miss: it
     # ignores a hash qBittorrent doesn't list yet, and magnets are added asynchronously.

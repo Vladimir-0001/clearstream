@@ -247,6 +247,20 @@ def screen(client: TestClient, **kwargs: Any) -> Screen:
     return Screen(client.app, **kwargs).__enter__()
 
 
+def admin_search(client: TestClient, params: dict[str, str]) -> list[dict[str, Any]]:
+    """Day 32 (docs/FAMILY-SAFE.md): ``/api/search`` is the administrator's alone. A test that needs a source's result
+    for a member's add asks as the administrator, on another screen of the member's own app (a result's download
+    token is the app's, so the member's add works with it as before)."""
+    from tests.conftest import ADMIN_PASSWORD
+
+    admin = screen(client)
+    signed = admin.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
+    assert signed.status_code == 200, signed.text
+    answer = admin.get("/api/search", params=params)
+    assert answer.status_code == 200, answer.text
+    return list(answer.json()["results"])
+
+
 # ----- 6. a test's own loop ends after its child processes (day 22)
 
 

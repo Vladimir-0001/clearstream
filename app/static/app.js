@@ -603,6 +603,7 @@ async function refreshSession() {
 function setIdentity(s) {
   state.csrf = s.csrf_token;
   state.admin = !!s.admin;
+  state.appPlayer = s.app_player; // day 32: the iPhone app may play films in its own player (CLEARSTREAM_APP_PLAYER)
   if (s.firstrun && state.admin) firstRun(); // day 31: a new install's administrator: the first-run guide
   // The desk's review of #357: Downloads' Advanced is one account's, one visit's; another account starts without it.
   if ((s.username ?? null) !== state.username) { state.advanced = false; $("#dl-adv").checked = false; }
@@ -7187,7 +7188,7 @@ if (inAppShell()) document.documentElement?.classList.add("in-app");
 function greedyWanted() {
   const mode = greedyPref(greedyKeys.mode, "auto");
   if (mode === "off" || greedyPref(greedyKeys.failed, "") === navigator.userAgent) return false;
-  return mode === "on" || inAppShell();
+  return mode === "on" || (inAppShell() && !(globalThis.__clearView?.play && state.appPlayer)); // the app's own player plays Apple's HLS
 }
 const greedyBudget = () => Math.max(0.5, +greedyPref(greedyKeys.budget, "4") || 4) * 1024 ** 3;
 function greedyIndex() {
@@ -9155,6 +9156,22 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
   };
   el.addEventListener("loadedmetadata", () => { if (boot.seq === loadSeq && !boot.meta) boot.meta = bootNow(); });
   el.addEventListener("loadeddata", () => { if (boot.seq === loadSeq && !boot.data) boot.data = bootNow(); });
+  // The iPhone app's own player (native.js; mobile/README.md "Native player"): this start's source goes to the app,
+  // which plays it with Picture in Picture, the lock screen and AirPlay, and this player closes. A copy the app
+  // couldn't play comes back here (state.webPlay).
+  const handOff = (src, at) => {
+    const app = globalThis.__clearView, session = hlsSession;
+    if (started || !state.appPlayer || !app?.play || item.kind !== "video" || state.webPlay === item.id) return;
+    hlsSession = null; // the app's now: the close doesn't end it
+    import("/static/native.js").then((m) => m.default({ $, api, openPlayer, pressPlay, sheetFor, rightsRemembered, watchPoint, state, app, item,
+      series, session, src, at, paused, boot, dialog, p, total, clockOffset, upNext, el, art, listeningForeign, serverProgress, stored, subKey, shut,
+      display, headingKnown, nextEpisodeAfter, upNextFrom, START_MIN_MS })).catch(() => {
+      state.webPlay = item.id;
+      hlsSession = session;
+      shut() ? openPlayer(item, dialog._opener, series, { art }) : load(here()); // native.js didn't load or threw: the web player
+    });
+    return 1;
+  };
   // `pre`: a session the NAS already answered for this start (askLower's, day 11 follow-up): played without asking.
   // `quiet` (day 12, player 3): ms to wait before the session ask, for a seek pressed in a burst (seek); a newer load
   // meanwhile asks instead. The NAS's Retry-After (`p.slowUntil`, slowDown) is waited out the same way.
@@ -9226,6 +9243,7 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
         landing = { at: total() > 1 ? Math.min(start, total() - 1) : start, framed: false };
         el.classList.add("is-landing");
       }
+      if (handOff(direct, start)) return;
       el.src = direct;
       el.addEventListener("loadedmetadata", () => {
         if (seq !== loadSeq) return;
@@ -9450,6 +9468,7 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
         soundRead(sound, seq);
         if (p.greedy && session.timeline !== "vod") p.greedy = false;
         if (nativeHls && !p.greedy) {
+          if (handOff(session.playlist, localStart)) return;
           el.src = p.nativeSrc = session.playlist; // day 13: what a re-attach loads again (reattach)
           el.addEventListener("loadedmetadata", () => {
             if (seq !== loadSeq) return;

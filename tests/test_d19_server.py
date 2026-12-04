@@ -28,6 +28,7 @@ import pytest
 
 from app import gpu, main, transcode, vod
 from app.routers import torrents
+from tests.helpers import admin_search
 from tests.test_d8_server import (  # noqa: F401 - shared fixtures
     COPY,
     _held,
@@ -400,7 +401,7 @@ def test_get_and_play_from_a_search_result_leaves_no_guard_behind(pack, fake_qbi
     monkeypatch.setattr(torrents, "METADATA_POLL", 0.02)
     asked = _asked(state, monkeypatch)
     _catalog(admin)
-    magnet = rowan.get("/api/search", params={"provider": "catalog_fam", "q": "Family"}).json()["results"][0][
+    magnet = admin_search(rowan, {"provider": "catalog_fam", "q": "Family"})[0][
         "magnet_url"]
     before = set(torrents._guarding)
     r = _from_result(rowan, magnet)

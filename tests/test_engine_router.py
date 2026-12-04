@@ -23,7 +23,7 @@ from app.engine import DeadlineEngine, EngineRouter, TorrentEngine
 from app.main import build_state, create_app
 from app.qbit import ACCOUNT, QbitClient, QbitReadOnly
 from tests.conftest import FAKE_QBIT_PASS, FAKE_QBIT_USER, FakeQbit, info_hash_of, login, make_torrent
-from tests.helpers import PATIENT
+from tests.helpers import PATIENT, admin_search
 
 TOKEN = "engine-test-token"  # test-only fixture value, not a real credential
 QB_HASH = "a" * 40
@@ -436,7 +436,7 @@ def test_get_and_play_through_the_engine_stays_the_adders_before_during_and_afte
     assert admin.put("/api/catalogs", json={"id": "catalog_index", "name": "Index",
                                             "url": "http://index.example/api"}).status_code == 204
     alice, bob = _member(admin, factory, "alice"), _member(admin, factory, "bob")
-    result = alice.get("/api/search", params={"provider": "catalog_index"}).json()["results"][0]
+    result = admin_search(alice, {"provider": "catalog_index"})[0]
     added = alice.post("/api/torrents/from-result", json={"provider": "catalog_index",
                                                           "torrent_url": result["torrent_url"], "attest_rights": True})
     assert added.status_code == 201 and added.json()["joined"] is False
@@ -1331,7 +1331,7 @@ def _get_and_play(engine_clients, upstream, name: str = "member film") -> tuple[
     assert admin.put("/api/catalogs", json={"id": "catalog_index", "name": "Index",
                                             "url": "http://index.example/api"}).status_code == 204
     alice = _member(admin, factory, "alice")
-    result = alice.get("/api/search", params={"provider": "catalog_index"}).json()["results"][0]
+    result = admin_search(alice, {"provider": "catalog_index"})[0]
     added = alice.post("/api/torrents/from-result", json={"provider": "catalog_index",
                                                           "torrent_url": result["torrent_url"], "attest_rights": True})
     assert added.status_code == 201 and "add" in opening.paths() and not qbit.added  # the engine took it

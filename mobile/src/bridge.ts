@@ -45,7 +45,14 @@ export function bridgeScript(origin: Origin): string {
   window.addEventListener('load',installPresentation,{once:true});
   const brand = document.querySelector('#appbar .brand-name');
   if(brand) brand.textContent='Clearstream';
+  // The app's own player (src/player.ts): the page hands it a film and hears back what it does. Only plain JSON
+  // crosses; the app checks every field again (parsePlayer).
+  let heard = null;
+  const tell = o => { if (!o || typeof o !== 'object' || !['play','meta','subs','cues','stop'].includes(o.type)) return false; try { window.ReactNativeWebView.postMessage(JSON.stringify(o)); return true; } catch (_) { return false; } };
   window.__clearView = {
+    play(film, listener) { heard = typeof listener === 'function' ? listener : null; return tell({...film, type:'play'}); },
+    tell,
+    player(event) { try { heard?.(event); } catch (_) {} },
     navigate(r) {
       if (!routes.includes(r) || dialogs().length) return;
       const browsing = v => v === 'movies' || v === 'series';

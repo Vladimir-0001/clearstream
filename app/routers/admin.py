@@ -14,7 +14,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from app import connectors, titleindex
+from app import connectors, family, titleindex
 from app.attribution import record, record_done, retire_owner
 from app.deps import AdminCsrfDep, AdminDep, StateDep
 from app.display import display_title
@@ -350,3 +350,30 @@ async def test_connector(name: ConnectorName, state: StateDep, _: AdminCsrfDep) 
     """One call to the service with the stored key, from the server: OK or the kind of error."""
     store = await asyncio.to_thread(_connector_store, state)
     return await connectors.test(state, name, store)
+
+
+class FamilyChange(BaseModel):
+    show_adult: bool
+
+
+FAMILY_WORDS = ("Torrent indexes list a lot of adult releases. Clearstream leaves them out of every search, every "
+                "version list and Get & play. Turn this on to see them in Sources search as an administrator. Members "
+                "never see them, whatever this says.")
+
+
+@router.get("/family")
+async def family_setting(state: StateDep, _: AdminDep) -> dict[str, Any]:
+    """docs/FAMILY-SAFE.md: the administrator's "Show adult results" (off unless turned on) and its words."""
+    return {"show_adult": await asyncio.to_thread(family.show_adult, state.db), "words": FAMILY_WORDS}
+
+
+@router.put("/family")
+async def change_family(change: FamilyChange, state: StateDep, session: AdminCsrfDep) -> dict[str, Any]:
+    """Turn "Show adult results" on or off (administrator only, CSRF). Members never see adult results either way."""
+
+    def write() -> None:
+        state.db.set_setting(family.SETTING, "1" if change.show_adult else "0")
+        record_done(state.db, session.username, "family.show_adult", "on" if change.show_adult else "off", None)
+
+    await asyncio.to_thread(write)
+    return {"show_adult": change.show_adult, "words": FAMILY_WORDS}

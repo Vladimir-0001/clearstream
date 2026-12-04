@@ -61,6 +61,12 @@ class SearchResult(BaseModel):
     license_name: str
     license_url: str | None = None
     license_caveat: str
+    # docs/FAMILY-SAFE.md: the source says it is adult (its category or classification, or the name). Never sent to a
+    # client: the source's own ``find``/``search`` and the routes leave such results out unless they are allowed.
+    adult: bool = Field(False, exclude=True)
+    # The local index (Bitmagnet) could not classify it ("Unknown", 8000): left out of a search without a media type
+    # unless allowed (docs/FAMILY-SAFE.md), since adult releases it missed land there. Never sent to a client either.
+    unclassified: bool = Field(False, exclude=True)
 
 
 class SearchPage(BaseModel):

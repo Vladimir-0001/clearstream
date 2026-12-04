@@ -28,6 +28,7 @@ from fastapi import HTTPException
 from app.qbit import QbitRequestError
 from app.routers import torrents
 from tests.conftest import bencode, info_hash_of, make_torrent
+from tests.helpers import admin_search
 from tests.test_accounts import create, member
 from tests.test_d18_security import REFUSED, _spy_deletes, _until
 from tests.test_readyahead import HASH, enable, ra, release, rows  # noqa: F401 - ra: a shared fixture
@@ -73,7 +74,7 @@ def home(authed, media_root, fake_qbit, upstream, monkeypatch) -> dict[str, Any]
 def _torrent_press(client, answer: dict[str, httpx.Response], response: httpx.Response):
     """Get & play of the source's result: the account's own search gives its own download token."""
     answer["now"] = response
-    url = client.get("/api/search", params={"provider": "catalog_index"}).json()["results"][0]["torrent_url"]
+    url = admin_search(client, {"provider": "catalog_index"})[0]["torrent_url"]
     return client.post("/api/torrents/from-result",
                        json={"provider": "catalog_index", "torrent_url": url, "title": "x", "attest_rights": True})
 

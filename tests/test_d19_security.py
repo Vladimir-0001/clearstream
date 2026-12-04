@@ -26,6 +26,7 @@ from app.routers import torrents
 from app.torrentfile import InvalidTorrentError, validate_magnet
 from tests import test_d18_security
 from tests.conftest import bencode
+from tests.helpers import admin_search
 from tests.test_accounts import create, member
 from tests.test_d18_security import ADMINS, EPISODES, MEMBERS, PACK, REFUSED, SHUT, _fresh, _reach, _spy_deletes, _until
 from tests.test_watch_member_view import _put
@@ -97,7 +98,7 @@ def test_pt61_get_and_play_of_a_base32_search_result_follows_qbittorrents_hash(p
     film = "Family.Film.B32.2024.1080p.WEB-DL-GRP"
     body = {"id": "catalog_b32", "name": "Family list", "magnets": [f"magnet:?xt=urn:btih:{B32}&dn={film}"]}
     assert admin.put("/api/catalogs", json=body).status_code == 204
-    found = rowan.get("/api/search", params={"provider": "catalog_b32", "q": "Family"}).json()["results"]
+    found = admin_search(rowan, {"provider": "catalog_b32", "q": "Family"})
     moved: list[list[str]] = []
     top = state.qbit.top_priority
 

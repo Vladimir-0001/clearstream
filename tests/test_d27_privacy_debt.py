@@ -53,26 +53,33 @@ def test_b_public_source_search_costs_the_same_with_or_without_a_s(authed: TestC
                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     """TTLCache._data and DeclarativeProvider._locks: a source's pages were kept by query for its cache TTL (5 minutes
     for the Internet Archive) for every account, so B's typed search, or Get & play lookup, of a term A had searched
-    came back without the source's wait. Counted in the Internet Archive's requests."""
+    came back without the source's wait. Counted in the Internet Archive's requests. Day 32 (docs/FAMILY-SAFE.md): the
+    typed search route is the administrator's alone (a member gets 403), so each account's pages are asked of the
+    source itself under its ``ASKING``, as a member's Get & play lookup asks it."""
     create(authed, "kid")
-    create(authed, "sib")
-    kid, sib = member(authed, "kid"), member(authed, "sib")
+    kid = member(authed, "kid")
+    assert kid.get("/api/search", params={"q": "night", "scope": "public"}).status_code == 403
+    provider = authed.app.state.cs.registry.providers["internet_archive"]
 
-    def asks(client: TestClient, q: str) -> int:
+    def asks(who: str, q: str) -> int:
         before = sum(r.url.host == "archive.org" for r in upstream.requests)
-        assert client.get("/api/search", params={"q": q, "scope": "public"}).status_code == 200
+
+        async def ask() -> None:
+            ASKING.set(who)
+            await provider.search(q, media_type=None, page=1, page_size=24)
+
+        authed.portal.call(ask)
         return sum(r.url.host == "archive.org" for r in upstream.requests) - before
 
-    alone = asks(sib, "nosferatu")
-    assert asks(authed, "night") == alone == 1
-    assert asks(authed, "night") == 0  # A's own repeat: its own page
-    assert asks(kid, "night") == alone
-    provider = authed.app.state.cs.registry.providers["internet_archive"]
+    alone = asks("sib", "nosferatu")
+    assert asks("admin", "night") == alone == 1
+    assert asks("admin", "night") == 0  # A's own repeat: its own page
+    assert asks("kid", "night") == alone
     monkeypatch.setattr(declarative, "MEMBER_PAGES", 1)  # every cap shrunk to one page
     monkeypatch.setattr(provider.cache, "max_entries", 1)
-    asks(kid, "metropolis")
-    asks(kid, "sherlock")
-    assert asks(authed, "night") == 0  # B's searches never pushed A's out
+    asks("kid", "metropolis")
+    asks("kid", "sherlock")
+    assert asks("admin", "night") == 0  # B's searches never pushed A's out
 
 
 def test_b_public_source_search_never_joins_a_s_in_flight() -> None:

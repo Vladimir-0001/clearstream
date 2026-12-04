@@ -9,7 +9,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 
-from app import grab
+from app import family, grab
 from app.attribution import record
 from app.deps import AdminCsrfDep, AdminDep, SessionDep, StateDep
 from app.providers import ProviderError, ProviderInfo, SearchPage, SearchResult
@@ -75,7 +75,7 @@ def source_status(state: StateDep, _: AdminDep) -> SourceStatus:
 @router.get("/search", response_model=SearchResponse)
 async def search(
     state: StateDep,
-    session: SessionDep,
+    session: AdminDep,
     q: str = Query("", max_length=200),
     provider: str = Query("all", max_length=64),
     media_type: Literal["video", "audio", "text", "software", "image"] | None = None,
@@ -83,6 +83,9 @@ async def search(
     page_size: int = Query(24, ge=1, le=60),
     scope: Literal["all", "local", "public"] = "all",
 ) -> SearchResponse:
+    """The raw source search: Connections' "Search sources" and the version list's "Search manually", both the
+    administrator's. Day 32 (docs/FAMILY-SAFE.md, lead decision): administrator only; a member gets 403. Members find
+    copies through the version list and Get & play, which only offer verified matches of catalog titles."""
     # PT-88b: the local index's recent answers are this member's own (ASKING; this request's context, and the
     # local search it leaves running, only).
     ASKING.set(session.username)
@@ -97,8 +100,18 @@ async def search(
         targets = [single]
     if not targets:
         # Day 32: in words, and a 4xx so the page shows them (app.js friendlyError hides a 5xx's).
-        raise HTTPException(409, grab.NO_SOURCE_WORDS if state.auth.is_admin(session.username)
-                            else grab.NO_SOURCE_MEMBER)
+        raise HTTPException(409, grab.NO_SOURCE_WORDS)
+    # docs/FAMILY-SAFE.md: adult results (and the local index's unclassified items in a search without a media type)
+    # only for an administrator who turned "Show adult results" on.
+    adult = await asyncio.to_thread(family.allowed, state, session.username)
+
+    def safe(found: list[SearchResult]) -> list[SearchResult]:
+        """Every source's results without adult ones (the catalogs mark theirs; any other source by its name)."""
+        if adult:
+            return found
+        kept = [r for r in found if not (r.adult or family.adult_name(r.title))]
+        family.counted("typed search", len(found) - len(kept))
+        return kept
 
     # Local index first (docs/LOCAL-INDEX.md): it answers alone when it answers within its budget with results; the
     # public sources are then a second request (scope=public). Slow, failing or empty: the public sources run too.
@@ -110,7 +123,8 @@ async def search(
         public = []
     first: asyncio.Future[SearchPage] | None = None
     if local is not None:
-        first = asyncio.ensure_future(local.search(q, media_type=media_type, page=page, page_size=page_size))
+        first = asyncio.ensure_future(local.search(q, media_type=media_type, page=page, page_size=page_size,
+                                                   adult=adult))
         if public:
             await asyncio.wait({first}, timeout=0 if local.down() else local.budget)
         else:
@@ -118,7 +132,7 @@ async def search(
         answer = first.result() if first.done() and first.exception() is None else None
         if answer is not None and (answer.results or not public):
             return SearchResponse(
-                query=q, results=answer.results, total=answer.total, page=page, page_size=page_size,
+                query=q, results=safe(answer.results), total=answer.total, page=page, page_size=page_size,
                 has_more=answer.page * answer.page_size < answer.total,
                 errors=[ProviderFailure(provider=local.id, message=n) for n in answer.notes],
                 more=bool(public), scope="local",
@@ -134,8 +148,8 @@ async def search(
     per = max(1, page_size // max(1, len(public)))
 
     async def ask(p: Any) -> SearchPage:
-        if skip is not None and isinstance(p, CatalogProvider):
-            return await p.search(q, media_type=media_type, page=page, page_size=per, skip=skip)
+        if isinstance(p, CatalogProvider):
+            return await p.search(q, media_type=media_type, page=page, page_size=per, skip=skip, adult=adult)
         return await p.search(q, media_type=media_type, page=page, page_size=per)
 
     targets = public
@@ -165,7 +179,7 @@ async def search(
             errors.append(ProviderFailure(provider=prov.id, message="Unexpected provider error"))
     seen: set[str] = set()
     unique = []
-    for result in results:  # the same torrent from the local index and a public source is listed once
+    for result in safe(results):  # the same torrent from the local index and a public source is listed once
         key = _info_hash(result.magnet_url) or result.id
         if key not in seen:
             seen.add(key)

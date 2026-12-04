@@ -34,6 +34,16 @@ import {
   unreachable,
 } from "./src/navigation";
 import { bridgeScript } from "./src/bridge";
+import {
+  Cue,
+  Film,
+  mergeCues,
+  parsePlayer,
+  playerScript,
+  Subs,
+  ToPage,
+} from "./src/player";
+import { NativePlayer } from "./src/NativePlayer";
 import { AUDIO_MODE, splashDone } from "./src/media";
 import {
   addServer,
@@ -114,10 +124,28 @@ function Shell({
   const origin = server.origin;
   const bridge = useMemo(() => bridgeScript(origin), [origin]);
   const currentUrl = useRef<string>(origin + "/");
+  // The app's own player (src/player.ts): the film the page handed over, its subtitles and the cues on show.
+  const [film, setFilm] = useState<Film | null>(null);
+  const [subs, setSubs] = useState<Subs | null>(null);
+  const [stop, setStop] = useState(0);
+  const [cues, setCues] = useState<{
+    id: string;
+    cues: Cue[];
+    shift: number;
+  } | null>(null);
+  const tell = (event: ToPage) => {
+    if (event.type === "sub") {
+      setSubs((was) => was && { ...was, on: event.id });
+      setCues(null);
+    }
+    web.current?.injectJavaScript(playerScript(event, origin));
+  };
   // The website's player is full-bleed; native header, tabs and status bar step aside for it.
-  const immersive = page.player && !error;
+  // A film in the app's player plays on even if the page behind it fails (iOS may end a web view's process while the
+  // app is out of sight); the page's error shows once the player closes.
+  const immersive = (page.player && !error) || !!film;
   // Films play in landscape, as in native streaming apps; rotation is free again after closing.
-  const landscape = immersive && page.landscape;
+  const landscape = immersive && (page.landscape || !!film);
   useEffect(() => {
     const change = landscape
       ? ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE)
@@ -279,7 +307,42 @@ function Shell({
           injectedJavaScriptForMainFrameOnly
           onMessage={({ nativeEvent }) => {
             const next = parseState(nativeEvent.data, nativeEvent.url, origin);
-            if (next) setPage(next);
+            if (next) return setPage(next);
+            const said = parsePlayer(nativeEvent.data, nativeEvent.url, origin);
+            if (said?.type === "play") {
+              const { type, ...handed } = said;
+              setFilm((was) => {
+                // A new film forgets the last one's subtitles; the same film started again keeps them.
+                if (
+                  !was ||
+                  was.title !== handed.title ||
+                  was.sub !== handed.sub
+                ) {
+                  setSubs(null);
+                  setCues(null);
+                }
+                return handed;
+              });
+            } else if (said?.type === "subs")
+              setSubs({ list: said.list, on: said.on });
+            else if (said?.type === "meta") {
+              // What the page learned after the hand-off (the title from /display, the next episode, the credits).
+              const { type, ...learned } = said;
+              setFilm((was) => was && { ...was, ...learned });
+            } else if (said?.type === "cues")
+              // A window of a track still being read joins what is held (src/player.ts mergeCues).
+              setCues((was) => ({
+                id: said.id,
+                shift: said.shift,
+                cues: mergeCues(
+                  was?.id === said.id ? was.cues : [],
+                  said.cues,
+                  said.add,
+                ),
+              }));
+            else if (said?.type === "stop")
+              // The app's player saves, ends the session, says "stopped" and closes (NativePlayer).
+              setStop((n) => (film ? n + 1 : n));
           }}
           onNavigationStateChange={(state) => {
             currentUrl.current = state.url;
@@ -354,6 +417,22 @@ function Shell({
           </View>
         )}
       </KeyboardAvoidingView>
+      {film && (
+        <NativePlayer
+          origin={origin}
+          film={film}
+          stop={stop}
+          subs={subs}
+          cues={cues && cues.id === subs?.on ? cues : null}
+          tell={tell}
+          onClose={() => {
+            setFilm(null);
+            setSubs(null);
+            setCues(null);
+            setStop(0); // the next film's player starts with no stop asked
+          }}
+        />
+      )}
       {!keyboard && !immersive && (
         <View accessibilityRole="tablist" style={s.tabs}>
           {TABS.map((tab) => {
