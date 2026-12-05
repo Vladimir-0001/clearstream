@@ -186,12 +186,15 @@ SRT_TOKENS = (b"-->", b"00:00:01,000", b"99:59:59,999", b"\n\n", b"\r\n", b"WEBV
 
 @harness("subtitle-ads", targets=["app/subtitle_ads.py"], max_len=8192, ci_runs=800, tokens=SRT_TOKENS)
 def subtitle_ads(data: bytes) -> None:
-    """clean() returns bytes no longer than its input, and is idempotent on its own answer."""
+    """clean() returns bytes no longer than its input read as UTF-8. Its input is always ffmpeg's WebVTT, which is
+    UTF-8; a byte that isn't becomes U+FFFD (3 bytes) when a cue is dropped, so the bound is the input decoded with
+    replacement (day 32: the first night's "262 -> 269 bytes" was two such bytes, not growth)."""
     from app import subtitle_ads
 
+    bound = len(data.decode("utf-8", "replace").replace("\r\n", "\n").encode())
     for whole in (True, False):
         out = subtitle_ads._clean(data, whole)
-        if len(out) > len(data) + 1:
+        if len(out) > max(bound, len(data)) + 1:
             raise Violation("grew", f"subtitle_ads.clean: {len(data)} -> {len(out)} bytes")
 
 

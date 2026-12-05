@@ -641,6 +641,11 @@ STORES: dict[str, dict[str, object]] = {
                                                                          "administrator's Forget (also in "
                                                                          "table:settings); only their count is said"},
     "app/logging_setup.py:_listener": {"scope": "server", "reason": "the log queue listener"},
+    "app/logging_setup.py:_file_handler": {"scope": "server", "reason": "day 32: the rotated log file's writer. The file holds client addresses and route templates (never a path, name, title, hash or session id) for 7 days: docs/SECURITY.md \"Day 32: the persisted log\""},
+    "app/logging_setup.py:_file_listener": {"scope": "server", "reason": "the file's own writer thread (day 32): so a stalled data disk never holds stdout"},
+    "app/logging_setup.py:_file_tap": {"scope": "server", "reason": "feeds the file's queue with scrubbed lines (PersistedFormatter)"},
+    "app/logging_setup.py:_uvicorn_tap": {"scope": "server", "reason": "copies uvicorn's own errors, scrubbed, to that file's queue"},
+    "app/logging_setup.py:_file_note": {"scope": "server", "reason": "why the log file is off (an error class), for the administrator's status"},
     # ------------------------------------------------------------------ SQLite tables
     "table:users": {"scope": "server", "reason": "accounts (the administrator's to manage)"},
     "table:sessions": {"scope": "server", "reason": "sign-ins by token digest, looked up by the presented token only"},

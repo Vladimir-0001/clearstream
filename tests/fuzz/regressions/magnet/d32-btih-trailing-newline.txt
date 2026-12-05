@@ -1,0 +1,1 @@
+Day 32 nightly (8de67786efeb), P2 (fixed: torrentfile._BTIH_RE ends in \Z, and b32decode's error becomes InvalidTorrentError). A btih hash followed by %0A passed the regex ("$" matches before a final newline) and binascii.Error escaped validate_magnet: a 500 on POST /api/torrents/magnet and on Get & play's magnet path, and a crashed indexer search for an item carrying one.

@@ -1042,7 +1042,7 @@ class HealthMonitor:
 
         checked = 0
         torrents: list[dict[str, Any]] | None = None
-        torrents_at = 0.0
+        torrents_at: float | None = None  # not 0.0: monotonic() counts from boot, so a host up under 60 s would skip it
         while True:
             now = time.monotonic()
             self._retry = {k: v for k, v in self._retry.items() if v > now}
@@ -1055,7 +1055,7 @@ class HealthMonitor:
                 self._retry[media_id] = now + RETRY_DOWNLOADING
                 continue
             if int(row["root_index"]) == 0:
-                if now - torrents_at > 60:
+                if torrents_at is None or now - torrents_at > 60:
                     torrents, torrents_at = await self._downloading(), now
                 save_root = self.state.settings.qbit_save_path
                 # A file complete in a pack that fetches another is a library file (round 5, GET-AND-PLAY.md).

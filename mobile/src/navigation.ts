@@ -73,6 +73,10 @@ export type PageState = {
   route: Route;
   canBack: boolean;
   modal: boolean;
+  // The account menu (a popover) is open: it covers the web's own dock, so it covers the native one too.
+  menu: boolean;
+  // The site's sign-in or first-run form is on show (not merely "no session yet" while the check runs).
+  signIn: boolean;
   // The full-screen player is open: the shell hides its own chrome.
   player: boolean;
   // The player shows a film (not an audio track): lock the phone to landscape.
@@ -93,6 +97,8 @@ export function parseState(
       typeof x.canBack !== "boolean" ||
       typeof x.modal !== "boolean" ||
       typeof x.authenticated !== "boolean" ||
+      (x.menu !== undefined && typeof x.menu !== "boolean") ||
+      (x.signIn !== undefined && typeof x.signIn !== "boolean") ||
       (x.player !== undefined && typeof x.player !== "boolean") ||
       (x.landscape !== undefined && typeof x.landscape !== "boolean")
     )
@@ -102,12 +108,27 @@ export function parseState(
       route: x.route,
       canBack: x.canBack,
       modal: x.modal,
+      menu: x.menu === true,
+      signIn: x.signIn === true,
       player: x.player === true,
       landscape: x.player === true && x.landscape === true,
       authenticated: x.authenticated,
     };
   } catch {
     return null;
+  }
+}
+// The account menu's "Servers" item asks the shell for its servers sheet. Nothing else crosses with it.
+export function parseServersAsk(
+  data: string,
+  url: string,
+  origin: Origin,
+): boolean {
+  if (!trustedPage(url, origin) || data.length > 64) return false;
+  try {
+    return JSON.parse(data)?.type === "servers";
+  } catch {
+    return false;
   }
 }
 // Only an enum chosen by native controls is ever interpolated into executable JS.

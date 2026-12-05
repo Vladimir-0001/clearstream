@@ -134,10 +134,12 @@ class Settings(BaseSettings):
     # Day 27 (docs/GET-AND-PLAY.md "Day 27: racing copies from the press"): CLEARSTREAM_RACE=true lets a Get & play
     # race up to 2 more copies from the press (app/race.py). Off by default: off, nothing of the race runs at all.
     race: bool = False
-    # Day 32 (mobile/README.md "Native player"; the merge desk's review of #418, N2): CLEARSTREAM_APP_PLAYER=false sends
-    # every film in the iPhone app (build 6 on) back to the website's own player, without an app release. On by
-    # default; every identity answer carries it (app_player), and app.js reads it before handing a film to the app.
-    app_player: bool = True
+    # Day 32 (mobile/README.md "Native player"; the merge desk's review of #418, N2): CLEARSTREAM_APP_PLAYER=true lets
+    # the iPhone app (builds 6-7 only; 1.0.3 has no native player, docs/IPHONE-APP.md "The player") play films in its
+    # own player. Off by default since day 31 (native-UI changes ship off and are switched on only after the owner
+    # checks them on TestFlight): every identity answer carries it (app_player), signed out too, and app.js reads it
+    # before handing a film to the app.
+    app_player: bool = False
     # The library probe-ahead (app/warmup.py: probes, keyframe indexes, credits). Beta: false, it would read the NAS
     # drive while the family streams, for a copy that is replaced every night.
     warmup_enabled: bool = True
@@ -203,6 +205,17 @@ class Settings(BaseSettings):
     # --- Logging ---
     log_level: str = "INFO"
     log_json: bool = True
+    # Day 32: a scrubbed copy of the log also goes to a file that outlives the container (a deploy makes a new
+    # container, and `docker logs` ends there): a new file each UTC day, 7 days kept (log_file_days), and at most
+    # log_file_mb x (log_file_count + 1) on disk as a backstop (200 MB). Default: <data dir>/logs/app.log, 0600.
+    # It holds client addresses and route templates for 7 days (up to 8) and no path, name, title, hash, media id or
+    # session id (docs/SECURITY.md "Day 32: the persisted log"). CLEARSTREAM_LOG_TO_FILE=false turns it off.
+    # docs/OPERATIONS.md "Persisted logs".
+    log_to_file: bool = True
+    log_dir: Path | None = None  # blank: <data dir>/logs
+    log_file_days: int = Field(7, ge=1, le=365)  # how long a day's file is kept: the age cap
+    log_file_mb: int = Field(25, ge=1, le=1024)  # the size backstop: a file this big rotates before the day ends
+    log_file_count: int = Field(7, ge=1, le=100)  # rotated files kept besides the current one (0 would never rotate)
 
     @field_validator("media_dirs", "providers_enabled", "local_index_mirrors", "public_origins", "art_sweep_first",
                      mode="before")
@@ -258,7 +271,7 @@ class Settings(BaseSettings):
                 raise ValueError("CLEARSTREAM_LOCAL_INDEX_URL must be a Torznab endpoint without credentials or query")
         return value
 
-    @field_validator("sources_file_path", "art_cache_dir", "saves_journal_dir", mode="before")
+    @field_validator("sources_file_path", "art_cache_dir", "saves_journal_dir", "log_dir", mode="before")
     @classmethod
     def _blank_is_none(cls, value: object) -> object:
         # `CLEARSTREAM_SOURCES_FILE_PATH=` in .env means "use the default", not Path(".").
@@ -313,6 +326,11 @@ class Settings(BaseSettings):
         if value not in {"strict", "lax"}:
             raise ValueError("cookie_samesite must be 'strict' or 'lax'")
         return value
+
+    @property
+    def log_file_path(self) -> Path | None:
+        """The persisted log file, or None when ``log_to_file`` is off."""
+        return (self.log_dir or self.data_dir / "logs") / "app.log" if self.log_to_file else None
 
     @property
     def db_path(self) -> Path:

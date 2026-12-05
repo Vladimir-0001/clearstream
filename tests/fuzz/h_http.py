@@ -194,8 +194,16 @@ class _App:
     # --- state between programs
 
     def reset(self) -> None:
-        with sqlite3.connect(self.settings.db_path) as live:
-            self.pristine.backup(live)
+        try:
+            with sqlite3.connect(self.settings.db_path) as live:
+                self.pristine.backup(live)
+        except sqlite3.OperationalError as exc:
+            # Day 32 (docs/KNOWN-FLAKES.md): "database or disk is full" hit this once on the Jetson, with 400 GB free
+            # afterwards and the job's volume gone. Say what the disk looked like when it happened.
+            if "full" not in str(exc):
+                raise
+            free = {str(p): shutil.disk_usage(p).free >> 20 for p in (self.dir, Path(tempfile.gettempdir()))}
+            raise sqlite3.OperationalError(f"{exc} (free MiB: {free}; database {self.settings.db_path.stat().st_size} bytes)") from exc
         guard = self.state.login_guard  # wrong passwords a program typed lock no one out of the next one
         for lru in (guard._pairs, guard._accounts):
             lru.clear()

@@ -35,7 +35,7 @@ for (const [name, viewport, mobile] of [['a laptop', { width: 1280, height: 800 
     const b = await launch({ answers, viewport, mobile });
     try {
       await b.open('#/system');
-      await b.waitFor(() => ['Language & subtitles', 'Devices', 'Services', 'Storage', 'Library health', 'Connectors']
+      await b.waitFor(() => ['Language & subtitles', 'Devices', 'Health', 'Storage', 'Library health', 'Connectors']
         .every((t) => document.querySelector('#system-cards')?.innerText.includes(t)), { what: 'every Settings card' });
       // Once the page's own 0.22 s arrival is over: mid-fade every word is part transparent (axe reads its contrast low).
       await b.waitFor(() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity), { what: 'the page settled' });

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import math
@@ -47,6 +48,7 @@ import re
 import shutil
 import stat
 import time
+import traceback
 from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -547,6 +549,21 @@ def same_file(a: Path, b: Path) -> bool:
 
 class Leave(Exception):
     """Why a copy can't be set aside here, in Settings' words (round 2, S2): recorded once, never stops a pass."""
+
+
+def _log_failure(what: str, exc: BaseException, row: dict[str, Any], **extra: Any) -> None:
+    """Day 32 (the first real window's three set-asides ended "reason=AttributeError" and nothing else): the exception
+    class (``reason``), an OS error's errno name (``errno``) and the media id, and nothing else from the exception.
+    **Safe by construction:** an exception's message can hold any file's name or path (spaces and all), so no free text
+    from it is logged. At debug, where it came from: the last four frames as ``file:line function`` (source code's own
+    names, never the message, a source line or a value)."""
+    media_id = row.get("media_id", row.get("id"))
+    code = {"errno": errno.errorcode.get(exc.errno, "OSError")} if isinstance(exc, OSError) and exc.errno else {}
+    log.info(what, extra={"media_id": media_id, **extra, "reason": type(exc).__name__, **code})
+    if log.isEnabledFor(logging.DEBUG):
+        frames = traceback.extract_tb(exc.__traceback__)[-4:]
+        trace = " <- ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(frames))
+        log.debug("caretaker failure trace", extra={"media_id": media_id, "what": what, "trace": trace})
 
 
 def _writable(root: Path) -> bool:
@@ -1418,7 +1435,15 @@ class Caretaker:
         done, complete, seen, unread = 0, True, set(), 0
         for found in groups(rows):
             # day 31: a copy not downloaded yet, or still downloading, is neither kept nor set aside
-            found = [r for r in found if await asyncio.to_thread(unfinished, self.state, r, torrents) is None]
+            unwhole = {int(r["id"]): await asyncio.to_thread(unfinished, self.state, r, torrents) for r in found}
+            # day 32: a group with a copy left out for a reason that passes (downloads unknown, still downloading) is
+            # not judged this pass, whichever copy it is (the kept one in flight leaves the set-aside copy alone, a
+            # third copy changes the ranking): every shown change that names a copy of it stays, clock and all. Only
+            # a copy never downloaded drops out of its group, as before
+            if any(w not in (None, NOT_DOWNLOADED) for w in unwhole.values()):
+                seen.update(_key(r) for r in found)
+                continue
+            found = [r for r in found if unwhole[int(r["id"])] is None]
             if len(found) < 2:
                 continue
             # round 4 (the desk's nit): the key holds what decides the group too: each copy's check, its spots, the
@@ -1440,6 +1465,7 @@ class Caretaker:
                 stamp = (int(row["id"]), int(row["size"]), float(row["mtime"]))
                 if self._skip.get(int(row["id"]), 0) > time.time():
                     unread += 1  # can't be read now: looked at, nothing to do, and said so on the card
+                    seen.update(_key(r) for r in found)  # day 32: not judged, so its shown changes stay shown
                     break
                 if stamp not in self._facts and not self._probe(plan):
                     complete = False
@@ -1451,6 +1477,7 @@ class Caretaker:
                     except (health.CheckFailed, OSError, IndexError):
                         self._skip[int(row["id"])] = time.time() + health.RETRY_FAILED
                         unread += 1
+                        seen.update(_key(r) for r in found)  # day 32: as above
                         break
                 result = row["result"]
                 whole = row["status"] in ("ok", "warning") and repair_plan(  # round 7 (B1): never the pass's own
@@ -1474,6 +1501,8 @@ class Caretaker:
                         _identity, best, loser)
                     if why is not None:
                         settled = settled and why not in PASSING
+                        if why in PASSING:
+                            seen.add(_key(loser))  # day 32: it passes (playing, unknown): its shown change stays
                         log.info("caretaker kept a copy", extra={"media_id": loser["media_id"], "reason": why})
                         continue
                     detail = _why(best, loser, cfg["order"], wanted)
@@ -1494,8 +1523,7 @@ class Caretaker:
                         await asyncio.to_thread(_skip_once, self.state.db, loser, str(exc))
                         continue
                     except Exception as exc:  # noqa: BLE001 - S2: one copy's failure never stops the pass
-                        log.info("caretaker couldn't set a copy aside", extra={"media_id": loser["media_id"],
-                                                                               "reason": type(exc).__name__})
+                        _log_failure("caretaker couldn't set a copy aside", exc, loser)
                         self._skip[loser["media_id"]] = time.time() + health.RETRY_FAILED
                         settled = False
                         continue
@@ -1537,7 +1565,10 @@ class Caretaker:
             if done >= limit or not await self._still(cfg):
                 complete = False
                 break
-            if self._skip.get(media_id, 0) > time.time() or (int(row["root_index"]), str(row["rel_path"])) in alone:
+            if self._skip.get(media_id, 0) > time.time():
+                seen.add(_key(row))  # day 32: not judged now (a failed try): its shown fix stays shown, clock and all
+                continue
+            if (int(row["root_index"]), str(row["rel_path"])) in alone:
                 continue
             if _key(row) in leaving:
                 continue
@@ -1557,6 +1588,7 @@ class Caretaker:
                     await asyncio.to_thread(_note_timestamps, db, row, bad_times)
                 except (health.CheckFailed, OSError):
                     self._skip[media_id] = time.time() + health.RETRY_FAILED
+                    seen.add(_key(row))  # day 32: not judged (the look failed): its shown fix stays shown
                     continue
             elif row["result"].get("timestamps") is not None:
                 bad_times = bool(row["result"]["timestamps"].get("broken"))
@@ -1586,8 +1618,7 @@ class Caretaker:
                 done += 1
                 await asyncio.to_thread(_done, db, plan, row)  # round 7 (S3): off the card; a repeat is shown again
             except Exception as exc:  # noqa: BLE001 - one file's failure never stops the pass
-                log.info("caretaker fix failed", extra={"media_id": media_id, "plan": plan,
-                                                        "reason": type(exc).__name__})
+                _log_failure("caretaker fix failed", exc, row, plan=plan)
                 self._skip[media_id] = time.time() + health.RETRY_FAILED
             await asyncio.sleep(PAUSE_SECONDS)
         if complete and self.gated:

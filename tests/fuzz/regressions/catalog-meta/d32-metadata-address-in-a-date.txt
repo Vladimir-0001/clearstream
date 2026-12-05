@@ -1,0 +1,1 @@
+Day 32 nightly (cc3c9c373bf3), harness bug, not SSRF (fixed: h_answers.catalog_meta checks the URL fields only). The text 169.254.169.254 was an episode's release date (a string shown as text, never fetched). The server fetches only poster/backdrop/logo, through app/artwork.py's https + art-host allowlist on every redirect hop.

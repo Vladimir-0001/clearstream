@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 from app import partial, watch
 from app.partial import HAVE, Pieces
 from app.routers import torrents
@@ -212,3 +214,44 @@ def test_the_gate_tells_pieces_who_is_playing() -> None:
 
 async def _no_sleep(_seconds: float) -> None:
     return None
+
+
+class _Clock:
+    """``time`` as ``partial`` sees it, with ``monotonic`` pinned: a host booted ``booted`` s ago (monotonic starts at
+    boot; a fresh CI runner or a family server after a power cut has a small one)."""
+
+    def __init__(self, booted: float) -> None:
+        self.now = booted
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.mark.parametrize("booted", [45.0, 599.0, 601.0, 100000.0])
+def test_unstick_nudges_a_stuck_torrent_on_a_host_booted_less_than_the_interval_ago(monkeypatch, booted) -> None:
+    """Day 31: ``_nudged.get(hash, 0.0)`` meant "never nudged" as monotonic 0, so ``now - 0.0 < NUDGE_INTERVAL`` held on
+    any host up for under ten minutes and a stuck torrent was never restarted (six public-CI failures on fresh
+    runners; a family server after a reboot). The torrent has never been nudged: it is, whatever the uptime. The
+    second ask a minute later (the guard) is still held off by NUDGE_INTERVAL."""
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    clock = _Clock(booted)
+    monkeypatch.setattr(partial, "time", clock)
+    qbit = _Qbit(peers=8, speed=3 * 2**20)
+
+    async def run() -> None:
+        pieces = Pieces(qbit)
+        pieces.playing = lambda _h: True
+        pieces._first_gap["h" * 40] = (1, clock.now - 30)  # on piece 1 for 30 s
+        await pieces.get("h" * 40)
+        assert qbit.calls == ["stop", "start"], f"booted {booted} s ago: never nudged, yet not restarted"
+        assert pieces._nudged["h" * 40] == booted  # remembered, so a second ask is held off
+        clock.now += 60
+        pieces._cache.clear()
+        pieces._first_gap["h" * 40] = (1, clock.now - 30)
+        await pieces.get("h" * 40)
+
+    asyncio.run(run())
+    assert qbit.calls == ["stop", "start"], f"booted {booted} s ago: {qbit.calls}"

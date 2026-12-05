@@ -212,6 +212,56 @@ def test_files_still_downloading_or_just_written_are_left_alone(authed, media_ro
     assert downloading in monitor._retry
 
 
+RUN_ONCE_GUARD = 60  # seconds: a stuck ``run_once`` fails the test with a reason instead of hanging the worker
+
+
+class _Booted:
+    """``time`` as ``health`` sees it, with ``monotonic`` pinned to a host booted ``seconds`` ago."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return self.seconds
+
+
+def test_a_library_file_is_checked_on_a_host_booted_half_a_minute_ago(authed, media_root, fake_qbit, monkeypatch):
+    """Day 31: ``torrents_at = 0.0`` meant "never asked qBittorrent", so ``now - 0.0 > 60`` was false for the first
+    minute after boot, no download list was read, and every library file waited out its retry."""
+    monkeypatch.setattr(health, "PAUSE_SECONDS", 0)
+    monkeypatch.setattr(health, "time", _Booted(30.0))
+    checked = []
+
+    state = authed.app.state.cs
+
+    async def fake_check(media_id):  # stores a result, as check_media does, so the file is no longer a candidate
+        checked.append(media_id)
+        health.store(state.db, media_id, *_row_stamp(state, media_id), {"status": "ok", "checked_at": 1.0})
+        return {}
+
+    path = media_root / "Films" / "Old (2010)" / "Old.2010.mkv"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\0" * 1024)
+    old = time.time() - 3600
+    os.utime(path, (old, old))
+    old_id = _media_id(authed, "Films/Old (2010)/Old.2010.mkv")
+    monitor = health.service(state)
+    monkeypatch.setattr(monitor, "check_media", fake_check)
+
+    async def bounded() -> None:  # run_once loops while a file is still a candidate: a fake that stores nothing hangs it
+        try:
+            await asyncio.wait_for(monitor.run_once(), RUN_ONCE_GUARD)
+        except asyncio.TimeoutError:
+            pytest.fail(f"run_once did not end in {RUN_ONCE_GUARD} s: a file is still a candidate (checked {checked}); "
+                        "the fake check must store a result, as check_media does")
+
+    asyncio.run(bounded())
+    assert old_id in checked, "its download state was never asked, so it was put off"
+
+
 def test_background_checks_wait_while_someone_is_watching(authed):
     state = authed.app.state.cs
     assert health.busy(state) is None

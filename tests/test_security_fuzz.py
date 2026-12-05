@@ -173,7 +173,8 @@ def test_d31_the_gate_reads_a_bad_range_as_none(tmp_path: Path) -> None:
 
 def test_d31_the_deep_run_is_capped_and_never_root() -> None:
     """scripts/fuzz/deep.sh (the Jetson's nightly run): the card's caps, CI's pinned image, no network, read-only,
-    the ssh user's uid, a deadline of its own; and it refuses a memory cap above 4g."""
+    the ssh user's uid, the whole run's budget (run.py --budget) and a backstop deadline 15 min past it; and it refuses
+    a memory cap above 4g."""
     import os
     import subprocess
 
@@ -183,7 +184,8 @@ def test_d31_the_deep_run_is_capped_and_never_root() -> None:
                          capture_output=True, text=True, check=True, timeout=60).stdout
     for needed in ("--network none", "--read-only", "--memory 4g --memory-swap 4g", "--cpu-shares 256",
                    '--user "$(id -u):$(id -g)"', "--cap-drop ALL", "image='sha256:", "flock -n 9", "timeout",
-                   "--mode deep --seconds 3600 --out /state release-names"):
+                   "--mode deep --budget 3600 --out /state release-names",
+                   "--kill-after 30 4500 sh"):  # day 32: run.py keeps to the budget; the timeout is a backstop
         assert needed in out, needed
     refused = subprocess.run(["bash", str(script), "--memory", "8g"], env=env, capture_output=True, text=True,  # noqa: S603, S607
                              timeout=60)

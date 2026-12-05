@@ -767,7 +767,11 @@ class Pieces:
         if piece != gap:
             piece, since = gap, now
         self._first_gap[info_hash] = (piece, since)
-        if now - since < STUCK_SECONDS or now - self._nudged.get(info_hash, 0.0) < NUDGE_INTERVAL:
+        # Never nudged is no entry, not a time of 0: monotonic() counts from boot, so on a host up for under
+        # NUDGE_INTERVAL (a fresh CI runner, a family server after a power cut) ``now - 0.0`` would read as a nudge
+        # a moment ago and a stuck torrent would never be restarted.
+        last_nudge = self._nudged.get(info_hash)
+        if now - since < STUCK_SECONDS or (last_nudge is not None and now - last_nudge < NUDGE_INTERVAL):
             return
         if self.playing is not None and not self.playing(info_hash):
             return  # nobody is reading it: an availability poll, a title sheet, someone else's download

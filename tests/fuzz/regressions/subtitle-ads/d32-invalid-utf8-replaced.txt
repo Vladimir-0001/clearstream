@@ -1,0 +1,1 @@
+Day 32 nightly (bd3957773b63), harmless, harness bound fixed (h_parsers.subtitle_ads). clean() drops an ad cue and re-encodes; two bytes that aren't UTF-8 became U+FFFD (3 bytes each). Its real input is always ffmpeg's UTF-8 WebVTT, so the bound is now the input decoded with replacement.

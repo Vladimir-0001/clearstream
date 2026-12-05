@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import ipaddress
 import socket
 import ssl
 from datetime import date
@@ -169,3 +170,61 @@ def host_allowed(host: str | None, allowed: set[str]) -> bool:
         return False
     host = host.lower().rstrip(".")
     return any(host == a or host.endswith("." + a) for a in allowed)
+
+
+_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp")
+
+
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
+
+def _global(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Global unicast only, with any IPv4 address carried inside an IPv6 one (mapped, NAT64, 6to4, Teredo) checked
+    as itself. ``is_global`` alone is True for multicast (224.0.0.1, ff0e::1) and for NAT64's prefix."""
+    if address.is_multicast or not address.is_global:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        inner = address.ipv4_mapped or address.sixtofour or (address.teredo[1] if address.teredo else None)
+        if inner is None and any(address in net for net in _NAT64):
+            inner = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if inner is not None:
+            return _global(inner)
+    return True
+
+
+def public_https(url: str) -> bool:
+    """Day 32 (docs/SECURITY.md "Day 32: the first nightly fuzz"): an https URL that names a public host, for a fetch
+    whose address a third party chose (OpenSubtitles' download link). The host checked is the one httpx will connect to
+    (``httpx.URL``), and it must be the host as written. httpx turns "169.254.169。254" (U+3002, U+FF0E, U+FF61 dots)
+    into 169.254.169.254, so a URL that isn't ASCII is refused (a real link is percent-encoded). Refused: any other
+    scheme, credentials, a port but 443, an address that isn't global unicast (loopback, private, link-local and the
+    169.254.169.254 metadata address, CGNAT, multicast, reserved, IPv6 ULA/link-local, and an IPv4 address carried in
+    IPv6: mapped, NAT64 64:ff9b::/96 and /48, 6to4, Teredo), "localhost", a one-label name, the usual internal suffixes
+    and numeric forms resolvers read as addresses. Not caught: a public *name* that resolves to an internal address
+    ("169.254.169.254.nip.io"), since nothing is looked up; this narrows the gap, it doesn't close it."""
+    if not isinstance(url, str) or len(url) > 2048 or not url.isascii():
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        target = httpx.URL(url)
+    except (ValueError, httpx.InvalidURL):
+        return False
+    host = (parts.hostname or "").lower()
+    if target.host.lower() != host or target.port not in (None, 443):  # what httpx dials is what was checked
+        return False
+    host = host.rstrip(".")
+    if parts.scheme != "https" or not host or parts.username or parts.password or port not in (None, 443):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return _global(address)
+    if host == "localhost" or "." not in host or host.endswith(_INTERNAL_SUFFIXES):
+        return False
+    # Numeric forms urlsplit leaves as names but resolvers read as addresses: "2852039166", "0xa9.0xfe.0xa9.0xfe",
+    # "0251.0376.0251.0376", "169.254.43518". A public name always has a non-numeric last label.
+    last = host.rsplit(".", 1)[-1]
+    return not (last.isdigit() or last.startswith("0x"))

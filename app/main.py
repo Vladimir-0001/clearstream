@@ -201,7 +201,9 @@ def create_app(
     warm_catalog: bool = False,  # tests: only Browse's startup warm-up of the background tasks
 ) -> FastAPI:
     settings = settings or (state.settings if state else get_settings())
-    configure_logging(settings.log_level, settings.log_json)
+    configure_logging(settings.log_level, settings.log_json, log_file=settings.log_file_path,
+                      file_max_bytes=settings.log_file_mb * 1024 * 1024, file_backups=settings.log_file_count,
+                      file_keep_days=settings.log_file_days)
     app_state = state or build_state(settings)
     subfinder.configure(settings.data_dir)  # day 28: the writable folder found subtitles are kept in
     # Day-22 review (SHOULD-1): every full list qBittorrent answers is the last one a stall decides by (PT-75).

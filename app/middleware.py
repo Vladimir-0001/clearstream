@@ -119,6 +119,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                     extra={
                         "method": request.method[:ACCESS_FIELD_MAX],  # day 16 (PT-50, PT-51): h11 takes any length
                         "path": path[:ACCESS_FIELD_MAX],
+                        "_route": _file_route(request, path),  # day 32: the persisted file's copy, never the path
                         "status": status_code,
                         "duration_ms": duration_ms,
                         **({"held_ms": held_ms} if held_ms > 0 else {}),  # day 21: of duration_ms, held on purpose
@@ -203,6 +204,21 @@ def _route_shape(request: Request) -> str:
     if isinstance(template, str) and template:
         return template[:ACCESS_FIELD_MAX]
     return _UNROUTED
+
+
+def _file_route(request: Request, path: str) -> str:
+    """What the persisted log file says in place of an access line's path (day 32, the desk's privacy review of #434):
+    the route's template (``/api/titles/{title_id}``), never the ids, names, hashes or session ids a path carries. A
+    request no route matched keeps its first segment only (``/probe/{…}``, ``/static/{…}``); a single segment no route
+    matched is ``/{…}`` (it may be anything a client typed; the known static pages are routes with templates)."""
+    route = request.scope.get("route")
+    template = getattr(route, "path_format", None) or getattr(route, "path", None)
+    if isinstance(template, str) and template:
+        return template[:ACCESS_FIELD_MAX]
+    parts = path.split("/")
+    if len(parts) > 2:
+        return "/" + parts[1][:48] + "/{…}"
+    return "/{…}" if len(parts) == 2 and parts[1] else "/"
 
 
 def _access_key(request: Request, status_code: int) -> tuple[tuple[str, str, str, int], str]:

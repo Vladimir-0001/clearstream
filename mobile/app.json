@@ -2,7 +2,7 @@
   "expo": {
     "name": "Clearstream",
     "slug": "clear-view",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "runtimeVersion": {
       "policy": "appVersion"
     },
@@ -55,13 +55,6 @@
           "cameraPermission": "Clearstream uses the camera only to scan the code in your Clearstream’s Settings, so you don’t have to type its address.",
           "microphonePermission": false,
           "recordAudioAndroid": false
-        }
-      ],
-      [
-        "expo-video",
-        {
-          "supportsBackgroundPlayback": true,
-          "supportsPictureInPicture": true
         }
       ]
     ],

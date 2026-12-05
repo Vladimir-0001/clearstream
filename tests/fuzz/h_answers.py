@@ -5,6 +5,7 @@ values a file, a catalog entry or a torrent's name decides, which is what an att
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from tests.fuzz import h_http
@@ -113,10 +114,18 @@ def catalog_meta(data: bytes) -> None:
         title = entertainment.normalize(raw, kind)  # type: ignore[arg-type]
         if title is None:
             continue
-        said = json.dumps(title.model_dump(), default=str)
-        for bad in ("javascript:", "data:", "169.254.169.254", "evil.example"):
-            if bad in said:
-                raise Violation("unsafe-url", f"entertainment.normalize: {bad!r} reached the Title")
+        # Day 32: the URL fields only. The first night's "169.254.169.254" was an episode's release date, a text the
+        # page shows as text and nothing fetches; the server fetches only poster/backdrop/logo (app/artwork.py, the
+        # same allowlist on every redirect hop) and the trailer is a link built from an 11-character id.
+        dumped = title.model_dump()
+        urls = [("poster", dumped["poster"]), ("backdrop", dumped["backdrop"]), ("logo", dumped["logo"])]
+        urls += [(f"episode still {n}", e["still"]) for n, e in enumerate(dumped["episodes"])]
+        for field, url in urls:
+            if url is not None and entertainment.artwork(url) != url:
+                raise Violation("unsafe-url", f"entertainment.normalize: {field} {str(url)[:80]!r} is off the art hosts")
+        trailer = dumped["trailer"]
+        if trailer is not None and not re.fullmatch(r"https://www\.youtube\.com/watch\?v=[\w-]{11}", trailer):
+            raise Violation("unsafe-url", f"entertainment.normalize: trailer {trailer[:80]!r}")
         entertainment.lean_meta(raw)
         entertainment.is_adult(raw)
 

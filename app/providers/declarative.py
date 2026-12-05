@@ -599,7 +599,10 @@ class DeclarativeProvider(Provider):
     def _safe_url(self, value: Any) -> str | None:
         if not isinstance(value, str) or len(value) > 2048:
             return None
-        parts = urlsplit(value)
+        try:
+            parts = urlsplit(value)
+        except ValueError:  # day 32 fuzz class: one item's "https://[x" crashed the whole source's search
+            return None
         if parts.scheme != "https" or parts.username or parts.password:
             return None
         return value if host_allowed(parts.hostname, set(self.config.allowed_hosts)) else None
@@ -675,9 +678,12 @@ class DeclarativeProvider(Provider):
     def _license_url(value: Any) -> str | None:
         # License deeds live on third-party hosts (e.g. creativecommons.org); accept any http(s) URL
         # for display only. It is rendered as a link and never fetched by the server.
-        if isinstance(value, str) and len(value) <= 500 and urlsplit(value).scheme in {"http", "https"}:
-            return value
-        return None
+        if not isinstance(value, str) or len(value) > 500:
+            return None
+        try:
+            return value if urlsplit(value).scheme in {"http", "https"} else None
+        except ValueError:  # day 32: "https://[x" drops the link, never the item or the search
+            return None
 
     # --- search ---
     async def _page(self, params: list[tuple[str, str]]) -> tuple[list[SearchResult], int | None]:

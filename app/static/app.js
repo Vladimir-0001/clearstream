@@ -10421,6 +10421,8 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
     muteBtn = h("button", { class: "icon-btn", "aria-label": "Mute", "data-label": "Sound" }, icon("volume")),
     volume = h("input", { class: "player-volume", type: "range", min: 0, max: 1, step: 0.05, value: 1, "aria-label": "Volume" }),
     fullBtn = h("button", { class: "icon-btn" }, icon("maximize")),
+    // Day 31 (owner: "the zoom fill in the native iOS player because of the camera dock"): Fit / Fill, on a touch screen with bars.
+    fillBtn = h("button", { class: "icon-btn", hidden: true }, icon("fill")),
     // Owner P0 (day 29; docs/IOS-PLAYBACK.md "Day 29: PiP back on the bar"): one tap, never inside Options' scroll box.
     pipBtn = h("button", { class: "icon-btn", "aria-label": "Mini player", "data-label": "Mini player", hidden: true }, icon("pip")),
     // AirPlay used to be reachable only inside Apple's separate viewer, which the player no longer opens.
@@ -10480,7 +10482,7 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
     optionsMenu = h("div", { class: "player-menu player-advanced", role: "menu", "aria-label": "Options", hidden: true },
       speedBtn, qualityBtn, audioBtn,
       airplayBtn),
-    options = h("div", { class: "player-options" }, sound, subsBtn, nextBtn, item.kind !== "audio" && canFull && fullBtn, pipBtn, optionsBtn),
+    options = h("div", { class: "player-options" }, sound, subsBtn, nextBtn, item.kind !== "audio" && fillBtn, item.kind !== "audio" && canFull && fullBtn, pipBtn, optionsBtn),
     buttonsRow = h(
       "div",
       { class: "player-buttons" },
@@ -11640,6 +11642,59 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
   };
   markFull();
   document.addEventListener("fullscreenchange", markFull);
+  // Fit / Fill (day 31; docs/IOS-PLAYBACK.md): Fill scales the picture to cover the whole stage (controls, subtitles and
+  // the head keep to the safe areas as DOM). Offered on a touch screen, for a film, when the crop is at most a third.
+  const fillKey = "clearstream.player.fill", FILL_MIN = 1.04, FILL_MAX = 1.5;
+  let filled = false;
+  try { filled = localStorage.getItem(fillKey) === "1"; } catch { /* optional */ }
+  let fillScale = 1; // the factor that covers the stage; 1 where Fill is not offered
+  const fillLayout = () => {
+    const sw = stage.clientWidth, sh = stage.clientHeight, vw = el.videoWidth, vh = el.videoHeight;
+    const touch = !!globalThis.matchMedia?.("(pointer: coarse)").matches;
+    const gain = sw > 0 && sh > 0 && vw > 0 && vh > 0 ? Math.max(sw / vw, sh / vh) / Math.min(sw / vw, sh / vh) : 1;
+    fillScale = touch && item.kind !== "audio" && gain >= FILL_MIN && gain <= FILL_MAX ? gain : 1;
+    fillBtn.hidden = fillScale === 1;
+    const on = filled && fillScale > 1;
+    stage.classList.toggle("is-fill", on);
+    stage.style.setProperty("--fill", fillScale.toFixed(4));
+    setIcon(fillBtn, on ? "fit" : "fill");
+    for (const name of ["aria-label", "data-label", "title"]) fillBtn.setAttribute(name, on ? "Fit to screen" : "Fill screen");
+  };
+  const setFill = (on) => {
+    if (fillScale === 1 || filled === on) return;
+    filled = on;
+    try { localStorage.setItem(fillKey, on ? "1" : "0"); } catch { /* optional */ }
+    fillLayout();
+  };
+  fillLayout();
+  el.addEventListener("loadedmetadata", fillLayout);
+  el.addEventListener("resize", fillLayout); // the picture's own size changed (a quality switch to another frame size)
+  globalThis.addEventListener?.("resize", fillLayout);
+  globalThis.addEventListener?.("orientationchange", fillLayout);
+  fillBtn.addEventListener("click", () => setFill(!filled));
+  // Pinch out fills, pinch in fits, once per gesture. The page never zooms: touch-action: pan-x pan-y on the stage,
+  // gesturestart stopped below, and a two-finger touchmove prevented (iOS Safari ignores user-scalable=no, so the
+  // handler stays non-passive). Fingers that began on the scrub bar are a scrub, not a pinch.
+  let spread0 = 0, pinched = false, onScrub = false;
+  const spreadOf = (touches) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+  stage.addEventListener("touchstart", (e) => {
+    if (e.touches.length === 1) onScrub = false;
+    if (e.target?.closest?.(".player-scrub")) onScrub = true;
+    spread0 = e.touches.length === 2 && !onScrub && !p.scrubbing ? spreadOf(e.touches) : 0;
+    pinched = false;
+  }, { passive: true });
+  stage.addEventListener("touchmove", (e) => {
+    if (e.touches.length !== 2 || !spread0) return;
+    e.preventDefault();
+    if (p.scrubbing) return;
+    const ratio = spreadOf(e.touches) / spread0;
+    if (!pinched && (ratio >= 1.2 || ratio <= 1 / 1.2)) {
+      pinched = true;
+      setFill(ratio > 1);
+    }
+  }, { passive: false });
+  for (const name of ["touchend", "touchcancel"]) stage.addEventListener(name, (e) => { if (e.touches.length < 2) spread0 = 0; if (!e.touches.length) onScrub = false; }, { passive: true });
+  stage.addEventListener("gesturestart", (e) => e.preventDefault());
   // Scrub thumbnails: fetched once per file (202 = not rendered yet; the player just shows the time).
   let tp = null, tipHover = false;
   const sheets = new Map();
@@ -15453,6 +15508,8 @@ async function openPlayer(item, opener, series = null, { paused = false, known =
       dialog.removeEventListener("cancel", cancelGuard);
       for (const [name, fn] of headGate) dialog.removeEventListener(name, fn, true); // day 11: the header's tap rule
       document.removeEventListener("fullscreenchange", markFull);
+      globalThis.removeEventListener?.("resize", fillLayout);
+      globalThis.removeEventListener?.("orientationchange", fillLayout);
       clearInterval(keepalive);
       clearInterval(stoppedCheck);
       clearInterval(watchdog);

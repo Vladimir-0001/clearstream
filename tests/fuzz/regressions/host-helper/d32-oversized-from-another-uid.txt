@@ -1,0 +1,1 @@
+Day 32 nightly (2cd90abf5614), harmless, hardened (clearstream_helper._answer_one checks the peer's uid before reading). A 1,026-byte request from another uid got "bad request" from the size check, which ran before the uid check: no command ran and nothing leaked, but another uid now always gets "refused".

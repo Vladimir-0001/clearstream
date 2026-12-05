@@ -1,8 +1,8 @@
-// The iPhone app's own player (mobile/README.md "Native player"; app/static/native.js, app.js openPlayer's handOff).
-// Inside the app (build 6 on: the bridge has __clearView.play, and the server's app_player is on) the page still
-// starts the film, then hands its source to the app's player and closes. The app makes the film's server calls
-// (mobile/src/server.ts); native.js tells it what the page learns later and watches the start (the merge desk's
-// review of #418: S1-S6, N2).
+// The page's side of a hand-off to an app-side player (app/static/native.js, app.js openPlayer's handOff). The iPhone app
+// no longer ships a native player (it plays through the web player; mobile/README.md), but the page still speaks the
+// hand-off protocol when a bridge offers __clearView.play and the server's app_player is on, so these tests drive it
+// with a fake bridge: the page starts the film, hands its source over and closes; native.js tells the app what the page
+// learns later and watches the start (the merge desk's review of #418: S1-S6, N2).
 'use strict';
 const { test, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,7 +20,7 @@ const realNow = Date.now, realFetch = globalThis.fetch;
 afterEach(() => { Date.now = realNow; globalThis.fetch = realFetch; mock.timers.reset(); });
 const lastVideo = (t) => t.elements.filter((e) => e.tag === 'video' && e.attrs.preload === 'auto').at(-1);
 
-// The app's bridge as the page sees it (mobile/src/bridge.ts): play() hands a film over and keeps the listener.
+// A bridge as the page sees it (the app's used to offer this; mobile/src/bridge.ts no longer does): play() hands a film over and keeps the listener.
 function fakeApp({ accepts = true } = {}) {
   const app = { films: [], told: [], heard: null };
   app.play = (film, listener) => { app.films.push(film); app.heard = listener; return accepts; };
@@ -291,9 +291,4 @@ test('#418 re-check S2: an app that takes the film after the web player opened i
   const stops = app.told.filter((o) => o.type === 'stop').length;
   app.heard({ type: 'taken' }); // late: two players would play
   assert.equal(app.told.filter((o) => o.type === 'stop').length, stops + 1);
-});
-
-test('#418 re-check B1: the app\'s end-card floor is the web player\'s (the mobile suite reads only the app\'s files)', () => {
-  const ts = fs.readFileSync(path.join(__dirname, '..', 'mobile', 'src', 'player.ts'), 'utf8');
-  assert.equal(+/UP_NEXT_FLOOR = ([\d.]+)/.exec(ts)[1], +/const UP_NEXT_FLOOR = ([\d.]+)/.exec(APP_JS)[1]);
 });

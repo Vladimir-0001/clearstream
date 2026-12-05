@@ -170,13 +170,13 @@ def _bootstrapped(engine: Any, hub: list[Any]) -> int:
     return int(until(told, 30, what="the engine's DHT bootstrapped"))
 
 
-@needs_libtorrent
 @pytest.fixture
 def loopback_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     """These engines' DHT runs on 127.0.0.1, which production's nodes never are (dhtstate._node)."""
     monkeypatch.setattr(dhtstate, "ALLOW_LOCAL", True)
 
 
+@needs_libtorrent
 def test_a_restarted_engine_s_dht_starts_with_the_nodes_it_knew(tmp_path: Path, loopback_nodes: None) -> None:
     hub = _hub()
     with _engine(tmp_path) as first:

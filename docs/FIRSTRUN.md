@@ -156,8 +156,8 @@ To fix:
   `CLEARSTREAM_QBIT_USERNAME` (compose passes it to init; a name with a newline or backslash falls back to `admin`).
   **N3.** README "Run on a NAS" says private folders go to 0700 when they belong to PUID, files or not, and that a
   folder `init` can't change is a warning. **N4.** `compose.owner.yml`'s header says `config` only, never `up`.
-  **N5** is the lead's (the export denylist and `deployment/owner/`). `deployment/` is excluded from the export as a
-  whole: the day-32 dry run had zero denylist hits.
+  **N5** is the lead's (the export denylist and `deployment/owner/`). Since the 2026-12-04 release the export keeps
+  `deployment/` (updates, host helper) and excludes `deployment/owner/` and `deployment/beta/`.
 
 ## The merge desk's re-check of round 1 (2026-12-04, on d97aaf6b): fixed on the desk's carrier
 

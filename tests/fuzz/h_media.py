@@ -110,6 +110,8 @@ def media_container(data: bytes) -> None:
     try:
         for call in (partial.index_ranges, partial.focus_ranges, partial.moov_hint):
             got = measured(call.__name__, call, pf, pieces)
+            if call is partial.moov_hint:  # one (start, end) or None, not a list (day 32: the harness's own TypeError)
+                got = [got] if got else []
             for a, b in got or []:
                 if not (0 <= a <= b <= size):
                     raise Violation("range", f"partial.{call.__name__}: ({a}, {b}) outside 0..{size}")

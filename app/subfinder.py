@@ -476,8 +476,11 @@ class OpenSubtitles:
                 await self._login(client)
                 answer = await self._send(client, "POST", f"{self._base}/download",
                                           json={"file_id": int(found.ref), "sub_format": "srt"})
+            from app.providers.base import public_https
+
             link = str(answer.json().get("link") or "")
-            if not link.startswith("https://"):
+            if not public_https(link):  # day 32: never an internal or metadata address, whoever wrote the answer
+                log.info("subtitle download link refused: not a public https address")
                 return b""
             body = bytearray()
             async with client.stream("GET", link) as got:  # round 2: read up to the cap, never a whole huge answer

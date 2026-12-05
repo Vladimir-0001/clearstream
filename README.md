@@ -74,6 +74,12 @@ flowchart LR
   qb --> lib
 ```
 
+## 🤝 Contributing and governance
+
+Clearstream is deliberately narrow, run on your own hardware with no accounts, no tracking and no hosted service.
+[GOVERNANCE.md](GOVERNANCE.md) says what's in scope, what we won't do (an out-of-scope idea gets a polite no and "fork
+it and maintain your own") and how decisions are made. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change.
+
 ## 📚 The docs
 
 | Topic | Read |

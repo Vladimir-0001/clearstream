@@ -1,0 +1,27 @@
+name: An idea
+description: A feature or change you would like
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please read GOVERNANCE.md first. Clearstream is deliberately narrow. An idea outside that scope gets a polite
+        no and an invitation to fork it and maintain your own. Votes help us choose between things inside the scope;
+        they never widen it.
+  - type: textarea
+    id: who
+    attributes:
+      label: Who is it for, and what are they trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: fit
+    attributes:
+      label: How does it fit the principles in GOVERNANCE.md?
+      description: Runs on your own hardware, no accounts, no tracking, kid-safe, works for non-technical people.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do today instead?

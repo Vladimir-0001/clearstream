@@ -1,7 +1,11 @@
+import { serversLabel } from "./tabs";
 import { isOrigin, Origin, ROUTES } from "./navigation";
-import { MOBILE_RULES } from "./presentation";
 // Runs only in the chosen server's main document. No auth tokens or content cross the bridge.
-export function bridgeScript(origin: Origin): string {
+export function bridgeScript(
+  origin: Origin,
+  bottomInset = 0,
+  badge: string | null = null,
+): string {
   if (!isOrigin(origin)) throw new Error("Unknown server");
   return `(() => {
   if (location.origin !== ${JSON.stringify(origin)} || location.pathname !== '/' || window.__clearView) return;
@@ -23,36 +27,51 @@ export function bridgeScript(origin: Origin): string {
     send();
   };
   const dialogs = () => [...document.querySelectorAll('dialog[open]')];
+  const menuOpen = () => { try { return !!document.querySelector('[popover]:popover-open'); } catch (_) { return false; } };
   let lastMessage = '';
-  const send = () => { const message = JSON.stringify({type:'state',route:route(),canBack:index>0||dialogs().length>0,modal:dialogs().length>0,player:!!document.querySelector('#player-dialog[open]'),landscape:!!document.querySelector('#player-dialog[open] .player-stage:not(.is-audio)'),authenticated:document.getElementById('appbar')?.hidden===false}); if(message!==lastMessage){lastMessage=message;window.ReactNativeWebView.postMessage(message);} };
-  // CSP style-src 'self' rejects injected <style> text. Direct CSSOM property
-  // assignment is allowed and does not change the site's CSP or ordinary UI.
-  const set = (selector, property, value) => document.querySelectorAll(selector).forEach(el => el.style.setProperty(property,value,'important'));
-  set('#tabbar, #appbar .primary-nav, #appbar .appbar-actions > a[data-nav="downloads"], #account-menu a[href="#/downloads"], #account-menu .menu-status','display','none');
-  set(':root','--tabbar-h','0px');
-  set('#main','padding-bottom','16px');
-  set('.toasts','bottom','12px');
-  set('#appbar .search','display','flex');
-  set('#appbar .search','max-width','none');
-  set('#appbar .appbar-inner','gap','12px');
-  const rules = ${JSON.stringify(MOBILE_RULES)};
-  const installPresentation = () => {
-    const sheet = [...document.styleSheets].reverse().find(s => s.href && new URL(s.href).origin === location.origin);
-    if (!sheet || window.__clearViewPresentation) return;
-    try { for (const rule of rules) sheet.insertRule(rule,sheet.cssRules.length); window.__clearViewPresentation=true; } catch (_) { return; }
+  const send = () => { const message = JSON.stringify({type:'state',route:route(),canBack:index>0||dialogs().length>0,modal:dialogs().length>0,menu:menuOpen(),signIn:!!document.querySelector('.auth-view:not([hidden])'),player:!!document.querySelector('#player-dialog[open]'),landscape:!!document.querySelector('#player-dialog[open] .player-stage:not(.is-audio)'),authenticated:document.getElementById('appbar')?.hidden===false}); if(message!==lastMessage){lastMessage=message;window.ReactNativeWebView.postMessage(message);} };
+  // The page is the site's own mobile web UI, untouched (docs/IPHONE-APP.md "No presentation overrides"): the app
+  // changes no colour, size or spacing. It hides only the web's floating dock, which the shell replaces with the same
+  // dock in native Liquid Glass (src/TabBar.tsx), and adds one item to the account menu. CSP style-src 'self' rejects
+  // injected style text; setting a property through CSSOM is allowed.
+  const hide = el => el.style.setProperty('display','none','important');
+  const dock = document.getElementById('tabbar');
+  if (dock) hide(dock);
+  // The dock takes the room the web gave it (--tabbar-h, plus the home-indicator inset the web adds from env()). If
+  // this web view reports a smaller env(safe-area-inset-bottom) than the phone's real one, the missing part is added
+  // to --tabbar-h so the last row still clears the native dock. Only at phone widths, where the web shows its dock.
+  let nativeInset = 0;
+  const inset = n => {
+    nativeInset = Number.isFinite(n) && n > 0 && n < 100 ? n : 0;
+    const root = document.documentElement;
+    root.style.removeProperty('--tabbar-h');
+    if (!nativeInset || typeof matchMedia !== 'function' || !matchMedia('(max-width: 767px)').matches) return;
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;left:0;bottom:0;height:0;visibility:hidden;padding-bottom:env(safe-area-inset-bottom)';
+    document.body.append(probe);
+    const env = probe.offsetHeight;
+    probe.remove();
+    const base = getComputedStyle(root).getPropertyValue('--tabbar-h').trim();
+    const missing = Math.round(nativeInset - env);
+    if (missing > 0 && /^[0-9.]+px$/.test(base)) root.style.setProperty('--tabbar-h','calc('+base+' + '+missing+'px)');
   };
-  installPresentation();
-  window.addEventListener('load',installPresentation,{once:true});
-  const brand = document.querySelector('#appbar .brand-name');
-  if(brand) brand.textContent='Clearstream';
-  // The app's own player (src/player.ts): the page hands it a film and hears back what it does. Only plain JSON
-  // crosses; the app checks every field again (parsePlayer).
-  let heard = null;
-  const tell = o => { if (!o || typeof o !== 'object' || !['play','meta','subs','cues','stop'].includes(o.type)) return false; try { window.ReactNativeWebView.postMessage(JSON.stringify(o)); return true; } catch (_) { return false; } };
+  window.addEventListener('resize',() => inset(nativeInset));
+  // Servers: the saved servers live in the app, so the account menu (where the web keeps who you are) gets the item.
+  const menu = document.getElementById('account-menu');
+  if (menu && !document.getElementById('menu-servers')) {
+    const item = document.createElement('button');
+    item.type = 'button'; item.className = 'menu-item'; item.id = 'menu-servers';
+    item.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-plug"></use></svg>';
+    // Only a server other than the first is named, so a second server (a beta) is never mistaken for the main one.
+    item.append(document.createTextNode(${JSON.stringify(serversLabel(badge))}));
+    item.addEventListener('click',() => { try { menu.hidePopover?.(); } catch (_) {} try { window.ReactNativeWebView.postMessage(JSON.stringify({type:'servers'})); } catch (_) {} });
+    menu.querySelector('#logout-btn')?.before(item);
+  }
+  // The label follows the saved servers without a reload (a server added or removed while the page stays open).
+  const servers = text => { const t = document.getElementById('menu-servers')?.lastChild; if (t && t.nodeType === 3 && typeof text === 'string' && text.length < 64) t.nodeValue = text; };
   window.__clearView = {
-    play(film, listener) { heard = typeof listener === 'function' ? listener : null; return tell({...film, type:'play'}); },
-    tell,
-    player(event) { try { heard?.(event); } catch (_) {} },
+    inset,
+    servers,
     navigate(r) {
       if (!routes.includes(r) || dialogs().length) return;
       const browsing = v => v === 'movies' || v === 'series';
@@ -68,11 +87,13 @@ export function bridgeScript(origin: Origin): string {
       } else if(index>0 && !returning) { returning=true; history.back(); }
     }
   };
+  inset(${JSON.stringify(Number(bottomInset) || 0)});
   window.addEventListener('popstate',syncHistory);
   window.addEventListener('hashchange',syncHistory);
   const observer = new MutationObserver(send);
   observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:['open','hidden'],childList:true});
   document.addEventListener('close',send,true);
+  document.addEventListener('toggle',send,true);
   send();
 })();true;`;
 }

@@ -29,10 +29,11 @@ scripts/sandbox/pytest-ffmpeg51.sh --ci tests/test_security_fuzz.py
 python -m tests.fuzz.run --list
 python -m tests.fuzz.run --mode ci --runs 5000 release-names           # more runs than CI, same seed
 python -m tests.fuzz.run --mode deep --seconds 600 --out DIR http-api    # coverage-guided, the corpus kept in DIR
+python -m tests.fuzz.run --mode deep --budget 7200 --out DIR             # the whole run's seconds, shared out
 python -m tests.fuzz.run --replay FILE --harness NAME                    # one input, with its traceback
 
 # Deep mode on the Jetson: ships this checkout (uncommitted work included) and runs it there, capped
-scripts/fuzz/deep.sh --hours 2                     # every harness, the time shared evenly
+scripts/fuzz/deep.sh --hours 2                     # every harness, sharing 2 h (run.py --budget)
 scripts/fuzz/deep.sh --hours 1 http-api host-helper
 ```
 
@@ -132,22 +133,78 @@ harness for `--hours` (2) in CI's pinned image. The run is capped:
 
 - `--cpus 2`, `--memory 3g` (memory and swap alike; refused above 4g) and `--cpu-shares 256`, so CI's jobs win;
 - no network, a read-only root, the ssh user's uid (never root) and `--cap-drop ALL`;
-- one run at a time (flock), only while 3,500 MiB are available, and ended by a deadline of its own.
+- one run at a time (flock), and only while 3,500 MiB are available;
+- the time: `--hours` is `run.py --budget`, the whole run's wall clock. Each harness gets what is left, divided by the
+  harnesses still to run, less `RESERVE` (45 s) each for setup, minimising and teardown. So the run ends inside
+  `--hours` however many harnesses there are, and one that overruns shortens the rest. A harness left with under
+  `MIN_SECONDS` (30 s) is skipped and logged. `summary.json` is rewritten after every harness. The container's
+  `timeout` (`--hours` plus 15 minutes) is only a backstop, and exit 124 means a bug.
 
 The state stays under `/storage/clearstream-fuzz`: `state/corpus/` grows each night, `state/findings/` keeps each
 finding once, and `nights/RUN/` has `log.txt`, `summary.json` and `SUMMARY.txt`, with `latest` pointing to the newest.
-The exit status is 1 when a run found something new.
+The exit status is 0 when nothing new was found (findings already in `state/findings/` or the tree's regressions are
+"known"), 1 when a run found something new, and 124 when the backstop deadline ended it.
 
 Measured on 2026-12-04 (the Jetson at load 5-6, beside CI and the Headless team's soak): a 6-minute trial of six
 harnesses at `--cpus 1 --memory 1500m` ran clean (see the lead's report for the numbers).
 
-**What it should run nightly** (the lead's decision is pending; coordinate the hours with the Headless team):
-`scripts/fuzz/deep.sh --hours 2` between 03:00 and 05:00 local, from the default branch, through a systemd user timer on
-the desktop that ships the default branch's tree. Use `--cpus 2 --memory 3g` while the Headless soak runs, and up to
-`--cpus 4 --memory 4g` when it doesn't.
+## Nightly on the Jetson
+
+Installed by the lead on 2026-12-04 (about 12:30 UTC). It is two systemd **user** units for the Jetson's `chase`
+account (`arm64-runner`), kept in `~/.config/systemd/user/` and **not in this repository** (they run as the host's user and
+touch its disk, so they follow the live-systems rule: installed by the lead, never by a team):
+
+- `clearstream-fuzz.timer`: `OnCalendar=*-*-* 03:00:00` in the host's zone (America/New_York), `RandomizedDelaySec=300`
+  (so up to five minutes late), `Persistent=false` (a night the Jetson was off is not made up).
+- `clearstream-fuzz.service` (`Type=oneshot`, `Nice=10`, `TimeoutStartSec=3h`):
+  `ExecStart=/storage/clearstream-fuzz/tree/clearstream-nas/scripts/fuzz/deep.sh --here --hours 2 --cpus 2 --memory 3g`
+  with `WorkingDirectory` the same tree. `--here` runs it on the Jetson itself, from that tree, instead of shipping a
+  checkout. `SuccessExitStatus=1 75`: exit 1 (a new finding) and exit 75 (no slot or memory: CI had the Jetson) are
+  not unit failures.
+- **What it fuzzes** is the *deployed* tree: `/storage/clearstream-fuzz/tree` is the production release's checkout,
+  and the lead's deploy step (`deploy-sha.sh`, outside the repo) ships it there after each good deploy. Its
+  `REVISION` file names the commit (on 2026-12-05 it read `7417ba88`, the day's release). A night therefore fuzzes what
+  the family runs, not a branch someone is still working on. Change the tree only through a deploy.
+- **The phone:** `ExecStopPost=/storage/clearstream-fuzz/nightly-notify.sh` phones the owner the first night (the file
+  `state/first-night-said` marks it), and after that only when the run exited 1 (a new finding) or failed (anything
+  but 0 and 75). It sends counts only, never a finding: details stay in `/storage/clearstream-fuzz/latest`
+  (`SUMMARY.txt`, `summary.json`, `log.txt`), the corpus in `state/corpus/` and each finding once in `state/findings/`.
+- **Capacity.** `--cpus 2 --memory 3g` is the cap the Headless soak allows; `deep.sh` itself refuses above 4g, and
+  the one-run-at-a-time lock and the "3,500 MiB available" check above still apply, so a night that CI keeps busy ends
+  at exit 75 and is only logged.
+- **To read last night:** `ssh user@arm64-runner cat /storage/clearstream-fuzz/latest/SUMMARY.txt`; to see the next
+  run, `systemctl --user list-timers clearstream-fuzz.timer`. A finding is a reproducer that must be copied into
+  `tests/fuzz/regressions/NAME/` with its fix, as in the CI-mode section.
 
 ## Results (day 31)
 
 The first runs found 4 P1 and 8 P2 issues in merged code, all fixed in this change with a reproducer each, and no P0.
 They are listed by class in [SECURITY.md "Day 31: the fuzzer"](SECURITY.md#day-31-the-fuzzer). The host helper from
 the open self-healing PR (#382, `cba3e431`) held 5,000+ runs with no finding.
+
+## First night (2026-12-05)
+
+The first nightly run (03:01 to 05:41 EST, the deployed tree at 7417ba88) ended with **exit 124**, and the unit showed
+failed. The cause, confirmed from `deep.sh`: each harness got `2 h / 12` = 600 s, a count guessed when there were 12
+harnesses, but there were 16. 16 x 600 s is 9,600 s, exactly the container's deadline (`2 h x 1.25 + 600 s`), so the
+16th harness (`torznab-xml`, last in name order) was killed mid-run. Its finding survived because findings are saved
+the moment they're found, but the run had no `summary.json` and no line in SUMMARY.txt. Fixed (day 32) by `run.py
+--budget` (see "Deep mode on the Jetson"): the night now ends inside `--hours`. With the slot wait (`--wait-max`, at
+most 30 minutes) the worst case is 30 min + 2 h + the 15-minute backstop, which is 2 h 45 min, inside the unit's
+`TimeoutStartSec=3h`. **No unit or timer change is needed.** The fix reaches the nightly with the next deploy, because
+the nightly fuzzes the deployed tree.
+
+Each of the six findings was reproduced from its stored input (`state/findings/HARNESS/ID.bin`, replayed with
+`--replay`) and classified:
+
+| Finding | Class | Why | Fixed in |
+|---|---|---|---|
+| `magnet` 8de67786efeb, "Incorrect padding" | **real, P2** | `$` matched before a trailing `%0A`; `binascii.Error` escaped `validate_magnet`: a 500 on the magnet route, a crashed indexer search | `torrentfile` (`\Z`, error wrapped) |
+| `torznab-xml` dcf80cb5c9aa, "Invalid IPv6 URL" | **real, P2** | one item's bad link ended the whole indexer's answer ("provider crashed", none of its results shown) | `catalog.item_torrent`, `_torznab_item` (a bad item is skipped, INFO count); `declarative` links |
+| `catalog-meta` cc3c9c373bf3, "169.254.169.254 reached the Title" | harness bug, **not SSRF** | the text was an episode's release date; the harness searched the whole Title. Every fetcher traced: SECURITY.md "Day 32" | `h_answers` checks the URL fields exactly; `subfinder`'s download link hardened anyway |
+| `subtitle-ads` bd3957773b63, "grew 262 -> 269 bytes" | harmless | bytes that aren't UTF-8 become U+FFFD (3 bytes) when an ad cue is dropped; `clean()` only ever gets ffmpeg's UTF-8 WebVTT | `h_parsers` bound: the input decoded with replacement |
+| `host-helper` 2cd90abf5614, another uid got "bad request" | harmless, hardened | a 1,026-byte request hit the size check before the uid check; no command ran, nothing leaked | `clearstream_helper._answer_one` refuses another uid before reading |
+| `media-container` 7192cd12bd03, TypeError | harness bug | `partial.moov_hint` returns one `(start, end)`, which the harness iterated as a list | `h_media` |
+
+Each finding's input is kept as `tests/fuzz/regressions/HARNESS/d32-*.bin`, with a note, and fails on the base. Once
+the fix is deployed, a night that finds nothing new exits 0.

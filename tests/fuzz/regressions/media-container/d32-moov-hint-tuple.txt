@@ -1,0 +1,1 @@
+Day 32 nightly (7192cd12bd03), harness bug (fixed: h_media.media_container). partial.moov_hint returns one (start, end) or None, and the harness iterated it as a list of ranges: a TypeError in the harness, not the app.

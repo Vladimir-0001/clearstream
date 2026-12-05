@@ -780,3 +780,21 @@ def test_a_only_a_positive_reading_is_broken(host: Any, runner: FakeRunner) -> N
     assert ask(h, "restart-vpn")["ok"] is True  # exited: Docker said so
     runner.inspect = INSPECT.replace("/clearstream-gluetun|running|healthy|2026-12-02T11:41:45.084431074Z\n", "")
     assert ask(h, "restart-vpn")["error"] == "cant_tell"  # its line missing without "No such object": not read
+
+
+def test_another_uid_is_refused_before_its_request_is_read(host: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32, the first nightly fuzz (docs/FUZZING.md "First night"): an oversized request from another uid was
+    answered "bad request", because the size check came before the uid check. No work was done and nothing leaked,
+    but another uid now gets "refused" whatever it sends, before the helper reads a byte."""
+    h = helper.Helper(host, TOKEN, background=False)
+    monkeypatch.setattr(helper, "peer_uid", lambda conn: os.getuid() + 1)
+    for raw in (b" " * (helper.MAX_REQUEST + 2), json.dumps({"token": TOKEN, "action": "nope"}).encode() + b"\n"):
+        mine, theirs = socket.socketpair()
+        try:
+            theirs.sendall(raw)
+            theirs.shutdown(socket.SHUT_WR)
+            helper._answer_one(h, mine)
+            assert theirs.recv(4096) == b'{"ok": false, "error": "refused"}\n'
+        finally:
+            mine.close()
+            theirs.close()

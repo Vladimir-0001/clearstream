@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
-  Image,
   BackHandler,
   Keyboard,
   KeyboardAvoidingView,
@@ -11,9 +10,14 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import {
+  SafeAreaProvider,
+  SafeAreaView,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import * as ScreenOrientation from "expo-screen-orientation";
 import { File, Paths } from "expo-file-system";
@@ -27,6 +31,7 @@ import {
   PageState,
   Route,
   navigationPolicy,
+  parseServersAsk,
   parseState,
   routeScript,
   trailerFrame,
@@ -34,16 +39,8 @@ import {
   unreachable,
 } from "./src/navigation";
 import { bridgeScript } from "./src/bridge";
-import {
-  Cue,
-  Film,
-  mergeCues,
-  parsePlayer,
-  playerScript,
-  Subs,
-  ToPage,
-} from "./src/player";
-import { NativePlayer } from "./src/NativePlayer";
+import { ServersPill, TabBar } from "./src/TabBar";
+import { dockVisible, serversLabel, serversPillVisible } from "./src/tabs";
 import { AUDIO_MODE, splashDone } from "./src/media";
 import {
   addServer,
@@ -82,22 +79,13 @@ const legacyStore = fileStore("clearstream-server.txt");
 // The build's own servers, if any (README "Connect the app to your server"): never in Git.
 const PRESETS = parsePresets(process.env.EXPO_PUBLIC_DEFAULT_SERVERS);
 
-const TABS: {
-  route: Route;
-  title: string;
-  icon: keyof typeof Ionicons.glyphMap;
-}[] = [
-  { route: "home", title: "Home", icon: "home-outline" },
-  { route: "movies", title: "Browse", icon: "search-outline" },
-  { route: "library", title: "Library", icon: "albums-outline" },
-  { route: "watchlist", title: "My List", icon: "bookmark-outline" },
-  { route: "downloads", title: "Downloads", icon: "download-outline" },
-];
 const INITIAL = {
   type: "state",
   route: "home",
   canBack: false,
   modal: false,
+  menu: false,
+  signIn: false,
   player: false,
   landscape: false,
   authenticated: false,
@@ -122,30 +110,31 @@ function Shell({
   const [keyboard, setKeyboard] = useState(false);
   const [documentBack, setDocumentBack] = useState(false);
   const origin = server.origin;
-  const bridge = useMemo(() => bridgeScript(origin), [origin]);
+  const { bottom } = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  // The page runs to the bottom edge, under the floating dock; the bridge tells it the phone's home-indicator inset.
+  const bridge = useMemo(
+    () => bridgeScript(origin, bottom, badge),
+    [origin, bottom, badge],
+  );
+  useEffect(() => {
+    web.current?.injectJavaScript(
+      `window.__clearView?.inset(${Number(bottom) || 0});true;`,
+    );
+  }, [bottom]);
+  // The account menu's Servers label follows the saved servers (a badge added or removed) without reloading the page.
+  useEffect(() => {
+    web.current?.injectJavaScript(
+      `window.__clearView?.servers(${JSON.stringify(serversLabel(badge))});true;`,
+    );
+  }, [badge]);
   const currentUrl = useRef<string>(origin + "/");
-  // The app's own player (src/player.ts): the film the page handed over, its subtitles and the cues on show.
-  const [film, setFilm] = useState<Film | null>(null);
-  const [subs, setSubs] = useState<Subs | null>(null);
-  const [stop, setStop] = useState(0);
-  const [cues, setCues] = useState<{
-    id: string;
-    cues: Cue[];
-    shift: number;
-  } | null>(null);
-  const tell = (event: ToPage) => {
-    if (event.type === "sub") {
-      setSubs((was) => was && { ...was, on: event.id });
-      setCues(null);
-    }
-    web.current?.injectJavaScript(playerScript(event, origin));
-  };
   // The website's player is full-bleed; native header, tabs and status bar step aside for it.
-  // A film in the app's player plays on even if the page behind it fails (iOS may end a web view's process while the
-  // app is out of sight); the page's error shows once the player closes.
-  const immersive = (page.player && !error) || !!film;
+  // There is no native player (docs/IPHONE-APP.md "The player"): the site's own player plays every film, so the only
+  // controls on screen are the site's, never iOS's.
+  const immersive = page.player && !error;
   // Films play in landscape, as in native streaming apps; rotation is free again after closing.
-  const landscape = immersive && (page.landscape || !!film);
+  const landscape = immersive && page.landscape;
   useEffect(() => {
     const change = landscape
       ? ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE)
@@ -219,66 +208,9 @@ function Shell({
   return (
     <SafeAreaView
       style={[s.root, immersive && s.immersive]}
-      edges={immersive ? [] : ["top", "bottom", "left", "right"]}
+      edges={immersive ? [] : ["top", "left", "right"]}
     >
       <StatusBar style="light" hidden={immersive} animated />
-      {page.modal && !immersive && (
-        <View style={s.header}>
-          <Pressable
-            accessibilityLabel="Go back"
-            disabled={!canBack || error}
-            onPress={goBack}
-            style={s.headerButton}
-          >
-            <Ionicons
-              name="chevron-back"
-              size={25}
-              color={canBack && !error ? "#e9eef7" : "#444857"}
-            />
-          </Pressable>
-          <View style={s.brand}>
-            <Image
-              accessibilityRole="header"
-              accessibilityLabel="Clearstream"
-              source={require("./assets/wordmark.png")}
-              style={s.wordmark}
-              resizeMode="contain"
-            />
-          </View>
-          <Pressable
-            accessibilityLabel="Reload Clearstream"
-            accessibilityState={{ disabled: !reloadEnabled }}
-            disabled={!reloadEnabled}
-            onPress={retry}
-            style={s.headerButton}
-          >
-            <Ionicons
-              name="refresh-outline"
-              size={21}
-              color={reloadEnabled ? "#a9b0c1" : "#444857"}
-            />
-          </Pressable>
-        </View>
-      )}
-      {page.authenticated &&
-        (page.route === "movies" || page.route === "series") &&
-        !page.modal && (
-          <View style={s.segment}>
-            {(["movies", "series"] as const).map((r) => (
-              <Pressable
-                accessibilityRole="tab"
-                accessibilityState={{ selected: page.route === r }}
-                key={r}
-                onPress={() => navigate(r)}
-                style={[s.segmentButton, page.route === r && s.segmentActive]}
-              >
-                <Text style={s.segmentText}>
-                  {r === "movies" ? "Movies" : "TV Shows"}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        )}
       <KeyboardAvoidingView
         style={s.content}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -308,41 +240,8 @@ function Shell({
           onMessage={({ nativeEvent }) => {
             const next = parseState(nativeEvent.data, nativeEvent.url, origin);
             if (next) return setPage(next);
-            const said = parsePlayer(nativeEvent.data, nativeEvent.url, origin);
-            if (said?.type === "play") {
-              const { type, ...handed } = said;
-              setFilm((was) => {
-                // A new film forgets the last one's subtitles; the same film started again keeps them.
-                if (
-                  !was ||
-                  was.title !== handed.title ||
-                  was.sub !== handed.sub
-                ) {
-                  setSubs(null);
-                  setCues(null);
-                }
-                return handed;
-              });
-            } else if (said?.type === "subs")
-              setSubs({ list: said.list, on: said.on });
-            else if (said?.type === "meta") {
-              // What the page learned after the hand-off (the title from /display, the next episode, the credits).
-              const { type, ...learned } = said;
-              setFilm((was) => was && { ...was, ...learned });
-            } else if (said?.type === "cues")
-              // A window of a track still being read joins what is held (src/player.ts mergeCues).
-              setCues((was) => ({
-                id: said.id,
-                shift: said.shift,
-                cues: mergeCues(
-                  was?.id === said.id ? was.cues : [],
-                  said.cues,
-                  said.add,
-                ),
-              }));
-            else if (said?.type === "stop")
-              // The app's player saves, ends the session, says "stopped" and closes (NativePlayer).
-              setStop((n) => (film ? n + 1 : n));
+            if (parseServersAsk(nativeEvent.data, nativeEvent.url, origin))
+              return onServers();
           }}
           onNavigationStateChange={(state) => {
             currentUrl.current = state.url;
@@ -383,6 +282,10 @@ function Shell({
           thirdPartyCookiesEnabled={false}
           javaScriptCanOpenWindowsAutomatically={false}
           allowsBackForwardNavigationGestures={!page.modal}
+          // No rubber band: a drag past the top or bottom must never move the page's fixed header or reveal the
+          // backdrop behind it (docs/IPHONE-APP.md "Overscroll"). pullToRefresh would force the bounce back on.
+          bounces={false}
+          overScrollMode="never"
           contentInsetAdjustmentBehavior="never"
           automaticallyAdjustContentInsets={false}
           setSupportMultipleWindows
@@ -405,6 +308,13 @@ function Shell({
             >
               <Text style={s.retryText}>{down.action}</Text>
             </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={onServers}
+              style={s.secondary}
+            >
+              <Text style={s.secondaryText}>Servers</Text>
+            </Pressable>
             {down.switchTo && (
               <Pressable
                 accessibilityRole="button"
@@ -417,85 +327,23 @@ function Shell({
           </View>
         )}
       </KeyboardAvoidingView>
-      {film && (
-        <NativePlayer
-          origin={origin}
-          film={film}
-          stop={stop}
-          subs={subs}
-          cues={cues && cues.id === subs?.on ? cues : null}
-          tell={tell}
-          onClose={() => {
-            setFilm(null);
-            setSubs(null);
-            setCues(null);
-            setStop(0); // the next film's player starts with no stop asked
-          }}
-        />
-      )}
-      {!keyboard && !immersive && (
-        <View accessibilityRole="tablist" style={s.tabs}>
-          {TABS.map((tab) => {
-            const selected =
-              page.route === tab.route ||
-              (tab.route === "movies" && page.route === "series");
-            const disabled =
-              !page.authenticated || page.modal || loading || error;
-            return (
-              <Pressable
-                key={tab.route}
-                accessibilityRole="tab"
-                accessibilityLabel={tab.title}
-                accessibilityState={{ selected, disabled }}
-                disabled={disabled}
-                onPress={() => navigate(tab.route)}
-                style={[s.tab, disabled && s.disabled]}
-              >
-                <View style={[s.tabIcon, selected && s.selected]}>
-                  <Ionicons
-                    name={tab.icon}
-                    size={21}
-                    color={selected ? "#e4f6ed" : "#858985"}
-                  />
-                </View>
-                <Text
-                  numberOfLines={1}
-                  style={[s.tabLabel, selected && s.selectedText]}
-                >
-                  {tab.title}
-                </Text>
-              </Pressable>
-            );
-          })}
-          {/* The saved servers: switch, add, remove. Only a server other than the first is named (stays usable
-              while a page fails; like Reload, never over a dialog or the player). */}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={badge ? `Servers, using ${badge}` : "Servers"}
-            accessibilityHint="Switch, add or remove a server"
-            accessibilityState={{ disabled: !reloadEnabled }}
-            disabled={!reloadEnabled}
-            onPress={() => {
-              Keyboard.dismiss();
-              onServers();
-            }}
-            style={[s.server, !reloadEnabled && s.disabled]}
-          >
-            <View style={s.tabIcon}>
-              <Ionicons
-                name="swap-horizontal-outline"
-                size={18}
-                color="#858985"
-              />
-            </View>
-            {badge && (
-              <Text numberOfLines={1} style={s.tabLabel}>
-                {badge}
-              </Text>
-            )}
-          </Pressable>
-        </View>
-      )}
+      <TabBar
+        route={page.route}
+        visible={dockVisible(page, { keyboard, immersive, error }, width)}
+        bottomInset={bottom}
+        onSelect={navigate}
+      />
+      <ServersPill
+        visible={serversPillVisible(page, {
+          keyboard,
+          immersive,
+          error,
+          loading,
+        })}
+        bottomInset={bottom}
+        label={serversLabel(badge)}
+        onPress={onServers}
+      />
     </SafeAreaView>
   );
 }
@@ -561,27 +409,13 @@ export default function App() {
     </SafeAreaProvider>
   );
 }
+// The site's own page colour (base.css --bg), under the status bar, behind the page and on the error screen.
+const BG = "#0a0a0c";
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#090909" },
+  root: { flex: 1, backgroundColor: BG },
   immersive: { backgroundColor: "#000" },
-  header: {
-    height: 52,
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    borderBottomWidth: 1,
-    borderColor: "#222522",
-  },
-  headerButton: {
-    width: 34,
-    height: 48,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  brand: { flex: 1, alignItems: "center" },
-  wordmark: { width: 137, height: 18 },
   content: { flex: 1 },
-  web: { flex: 1, backgroundColor: "#0a0a0c" },
+  web: { flex: 1, backgroundColor: BG },
   loading: {
     position: "absolute",
     top: 0,
@@ -596,7 +430,7 @@ const s = StyleSheet.create({
   loadingText: { color: "#c3cbd9", fontSize: 13 },
   error: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: "#090909",
+    backgroundColor: BG,
     alignItems: "center",
     justifyContent: "center",
     padding: 32,
@@ -613,37 +447,4 @@ const s = StyleSheet.create({
   retryText: { color: "#09271f", fontWeight: "700" },
   secondary: { paddingVertical: 12, paddingHorizontal: 22 },
   secondaryText: { color: "#a9b0c1", fontWeight: "600" },
-  tabs: {
-    flexDirection: "row",
-    paddingTop: 6,
-    paddingBottom: 6,
-    borderTopWidth: 1,
-    borderColor: "#222522",
-  },
-  tab: { flex: 1, alignItems: "center", gap: 3, minHeight: 44 },
-  server: { width: 48, alignItems: "center", gap: 3, minHeight: 44 },
-  tabIcon: {
-    borderRadius: 14,
-    width: 34,
-    height: 25,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  selected: { backgroundColor: "transparent" },
-  tabLabel: { color: "#858985", fontSize: 10, fontWeight: "500" },
-  selectedText: { color: "#e4f6ed" },
-  disabled: { opacity: 0.45 },
-  segment: {
-    flexDirection: "row",
-    padding: 8,
-    gap: 8,
-    justifyContent: "center",
-  },
-  segmentButton: {
-    paddingVertical: 8,
-    paddingHorizontal: 26,
-    borderRadius: 18,
-  },
-  segmentActive: { backgroundColor: "#25313c" },
-  segmentText: { color: "#e9eef7", fontWeight: "600" },
 });

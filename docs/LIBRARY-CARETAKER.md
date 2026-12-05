@@ -839,3 +839,121 @@ it no longer fits, so it falls back to the default (production has none stored).
 
 **Tests:** `test_production_s_brannock_…` and `test_production_s_larkspur_e3_…`, plus the keep-order test. They fail on
 b174ca1f.
+
+## Day 32: the router has no `set_location` (the first real window, 12-05 07:01 UTC)
+
+**What happened.** The caretaker's first acting window planned three 720p → 1080p set-asides, shown more than 12 h
+before. All three ended `caretaker couldn't set a copy aside … reason=AttributeError` (media 2, 12, 15, 20 ms apart).
+No traceback was logged: the reason line held only the class name.
+
+**Safety (read-only, 07:3x UTC).** Nothing moved. Both files of each pair were at their library paths with the size
+and mtime the database holds; there was no `.clearstream-removed` folder; the three action rows were `failed` with no
+`hold_rel` and `done_at` set; no `moving` or `held` row. The failure came before any change, because
+`set_aside` records the action, then calls `_move`, and the move raised on its first line.
+
+**The cause (proved, not guessed).** Production's `state.qbit` is an `EngineRouter` (`app/main.py`: the opening
+engine is on). A finished single-file download is moved by qBittorrent (`_route`: `via: qbit`), through
+`state.qbit.set_location`. `QbitClient` has that method; **`EngineRouter` never had it** (it implements the
+`TorrentEngine` protocol, and `set_location` is not in it, because the engine's v1 API is frozen). Greedy already
+unwraps the router (`getattr(state.qbit, "qbittorrent", …)`); the caretaker did not. Every caretaker test used a bare
+fake qBittorrent, so none could see it. `test_a_set_aside_moves_a_finished_download_through_the_engine_router`
+fails on c2066eed with `AttributeError: 'EngineRouter' object has no attribute 'set_location'` (read from the
+exception, not from the log line) and the reason line the production log shows.
+
+**Same hole, other places.** Everything that moves a qBittorrent copy calls `set_location`: `_move` (the set-aside, and
+Undo's move back) and three sends-back in `settle` for a remux's original, where `contextlib.suppress(Exception)`
+would have hidden the same AttributeError. One method fixes them all.
+
+**The fix.**
+- `EngineRouter.set_location` (`app/engine.py`): qBittorrent's call. A hash only the opening engine holds (it hands a
+  finished copy over to qBittorrent) is refused with `QbitUnavailable` before anything moves; its caller fails the
+  action cleanly (the action row is recorded as `failed`, with no `hold_rel`; no hold folder; the library row and the
+  file stay) and tries again at the next window. It is not added to the
+  `TorrentEngine` protocol, like `version` and `transfer_info`: the engine has no such call.
+- **Logging** (`app/caretaker.py`: `_log_failure`). A failed set-aside or fix logs only the media ID, the class
+  (`reason`) and, for an OS error, its errno name (`errno`). Never free text from the exception: a scrub can only remove
+  the names it knows (the desk's #431 review), so none is logged (day 32 follow-up, below). At debug a
+  `caretaker failure trace` line adds the last four frames as `file:line function` (no message, no source line, no
+  value). No title or path in either.
+
+**Retry timing (the claim here did not hold in production; see "Day 32 follow-up: the shown clock").** The first
+version of this section said a failed set-aside keeps its plan entry and so is retried at the next window with no new
+12 h wait. After the deploy's restart the three entries were shown afresh with `ready_at` 12 h on. The cause and the
+rule are below.
+
+**Tests:** `tests/test_d32_caretaker_router.py`. The first and the second fail on c2066eed with the `AttributeError`
+above; the log test is new behaviour.
+
+**How to check after the next window** (read-only):
+`docker logs --tail 3000 clearstream-app | grep clearstream.caretaker | grep -v "left a file for later"`.
+Good: `caretaker set a copy aside` ×3 (media 2, 12, 15), no `couldn't set a copy aside`. A new failure now says why
+in `reason` (the class) and `errno`. In the database (`mode=ro`): `SELECT state, count(*) FROM caretaker_actions WHERE kind='dedupe' GROUP BY state` shows
+`held` rows with a `hold_rel`; the three old `failed` rows (ids 2, 3, 4) stay as history. On disk the 720p files are
+under `/downloads/.clearstream-removed/<action id>/`, qBittorrent's downloads point there, and Undo (Settings) puts
+each back.
+
+**Limits.** A finished download only the engine lists (before its hand-over) fails each window until qBittorrent has
+it; one failed row per try. The engine's hand-over is the owner of that, so the caretaker waits.
+
+## Day 32 follow-up: the shown clock (a failed try or a restart must not restart the 12 h wait)
+
+**What happened.** #431 shipped at 08:20 UTC. At 08:23 the three swaps (media 2, 12, 15) were shown again with
+`ready_at` 12 h later (`SHOWN_FOR`), past the learned quiet window (07:00-11:00 UTC), so the next try slipped to 12-06
+07:00. The pre-restart logs were gone, so the cause is from the code and the plan the database holds (`mode=ro`: the
+three entries' prints matched the files as they were, so nothing about the files or keepers had changed; an older
+entry for another copy kept its original 07:01 shown time).
+
+**The cause.** A plan entry keeps its `shown_at` only while it stays in the plan. `plan_entry` creates an entry when
+none exists, and `_prune` deletes every entry whose key the pass did not put in `seen`, after a pass that was
+`complete and gated`. `dedupe_pass` and `fix_pass` put a copy in `seen` only when they **judged** it. Three ways it
+went by without a judgement, each leaving the entry out of `seen`:
+1. a copy tried and failed is skipped for `RETRY_FAILED` (6 h, in memory): the next tick's pass skipped its group, did
+   not see it, and pruned its entry; the tick after the restart (the skip is in memory and the restart cleared it)
+   judged it again and showed it as new: 12 h from then. This is what production did;
+2. "downloads unknown": while qBittorrent can't be asked (it starts with the app) every download copy is not judged,
+   and the pass pruned every shown change;
+3. a copy in a `PASSING` state (playing, held for a keeper's watching…) is kept for tonight without being judged:
+   the same prune.
+The fix pass's own skip, and its failed timestamp look, had the same hole. A restart on its own does not touch the
+stored plan (it only clears the in-memory 6 h skip, so a failed copy is tried again at the next tick it is ready); the
+deploy hurt because it came after a failed try and before the next window.
+
+**The rule (code: `dedupe_pass` and `fix_pass`, `seen`).** *A shown change leaves the plan only when a pass judged it
+and found it gone; it never leaves because the pass did not look at it.* Not judged, so kept in `seen` (entry and
+`shown_at` stay):
+- a copy skipped after a failed try, or whose probe or timestamp look failed (the whole group in the swap pass);
+- a **group with any copy left out** for "downloads unknown" or "still downloading" (review of #432: the copy left out
+  may be the kept one, and a group of three re-ranks without its best): **every copy of the group** is put in `seen` and
+  the group waits that pass. A copy never downloaded (`NOT_DOWNLOADED`) is not this: it drops out of its group as before
+  and its own card entry goes (`drop_not_downloaded`);
+- a copy in a `PASSING` state (playing, held for a keeper's watching…).
+
+Judged, so it may leave: a copy `kept_because` a non-passing reason (left alone, a held download...), one that can't be
+moved here (`Leave`), a group that is now one copy, another cut, or a swap that was done. A pass that did not reach
+every group (its limit, the hours ending, a busy library) prunes nothing.
+
+What shows an entry afresh, with a new 12 h clock (`plan_entry`): either file's print (size, mtime) changed, **the kept
+copy changed** (its print or which copy is kept), or the entry is missing (done, Undone and tidied again, or never
+planned). It does not leave the card by that: it is the same card, shown again.
+
+**Tests (`tests/test_d32_caretaker_router.py`).** Failing on e90d9ca9 (each asserts the clock after the pass that used
+to prune: `{}` ≠ the shown entry): `test_a_failed_set_aside_keeps_its_shown_clock_through_the_window_and_a_restart`,
+`test_downloads_unknown_for_a_tick_never_resets_the_shown_clock`, `test_a_copy_that_is_playing_keeps_its_shown_clock`.
+Review round (fail on 494402be): `test_a_kept_copy_still_downloading_keeps_the_swaps_shown_clock` (the kept 1080p goes
+back into a running download: the entry became `{}`), `test_a_group_of_three_with_one_copy_in_flight_keeps_every_shown_clock`
+(the middle copy was re-shown with a new clock), `test_a_failed_timestamp_look_in_the_fix_pass_keeps_the_fixs_shown_clock`.
+Guards (pass before and after): `test_a_real_change_still_shows_a_swap_afresh_and_a_swap_no_longer_planned_leaves`
+(the copy's file changes: shown again; its better copy is gone: leaves) and
+`test_a_changed_keeper_shows_the_swap_afresh_with_a_new_clock`.
+Also in this change: `test_a_refused_undo_and_a_refused_settle_send_back_move_nothing_through_the_router` (Undo
+refused by the router: nothing moves, the row stays `held`, then it goes), and the log test
+`test_a_failure_logs_only_the_class_the_errno_and_the_media_id`.
+
+**How to check after the next deploy** (read-only): the plan's `shown_at` of the three entries is unchanged across a
+restart (`SELECT value FROM settings WHERE key='caretaker:preview'`, read the entries' `shown_at` and `ready_at`: they
+were set at the first show, long before 12 h ago); the first quiet-window tick then tries them.
+
+**Limits.** A swap shown again because its file or keeper really changed waits 12 h again, by design. A copy a pass
+cannot judge for days keeps its card, however stale, until the reason ends (a card for a copy that can't act is
+harmless; a ROADMAP line tracks showing it as waiting). A group with a copy in flight does nothing that pass, even for
+its other copies: a 3-copy group waits for the third.

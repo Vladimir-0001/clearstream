@@ -63,8 +63,9 @@ class SessionInfo(BaseModel):
     # guide (app/routers/firstrun.py), so the web app opens it. Never for an install that had its administrator before.
     firstrun: bool = False
     # Day 32 (the merge desk's review of #418, N2): the iPhone app may play films in its own player
-    # (CLEARSTREAM_APP_PLAYER, on by default); false: the website's player plays them.
-    app_player: bool = True
+    # (CLEARSTREAM_APP_PLAYER, off by default since day 31, so the signed-out answer says false too); false: the
+    # website's player plays them.
+    app_player: bool = False
 
 
 class LanguageChoice(BaseModel):

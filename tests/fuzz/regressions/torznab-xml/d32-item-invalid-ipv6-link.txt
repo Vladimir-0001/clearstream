@@ -1,0 +1,1 @@
+Day 32 nightly (dcf80cb5c9aa), P2 (fixed: catalog.item_torrent catches urlsplit's ValueError; each Torznab item is parsed on its own, _torznab_item, and an unreadable one is skipped with an INFO count). One item's enclosure url "https://inex[]..." raised "Invalid IPv6 URL" and ended the whole indexer's answer (search.py: "provider crashed", none of its results shown).

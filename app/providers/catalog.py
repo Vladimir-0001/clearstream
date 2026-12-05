@@ -208,7 +208,10 @@ class CatalogProvider(Provider):
     def item_torrent(self, item: ET.Element) -> str | None:
         enclosure = item.find("enclosure")
         url = enclosure.get("url", "") if enclosure is not None else item.findtext("link") or ""
-        endpoint, target = urlsplit(self.config.url), urlsplit(url)
+        try:
+            endpoint, target = urlsplit(self.config.url), urlsplit(url)
+        except ValueError:  # day 32 fuzz: one item's "https://[x" ("Invalid IPv6 URL") crashed the whole search
+            return None  # the item still shows by its magnet; no per-item log line (a feed can hold hundreds)
         if (target.scheme, target.netloc) != (endpoint.scheme, endpoint.netloc) or target.username:
             return None
         return url
@@ -491,47 +494,61 @@ class CatalogProvider(Provider):
         if root.tag != "rss" or root.find("channel") is None:
             raise ProviderError("Endpoint did not return a Torznab RSS feed")
         results: list[tuple[SearchResult, str | None]] = []
-        for item in root.findall("./channel/item")[:limit]:
-            title = item.findtext("title")
-            if not title:
+        skipped = 0
+        items = root.findall("./channel/item")[:limit]
+        for item in items:
+            try:
+                row = self._torznab_item(item)
+            except (ValueError, TypeError):  # day 32: a stranger's item is skipped, never the whole indexer's answer
+                skipped += 1
                 continue
-            attrs = {a.get("name"): a.get("value", "") for a in item if a.tag.endswith("}attr")}
-            # docs/FAMILY-SAFE.md: marked here, from every source (Torznab 6000-6999, Bitmagnet's "xxx", the name), and
-            # left out by ``find``/``search`` unless allowed. A typed search without a media type sends no category
-            # (Bitmagnet answers nothing when the list includes 7000), so its answer carries them.
-            categories = _categories(item)
-            adult = family.adult(title, categories)
-
-            def number(value: str | None) -> int | None:
-                return _ascii_int((value or "").strip())
-
-            imdb = attrs.get("imdbid") or attrs.get("imdb") or ""
-            digits = "".join(ch for ch in imdb if "0" <= ch <= "9")[:12]
-            results.append(
-                (
-                    self.result(
-                        title,
-                        item.findtext("guid") or title,
-                        magnet_url=self.item_magnet(attrs, item),
-                        seeders=number(attrs.get("seeders")),
-                        leechers=number(attrs.get("peers")),
-                        # Jackett publishes size as an element; other Torznab servers use the attr.
-                        size_bytes=number(attrs.get("size")) or number(item.findtext("size")),
-                        imdb_id=f"tt{int(digits):07d}" if digits and int(digits) else None,
-                        indexer=(item.findtext("jackettindexer") or "")[:120] or None,
-                        published=_published(item.findtext("pubDate")),
-                        adult=adult,
-                        unclassified=self.local and family.unclassified(categories),
-                    ),
-                    self.item_torrent(item),
-                )
-            )
+            if row is not None:
+                results.append(row)
+        if skipped and skipped == len(items):  # every item unreadable: the indexer looks broken, not one stranger
+            log.warning("indexer items all unreadable", extra={"indexer": self.id, "skipped": skipped})
+        elif skipped:  # one count per search, never a line per item
+            log.info("indexer items skipped: unreadable", extra={"indexer": self.id, "skipped": skipped})
         total = len(results)
         for element in root.iter():
             if element.tag.endswith("}response") and (said := _ascii_int(element.get("total", ""))) is not None:
                 total = said
                 break
         return results, total
+
+    def _torznab_item(self, item: ET.Element) -> tuple[SearchResult, str | None] | None:
+        """One Torznab item as (result, its same-origin .torrent link), or None when it has no title."""
+        title = item.findtext("title")
+        if not title:
+            return None
+        attrs = {a.get("name"): a.get("value", "") for a in item if a.tag.endswith("}attr")}
+        # docs/FAMILY-SAFE.md: marked here, from every source (Torznab 6000-6999, Bitmagnet's "xxx", the name), and
+        # left out by ``find``/``search`` unless allowed. A typed search without a media type sends no category
+        # (Bitmagnet answers nothing when the list includes 7000), so its answer carries them.
+        categories = _categories(item)
+        adult = family.adult(title, categories)
+
+        def number(value: str | None) -> int | None:
+            return _ascii_int((value or "").strip())
+
+        imdb = attrs.get("imdbid") or attrs.get("imdb") or ""
+        digits = "".join(ch for ch in imdb if "0" <= ch <= "9")[:12]
+        return (
+            self.result(
+                title,
+                item.findtext("guid") or title,
+                magnet_url=self.item_magnet(attrs, item),
+                seeders=number(attrs.get("seeders")),
+                leechers=number(attrs.get("peers")),
+                # Jackett publishes size as an element; other Torznab servers use the attr.
+                size_bytes=number(attrs.get("size")) or number(item.findtext("size")),
+                imdb_id=f"tt{int(digits):07d}" if digits and int(digits) else None,
+                indexer=(item.findtext("jackettindexer") or "")[:120] or None,
+                published=_published(item.findtext("pubDate")),
+                adult=adult,
+                unclassified=self.local and family.unclassified(categories),
+            ),
+            self.item_torrent(item),
+        )
 
     async def find(
         self, params: dict[str, str], limit: int = 100, timeout: float | None = None, indexer: str | None = None

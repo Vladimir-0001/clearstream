@@ -8,6 +8,7 @@ import {
   Origin,
   ROUTES,
   navigationPolicy,
+  parseServersAsk,
   parseState,
   routeScript,
   trailerFrame,
@@ -26,13 +27,13 @@ const fixture = readFileSync(
   "utf8",
 );
 const tick = () => new Promise((resolve) => setTimeout(resolve, 30));
-function page(url = ORIGIN + "/#/home") {
+function page(url = ORIGIN + "/#/home", bridge = BRIDGE) {
   const dom = new JSDOM(fixture, { url, runScripts: "outside-only" });
   const messages: string[] = [];
   Object.assign(dom.window, {
     ReactNativeWebView: { postMessage: (data: string) => messages.push(data) },
   });
-  dom.window.eval(BRIDGE);
+  dom.window.eval(bridge);
   return { dom, messages, w: dom.window };
 }
 test("native destinations correspond to existing site navigation", () => {
@@ -243,20 +244,34 @@ test("selecting a previous tab adds a real history entry, then back returns to t
   dom.window.close();
 });
 
-test("native shell suppresses mobile web tabs even after login unhides them", () => {
+test("guard: the page is the site's own mobile web UI; the bridge hides only the web dock (day 31: the injected 11-15 rules drifted from the web)", () => {
   const { dom, w } = page();
   const tabbar = w.document.getElementById("tabbar")!;
-  // Reproduce the mobile layout before injection, including its reserved gap.
+  // The mobile layout the site gives, including the room it reserves for its dock.
   const responsive = w.document.createElement("style");
   responsive.textContent =
-    "#tabbar {display:flex} #main {padding-bottom:64px} .toasts {bottom:76px}";
+    "#tabbar {display:grid} #main {padding-bottom:72px} .toasts {bottom:84px}"; // 3 rules
   w.document.head.append(responsive);
   tabbar.hidden = false;
   assert.equal(w.getComputedStyle(tabbar).display, "none");
+  assert.equal(tabbar.style.getPropertyPriority("display"), "important");
+  // Nothing else is restyled: the main padding, toasts, search, header and hero are the site's.
   assert.equal(
     w.getComputedStyle(w.document.getElementById("main")!).paddingBottom,
-    "16px",
+    "72px",
   );
+  assert.equal(
+    w.getComputedStyle(w.document.querySelector(".toasts")!).bottom,
+    "84px",
+  );
+  const styled = [...w.document.querySelectorAll("[style]")].map((e) => e.id);
+  assert.deepEqual(styled, ["tabbar"]);
+  assert.equal(w.document.documentElement.style.length, 0);
+  // No stylesheet gains a rule: the CSSOM-inserted MOBILE_RULES are gone for good.
+  const rules = (d: Document) =>
+    [...d.styleSheets].reduce((n, sheet) => n + sheet.cssRules.length, 0);
+  const plain = new JSDOM(fixture, { url: ORIGIN + "/#/home" }).window.document;
+  assert.equal(rules(w.document), rules(plain) + 3); // the three this test added itself
   dom.window.close();
 });
 
@@ -267,34 +282,120 @@ test("reload cannot interrupt a dialog, but failed-page recovery remains possibl
   assert.equal(canReload(false, true), true);
 });
 
-test("native menu cleanup does not inject CSP-blocked style text and preserves account actions", () => {
-  const { dom, w } = page();
-  assert.equal(w.document.getElementById("clear-view-native-style"), null);
+test("the account menu keeps every item the web has (Downloads, status, Settings, Sign out) and gains Servers", () => {
+  const { dom, w, messages } = page();
   for (const selector of [
-    "#tabbar",
     "#appbar .primary-nav",
     '#account-menu a[href="#/downloads"]',
     "#account-menu .menu-status",
-  ]) {
-    const element = w.document.querySelector(selector) as HTMLElement;
-    element.hidden = false;
-    assert.equal(element.style.getPropertyPriority("display"), "important");
-    assert.equal(w.getComputedStyle(element).display, "none", selector);
-  }
-  assert.notEqual(
-    w.getComputedStyle(w.document.getElementById("global-search")!).display,
-    "none",
-  );
-  for (const selector of [
+    '#appbar .appbar-actions > a[data-nav="downloads"]',
     '#account-menu a[href="#/connections"]',
     '#account-menu a[href="#/system"]',
     "#logout-btn",
   ]) {
-    // The site itself shows Connections to the administrator only (data-admin hidden).
     const element = w.document.querySelector(selector) as HTMLElement;
-    element.hidden = false;
-    assert.notEqual(w.getComputedStyle(element).display, "none", selector);
+    assert.ok(element, selector);
+    assert.equal(element.style.display, "", selector); // the bridge never touches it
   }
+  const item = w.document.getElementById("menu-servers") as HTMLElement;
+  assert.equal(item.className, "menu-item");
+  assert.equal(item.textContent, "Servers");
+  assert.equal(item.nextElementSibling?.id, "logout-btn");
+  // It asks the shell for its servers sheet, and the shell hears only that.
+  (w.document.getElementById("account-menu") as any).hidePopover = () => {};
+  item.click();
+  assert.equal(parseServersAsk(messages.at(-1)!, ORIGIN + "/", ORIGIN), true);
+  for (const url of ["https://evil.example/", ORIGIN + "/static/app.js"])
+    assert.equal(parseServersAsk(messages.at(-1)!, url, ORIGIN), false);
+  for (const data of ["{", "null", '{"type":"state"}', "x".repeat(65)])
+    assert.equal(parseServersAsk(data, ORIGIN + "/", ORIGIN), false, data);
+  // A second server is named, so a beta is never mistaken for the main one; the text is text, never markup.
+  const named = page(
+    ORIGIN + "/#/home",
+    bridgeScript(ORIGIN, 0, "<b>Beta</b>"),
+  );
+  assert.equal(
+    named.w.document.getElementById("menu-servers")!.textContent,
+    "Servers · <b>Beta</b>",
+  );
+  assert.equal(named.w.document.querySelectorAll("#menu-servers b").length, 0);
+  // The label follows the saved servers without a reload; only text, and only of a sane length.
+  const live = (named.w as any).__clearView.servers;
+  live("Servers");
+  assert.equal(
+    named.w.document.getElementById("menu-servers")!.textContent,
+    "Servers",
+  );
+  live("Servers · <i>Two</i>");
+  assert.equal(named.w.document.querySelectorAll("#menu-servers i").length, 0);
+  live("x".repeat(64));
+  live({ evil: 1 });
+  assert.equal(
+    named.w.document.getElementById("menu-servers")!.textContent,
+    "Servers · <i>Two</i>",
+  );
+  named.dom.window.close();
+  dom.window.close();
+});
+
+test("the page is told the phone's bottom inset and adds only what its own env() lacks to the dock's room", () => {
+  const { dom, w } = page();
+  const root = w.document.documentElement;
+  const sheet = w.document.createElement("style");
+  sheet.textContent = ":root {--tabbar-h:72px}";
+  w.document.head.append(sheet);
+  Object.assign(w, {
+    matchMedia: (q: string) => ({ matches: q.includes("767px") }),
+  });
+  // jsdom has no safe-area env(): the probe reads 0, so the whole native inset is missing.
+  (w as any).__clearView.inset(34);
+  assert.equal(root.style.getPropertyValue("--tabbar-h"), "calc(72px + 34px)");
+  (w as any).__clearView.inset(0);
+  assert.equal(root.style.getPropertyValue("--tabbar-h"), "");
+  // Wider than a phone (an iPad): the site shows its header nav, no dock, and the room stays the site's.
+  Object.assign(w, { matchMedia: () => ({ matches: false }) });
+  (w as any).__clearView.inset(34);
+  assert.equal(root.style.getPropertyValue("--tabbar-h"), "");
+  for (const bad of [NaN, -5, 500, "34px"]) (w as any).__clearView.inset(bad);
+  assert.equal(root.style.getPropertyValue("--tabbar-h"), "");
+  assert.equal(w.document.querySelectorAll("body > div[style]").length, 0); // the probe leaves nothing
+  dom.window.close();
+});
+
+test("the state tells the shell when the account menu covers the dock", async () => {
+  const { dom, w, messages } = page();
+  const menu = w.document.getElementById("account-menu")!;
+  assert.equal(JSON.parse(messages.at(-1)!).menu, false);
+  // jsdom has no :popover-open; a document that has it answers for the open menu.
+  const query = w.document.querySelector.bind(w.document);
+  (w.document as any).querySelector = (q: string) =>
+    q === "[popover]:popover-open" ? menu : query(q);
+  menu.dispatchEvent(new w.Event("toggle"));
+  w.document.dispatchEvent(new w.Event("toggle"));
+  await tick();
+  assert.equal(parseState(messages.at(-1)!, ORIGIN + "/", ORIGIN)!.menu, true);
+  dom.window.close();
+});
+
+test("the state says when the site's sign-in form is on show, and not while the session check runs", async () => {
+  const { dom, w, messages } = page();
+  const seen = () => parseState(messages.at(-1)!, ORIGIN + "/", ORIGIN)!;
+  assert.equal(seen().signIn, false); // both forms hidden: the check is still running
+  w.document.getElementById("view-login")!.hidden = false;
+  await tick();
+  assert.equal(seen().signIn, true);
+  w.document.getElementById("view-login")!.hidden = true;
+  w.document.getElementById("view-setup")!.hidden = false; // the first-run form counts too
+  await tick();
+  assert.equal(seen().signIn, true);
+  assert.equal(
+    parseState(
+      JSON.stringify({ ...JSON.parse(messages.at(-1)!), signIn: "yes" }),
+      ORIGIN + "/",
+      ORIGIN,
+    ),
+    null,
+  );
   dom.window.close();
 });
 

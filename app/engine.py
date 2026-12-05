@@ -799,6 +799,17 @@ class EngineRouter:
             self._both.discard(digest)
             self._rows.pop(digest, None)
 
+    # --- qBittorrent's alone (day 32: the caretaker's set-aside, Undo and settle move a finished download's data) ---
+    async def set_location(self, hashes: list[str], location: str) -> None:
+        """Move finished downloads' data: qBittorrent's call, which the engine's frozen v1 API has no place for. A hash
+        only the opening engine holds (it hands a finished copy over to qBittorrent) is refused before anything moves,
+        and its caller tries again later. Day 32: the router lacked this, so every caretaker set-aside ended in an
+        AttributeError on production (docs/LIBRARY-CARETAKER.md "Day 32")."""
+        held = [h for h in hashes if self.engine_for(h) is self.opening]
+        if held:
+            raise QbitUnavailable("the opening engine still holds this download; it moves once qBittorrent has it")
+        await self.qbittorrent.set_location(hashes, location)
+
     # --- priorities ---
     async def top_priority(self, hashes: list[str]) -> None:
         await self._each(hashes, lambda engine, group: engine.top_priority(group))

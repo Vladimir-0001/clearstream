@@ -40,7 +40,7 @@ record deterministic before/after checks; uncached render speed and production l
 | Phone hero placeholder 72–108 px shorter than the real hero (CLS 0.054) | `.hero.is-loading { min-height: 480px }` under 767 px (measured: iPhone 13 placeholder 372 px vs real 480 px; Pixel 7 470 vs 482). | styles.css Hero |
 | 700 ms hero fade delayed LCP by 0.7–1.3 s | 200 ms. | styles.css Hero |
 | Phones at 3x picked the 1280 px backdrop | `capSizes()` scales each `sizes` length by 2/dpr on screens denser than 2x, so a 390 px 3x phone picks 828 px. | `artAttrs`/`capSizes` in app.js |
-| `.appbar`/`.tabbar` `backdrop-filter: blur(18px)` cost 2.6x compositor time while scrolling | Blur removed; near-opaque backgrounds (0.96 / 0.97). | styles.css Shell, Responsive |
+| `.appbar`/`.tabbar` `backdrop-filter: blur(18px)` cost 2.6x compositor time while scrolling | Blur removed; near-opaque backgrounds (0.96 / 0.97). | styles.css Shell, Responsive; day 31: `.appbar.is-scrolled` is solid (the 0.96 let scrolled buttons ghost through), `docs/IOS-PLAYBACK.md` "Day 31" |
 | Toast host toggled the top layer per toast (39 ms document-wide style recalc per My List toggle) | The host stays shown once shown, until it has to move into a newly opened modal; an empty host is invisible and lets taps through. | `placeToasts` in app.js |
 | Toast Dismiss/Undo 28 px on touch | `@media (pointer: coarse)`: an invisible `::before` gives each a 44 px hit area without changing the toast's size. | styles.css Toasts |
 

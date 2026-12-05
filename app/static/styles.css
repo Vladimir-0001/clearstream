@@ -36,6 +36,10 @@ body[data-auth="out"] #main {
     border-color var(--base) var(--ease);
 }
 
+/* Day 31: app.js sets .is-scrolled once content is under the bar; at 0.96 scrolled buttons ghosted through. */
+.appbar.is-scrolled {
+  background-color:rgb(10 10 12);
+}
 
 .appbar-inner {
   position:relative;
@@ -3109,6 +3113,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   place-items:center;
   background:#000;
   outline:none;
+  touch-action:pan-x pan-y;
 }
 
 .player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error) {
@@ -3131,6 +3136,23 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 /* The held video-shaped frame shares the video's contain fit through rotation (holdStill). */
 .player-stage .player-still {
   pointer-events:none;
+}
+
+/* Day 31, Fill: the picture scaled from its centre to cover the stage (--fill, measured by fillLayout). */
+.player-stage.is-fill {
+  overflow:clip;
+}
+
+.player-stage.is-fill video,
+.player-stage.is-fill .player-still {
+  transform:scale(var(--fill, 1));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .player-stage:not(.is-audio) video,
+  .player-stage .player-still {
+    transition:transform var(--base) var(--ease);
+  }
 }
 
 

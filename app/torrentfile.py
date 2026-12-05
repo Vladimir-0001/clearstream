@@ -121,8 +121,10 @@ def validate_torrent(data: bytes, max_bytes: int) -> TorrentMeta:
     return TorrentMeta(raw_name.decode("utf-8", "replace"), info_hash, total, count)
 
 
-_BTIH_RE = re.compile(r"^(?i:urn:btih:)([0-9a-fA-F]{40}|[A-Z2-7a-z]{32})$")
-_BTMH_RE = re.compile(r"^(?i:urn:btmh:)1220[0-9a-fA-F]{64}$")
+# \Z, not $: "$" also matches before a final newline, so "urn:btih:<40 hex>%0A" passed and its 41 characters reached
+# the base32 branch, whose "Incorrect padding" was a 500 on the magnet routes and a crashed indexer search (day 32 fuzz)
+_BTIH_RE = re.compile(r"^(?i:urn:btih:)([0-9a-fA-F]{40}|[A-Z2-7a-z]{32})\Z")
+_BTMH_RE = re.compile(r"^(?i:urn:btmh:)1220[0-9a-fA-F]{64}\Z")
 
 
 def magnet_params(uri: str) -> list[tuple[str, str]]:
@@ -159,7 +161,10 @@ def validate_magnet(uri: str) -> MagnetMeta:
         xt = unquote(value)
         if key == "xt" and _BTIH_RE.match(xt):
             digest = xt.split(":")[-1]
-            v1.add(digest.lower() if len(digest) == 40 else base64.b32decode(digest.upper()).hex())
+            try:
+                v1.add(digest.lower() if len(digest) == 40 else base64.b32decode(digest.upper()).hex())
+            except ValueError as exc:  # binascii.Error: never past this function, whatever the regex lets through
+                raise InvalidTorrentError("magnet URI has no valid BitTorrent info-hash (xt=urn:btih:...)") from exc
         elif key == "xt" and _BTMH_RE.match(xt):
             v2.add(xt.split(":")[-1].lower())
     if not v1 and not v2:

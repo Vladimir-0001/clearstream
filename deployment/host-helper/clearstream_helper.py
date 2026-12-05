@@ -1202,6 +1202,11 @@ def _answer(helper: Helper, conn: socket.socket, clients: threading.BoundedSemap
 
 def _answer_one(helper: Helper, conn: socket.socket) -> None:
     with conn:
+        if peer_uid(conn) != os.getuid():  # day 32 fuzz: another uid is refused before a byte is read, whatever it sent
+            with contextlib.suppress(OSError):
+                conn.settimeout(10.0)
+                conn.sendall(json.dumps({"ok": False, "error": "refused"}).encode() + b"\n")
+            return
         deadline = time.monotonic() + REQUEST_DEADLINE  # the whole request, not each read (desk review nit)
         raw = b""
         try:

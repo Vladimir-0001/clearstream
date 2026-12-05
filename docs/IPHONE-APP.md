@@ -5,6 +5,144 @@ day 31 it opened two addresses written into its code, the owner's. Now it opens 
 connects it to. This page covers the server's side of that: what the app asks before it saves an address, and how
 Settings hands a phone the address. The app's side is in the mobile README, "Connect the app to your server".
 
+## iPhone app polish (day 31)
+
+The owner, after using the installed app next to the phone browser: it "sucks compared to even the web browser on phone,
+it just looks so much less polished"; the whole page, header included, could be pulled down to show an empty grainy
+area; the bottom bar was "glued to the bottom instead of our floating bar on mobile web"; and "we can use liquid glass
+now for our bottom bar". Then: the native player "is gross and bulky unless we can hide it entirely". Branch
+`t3/iphone-app-polish`, app version 1.0.3.
+
+### Why the app drifted: the page was restyled by the app
+
+`mobile/src/presentation.ts` (written 2026-11-15) inserted CSS rules into the site's stylesheet, and the bridge set more
+styles inline. They were tuned against the day-28 site and never re-synced with the day 29-30 mobile redesign, so every
+website change since then was overridden by an older opinion. Proven in WebKit: with those rules and overrides removed,
+the app's page equals the web's at 320, 390 and 430 px. **The page is now the site's own UI, untouched** ("No
+presentation overrides" below).
+
+### Difference list (app before vs mobile web, screen by screen)
+
+| Where | Difference in the app | Now |
+|---|---|---|
+| Home hero | Boxed and inset with rounded corners; an isolated stacking context washed out the chips; the 40 px glow was clipped and noisy | Fixed: the web's full-bleed hero |
+| Header | Different height, wordmark rewritten (`.brand-name`), download icon hidden | Fixed: the web's header |
+| Shelves and cards | Different type sizes and spacing | Fixed |
+| Movies / TV | Different spacing; the Movies/TV toggle (`#browse-kind`) hidden and replaced by a native segment | Fixed: the web's toggle; no native segment |
+| Account menu | Restyled; Downloads and status hidden | Fixed: all of the web's items, plus **Servers** (the old ⇄ button's job) before Sign out |
+| Settings | Different spacing | Fixed |
+| Bottom bar | Flat, edge to edge, glued to the bottom; different tabs, order and icons (Browse); a sixth ⇄ icon | Fixed: the web's floating bar (below) |
+| Top | A native modal header duplicating the web's | Fixed: removed; the status bar inset is native, nothing else |
+| Page bottom room | `--tabbar-h` forced to 0 | Fixed: the site's own room, plus the phone's home-indicator inset |
+| Pull down | The whole page rubber-banded | Fixed ("Overscroll") |
+| Title sheet | Essentially the same | Kept (nothing to fix) |
+
+### No presentation overrides (the check that catches the next drift)
+
+- The bridge (`src/bridge.ts`) hides only the web's own `#tabbar` (the app draws it natively), adds the Servers item,
+  reports state, and sets `--tabbar-h` to the site's own value plus the phone's missing bottom inset (WKWebView may not
+  report `env(safe-area-inset-bottom)` for a page that runs under the bar; the bridge probes it and adds only what is
+  missing). No rule is inserted, nothing is restyled.
+- **`test/webkit_parity.py`** (by hand: Python Playwright and WebKit, not in CI which has neither) renders the real site in
+  WebKit, once as it runs in the app's WebView without our bridge and once with it, under the site's strict CSP, and
+  fails on any layout or computed-style difference on Home, Movies, My List and the account menu at 320, 390 and 430.
+  It replaced `csp_layout.py` and `visual_fixture.py`, whose assertions encoded the old overrides.
+- **`test/dock.test.ts`** (in CI) reads the site's own `index.html`, `styles.css` and `base.css` and fails if the app's
+  tabs, icons, order, labels or any dock measurement drift from them, if `presentation.ts`, `insertRule`, a `<style` or a
+  native header/segment comes back, or if the shell's overscroll settings change.
+
+### Overscroll
+
+Cause: the WebView had no `bounces={false}`, so WKWebView rubber-banded and the `position: fixed` header rode the
+bounce. Now `bounces={false}` and `overScrollMode="never"`: the page, header and bar never move off the edges and the
+backdrop never shows. **Pull to refresh is not added**: it needs the bounce back (`pullToRefreshEnabled` forces it on),
+which is the complaint. Reload stays in the error screen. One surface colour (`BG = #0a0a0c`, the site's `--bg`) sits under
+the status bar, behind the page and on the error screen.
+
+### The floating bottom bar, in Liquid Glass
+
+`src/tabs.ts` (the site's tabs and measurements as data, tested against the site) and `src/TabBar.tsx`. Shape, position,
+tabs and behaviour are the web's: inset 12 px from the sides and 12 px above the safe area, 60 px high, radius 30; Home,
+Movies, TV Shows, My List, Library; one pill glides under the selected tab (250 ms) and fades on pages with no tab; it
+fades out for dialogs, the account menu, the player, the keyboard and the error screen, and above 767 px the site's
+header nav shows instead. Tabs are accessibility tabs with labels and selected state, 44 pt minimum.
+
+- **iOS 26 and up:** the real material, `GlassView` from `expo-glass-effect` (`glassEffectStyle="regular"`,
+  `colorScheme="dark"`), no fill of our own. Inactive tabs use the site's `--text-2` rather than `--text-3`: the fainter
+  grey is hard to read over a bright poster seen through glass (a recorded legibility decision).
+- **Before iOS 26, and Android:** the web's own solid dock (`rgb(26 26 30 / .95)`, its border and shadow).
+- **Reduce Transparency or Increase Contrast on:** an opaque `#1a1a1e` dock; Increase Contrast also gets a stronger edge
+  and brighter inactive tabs. Both are watched live (`AccessibilityInfo`).
+- **Header: kept as the web's solid bar (decision).** Glass behind a title that scrolls under it would reduce its
+  legibility, the owner asked only for the bottom bar, and the header is the website's.
+- **Servers when signed out (the merge desk's review of #424, B1).** Signed out, the site's header (and so its account
+  menu) is hidden and the dock needs a signed-in page, so Servers would be unreachable: someone who switched to a second
+  server they can't sign in to would be stranded. A small native pill (`ServersPill`, the dock's own material, plug icon
+  and the item's words, at the dock's place) shows exactly then, once the site's sign-in or first-run form is on show (not while
+  the session check runs, so a signed-in phone never sees it flash on a cold start; the bridge reports `signIn`), and steps aside for the keyboard, the player, the error
+  screen (which has its own Servers button) and loading. `test/dock.test.ts` ("guard: a signed-out person always has a
+  way to Servers") fails if signed-out people lose a way to it. In WebKit the signed-out form's lowest control ends at 450, 500 and 588 pt of a 568, 667
+  and 844 pt tall screen (320, 375 and 390 wide), above the pill's top at about 90 pt from the bottom on a notched phone;
+  the pill's real look over it is for the owner's TestFlight to confirm.
+- **The account menu's Servers label follows the saved servers (N1)** without a reload (`__clearView.servers`, called when
+  the badge changes), not only when a page loads.
+- `UIDesignRequiresCompatibility` is not set (it would opt the whole app out of Liquid Glass); `dock.test.ts` guards that.
+
+### The player: the website's own, and why not a native one (decision A)
+
+**What the owner hit (builds 6-7, from the owner's two screenshots, described generically).** Apple's controls (a pill with exit
+fullscreen, Picture in Picture and AirPlay at the top left, volume at the top right, a centre play with 10 s skips, a
+scrubber with times and a menu) drew **under the app's own overlay** (a back chevron, the title and episode label, a
+subtitles button) in the same corners: two control layers at once, with the icons colliding. Causes in
+`NativePlayer.tsx`: `nativeControls` always on; our 4 s chrome timer independent of Apple's own auto-hide; the overlay
+ignored landscape safe areas (`edges=[]`, `left: 16`) so the dark circle buttons sat against the screen edge and, over
+the pillarbox bars, vanished (they looked clipped); and no scrim under the title.
+
+**Options.** (A) The web player everywhere. (B) The native engine with Apple's controls fully disabled and the web
+player's design redrawn natively.
+
+**Decision: A.** B means rebuilding the web player's whole chrome natively (scrubber, skips, speed, audio and subtitle
+menus, up next, credits) and keeping it identical to a website that changes every day; `expo-video` has no AirPlay route
+picker with `nativeControls` off, so B loses a feature the web player has; and B cannot be verified without a device,
+while the chrome being 100% ours is true of A by construction. So the app no longer has a native player:
+`expo-video`, its config plugin and `NativePlayer.tsx`, `player.ts`, `server.ts` and their tests are gone, and the
+bridge no longer defines `__clearView.play`, so the site never hands a film over (`app.js` falls back to its own
+player with greedy warm-ups on, as in builds 4-5). The web player keeps Picture in Picture and AirPlay through its own
+buttons, and sound with the app out of sight comes from `UIBackgroundModes: audio` and `AUDIO_MODE`. The player screen
+keeps the landscape lock, with the status bar hidden and no safe-area padding of ours.
+
+**The named check: "two control layers at once".** Before: two layers (above). After: one, the site's, by construction:
+no `VideoView`, `nativeControls` or `expo-video` anywhere in the app, enforced by `test/dock.test.ts` ("guard: the app
+has no native player"). Not verified here: a real film in the web player inside the app (no iPhone, no film in the
+fixture; a landscape render of the player frame with no film proves nothing).
+
+### Verified here, and what only the owner's TestFlight can confirm
+
+Verified: `npm test` (42 of 42), `tsc --noEmit`, `expo install --check`, `expo-doctor` (20 of 20), the iOS export bundles,
+and `test/webkit_parity.py` at 320, 390 and 430 px (WebKit on Linux, the engine of WKWebView). Before/after montages
+(app before, app after, website) of Home, Home scrolled, Movies, the account menu and a 430 px Home; the "after" ones show
+the web's own dock as a stand-in, because Liquid Glass cannot render in WebKit-Linux. No Mac or simulator was available.
+
+Only the owner's phone can confirm: the real Liquid Glass look and its legibility over posters; WKWebView's
+`env(safe-area-inset-bottom)` (the bridge's probe is the safeguard); that the grainy banding is gone (not reproducible
+on WebKit-Linux; plausibly the clipped 40 px glow inside the old isolated rounded hero, which no longer exists); that
+rubber-banding is gone; and in the web player, Picture in Picture, AirPlay, the lock screen and sound out of sight.
+
+### Shipping it: a new binary
+
+`expo-glass-effect` and `react-native-svg` are native modules, and `expo-video` is removed, so this needs a new build:
+`app.json` `version` is 1.0.3 and `runtimeVersion` follows it, so **1.0.2 binaries never receive this JavaScript and show
+none of it until 1.0.3 is built and uploaded** (`npm run ios:build`, then `scripts/asc-upload.mjs`; mobile README). It is
+prepared and **not uploaded**: that waits for the lead's go-ahead. Until then production's app plays in the web player
+through the server's `CLEARSTREAM_APP_PLAYER` switch, so builds 6-7 stop reaching Apple's player.
+
+**The server switch is off in code now** (`app/config.py` `app_player` and the identity answer's `app_player`, signed out
+too: both `false`; `tests/test_d32_app_player.py`), so no deploy can turn Apple's player back on by forgetting an
+environment line, and nothing shows a native player before sign-in. **The desk can delete the compose line
+`CLEARSTREAM_APP_PLAYER=false` once this PR is deployed**: the default is the same value. The page side stays as an
+unreachable fallback (1.0.3's bridge has no `__clearView.play`, so even `true` hands no film to the new app, only to
+builds 6-7).
+
 ## `GET /api/app/hello`: "is this a Clearstream?"
 
 No sign-in, like `/healthz`. The answer is `{"app": "clearstream", "version": "1.0.0"}` and nothing else: no library,
@@ -72,6 +210,10 @@ finder-like penalty slightly differently); every mask is a valid code, and the t
   change. TV web: 363 of 363.
 
 ## The app's own player: the page's side (day 32)
+
+> **Superseded on day 31 by "The player" above: the app no longer has a native player.** `app.js`'s hand-off stays in
+> the site (it only fires when `__clearView.play` exists, and the app's bridge no longer defines it), so the website
+> plays every film itself. Kept below as history.
 
 From the app's build 6 (1.0.2) a film plays in Apple's player inside the app, with Picture in Picture by itself, the
 lock screen and AirPlay. The app's side and the whole message flow are in the mobile README, "Native player". The
@@ -177,7 +319,7 @@ first frame.
   **N7** doesn't hold: openPlayer's first line already routes outside artwork through `/api/entertainment/art` (a
   guard test pins it).
 
-**The server's switch for the app's player:** `CLEARSTREAM_APP_PLAYER` (`app/config.py`, on by default). Off, every
+**The server's switch for the app's player:** `CLEARSTREAM_APP_PLAYER` (`app/config.py`; on by default until day 31, off by default since). Off, every
 identity answer says `app_player: false`, app.js hands no film to the app and greedy comes back for build 6; nothing
 in the app needs to change.
 
