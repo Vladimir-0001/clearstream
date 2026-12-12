@@ -1,0 +1,60 @@
+name: It was slow
+description: Play took too long to start, the picture stalled, or a page dragged
+labels: ["slow"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fast starts are the whole point, so a slow one is a bug. Rough numbers are fine ("about 10 seconds").
+        Please don't post addresses, account names, tokens or titles from your own library.
+  - type: dropdown
+    id: what
+    attributes:
+      label: What was slow
+      options:
+        - Pressing Play until the picture moved
+        - Seeking or skipping
+        - Stalls or buffering while watching
+        - Picking up on another screen
+        - Opening the app or a page
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: how_long
+    attributes:
+      label: About how long did it take?
+      placeholder: e.g. 12 seconds, or "never started"
+    validations:
+      required: true
+  - type: dropdown
+    id: file
+    attributes:
+      label: Was the film already in your library?
+      options:
+        - Yes, a file already on my server
+        - No, it was being fetched
+        - Not sure
+  - type: textarea
+    id: where
+    attributes:
+      label: Where were you watching?
+      description: The screen or app (browser, iPhone, Android, TV), at home or away, Wi-Fi or mobile data.
+    validations:
+      required: true
+  - type: textarea
+    id: server
+    attributes:
+      label: Your server
+      description: CPU, GPU if any, RAM, and where the films are stored (local disk, NAS share, USB drive).
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: On newer versions, Settings → About → **Report a problem** fills this in (no titles, names or addresses). Otherwise paste your version and platform. Optional.
+      render: text
+  - type: textarea
+    id: stats
+    attributes:
+      label: Playback stats
+      description: Optional. The player's "stats for nerds" panel (docs/PLAYBACK-STATS.md), pasted or as a screenshot.

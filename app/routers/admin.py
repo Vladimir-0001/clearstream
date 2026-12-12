@@ -6,15 +6,17 @@ watching what, and let the administrator create, disable, reset or remove member
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import sqlite3
 import time
 from pathlib import PurePosixPath
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from app import connectors, family, titleindex
+from app import connectors, family, ratings, smartget, titleindex
 from app.attribution import record, record_done, retire_owner
 from app.deps import AdminCsrfDep, AdminDep, StateDep
 from app.display import display_title
@@ -23,6 +25,7 @@ from app.routers.torrents import invalidate_downloads_view
 from app.security import MIN_PASSWORD_LENGTH
 from app.stepup import RecentAuthDep, require_recent_auth
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 INFO_HASH = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 Username = Annotated[str, Path(min_length=1, max_length=128)]
@@ -36,6 +39,9 @@ class NewAccount(BaseModel):
 class AccountChange(BaseModel):
     disabled: bool | None = None
     password: str | None = Field(default=None, min_length=MIN_PASSWORD_LENGTH, max_length=1024)
+    # Day 36 (docs/PARENTAL.md): "Ratings allowed", set by the administrator only (this route is theirs): "kids",
+    # "older", "teens" or "all". A member can't reach it, so nobody can lift their own limit.
+    ratings: Literal["kids", "older", "teens", "all"] | None = None
 
 
 def _per_user(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any]:
@@ -106,6 +112,7 @@ async def accounts(state: StateDep, _: AdminDep) -> dict[str, Any]:
             "watched_seconds": round(w[3] or 0) if w else 0,
             "last_watched_at": w[4] if w else None,
             "downloads": downloads.get(username, {"count": 0, "active": 0, "size": 0}),
+            "ratings": "all" if role == "admin" else ratings.level_of(state, username),
         }
 
     return {
@@ -113,6 +120,8 @@ async def accounts(state: StateDep, _: AdminDep) -> dict[str, Any]:
         + [account(m["username"], "member", bool(m["disabled"])) for m in members],
         "unattributed_downloads": unattributed,
         "errors": errors,
+        "ratings_pin": ratings.pin_set(state),  # day 36: whether a PIN opens a member's tile on a restricted device
+        "ratings_source": connectors.of(state).ready("tmdb"),  # day 36: no TMDB, no ratings: a limit then hides all
     }
 
 
@@ -261,7 +270,7 @@ def change_account(
     username: Username, body: AccountChange, request: Request, state: StateDep, session: AdminCsrfDep
 ) -> Response:
     _not_admin(state, username)
-    if body.password is not None:
+    if body.password is not None or body.ratings is not None:
         require_recent_auth(request, state, session)  # a password reset needs the admin's own password (stepup.py)
     try:
         if body.password is not None:
@@ -273,10 +282,39 @@ def change_account(
             if body.disabled:
                 titleindex.forget(state, username)  # day 24: as the reset above
             record(state.db, session.username, "disable-account" if body.disabled else "enable-account", username)
+        if body.ratings is not None:
+            if not state.auth.account_exists(username):
+                raise LookupError("No such account")
+            try:
+                ratings.set_level(state, username, body.ratings)
+            except sqlite3.Error as exc:  # round 4 review: a busy database saved nothing; a 4xx's words are shown
+                log.warning("ratings level not saved (busy database)")
+                raise HTTPException(409, "Couldn’t save that just now. Try again.") from exc
+            record(state.db, session.username, "set-ratings", username, body.ratings)  # the level, not a title
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    return Response(status_code=204)
+
+
+class RatingsPin(BaseModel):
+    pin: str | None = Field(default=None, max_length=8)  # six to eight digits (review M2); None clears it
+
+
+@router.put("/ratings-pin", status_code=204, response_class=Response)
+def set_ratings_pin(body: RatingsPin, request: Request, state: StateDep, session: AdminCsrfDep) -> Response:
+    """Day 36 (docs/PARENTAL.md "The lock"): the household PIN that opens a member's tile on a device where someone with
+    a ratings level is (the administrator's password still opens every tile; the PIN never opens the administrator's).
+    Setting or clearing it asks for the administrator's own password (stepup.py), as a password reset does."""
+    require_recent_auth(request, state, session)
+    try:
+        ratings.set_pin(state, body.pin or None)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if state.login_guard is not None:  # round 3: saving the PIN again ends a pause from wrong PINs at once
+        state.login_guard.clear(ratings.PIN_GUARD)
+    record(state.db, session.username, "set-ratings-pin" if body.pin else "clear-ratings-pin", "")
     return Response(status_code=204)
 
 
@@ -300,6 +338,7 @@ def delete_account(username: Username, state: StateDep, session: RecentAuthDep) 
     # inherit the right to pause or remove them (round-2 security audit).
     retire_owner(state.db, username)
     titleindex.forget(state, username)  # day 24: a new account of the same name starts with none
+    ratings.forget(state, username)  # day 36: and with no level
     invalidate_downloads_view()
     record(state.db, session.username, "delete-account", username)
     return Response(status_code=204)
@@ -377,3 +416,27 @@ async def change_family(change: FamilyChange, state: StateDep, session: AdminCsr
 
     await asyncio.to_thread(write)
     return {"show_adult": change.show_adult, "words": FAMILY_WORDS}
+
+
+class SmartGetChange(BaseModel):
+    enabled: bool
+    per_night: int = Field(6, ge=0, le=20)
+
+
+@router.get("/smart-get")
+async def smart_get_setting(state: StateDep, _: AdminDep) -> dict[str, Any]:
+    """docs/FOLLOW-SHOWS.md "Smart Auto-get": the household switch (on) and the grabs an account may get a night."""
+    return await asyncio.to_thread(smartget.service(state).config)
+
+
+@router.put("/smart-get")
+async def change_smart_get(change: SmartGetChange, state: StateDep, session: AdminCsrfDep) -> dict[str, Any]:
+    """Turn smart Auto-get on or off for everyone and set its nightly cap (administrator only, CSRF)."""
+
+    def write() -> dict[str, Any]:
+        cfg = smartget.service(state).set_config(change.enabled, change.per_night)
+        record_done(state.db, session.username, "smartget.change", "on" if cfg["enabled"] else "off",
+                    f"{cfg['per_night']} a night")
+        return cfg
+
+    return await asyncio.to_thread(write)

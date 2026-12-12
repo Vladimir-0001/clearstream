@@ -20,7 +20,7 @@ object DecoderRetry {
     )
 
     /** The words while the NAS starts the conversion; they go with its first picture. */
-    const val WORDS = "This device couldn't play this film's picture. Asking your NAS to convert it…"
+    const val WORDS = "This device couldn't play this film's picture. Asking your library to convert it…"
 
     /**
      * Ask for the conversion: a decoder failure ([errorCode]) on a film the NAS plays through a session ([mode] not

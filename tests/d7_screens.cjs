@@ -3,7 +3,7 @@
 // S1  U7-3: the "Playing on too many screens" card names the screen that took over and offers "Play here instead",
 //     which asks the server to give the place back (POST /api/media/screens/take-back) and then starts here again.
 // S2  an older server (no /screens/taken), or none recorded: the day-3 card with Try again, as before.
-// S3  a re-encode another account needed is still "The NAS is converting other films", and asks nothing more.
+// S3  a re-encode another account needed is still "Your library is converting other films", and asks nothing more.
 // P1  U7-7: the pack chooser no longer says an episode waits for the whole download.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -75,11 +75,11 @@ test('S2. an older server, or no screen recorded: the day-3 card, with Try again
 });
 
 test('S3. another account’s re-encode is no screen limit and asks nothing more', async () => {
-  const words = 'The NAS converts 2 films at once, and another account needed one, so the film converting here was stopped.';
+  const words = 'Your library converts 2 films at once, and another account needed one, so the film converting here was stopped.';
   const t = refusedPlayer(words, { text: TAKEN, holds: true, ago: 1 });
   await t.open();
   await t.answer();
-  assert.equal(t.card().title, 'The NAS is converting other films');
+  assert.equal(t.card().title, 'Your library is converting other films');
   assert.deepEqual(t.asked, []);
 });
 

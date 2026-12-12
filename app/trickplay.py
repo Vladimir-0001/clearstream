@@ -25,8 +25,10 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +56,21 @@ FAILED_MARK_DAYS = 7  # a file that could not be rendered is retried after this 
 WORK_STALE_DAYS = 7
 WANTED_MAX = 200
 BIF_MAGIC = b"\x89BIF\r\n\x1a\n"
+BIF_BATCH = 8  # sprite sheets untiled per ffmpeg call (cuts 36 sequential spawns on a 2.5 h film to ~5)
+_bif_locks: dict[str, threading.Lock] = {}
+_bif_locks_guard = threading.Lock()
+
+
+def _bif_lock(directory: Path) -> threading.Lock:
+    key = str(directory)
+    with _bif_locks_guard:
+        lock = _bif_locks.get(key)
+        if lock is None:
+            if len(_bif_locks) > 128:
+                for old in [k for k, held in list(_bif_locks.items()) if not held.locked()]:
+                    del _bif_locks[old]
+            lock = _bif_locks[key] = threading.Lock()
+        return lock
 
 
 class Unavailable(RuntimeError):
@@ -253,31 +270,49 @@ def split_jpegs(blob: bytes) -> list[bytes]:
     return frames
 
 
-def build_bif(directory: Path) -> Path:
-    """Cut the sheets back into frames and pack them as ``hd.bif`` (once; blocking)."""
+def build_bif(directory: Path, *, busy: Callable[[], str | None] | None = None) -> Path:
+    """Cut the sheets back into frames and pack them as ``hd.bif`` (once; blocking, deduplicated per folder).
+
+    Processes sheets in batches of ``BIF_BATCH`` per ffmpeg invocation and checks ``busy()`` between batches
+    so live playback is never contended with by a multi-dozen ffmpeg storm."""
     target = directory / "hd.bif"
     if target.is_file():
         return target
-    data = manifest(directory)
-    if data is None:
-        raise Unavailable("No thumbnails for this file yet")
-    frames: list[bytes] = []
-    for sheet in range(int(data["sheets"])):
-        result = subprocess.run(  # noqa: S603 - fixed arguments, our own files
-            [*_low_priority(), shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
-             "-protocol_whitelist", "file", "-i", str(directory / f"{sheet}.jpg"), "-vf", f"untile={COLUMNS}x{ROWS}",
-             "-q:v", str(QUALITY),
-             "-f", "image2pipe", "-c:v", "mjpeg", "-"],
-            capture_output=True, timeout=120, check=False)
-        if result.returncode != 0:
-            raise Unavailable("Could not build the BIF file")
-        frames += split_jpegs(result.stdout)
-    frames = frames[: int(data["count"])]
-    fd, temporary = tempfile.mkstemp(prefix="hd-", suffix=".part", dir=directory)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(pack_bif(frames, int(data["interval"])))
-    Path(temporary).replace(target)
-    return target
+    with _bif_lock(directory):
+        if target.is_file():
+            return target
+        data = manifest(directory)
+        if data is None:
+            raise Unavailable("No thumbnails for this file yet")
+        sheets = int(data["sheets"])
+        count = int(data["count"])
+        frames: list[bytes] = []
+        exe = shutil.which("ffmpeg") or "ffmpeg"
+        for start in range(0, sheets, BIF_BATCH):
+            if busy is not None and (reason := busy()):
+                raise Deferred(reason)
+            batch = min(BIF_BATCH, sheets - start)
+            result = subprocess.run(  # noqa: S603 - fixed arguments, our own files
+                [*_low_priority(), exe, "-hide_banner", "-nostdin", "-loglevel", "error",
+                 "-framerate", "1", "-start_number", str(start), "-protocol_whitelist", "file",
+                 "-i", str(directory / "%d.jpg"), "-vf", f"untile={COLUMNS}x{ROWS}",
+                 "-frames:v", str(batch * PER_SHEET), "-q:v", str(QUALITY),
+                 "-f", "image2pipe", "-c:v", "mjpeg", "-"],
+                capture_output=True, timeout=120, check=False)
+            if result.returncode != 0:
+                raise Unavailable("Could not build the BIF file")
+            frames += split_jpegs(result.stdout)
+        frames = frames[:count]
+        fd, temporary = tempfile.mkstemp(prefix="hd-", suffix=".part", dir=directory)
+        temp_path = Path(temporary)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(pack_bif(frames, int(data["interval"])))
+            temp_path.replace(target)
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return target
 
 
 class Renderer:
@@ -304,42 +339,76 @@ class Renderer:
         return done / self.chunks
 
     async def _run(self, args: list[str]) -> tuple[int, str]:
-        self.process = await asyncio.create_subprocess_exec(
+        proc = await asyncio.create_subprocess_exec(
             *_low_priority(), *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        self.process = proc
+        err = proc.stderr
         started = time.monotonic()
+
+        async def drain() -> bytes:
+            assert err is not None
+            tail = b""
+            while chunk := await err.read(65536):
+                tail = (tail + chunk)[-8192:]
+            return tail
+
+        drain_task = asyncio.create_task(drain())
+        wait_task = asyncio.create_task(proc.wait())
+        play_task: asyncio.Task[bool] | None = None
         try:
-            while True:
-                try:
-                    await asyncio.wait_for(asyncio.shield(self.process.wait()), BUSY_CHECK)
-                    break
-                except asyncio.TimeoutError:
+            with health.watch_play() as play_ev:
+                while not wait_task.done():
+                    if self.busy is not None and (play_task is None or play_task.done()):
+                        play_task = asyncio.create_task(play_ev.wait())
+                    watching: set[asyncio.Task[Any]] = {wait_task}
+                    if play_task is not None:
+                        watching.add(play_task)
+                    done, _pending = await asyncio.wait(watching, timeout=BUSY_CHECK,
+                                                        return_when=asyncio.FIRST_COMPLETED)
+                    if wait_task in done:
+                        break
+                    if play_task is not None and play_task in done:
+                        play_task = None
+                        play_ev.clear()  # clear before busy() so a wakeup during busy() is never lost
+                        if self.busy is not None and (reason := await asyncio.to_thread(self.busy)):
+                            raise Deferred(reason) from None
+                        continue
                     if time.monotonic() - started > CHUNK_TIMEOUT:
                         raise Unavailable("Rendering thumbnails took too long") from None
                     if self.busy is not None and (reason := await asyncio.to_thread(self.busy)):
                         raise Deferred(reason) from None
-            stderr = (await self.process.stderr.read()).decode(errors="replace") if self.process.stderr else ""
-            return int(self.process.returncode or 0), stderr[-2000:]
+            stderr = (await drain_task).decode(errors="replace")
+            return int(proc.returncode or 0), stderr[-2000:]
         finally:
-            if self.process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    self.process.kill()
-                await self.process.wait()
-            self.process = None
+            try:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await wait_task
+            finally:
+                if play_task is not None and not play_task.done():
+                    play_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await play_task
+                if not wait_task.done():
+                    wait_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await wait_task
+                if not drain_task.done():
+                    drain_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await drain_task
+                self.process = None
 
-    async def _chunk(self, c: int) -> None:
-        first = c * CHUNK_FRAMES
-        count = min(CHUNK_FRAMES, self.count - first)
-        for name in (f"{i:06d}.jpg" for i in range(first, first + count)):
-            (self.frames / name).unlink(missing_ok=True)
-        while True:
-            args = chunk_args(self.path, first * INTERVAL, count, first, self.frames, self.info, cuda=self.cuda)
-            code, stderr = await self._run(args)
-            made = [i for i in range(first, first + count) if (self.frames / f"{i:06d}.jpg").is_file()]
-            if made or not self.cuda:
-                break
-            # NVDEC refused this file (or the driver failed): the CPU renders the rest of it.
-            log.info("trickplay gpu decode failed; using the cpu", extra={"error": stderr[-300:]})
-            self.cuda, self.encoder = False, "cpu"
+    def _clear_chunk_frames(self, first: int, count: int) -> None:
+        for i in range(first, first + count):
+            (self.frames / f"{i:06d}.jpg").unlink(missing_ok=True)
+
+    def _made_frames(self, first: int, count: int) -> list[int]:
+        return [i for i in range(first, first + count) if (self.frames / f"{i:06d}.jpg").is_file()]
+
+    def _finish_chunk(self, c: int, first: int, count: int, made: list[int], code: int, stderr: str) -> None:
         if not made:
             if first and (self.frames / f"{first - 1:06d}.jpg").is_file():
                 made = [first - 1]  # the very end of a file often has no keyframe: repeat the last frame
@@ -355,19 +424,26 @@ class Renderer:
                 shutil.copyfile(last, current)
         (self.work / f"chunk-{c}.done").write_text("")
 
-    async def render(self) -> Path:
-        self.frames.mkdir(parents=True, exist_ok=True)
-        for c in range(self.chunks):
-            if not (self.work / f"chunk-{c}.done").exists():
-                await self._chunk(c)
-        out = self.work / "out"
+    async def _chunk(self, c: int) -> None:
+        first = c * CHUNK_FRAMES
+        count = min(CHUNK_FRAMES, self.count - first)
+        await asyncio.to_thread(self._clear_chunk_frames, first, count)
+        while True:
+            args = chunk_args(self.path, first * INTERVAL, count, first, self.frames, self.info, cuda=self.cuda)
+            code, stderr = await self._run(args)
+            made = await asyncio.to_thread(self._made_frames, first, count)
+            if made or not self.cuda:
+                break
+            # NVDEC refused this file (or the driver failed): the CPU renders the rest of it.
+            log.info("trickplay gpu decode failed; using the cpu", extra={"error": stderr[-300:]})
+            self.cuda, self.encoder = False, "cpu"
+        await asyncio.to_thread(self._finish_chunk, c, first, count, made, code, stderr)
+
+    def _prepare_out(self, out: Path) -> None:
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir()
-        sheets = math.ceil(self.count / PER_SHEET)
-        for s in range(sheets):
-            code, stderr = await self._run(sheet_args(self.frames, s * PER_SHEET, out / f"{s}.jpg"))
-            if code != 0 or not (out / f"{s}.jpg").is_file():
-                raise Unavailable(f"Could not assemble thumbnail sheets: {stderr.strip()[-200:]}")
+
+    def _finalize(self, out: Path, sheets: int) -> Path:
         (out / "index.json").write_text(json.dumps({
             "version": VERSION, "interval": INTERVAL, "width": WIDTH, "height": HEIGHT, "columns": COLUMNS,
             "rows": ROWS, "count": self.count, "sheets": sheets, "duration": self.duration,
@@ -378,6 +454,20 @@ class Renderer:
         out.replace(final)
         shutil.rmtree(self.work, ignore_errors=True)
         return final
+
+    async def render(self) -> Path:
+        await asyncio.to_thread(self.frames.mkdir, parents=True, exist_ok=True)
+        for c in range(self.chunks):
+            if not await asyncio.to_thread((self.work / f"chunk-{c}.done").exists):
+                await self._chunk(c)
+        out = self.work / "out"
+        await asyncio.to_thread(self._prepare_out, out)
+        sheets = math.ceil(self.count / PER_SHEET)
+        for s in range(sheets):
+            code, stderr = await self._run(sheet_args(self.frames, s * PER_SHEET, out / f"{s}.jpg"))
+            if code != 0 or not await asyncio.to_thread((out / f"{s}.jpg").is_file):
+                raise Unavailable(f"Could not assemble thumbnail sheets: {stderr.strip()[-200:]}")
+        return await asyncio.to_thread(self._finalize, out, sheets)
 
 
 # ----- the service
@@ -494,8 +584,7 @@ class TrickplayService:
                 return None  # the sweep only fills free space; it never evicts what people used
             await asyncio.to_thread(evict, self.base, self.budget(), keep={key}, need=estimate)
         found = await gpu.ready()
-        cuda = found.decode and (info.get("video") or {}).get("pix_fmt") in gpu.GPU_DECODE.get(
-            str((info.get("video") or {}).get("codec")), set())
+        cuda = gpu.can_decode(found, info.get("video"))
         renderer = Renderer(self.base, key, path, info, cuda=cuda, busy=lambda: health.busy(self.state))
         self.current = (media_id, renderer)
         started = time.monotonic()
@@ -540,7 +629,7 @@ class TrickplayService:
                     self._retry[media_id] = time.monotonic() + RETRY_FAILED
                     self.wanted.pop(media_id, None)
                     if not isinstance(exc, OSError):
-                        mark_failed(self.base, cache_key(row), str(exc))
+                        await asyncio.to_thread(mark_failed, self.base, cache_key(row), str(exc))
             await asyncio.sleep(PAUSE_SECONDS)
         return rendered
 

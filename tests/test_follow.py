@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import follow
+from app import display, follow
 from app.entertainment import Episode, Title
 from app.routers import torrents as torrent_routes
 
@@ -254,6 +254,146 @@ def test_new_episodes_until_started(authed, fs):
     assert old != new
     assert authed.put(f"/api/playback/{new}", json={"position": 60, "duration": 2700}).status_code in (200, 204)
     assert authed.get("/api/follows/new").json() == []
+
+
+def pack_in_library(state, episodes, *, mtime=None):
+    """A season pack landed: one library file per episode, all at once. Returns {episode: media id}."""
+    return {e: library_file(state, f"Breaking Bad/Season 1/Breaking.Bad.S01E{e:02d}.1080p.mkv", mtime)
+            for e in episodes}
+
+
+def test_a_season_pack_is_one_new_card_with_a_count(authed, fs):
+    """The owner (day 31): a downloaded series filled Home's New episodes with one card per episode. The same
+    answer is one entry per show: how many, which is next to watch (the first), and its words."""
+    fs.title = show([(1, e, day(-3)) for e in range(1, 9)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    ids = pack_in_library(fs.state, range(3, 9))
+    one = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert len(one) == 1, one  # before: the grouped answer didn't exist and the plain one had 6
+    row = one[0]
+    assert (row["title_id"], row["title"], row["count"]) == (SHOW, "Breaking Bad", 6)
+    assert (row["season"], row["episode"], row["episode_title"], row["media"]["id"]) == (1, 3, "Episode 3", ids[3])
+    assert row["words"] == "6 new episodes · S1 E3–E8"
+    assert row["in_continue"] is False
+    # The sheet's own per-episode list (the "New" labels) and Settings' counts are unchanged.
+    assert {(i["season"], i["episode"]) for i in authed.get("/api/follows/new").json()} == {(1, e) for e in range(3, 9)}
+    assert {(n["season"], n["episode"]) for n in authed.get(f"/api/follows/{SHOW}").json()["new"]} == \
+        {(1, e) for e in range(3, 9)}
+
+
+def test_one_new_episode_keeps_its_own_words(authed, fs):
+    fs.title = show([(1, 1, day(-3)), (1, 2, day(-1))])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    pack_in_library(fs.state, [2])
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert (row["count"], row["words"]) == (1, "S1 E2 · Episode 2")
+
+
+def test_gaps_say_how_many_but_not_a_range(authed, fs):
+    fs.title = show([(1, e, day(-3)) for e in range(1, 9)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    pack_in_library(fs.state, [3, 4, 7])
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert (row["count"], row["episode"], row["words"]) == (3, 3, "3 new episodes")
+
+
+def test_a_watched_episode_is_not_counted_and_its_show_is_marked_as_in_continue_watching(authed, fs, monkeypatch):
+    """Rule 2: a show already in Continue watching is flagged, so Home leaves it out of New episodes and hints on
+    its Continue card instead. Episodes the person started never count (guard: the rule's meaning is kept)."""
+    from app.routers import playback
+
+    fs.title = show([(1, e, day(-3)) for e in range(1, 9)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    ids = pack_in_library(fs.state, range(1, 9))
+    assert authed.put(f"/api/playback/{ids[1]}", json={"position": 600, "duration": 2700}).status_code in (200, 204)
+    in_continue = {"yes": True}
+
+    async def watching(state, username, reuse=0.0):
+        card = SimpleNamespace(display={"kind": "series", "title_id": SHOW} if in_continue["yes"] else None)
+        return [card], []
+
+    monkeypatch.setattr(playback, "_watching", watching)
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert (row["count"], row["episode"], row["in_continue"]) == (7, 2, True)  # E1 was started: not new, not next
+    in_continue["yes"] = False
+    assert authed.get("/api/follows/new", params={"group": "show"}).json()[0]["in_continue"] is False
+
+
+def test_a_started_episode_puts_its_show_in_continue_watching_by_the_title_id(authed, fs):
+    """The real rows, no stand-in for Continue's read: the show's own title id (the one Home's Continue card carries
+    as data-show) is what marks it, and another show's resume doesn't."""
+    fs.title = show([(1, e, day(-3)) for e in range(1, 5)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    ids = pack_in_library(fs.state, range(1, 5))
+    # The library names its files from the catalog's cache (the title sheet was opened once), as it does for real.
+    videos = [{"season": 1, "episode": e, "title": f"Episode {e}", "released": day(-3)} for e in range(1, 5)]
+    fs.state.entertainment._write_cache(f"/meta/series/{SHOW}.json", {"meta": {
+        "id": SHOW, "name": "Breaking Bad", "type": "series", "year": "2008", "releaseInfo": "2008", "videos": videos}})
+    display._cache.clear()  # describe keeps its answers per (media id, path) across tests
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert (row["count"], row["in_continue"]) == (4, False)
+    assert authed.put(f"/api/playback/{ids[1]}", json={"position": 600, "duration": 2700}).status_code in (200, 204)
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert row["title_id"] == SHOW and row["in_continue"] is True, row
+    resume = [r for r in authed.get("/api/playback").json() if r["media"]["id"] == ids[1]]
+    assert resume and resume[0]["display"]["title_id"] == row["title_id"]  # the id the Continue card hints by
+
+
+def test_a_show_in_the_next_up_list_is_in_continue_watching_too(authed, fs, monkeypatch):
+    from app.routers import playback
+
+    fs.title = show([(1, e, day(-3)) for e in range(1, 4)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    pack_in_library(fs.state, [2, 3])
+
+    async def watching(state, username, reuse=0.0):
+        return [], [SimpleNamespace(title={"id": SHOW})]
+
+    monkeypatch.setattr(playback, "_watching", watching)
+    assert authed.get("/api/follows/new", params={"group": "show"}).json()[0]["in_continue"] is True
+
+
+def test_a_slow_continue_watching_never_holds_up_the_row(authed, fs, monkeypatch):
+    """Continue watching's own read failing or lagging costs only the de-duplication, never the row."""
+    import asyncio
+
+    from app.routers import playback
+
+    fs.title = show([(1, e, day(-3)) for e in range(1, 4)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    pack_in_library(fs.state, [2, 3])
+    monkeypatch.setattr(follow, "CONTINUE_WAIT", 1.0)
+
+    async def stuck(state, username, reuse=0.0):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(playback, "_watching", stuck)
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert (row["count"], row["in_continue"]) == (2, False)
+
+    async def broken(state, username, reuse=0.0):
+        raise RuntimeError("the database is busy")
+
+    monkeypatch.setattr(playback, "_watching", broken)
+    assert authed.get("/api/follows/new", params={"group": "show"}).json()[0]["count"] == 2
+
+
+def test_more_than_thirty_new_episodes_are_all_counted(authed, fs):
+    """The plain list stops at 30 (newest first); a show's count must not."""
+    fs.title = show([(1, e, day(-3)) for e in range(1, 41)])
+    follow_show(authed)
+    followed_days_ago(fs.state, 5)
+    pack_in_library(fs.state, range(1, 41))
+    assert len(authed.get("/api/follows/new").json()) == 30
+    (row,) = authed.get("/api/follows/new", params={"group": "show"}).json()
+    assert (row["count"], row["episode"], row["words"]) == (40, 1, "40 new episodes · S1 E1–E40")
 
 
 def test_unfollow_stops_new_fetches(authed, fs):

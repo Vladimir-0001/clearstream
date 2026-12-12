@@ -175,7 +175,7 @@ test('M1. closing the player destroys the feed (its memory freed)', async () => 
 // ---------- B2: tools 2's cut1, playing on from the buffer
 
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
-const QUIET = 'Nothing is arriving from your NAS. Waiting for the connection…';
+const QUIET = 'Nothing is arriving. Waiting for the connection…';
 const still = (t) => t.elements.find((e) => e.tag === 'canvas' && /player-still/.test(e.attrs.class ?? ''));
 const stageOf = (t) => t.elements.filter((e) => /(^|\s)player-stage(\s|$)/.test(e.attrs.class ?? '')).at(-1);
 // tests/d17_words.cjs's cutFilm: a converted film playing at 10:25 (25 s into its load) with 30 s buffered.

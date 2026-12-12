@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
 
-const WAITING = 'Nothing is arriving from your NAS. Waiting for the connection…';
+const WAITING = 'Nothing is arriving. Waiting for the connection…';
 
 // ---------- W1: an ended playlist has no heartbeat
 
@@ -43,7 +43,7 @@ test('W1. an ended playlist, the next fragment\'s first byte 4 s late: no "nothi
 // Day 16, player 2 (U16-6): which words, the player's /healthz probe says; the fake NAS answers it: the NAS's.
 test('W1. guard: a live playlist that stopped answering, the same fragment: the words still come (day 14, player 2)', async () => {
   const { seen } = await hiccup({ live: true });
-  assert.ok(seen.slice(0, 3).includes('Your NAS is taking a while to answer. Still loading…'), `within 3 s: ${JSON.stringify(seen)}`);
+  assert.ok(seen.slice(0, 3).includes('Your library is slow to answer. Still loading…'), `within 3 s: ${JSON.stringify(seen)}`);
 });
 
 // ---------- W2: the native fullscreen Pause during a re-attach

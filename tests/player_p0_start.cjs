@@ -121,7 +121,7 @@ test('a retry before the first frame is "Trying again…", never "Reconnecting�
   const busy = setup();
   await busy.open();
   busy.requests[0].reject(Object.assign(new Error('busy'), { status: 503 })); await busy.flush();
-  assert.equal(busy.status(), 'The NAS is busy with other films. Starting in a moment…', 'a real server fact keeps its words');
+  assert.equal(busy.status(), 'Your library is busy with other films. Starting in a moment…', 'a real server fact keeps its words');
   // Day-2 review fix: this screen's own first start still under way (transcode.account_room) is no other film.
   const own = setup();
   await own.open();

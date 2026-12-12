@@ -36,7 +36,7 @@ from tests.test_d6_review_server import _DB, COPIED_HEVC, MIME, PATH, STAMP
 from tests.test_d7_stall import hold_write_lock, sessions
 
 REPO = Path(__file__).resolve().parents[1]
-DISK_WORDS = "Your NAS is busy writing to its disk. Try again in a moment."
+DISK_WORDS = "Your library is busy writing to its disk. Try again in a moment."
 
 
 # ----- 1. a TV's approval survives a session write the disk held up

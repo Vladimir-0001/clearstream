@@ -22,7 +22,7 @@ const low = (r) => /[?&]quality=low(&|$)/.test(r.path);
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
 const HOLD = /Building up (\d+) s so it stops less often: (\d+) s ready\./;
 const SLOW = /slower than this film needs/;
-const QUIET = /Your NAS is taking a while to answer|Nothing has arrived for \d+ s|Nothing is arriving from your NAS|Your NAS isn't answering/;
+const QUIET = /Your library is slow to answer|Nothing has arrived for \d+ s|Nothing is arriving\. Waiting|Your library isn't answering/;
 const playButton = (t) => t.elements.find((e) => e.tag === 'button' && /player-touch-hide/.test(e.attrs.class ?? ''));
 const label = (t) => playButton(t).getAttribute('aria-label');
 const fmt = (xs) => xs.map((s) => s.toFixed(2)).join(', ');

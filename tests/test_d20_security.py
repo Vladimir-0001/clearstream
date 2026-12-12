@@ -26,6 +26,7 @@ from tests.conftest import ADMIN_PASSWORD
 PUBLIC = "https://nas.example.ts.net"
 LAN = "http://192.168.1.4:8002"  # production's direct port, as the TV writes it
 TV_ADDRESS = "192.168.1.114"  # the Samsung TV
+# pragma: allowlist nextline secret
 MEMBER, MEMBER_PASSWORD = "rowan", "member-password-123"
 
 
@@ -167,6 +168,7 @@ def test_pt65_no_administrator_access_over_the_lan_port(app) -> None:
     refused = tv.get("/api/admin/accounts")
     assert refused.status_code == 403 and "HTTPS" in refused.json()["detail"]
     assert tv.get("/api/admin/activity").status_code == 403
+    # pragma: allowlist nextline secret
     assert tv.post("/api/admin/accounts", json={"username": "x-tv", "password": "member-password-123"}).status_code == 403
     # Step-up: the password would cross the LAN in clear.
     assert tv.post("/api/auth/reauth", json={"password": ADMIN_PASSWORD}).status_code == 403

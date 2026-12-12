@@ -297,7 +297,9 @@ def test_a_warm_is_added_stopped_and_force_started_so_it_holds_no_download_slot(
     add = next(f for a, f in fake_qbit.forms if a == "add")
     assert add.get("stopped") == "true", "before: added running, in the queue"
     digest = layer._warms["admin"].info_hash
-    assert ("setForceStart", {"hashes": digest, "value": "true"}) in fake_qbit.forms
+    # Day 37 (flake team; CI 4419, 5287): the warm is tracked (``_warms``) before its force start is sent
+    # (greedy.py ``_start``), so the test waits for that call itself, not for the tracking.
+    assert wait_until(lambda: ("setForceStart", {"hashes": digest, "value": "true"}) in fake_qbit.forms, 5)
     assert fake_qbit.torrents[digest]["state"] == "forcedDL"
     forms = len(fake_qbit.forms)
     _press(client, release)

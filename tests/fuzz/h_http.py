@@ -46,7 +46,11 @@ PUBLIC_GET = {"/healthz", "/readyz", "/api/system/legal", "/api/system/release",
 NO_SESSION = {("POST", "/api/auth/setup"), ("POST", "/api/auth/login"), ("POST", "/api/auth/device/start"),
               ("POST", "/api/auth/device/poll"), ("POST", "/api/auth/logout"),
               # Day 20 "Who's watching?": the TV's own cookie jar picks the person; JsonThisSite stands for CSRF.
-              ("POST", "/api/auth/tv/switch")}
+              ("POST", "/api/auth/tv/switch"),
+              # Day 32 remembered accounts: no session cookie needed (the sign-in page, with nobody active, uses both);
+              # the device's own parked tokens in its container cookie are the credential, ThisSite/JsonThisSite stand
+              # for CSRF, and a name the container does not hold is a 404.
+              ("POST", "/api/auth/switch"), ("POST", "/api/auth/logout/all")}
 BAD_PARTS = ["../../etc/passwd", "..%2f..%2fetc%2fpasswd", "%00", "x%00.vtt", "a" * 300, "%ED%A0%80", "-1",
              "99999999999999999999", "0", "1.5", "%2e%2e", "‮", "%C0%AE%C0%AE", "~admin", "*", "null", ""]
 RANGES = ["bytes=0-0", "bytes=0-", "bytes=-1", "bytes=5-2", "bytes=0-1,2-3,4-5", "bytes=99999999999-",
@@ -97,6 +101,7 @@ class _App:
         self.upstream = _Catalog()
         self.state = build_state(self.settings, qbit_transport=httpx.MockTransport(self.qbit.handler),
                                  http_transport=httpx.MockTransport(self.upstream.handler))
+        self._prev_log_level = logging.getLogger().level
         self.app = create_app(state=self.state, start_background=False)
         self.admin = TestClient(_Capture(self.app), raise_server_exceptions=False)
         self.admin.__enter__()
@@ -244,6 +249,7 @@ class _App:
         for c in (self.a, self.b, self.anon):
             c.__exit__(None, None, None)
         self.admin.__exit__(None, None, None)
+        logging.getLogger().setLevel(self._prev_log_level)
         shutil.rmtree(self.dir, ignore_errors=True)
 
 

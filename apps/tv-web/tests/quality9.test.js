@@ -161,7 +161,7 @@ test("a lower quality that won't start (422) goes on at the film's own quality a
   const { t } = await stalled({ low: () => refused });
   await t.advance(21000, { answer: false });
   await t.answer(); // the low ask: 422
-  assert.equal(t.note(), "Your NAS couldn’t start the lower quality. Going on at the film’s own quality…");
+  assert.equal(t.note(), "Your library couldn’t start the lower quality. Going on at the film’s own quality…");
   const again = t.sessions.at(-1);
   assert.match(again.query, /^start=600\.00&audio=0&native_vod=true$/, "the film's own quality, where it was");
   assert.equal(lowAsks(t).length, 1);
@@ -184,7 +184,7 @@ test("the viewer's Lower refused (422): the film's own quality at the same spot,
   t.H.nav.current = t.H.screens.player.el.querySelector(".menu").querySelectorAll(".menu-item")[1];
   await t.key("ok");
   await t.answer(); // the low ask: 422
-  assert.equal(t.note(), "Your NAS couldn’t start the lower quality. Going on at the film’s own quality…");
+  assert.equal(t.note(), "Your library couldn’t start the lower quality. Going on at the film’s own quality…");
   assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&native_vod=true$/, "the film's own quality, where it was");
   assert.equal(qualityBtn(t).textContent, "Quality", "not claimed as Lower");
   await t.answer();

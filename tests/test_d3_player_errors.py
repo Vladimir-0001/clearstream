@@ -61,7 +61,7 @@ def test_a_file_a_download_is_still_writing_keeps_may_still_be_downloading(garba
     client, mid = garbage
     pf = partial.PartialFile("a" * 40, 0, Path("/x.mkv"), 1 << 30, 0, 1 << 20)
 
-    async def source(_state: Any, _path: Path, _row: Any) -> tuple[str, str, partial.PartialFile]:
+    async def source(_state: Any, _path: Path, _row: Any, *, playing: bool = True) -> tuple[str, str, partial.PartialFile]:
         return "http://127.0.0.1:1/gate", "gate-key", pf
 
     class Pieces:
@@ -73,7 +73,7 @@ def test_a_file_a_download_is_still_writing_keeps_may_still_be_downloading(garba
 
     monkeypatch.setattr(media, "_partial_source", source)
     monkeypatch.setattr(partial, "gate_for", lambda _state: type("G", (), {"pieces": Pieces()})())
-    monkeypatch.setattr(partial, "readiness", lambda *_a: {"ready": True, "head_fraction": 0.01})
+    monkeypatch.setattr(partial, "readiness", lambda *_a, **_k: {"ready": True, "head_fraction": 0.01})
     body = client.get(f"/api/media/{mid}/playback-info").json()
     assert body["mode"] == "unreadable"
     assert body["reason"] == "This file isn’t playable yet. It may still be downloading."

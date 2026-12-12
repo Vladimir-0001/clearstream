@@ -40,10 +40,10 @@ test('C. every chip is Home\'s chip: filled, 40 px or more; Home\'s own stays 44
   assert.match(rule('.home-chips .chip'), /line-height:42px;/, 'guard: Home\'s chips are 44 px targets');
 });
 
-test('E. an empty page\'s sign is a glowing brand tile', () => {
+test('E. an empty page\'s sign is a calm brand-bordered tile', () => {
   const tile = rule('.empty-icon');
   assert.match(tile, /width:72px;/, 'before: a 56 px grey dot');
-  assert.match(tile, /background:radial-gradient\(circle at 30% 18%, #8ff5e4, #38bdf8 55%, #1d6fa5\);/);
-  assert.match(tile, /color:#06121a;/, 'a dark sign on the bright tile');
+  assert.match(tile, /border:1px solid rgb\(56 189 248 \/ 0\.28\);/);
+  assert.match(tile, /color:var\(--accent\);/, 'brand-tinted sign on the dark glass tile');
   assert.match(rule('.empty h2'), /font-size:var\(--fs-lg\);/);
 });

@@ -17,7 +17,7 @@ const harness = require('./player_harness.js');
 
 const key = (t, k) => t.dialog().emit('keydown', { key: k, target: t.dialog() });
 const clockText = (t) => t.elements.find((e) => e.attrs?.class === 'player-time')?.textContent;
-const SLOW = 'Your NAS asked this screen to slow down. Going on in a moment…';
+const SLOW = 'Your library asked this screen to slow down. Going on in a moment…';
 
 // A converted film (event HLS: every seek outside the buffer is a new start on the NAS), playing at 10:00.
 // `refuse(r, i)`: an Error to answer ask i with instead (a 429), else the session.

@@ -28,6 +28,9 @@ const between = (from, to) => {
   assert.ok(end > at, `app.js has ${to} after ${from}`);
   return SOURCE.slice(at, end);
 };
+// Day 37 lean: Settings' page (Library health's panel) is system.js's.
+const SYSTEM = fs.readFileSync('app/static/system.js', 'utf8');
+const sysBetween = (from, to) => SYSTEM.slice(SYSTEM.indexOf(from), SYSTEM.indexOf(to, SYSTEM.indexOf(from)));
 const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate); };
 
 // ---------- a small DOM: compound selectors (tag, .class, [attr="v"]), parents, isConnected, focus
@@ -119,10 +122,10 @@ function healthPage({ items = [KINFALL, VESPER] } = {}) {
     toast() {}, openTitle() {}, timeEl: () => h('time'), playerReportsList: () => [],
   });
   vm.runInContext(`const HEALTH_URL = "/api/health";
-    ${between('const healthWords = ', 'function playerReportsList(')}
+    ${between('const healthWords = ', 'const warmedPlayback')}
     ${between('function fmtClock(', 'function sheetFor(')}
     function panel() {
-      ${between('    const healthBox = h("div", { class: "health-list" }', '    if (state.admin) showHealth();')}
+      ${sysBetween('  const healthBox = h("div", { class: "health-list" }', '  if (state.admin) showHealth();')}
       return { healthBox, showHealth };
     }
     this.panel = panel;`, ctx);
@@ -380,7 +383,7 @@ test('N. missing (aired, not on the NAS) in a catalog show: Get & play that epis
   const p = sheetPage({ title: showWith('2999-01-01'), local: watched(), display: { 33: status('missing') } });
   await p.render();
   assert.equal(p.button(), 'Get & play S1 E4', 'before: Play S1 E1');
-  assert.equal(p.hint(), 'S1 E4 isn’t on your NAS yet.');
+  assert.equal(p.hint(), 'S1 E4 isn’t in your library yet.');
 });
 
 test('N. downloading and playable now: Play, with how far it is in words', async () => {

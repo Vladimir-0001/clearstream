@@ -96,6 +96,8 @@ PASSING = {"playing", "downloads unknown", "still downloading", "changed since i
 NOT_DOWNLOADED = "not downloaded yet"  # day 31 (the merge desk): ``health.not_downloaded``, never acted on
 
 # Library health's issue codes: picture or sound that isn't in the file (another copy), and what a remux can fix.
+NO_VIEWER = ""  # a viewer no account is named: ``health._played_spots`` then returns only the confirmed spots
+
 LOST = {"empty", "unreadable", "no_duration", "truncated", "too_small", "no_video", "no_audio", "audio_ends",
         "video_ends", "audio_gap", "video_gap", "decode_errors"}
 
@@ -406,10 +408,56 @@ def _current(db: Any) -> list[dict[str, Any]]:
 
 
 def _spots(db: Any) -> dict[int, int]:
-    """Spots players reported, per file: those everyone may see (two accounts, or the administrator, confirmed)."""
+    """Spots players reported, per file: those everyone may see (two accounts, or the administrator, confirmed).
+
+    Day 32: ``_played_spots(conn)`` with no viewer is the administrator's view, every spot including one account's
+    unconfirmed report (day-4 review: one account's player, a bad network or a device the frozen-picture rule
+    misreads, must not warn everyone off a healthy file). The caretaker acts for everyone, so it asks as a viewer who
+    reported nothing: only the confirmed spots (production 12-05: copies read as damaged on one account's report)."""
     with db.connect() as conn:
-        spots = health._played_spots(conn)
+        spots = health._played_spots(conn, None, NO_VIEWER)
     return {media_id: len(found) for media_id, found in spots.items()}
+
+
+SINGLE_FIXES_PER_NIGHT = 3  # fixes one account's own can't-start report may drive in a night (``_fix_spots``)
+
+
+def _fix_spots(db: Any) -> tuple[dict[int, int], dict[int, bool]]:
+    """What the fix pass counts (``repair_plan``): the confirmed spots per file (``_spots``), and the files one
+    account alone reported as unable to start at all (a spot in the first seconds, flagged ``start``, not the sound's)
+    with whether the server's own check said so (``server_start``: playback-info's press on a finished, unreadable
+    file) or only a player did ("unplayable"). Day 32, the lead's rule: a household of one can't confirm anything, so
+    the server's own evidence (or a file Library health already calls not ok, see ``fix_pass``) is enough for the fix
+    pass; a player's word alone is a spot like any other and waits for a second account or the administrator (day 4),
+    and one device that can't decode a codec never drives remuxes or replacements. Dedupe stays with ``_spots``."""
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT d.media_id, d.confirmed, d.start = 1 AND d.at_seconds <= ? AND d.sound = 0, d.server_start "  # noqa: S608
+            f"FROM media_damage d JOIN media m ON {health._PLAYED_CURRENT}",
+            (health.PLAYED_START_SECONDS, time.time() - health.PLAYED_KEEP_SECONDS)).fetchall()
+    confirmed: dict[int, int] = {}
+    single: dict[int, bool] = {}
+    for media_id, sure, cannot_start, server in rows:
+        if sure:
+            confirmed[int(media_id)] = confirmed.get(int(media_id), 0) + 1
+        elif cannot_start:
+            single[int(media_id)] = single.get(int(media_id), False) or bool(server)
+    return confirmed, single
+
+
+def _single_fixed_lately(db: Any) -> int:
+    """Fixes tonight (the last 20 hours) that one account's report alone drove (``fix_pass`` marks them ``single``)."""
+    with db.connect() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM caretaker_actions WHERE kind IN ('remux', 'replace') AND at > ? "
+                                "AND json_extract(stamp, '$.single') = 1", (time.time() - 20 * 3600,)).fetchone()[0])
+
+
+def doubted(result: dict[str, Any], timestamps_bad: bool = False) -> bool:
+    """Library health already doubts the picture or the flow of this file (decoding errors, a spot players reported,
+    broken timestamps, any bad issue); a harmless warning (the credits' silence, a second soundtrack, no sound track)
+    doesn't make one account's report enough (``fix_pass``, ``repair_plan``)."""
+    return timestamps_bad or any(i.get("code") in ("decode_errors", "played_damage") or i.get("severity") == "bad"
+                                 for i in result.get("issues") or [])
 
 
 def groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -618,8 +666,8 @@ async def _move(state: Any, stamp: dict[str, Any], src: Path, dst: Path, locatio
         await asyncio.to_thread(_rename, src, dst)
 
 
-def _hold_location(state: Any, action: int) -> str:
-    return f"{str(state.settings.qbit_save_path).rstrip('/')}/{HOLD_FOLDER}/{action}"
+def _hold_location(state: Any, action: int, stamp: dict[str, Any] | None = None) -> str:
+    return f"{str(state.settings.qbit_save_path).rstrip('/')}/{HOLD_FOLDER}/{_slot(stamp, action)}"
 
 
 def _root(state: Any, root_index: int) -> Path:
@@ -678,8 +726,90 @@ def _move_progress(db: Any, old: int, new: int) -> int:
         return conn.execute("UPDATE OR IGNORE user_playback SET media_id = ? WHERE media_id = ?", (new, old)).rowcount
 
 
-def _hold_rel(action_id: int, rel_path: str) -> str:
-    return f"{HOLD_FOLDER}/{action_id}/{PurePosixPath(rel_path).name}"
+def _resume_points(db: Any, media_id: int) -> list[list[Any]]:
+    """Each account's resume point on a copy about to be set aside: [user, position, duration, updated_at, hidden]."""
+    with db.connect() as conn:
+        return [[r[0], float(r[1]), float(r[2]), float(r[3]), int(r[4])] for r in conn.execute(
+            "SELECT username, position, duration, updated_at, hidden FROM user_playback WHERE media_id = ?",
+            (media_id,))]
+
+
+def _without_resume(raw: Any) -> str | None:
+    """A stamp's JSON without its resume points (an action that can't be undone any more keeps no member data, day 32
+    review); None when there is nothing to drop or it can't be read (left as it is)."""
+    try:
+        stamp = json.loads(raw or "{}")
+    except ValueError:
+        return None
+    if not isinstance(stamp, dict) or "resume" not in stamp:
+        return None
+    del stamp["resume"]
+    return json.dumps(stamp)
+
+
+def _give_back_resume_points(db: Any, action: int, root_index: int, rel_path: str, admin: str) -> None:
+    """Undo (day 32): the resume points the set-aside moved to the copy kept are given to the restored copy too (its
+    library row is new: the set-aside deleted the old one). Only to an account that exists now (the administrator or a
+    member: a deleted one's points never come back, and nor does a name created again, see
+    ``security._forget_resume_points``). An account that already has a point there keeps it; one that went on watching
+    the copy kept since gets that newer point, not the snapshot. One write transaction: the stamp is read again and the
+    accounts checked in it, so a deletion in between wins (``delete_user`` scrubs under the same write lock). The points
+    leave the stamp once given back, or when the restored copy isn't in the library (the next scan lists it: the
+    points are not given then)."""
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT stamp FROM caretaker_actions WHERE id = ?", (action,)).fetchone()
+        stamp = json.loads(row[0] or "{}") if row is not None else {}
+        found = conn.execute("SELECT id FROM media WHERE root_index = ? AND rel_path = ?", (root_index, rel_path)
+                             ).fetchone()
+        if found is not None and stamp.get("resume"):
+            members = {admin} | {r[0] for r in conn.execute("SELECT username FROM users")}
+            now = {r[0]: (float(r[1]), float(r[2]), float(r[3]), int(r[4])) for r in conn.execute(
+                "SELECT username, position, duration, updated_at, hidden FROM user_playback WHERE media_id = ?",
+                (int(stamp.get("kept_id") or 0),))}
+            rows = []
+            for user, pos, dur, at, hid in stamp["resume"]:
+                if user not in members:
+                    continue
+                if user in now and now[user][2] > at:
+                    pos, dur, at, hid = now[user]
+                rows.append((user, int(found[0]), pos, dur, at, hid))
+            conn.executemany("INSERT OR IGNORE INTO user_playback(username, media_id, position, duration, updated_at, "
+                             "hidden) VALUES(?,?,?,?,?,?)", rows)
+        kept = _without_resume(row[0]) if row is not None else None
+        if kept is not None:
+            conn.execute("UPDATE caretaker_actions SET stamp = ? WHERE id = ?", (kept, action))
+        conn.execute("COMMIT")
+
+
+def _slot(stamp: dict[str, Any] | None, action_id: int) -> int:
+    """The number of the holding folder an action uses: its own id, or an emptied folder it took over (``stamp``'s
+    ``slot``; ``free_slot``)."""
+    return int((stamp or {}).get("slot") or action_id)
+
+
+def free_slot(state: Any, action_id: int) -> int:
+    """The holding folder for a new action (day 32). Only qBittorrent can write in the downloads folder in production
+    (mounted read-only in the app), so the empty folder a restored or purged copy leaves can't be removed by the app;
+    the lowest such empty folder no live action uses is used again instead of making a folder per action."""
+    root = _root(state, 0) / HOLD_FOLDER
+    try:
+        empty = {int(p.name) for p in root.iterdir() if p.name.isdigit() and p.is_dir() and not any(p.iterdir())}
+    except OSError:
+        return action_id
+    if not empty:
+        return action_id
+    with state.db.connect() as conn:
+        rows = conn.execute("SELECT id, stamp FROM caretaker_actions WHERE state NOT IN ('purged', 'restored', "
+                            "'cleared', 'skipped', 'failed') OR (state = 'failed' AND at > ?)",
+                            (time.time() - FAILED_RECHECK,)).fetchall()
+    used = {_slot(json.loads(r["stamp"] or "{}"), int(r["id"])) for r in rows}
+    free = sorted(empty - used)
+    return free[0] if free else action_id
+
+
+def _hold_rel(action_id: int, rel_path: str, stamp: dict[str, Any] | None = None) -> str:
+    return f"{HOLD_FOLDER}/{_slot(stamp, action_id)}/{PurePosixPath(rel_path).name}"
 
 
 def _rename(src: Path, dst: Path) -> None:
@@ -693,8 +823,11 @@ def _claim(db: Any, action: int, frm: str, to: str) -> bool:
     """Round 3 (N2): move an action from state ``frm`` to ``to`` only if it is still in ``frm``; True when this caller
     won. Undo (held -> restoring) and the purge (held -> purging) each act only on a transition they won."""
     with db.connect() as conn:
-        return conn.execute("UPDATE caretaker_actions SET state = ? WHERE id = ? AND state = ?",
-                            (to, action, frm)).rowcount == 1
+        won = conn.execute("UPDATE caretaker_actions SET state = ? WHERE id = ? AND state = ?",
+                           (to, action, frm)).rowcount == 1
+    if won and to == "lost":
+        _drop_resume(db, action)  # day 32 review: no Undo any more, so no member's resume points kept
+    return won
 
 
 def _moves(state: Any) -> asyncio.Lock:
@@ -733,8 +866,12 @@ def _aside_done(db: Any, action: int, stamp: dict[str, Any], root_index: int, re
     to the copy kept (``stamp``'s ``media_id`` and ``kept_id``, kept since round 3 so ``settle`` can finish a slow
     move). Round 6 (S3): also for a set-aside that ends ``lost`` (its download removed meanwhile), so no library row
     points at the empty place and its resume points are with the kept copy."""
-    _update(db, action, state=state, hold_rel=_hold_rel(action, rel_path))
     media_id = stamp.get("media_id")
+    if media_id is not None and stamp.get("kept_id") is not None and "resume" not in stamp and state != "lost":
+        stamp["resume"] = _resume_points(db, int(media_id))  # day 32: so Undo can give them back to the restored copy
+    if state == "lost":
+        stamp.pop("resume", None)
+    _update(db, action, state=state, hold_rel=_hold_rel(action, rel_path, stamp), stamp=json.dumps(stamp))
     if media_id is not None and stamp.get("kept_id") is not None:
         _move_progress(db, int(media_id), int(stamp["kept_id"]))
     with db.connect() as conn:  # only its own row (a removal forgets only its own files' rows)
@@ -752,9 +889,15 @@ async def set_aside(state: Any, row: dict[str, Any], kept: dict[str, Any] | None
     src = root / str(row["rel_path"])
     _via, stamp = await asyncio.to_thread(_route, state, row, torrents)
     stamp |= {"media_id": int(row["id"]), "kept_id": int(kept["id"]) if kept is not None else None}
+    if "complete" in row:  # day 32: why this copy lost, kept with the action (the row's health goes with the copy)
+        stamp["verdict"] = {"set_aside": _verdict(row), "kept": _verdict(kept) if kept is not None else None}
     action = await asyncio.to_thread(_record, state.db, kind, "moving", row, detail=reason, stamp=stamp)
+    if stamp.get("via") == "qbit":
+        stamp["slot"] = await asyncio.to_thread(free_slot, state, action)
+        await asyncio.to_thread(_update, state.db, action, stamp=json.dumps(stamp))
     try:
-        await _move(state, stamp, src, root / _hold_rel(action, str(row["rel_path"])), _hold_location(state, action))
+        await _move(state, stamp, src, root / _hold_rel(action, str(row["rel_path"]), stamp),
+                    _hold_location(state, action, stamp))
     except TimeoutError:
         if stamp["via"] != "qbit":
             await asyncio.to_thread(_finish, state.db, action, "failed")
@@ -765,12 +908,53 @@ async def set_aside(state: Any, row: dict[str, Any], kept: dict[str, Any] | None
         await asyncio.to_thread(_finish, state.db, action, "failed")
         raise
     await asyncio.to_thread(_aside_done, state.db, action, stamp, int(row["root_index"]), str(row["rel_path"]))
-    log.info("caretaker set a copy aside", extra={"media_id": int(row["id"]), "action": action, "reason": reason})
+    log.info("caretaker set a copy aside", extra={"media_id": int(row["id"]), "action": action, "reason": reason,
+                                                  "verdict": json.dumps(stamp.get("verdict"))})
     return action
+
+
+def _one_decode_warning(result: dict[str, Any], spots: int, timestamps_bad: bool) -> bool:
+    """Is a warning-level ``decode_errors`` (a few errors in short samples) the copy's only defect? Day 32: such a
+    verdict is one probe's word, and real files give it transiently; ``decodes_again`` asks a second time."""
+    if spots > 0 or timestamps_bad or result.get("status") == "unreadable":
+        return False
+    issues = result.get("issues") or []
+    return any(i.get("code") == "decode_errors" and i.get("severity") == "warning" for i in issues) and repair_plan(
+        {**result, "issues": [i for i in issues if i.get("code") != "decode_errors"]}) is None
+
+
+def decodes_again(path: Path) -> bool:
+    """Does a fresh Library health check of the file report decoding errors again (any severity)? Raises
+    ``health.CheckFailed`` when it can't say."""
+    result = health.check(path, "video")
+    return result.get("status") == "unreadable" or any(
+        i.get("code") == "decode_errors" for i in result.get("issues") or [])
+
+
+def _verdict(copy: dict[str, Any]) -> dict[str, Any]:
+    """What decided a copy's ``complete`` (day 32): the health status, its issue codes, the confirmed spots, the
+    timestamp look. Codes and numbers only; deleting the copy's library row deletes its health result and spots, so
+    without this nobody can say afterwards why a copy was judged not whole."""
+    result = copy.get("result") or {}
+    return {"complete": bool(copy.get("complete")), "status": str(copy.get("status") or result.get("status") or ""),
+            "codes": sorted({str(i.get("code")) for i in result.get("issues") or []}),
+            "spots": int(copy.get("spots") or 0),
+            "timestamps_broken": bool((result.get("timestamps") or {}).get("broken")),
+            "decode_repeat": copy.get("decode_repeat")}
+
+
+def _drop_resume(db: Any, action: int) -> None:
+    with db.connect() as conn:
+        row = conn.execute("SELECT stamp FROM caretaker_actions WHERE id = ?", (action,)).fetchone()
+        kept = _without_resume(row[0]) if row is not None else None
+        if kept is not None:
+            conn.execute("UPDATE caretaker_actions SET stamp = ? WHERE id = ?", (kept, action))
 
 
 def _finish(db: Any, action: int, state: str) -> None:
     _update(db, action, state=state, done_at=time.time())
+    if state in ("purged", "deleted", "lost"):  # day 32 review: no Undo any more, so no member's resume points kept
+        _drop_resume(db, action)
 
 
 class UndoError(Exception):
@@ -841,15 +1025,33 @@ async def undo(state: Any, action_id: int) -> dict[str, Any]:
     return dict(row) | {"state": "restored"}
 
 
+def _rmdir_quietly(held: Path) -> None:
+    """Remove the emptied holding folder of ``held``. Production mounts the downloads read-only in the app, where this
+    can't work (qBittorrent writes there and has no way to remove a folder): one quiet line, never a failure; the
+    folder is taken over by the next set-aside (``free_slot``)."""
+    try:
+        held.parent.rmdir()
+    except OSError as exc:
+        log.debug("caretaker left an empty hold folder",
+                  extra={"errno": errno.errorcode.get(exc.errno or 0, "OSError")})
+
+
 def _restored(state: Any, row: Any, dst: Path) -> None:
-    with contextlib.suppress(OSError):
-        (_root(state, int(row["root_index"])) / str(row["hold_rel"] or _hold_rel(int(row["id"]), str(
-            row["rel_path"])))).parent.rmdir()
+    stamp = json.loads(row["stamp"] or "{}")
+    _rmdir_quietly(_root(state, int(row["root_index"])) / str(row["hold_rel"] or _hold_rel(int(row["id"]), str(
+        row["rel_path"]), stamp)))
     _finish(state.db, int(row["id"]), "restored")
     try:  # the desk's nit: a failed re-index never leaves the row held (the next scan lists the file)
         state.indexer.index_file(int(row["root_index"]), dst)
     except Exception:  # noqa: BLE001
         log.info("caretaker re-index after undo failed", extra={"action": int(row["id"])})
+    try:  # day 32: the resume points the set-aside moved to the copy kept
+        _give_back_resume_points(state.db, int(row["id"]), int(row["root_index"]), str(row["rel_path"]),
+                                 state.settings.admin_username)
+    except Exception:  # noqa: BLE001 - a resume point is never worth failing an Undo that already moved the file
+        log.info("caretaker resume points after undo failed", extra={"action": int(row["id"])})
+        with contextlib.suppress(Exception):
+            _drop_resume(state.db, int(row["id"]))
 
 
 def tidy_again(db: Any, action_id: int) -> dict[str, Any]:
@@ -917,8 +1119,7 @@ async def purge(state: Any, keep_days: int, now: float | None = None) -> int:
                 await asyncio.to_thread(_claim, state.db, action, "purging", "held")
                 log.info("caretaker purge failed", extra={"action": action})
                 continue
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(hold.parent.rmdir)
+            await asyncio.to_thread(_rmdir_quietly, hold)
             await asyncio.to_thread(_finish, state.db, action, "purged")
             done += 1
     return done
@@ -949,7 +1150,7 @@ async def settle(state: Any) -> int:
         for row in rows:
             action, rel, st = int(row["id"]), str(row["rel_path"]), str(row["state"])
             root, stamp = _root(state, int(row["root_index"])), json.loads(row["stamp"] or "{}")
-            path, hold_rel = root / rel, _hold_rel(action, rel)
+            path, hold_rel = root / rel, _hold_rel(action, rel, stamp)
             hold = root / hold_rel
             temp = path.with_name(f".{path.stem}.caretaker{path.suffix}")
             if not await asyncio.to_thread(root.is_dir):
@@ -1480,11 +1681,30 @@ class Caretaker:
                         seen.update(_key(r) for r in found)  # day 32: as above
                         break
                 result = row["result"]
+                broken = bool((result.get("timestamps") or {}).get("broken"))
                 whole = row["status"] in ("ok", "warning") and repair_plan(  # round 7 (B1): never the pass's own
                     result, spots.get(int(row["id"]), 0), False, path.suffix,  # ``complete`` (the sweep's)
-                    bool((result.get("timestamps") or {}).get("broken"))) is None
+                    broken) is None
+                if not whole and row["status"] in ("ok", "warning") and _one_decode_warning(
+                        result, spots.get(int(row["id"]), 0), broken):
+                    # day 32: one warning is not yet damage: a second look, in the night's probe budget; with none
+                    # left, or when it can't be read, the copy isn't judged now (nothing is set aside on a guess)
+                    if "decode_repeat" not in self._facts[stamp]:
+                        if not await self._still(cfg) or not self._probe(plan):
+                            complete = False
+                            break
+                        try:
+                            self._facts[stamp]["decode_repeat"] = bool(await jobs.run(decodes_again, path))
+                        except (health.CheckFailed, OSError, IndexError):
+                            self._skip[int(row["id"])] = time.time() + health.RETRY_FAILED
+                            unread += 1
+                            seen.update(_key(r) for r in found)
+                            break
+                        known = -1  # the second look is kept with the probes (``save_facts``)
+                    whole = not self._facts[stamp]["decode_repeat"]
                 copies.append({**row, **self._facts[stamp], "media_id": int(row["id"]), "complete": whole,
-                               "path": path, "duration": float(result.get("duration") or 0),
+                               "spots": spots.get(int(row["id"]), 0), "path": path,
+                               "duration": float(result.get("duration") or 0),
                                "subtitles": (result.get("subtitles") or {}).get("languages") or []})
             else:
                 series = copy_key(str(found[0]["rel_path"]), "video")[0] == "series"  # type: ignore[index]
@@ -1549,7 +1769,7 @@ class Caretaker:
         fixes' own look (S4)."""
         db = self.state.db
         rows = await asyncio.to_thread(_current, db)
-        spots = await asyncio.to_thread(_spots, db)
+        spots, single = await asyncio.to_thread(_fix_spots, db)
         alone = await asyncio.to_thread(left_alone, db)
         remuxed = {str(r[0]) for r in await asyncio.to_thread(
             _select, db, "SELECT rel_path FROM caretaker_actions WHERE kind = 'remux' AND state != 'skipped'", ())}
@@ -1594,6 +1814,12 @@ class Caretaker:
                 bad_times = bool(row["result"]["timestamps"].get("broken"))
             plan = repair_plan(row["result"], spots.get(media_id, 0), str(row["rel_path"]) in remuxed, path.suffix,
                                bad_times)
+            driven = False
+            if plan is None and media_id in single and (single[media_id] or doubted(row["result"], bad_times)):
+                # day 32 (N-A): one account's can't-start report, the server's own evidence or on a file Library
+                # health already doubts (``doubted``); a few such fixes a night (SINGLE_FIXES_PER_NIGHT)
+                plan = repair_plan(row["result"], 1, str(row["rel_path"]) in remuxed, path.suffix, bad_times)
+                driven = plan is not None
             if plan == "remux" and not await asyncio.to_thread(_writable, path.parent):
                 plan = "replace"  # round 2: a remux writes beside the file; a read-only library gets another copy
             if plan is None or (plan == "replace" and str(row["rel_path"]) in asked):
@@ -1608,11 +1834,14 @@ class Caretaker:
                                             if plan == "remux" else "get another copy", self._now())
             if look or (self.gated and not ready):  # shown first (rounds 5-7); the look never acts
                 continue
+            if driven and await asyncio.to_thread(_single_fixed_lately, db) >= SINGLE_FIXES_PER_NIGHT:
+                continue
             try:
+                extra = {"single": True} if driven else {}
                 if plan == "remux":
-                    await self.remux(row, path, torrents)
+                    await self.remux(row, path, torrents, **extra)
                 elif await asyncio.to_thread(_replaced_lately, db) < REPLACES_PER_NIGHT:
-                    await self.replace(row)
+                    await self.replace(row, **extra)
                 else:
                     continue
                 done += 1
@@ -1627,7 +1856,8 @@ class Caretaker:
                 await asyncio.to_thread(swept, db, cfg, self._now(), "fix")
         return done
 
-    async def remux(self, row: dict[str, Any], path: Path, torrents: list[dict[str, Any]] | None) -> int | None:
+    async def remux(self, row: dict[str, Any], path: Path, torrents: list[dict[str, Any]] | None,
+                    single: bool = False) -> int | None:
         """Copy every stream into a fresh container (new index and timestamps), check it, and swap it in when the
         check is no worse; the original is set aside (Undo). Round 2 (S1): the action is recorded before FFmpeg starts
         (``reconcile`` cleans up after a kill), the fresh file is synced to disk, the original leaves first and is
@@ -1639,6 +1869,8 @@ class Caretaker:
             raise OSError("not enough space for a remux")
         root = _root(self.state, int(row["root_index"]))
         _via, stamp = await asyncio.to_thread(_route, self.state, row, torrents)
+        if single:
+            stamp = {**stamp, "single": 1}  # recorded with the action itself, so a crash can't under-count the night
         action = await asyncio.to_thread(_record, self.state.db, "remux", "moving", row, detail="timestamps",
                                          stamp=stamp)
         try:
@@ -1681,10 +1913,11 @@ class Caretaker:
         log.info("caretaker remuxed a file", extra={"media_id": int(row["id"]), "action": action})
         return action
 
-    async def replace(self, row: dict[str, Any]) -> int:
+    async def replace(self, row: dict[str, Any], single: bool = False) -> int:
         """Fetch another copy of this film or episode the way Follow does (well shared, the right year, not the same
         release), as the administrator's download. The duplicate pass sets the broken one aside once the new one is
         checked whole. Returns the action's id."""
+        mark = {"single": 1} if single else None  # recorded with the action itself (the night's count of such fixes)
         from app import display
         from app.follow import pick_release
         from app.routers.library import cached_titles
@@ -1693,7 +1926,8 @@ class Caretaker:
         named = await display.describe(self.state, row, await asyncio.to_thread(cached_titles, self.state))
         title_id, kind = named.get("title_id"), named.get("kind")
         if not title_id or kind not in ("movie", "series"):
-            return await asyncio.to_thread(_record, self.state.db, "replace", "failed", row, detail="unknown title")
+            return await asyncio.to_thread(_record, self.state.db, "replace", "failed", row, detail="unknown title",
+                                         stamp=mark)
         title = await self.state.entertainment.detail(kind, title_id)
         season, episode = named.get("season"), named.get("episode")
         found = await asyncio.wait_for(self.state.releases.find(title, season, episode), 120)
@@ -1706,7 +1940,8 @@ class Caretaker:
 
         pick = pick_release(found, "1080", None, country=title.country, fits=fits)
         if pick is None:
-            return await asyncio.to_thread(_record, self.state.db, "replace", "failed", row, detail="no other copy")
+            return await asyncio.to_thread(_record, self.state.db, "replace", "failed", row, detail="no other copy",
+                                         stamp=mark)
         added = await add_result(self.state, pick["provider"], pick.get("torrent_url"),
                                  None if pick.get("torrent_url") else pick.get("magnet_url"), pick.get("title", ""))
         await asyncio.to_thread(record_submission, self.state, self.state.settings.admin_username,
@@ -1714,7 +1949,8 @@ class Caretaker:
                                 added.provider, None, "caretaker")
         select_files(self.state, added)
         log.info("caretaker asked for another copy", extra={"media_id": int(row["id"]), "info_hash": added.info_hash})
-        return await asyncio.to_thread(_record, self.state.db, "replace", "queued", row, detail="another copy")
+        return await asyncio.to_thread(_record, self.state.db, "replace", "queued", row, detail="another copy",
+                                     stamp=mark)
 
     async def tick(self, now: float | None = None) -> int:
         """One look: note presence, delete what is due, and in quiet hours fix and tidy. Returns actions taken."""

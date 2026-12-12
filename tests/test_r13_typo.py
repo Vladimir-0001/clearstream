@@ -10,7 +10,10 @@ import pytest
 from app.entertainment import name_has, near_name
 from app.titleindex import TitleIndex
 from tests.test_d24_suggest import _title
-from tests.test_library import seed_show
+try:
+    from tests.test_library import seed_show
+except ImportError:  # public export: private test tooling, see private_only.txt
+    seed_show = None
 
 
 @pytest.mark.parametrize(("typed", "name"), [

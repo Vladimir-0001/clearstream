@@ -76,7 +76,7 @@ NOT_CONFIGURED_CODE = "not_configured"
 NOT_CONFIGURED = "VPN not configured: downloads stay off until you set one up here."
 SWITCH_RESTARTS = ("Switching restarts the VPN and everything that goes through it: downloads, and where they run, the "
                    "engine that starts films fast and the search index. They pause for about 1–2 minutes; films "
-                   "already on your NAS keep playing.")
+                   "already in your library keep playing.")
 MAX_SECRET = 2048
 MAX_CONF = 4096
 
@@ -743,6 +743,18 @@ def tailscale_card(files: Access, st: dict[str, Any], own: dict[str, Any] | None
                      extra=extra, key_set=files.has(TS_KEY), public=public)
 
 
+# #528 r2 review follow-up 1: the helper's VPN switch is off (its snapshot lists apply-vpn in "fixes_off"; every
+# install that hasn't opted in through helper.env, production included). Switch is refused and a WireGuard test can't
+# check the live key, so the card says that, not "needs the host helper" or "couldn't check".
+VPN_FIXES_OFF = ("Switching the VPN from here is turned off on this server, and so is the key check a WireGuard test "
+                 "needs. docs/CONNECTORS.md says how to turn them on.")
+
+
+def vpn_fixes_off(snap: dict[str, Any] | None) -> bool:
+    off = (snap or {}).get("fixes_off")
+    return isinstance(off, list) and "apply-vpn" in off
+
+
 def vpn_card(files: Access, st: dict[str, Any], snap: dict[str, Any] | None,
              extra: dict[str, Any] | None, now: float | None = None, seen: bool = False) -> dict[str, Any]:
     """``managed``: the running gluetun was created from the Compose file the helper acts on
@@ -764,7 +776,7 @@ def vpn_card(files: Access, st: dict[str, Any], snap: dict[str, Any] | None,
                  and not found.get("refused") and found.get("type") != "openvpn" and not extra.get("live_key_hash"))
     base = {"live": live if managed else None, "candidate": candidate, "test": test, "same_key": same,
             "key_unchecked": unchecked, "restarts": SWITCH_RESTARTS, "can_test": False, "can_switch": False,
-            "switch_ready": False}
+            "switch_ready": False, "off": VPN_FIXES_OFF if vpn_fixes_off(snap) else None}
     if gluetun is None:
         # #412 review N5: ``seen`` (app/grab.py's vpn_seen, production's): downloads worked through a VPN here, so
         # "still need a VPN" was wrong there
@@ -774,7 +786,7 @@ def vpn_card(files: Access, st: dict[str, Any], snap: dict[str, Any] | None,
     missing = gone(gluetun, extra)
     # A test needs the helper to act and a key that is known not to be the live one (whoever set the live one up).
     base["can_test"] = can_act and bool(candidate) and not same and not unchecked
-    base["can_switch"] = can_act and bool(candidate) and (managed or missing)
+    base["can_switch"] = can_act and bool(candidate) and (managed or missing) and not base["off"]
     base["switch_ready"] = base["can_switch"] and bool(test and test.get("ok"))  # a pass of THIS set-up
     healthy = gluetun.get("status") == "running" and gluetun.get("health") in (None, "healthy")
     if st.get("vpn_pending"):  # a Switch settle_switch couldn't settle yet: no second one over it (B1)

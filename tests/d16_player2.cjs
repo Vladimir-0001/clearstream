@@ -10,17 +10,17 @@
 //    the laptop opens at most 5 s behind; hiding the page still saves at once (keepalive); the rate stays bounded
 // W  (U16-6) the waiting words say whose silence it is only when the player can tell: a /healthz probe tells a dropped
 //    link (it fails), a slow NAS (it answers), a NAS that is down (the proxy's 502) and neither (no answer: "Nothing
-//    has arrived for N s. Checking your connection and your NAS…"); a request that failed on the network is still the
+//    has arrived for N s. Checking your connection and your library…"); a request that failed on the network is still the
 //    connection's; the probe is asked at most every 5 s
 // L  (U16-4) a direct-play resume never shows the film's first frame before the resume point's
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
 
-const QUIET = 'Nothing is arriving from your NAS. Waiting for the connection…';
-const SLOW_ANSWER = 'Your NAS is taking a while to answer. Still loading…';
-const NAS_DOWN = "Your NAS isn't answering right now. Waiting for it…";
-const UNSURE = /^Nothing has arrived for (\d+) s\. Checking your connection and your NAS…$/;
+const QUIET = 'Nothing is arriving. Waiting for the connection…';
+const SLOW_ANSWER = 'Your library is slow to answer. Still loading…';
+const NAS_DOWN = "Your library isn't answering right now. Waiting for it…";
+const UNSURE = /^Nothing has arrived for (\d+) s\. Checking your connection and your library…$/;
 const bar = (t) => t.elements.find((e) => e.tag === 'input' && e.attrs?.type === 'range');
 const seekTo = async (t, to) => { const b = bar(t); b.value = to; b.emit('input'); b.emit('change'); await t.flush(); };
 const notes = async (t, n, ms = 1000) => {
@@ -250,7 +250,7 @@ test('W1. the same seek while the NAS hangs and its liveness page answers: "taki
   assert.equal(seen[4], SLOW_ANSWER, JSON.stringify(seen));
 });
 
-test('W1. a held link or a frozen NAS (no answer to anything): "Nothing has arrived for N s. Checking your connection and your NAS…", counting', async () => {
+test('W1. a held link or a frozen NAS (no answer to anything): "Nothing has arrived for N s. Checking your connection and your library…", counting', async () => {
   const { t } = await playing('late');
   await seekTo(t, 1500);
   const seen = await notes(t, 12);

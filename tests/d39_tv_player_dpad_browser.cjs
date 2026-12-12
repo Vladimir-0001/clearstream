@@ -1,0 +1,189 @@
+'use strict';
+// Day 39 P0 (the owner, on the Nebula): "i cannot even get to next episode or any setting ... using remote based
+// controls". The TV app (apps/tv-web/www) runs whole in headless Chrome at 1920x1080 (the projector's page size) and
+// the player's controls are walked with the arrow keys only. A fake DOM can't catch this: the bug was layout. #585
+// pushed Subtitles, Quality and Next episode to the right end of the row (.osd-gap), so the scrub bar above was nearer
+// to Start over than Subtitles was, and Right went up to it; Down came back to Start over. Nothing past the gap could
+// be reached. docs/TV-FINDING-AND-PLAYER.md "P0: the remote couldn't reach the right side".
+// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d39_tv_player_dpad_browser.cjs. Skipped without Chrome or Chromium.
+// CS_TV_SHOTS=<dir> also saves a screenshot of the controls with each focus.
+// D1  Right walks every control in order, Pause to Next episode, each one visibly focused, and stops at the end.
+// D2  Left walks back the same way; Up from any control reaches the scrub bar, Down from it returns to that control.
+// D3  Next episode opens the next episode; Subtitles opens its menu; Back closes the menu, then the player.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { launch, chrome, text } = require('./sheet_browser.js');
+
+const skip = !chrome() && 'no Chrome or Chromium';
+const WWW = path.join(__dirname, '..', 'apps', 'tv-web', 'www');
+const SHOTS = process.env.CS_TV_SHOTS || '';
+// The page reaches the app's own parts the way apps/tv-web/tests/tv_harness.js does (a hook added before boot).
+const BOOT_MARKER = '  // ---------- boot ----------';
+const HOOK = '  window.__tvHarness = { player: player, nav: nav, lib: lib };\n';
+const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
+
+function files() {
+  const out = {};
+  const walk = (dir) => {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      if (fs.statSync(full).isDirectory()) { walk(full); continue; }
+      const route = '/' + path.relative(WWW, full).split(path.sep).join('/');
+      if (route === '/index.html') continue;
+      let body = fs.readFileSync(full);
+      if (route === '/js/app.js') {
+        const app = body.toString('utf8');
+        assert.equal(app.split(BOOT_MARKER).length, 2, 'app.js has the boot marker once');
+        body = Buffer.from(app.replace(BOOT_MARKER, HOOK + BOOT_MARKER));
+      }
+      out[route] = text(body, TYPES[path.extname(full)] || 'application/octet-stream');
+    }
+  };
+  walk(WWW);
+  return out;
+}
+
+const EP = (i) => ({ season: 1, episodes: [i], media: { id: 10 + i, title: `Sandbox Show S01E0${i}`, kind: 'video',
+  rel_path: `Sandbox Show/Season 01/Sandbox Show S01E0${i}.mkv`, size: 1 } });
+const SHOW = { kind: 'series', name: 'Sandbox Show', title: { id: 'tt0000002', title: 'Sandbox Show' }, files: [EP(1), EP(2), EP(3)] };
+// Two audio tracks (Audio shows), a conversion the NAS can lower (Quality shows), text subtitles (Subtitles shows).
+const INFO = { mode: 'transcode', duration: 1320, audio: [{ language: 'eng', default: true }, { language: 'spa' }], convertible: true, downloading: null };
+const SUBS = [{ id: 's1', language: 'eng', title: 'English' }];
+// The NAS starts a session whose one fragment never arrives, so the player is set up but the video never plays and
+// the controls stay up.
+const never = () => new Promise(() => {});
+const PLAYLIST = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\nseg0.ts\n';
+
+async function tvPlayer() {
+  const hls = [];
+  const answers = {
+    ...files(),
+    '/api/auth/session': { authenticated: true, username: 'viewer', csrf_token: 'x' },
+    '/api/library': { items: [SHOW], total: 1 },
+    '/api/playback': [], '/api/entertainment/watchlist': [], '/api/entertainment/recommendations': { rows: [] },
+  };
+  for (const ep of SHOW.files) {
+    const id = ep.media.id;
+    answers[`/api/media/${id}/playback-info`] = INFO;
+    answers[`/api/media/${id}/subtitles`] = SUBS;
+    answers[`/api/media/${id}/display`] = { kind: 'series', subtitle: `S1 E${id - 10}`, next: id < 13 ? { media_id: id + 1, season: 1, episode: id - 9 } : null };
+    answers[`/api/media/${id}/hls`] = () => { hls.push(id); return { session: `s${id}`, playlist: `/api/media/hls/s${id}/index.m3u8`, start: 0, timeline: 'event' }; };
+    answers[`/api/media/hls/s${id}/index.m3u8`] = text(PLAYLIST, 'application/vnd.apple.mpegurl');
+    answers[`/api/media/hls/s${id}/seg0.ts`] = never;
+    answers[`/api/playback/${id}`] = { position: 0, duration: 0 };
+  }
+  const b = await launch({ answers, staticDir: WWW, viewport: { width: 1920, height: 1080 },
+    storage: { 'cs-tv:who': JSON.stringify({ user: 'viewer', at: Date.now() }) } });
+  b.hls = hls;
+  try {
+    await b.send('Page.navigate', { url: 'http://clearstream.test/?launcher=android' });
+    await b.waitFor(() => window.__tvHarness && window.__tvHarness.lib.byMedia && window.__tvHarness.lib.byMedia[11], { what: 'the TV app to load its library' });
+    await b.evaluate(() => { const H = window.__tvHarness, g = H.lib.byMedia[11]; H.player.open({ media: g.files[0].media, group: g }); });
+    // Every control the episode has is shown before the walk: Audio, Subtitles, Quality, Next episode.
+    await b.waitFor(() => {
+      const row = document.querySelector('.player .osd-buttons');
+      return row && ['Audio', 'Subtitles', 'Quality'].every((n) => !row.querySelector(`[aria-label="${n}"]`).classList.contains('hidden'))
+        && !row.querySelector('.osd-btn.next').classList.contains('hidden');
+    }, { what: 'Audio, Subtitles, Quality and Next episode to show' });
+    return b;
+  } catch (e) {
+    await b.close();
+    throw e;
+  }
+}
+
+// What has the D-pad focus (the app's own focus ring, .is-focus), with its box and whether it shows.
+const focusNow = () => {
+  const els = [...document.querySelectorAll('.is-focus')];
+  const el = els[els.length - 1];
+  if (!el) return null;
+  const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+  const name = el.getAttribute('aria-label') || el.textContent.replace(/\s+/g, ' ').trim();
+  const ring = cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0 || cs.boxShadow !== 'none' || cs.backgroundColor !== 'rgba(0, 0, 0, 0)';
+  return { name, count: els.length, left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height,
+    inView: r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+    hidden: cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0, ring };
+};
+// A key's handler runs before Input.dispatchKeyEvent answers; two animation frames later the page has laid out
+// and painted what it did. No timer (docs/CI.md "The timing lint").
+const frames = (b) => b.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))));
+async function press(b, k) { await b.key(k); await frames(b); return b.evaluate(focusNow); }
+async function shot(b, name) {
+  if (!SHOTS) return;
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const { data } = await b.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(data, 'base64'));
+}
+const ROW = ['Pause', 'Back 10 seconds', 'Forward 10 seconds', 'Start over', 'Audio', 'Subtitles', 'Quality', 'Next episode'];
+// The row's names as the page gives them (Pause may read Play: the video never starts here).
+const named = (f) => (f ? f.name.replace(/^Play$/, 'Pause').replace(/^Back 10$/, 'Back 10 seconds').replace(/^Forward 10$/, 'Forward 10 seconds') : null);
+
+test('D1/D2: the arrows alone reach every player control, each visibly focused', { skip, timeout: 60000 }, async () => {
+  const b = await tvPlayer();
+  try {
+    const names = await b.evaluate(() => [...document.querySelectorAll('.player .osd-buttons .osd-btn:not(.hidden)')]
+      .map((el) => el.getAttribute('aria-label') || el.textContent.replace(/\s+/g, ' ').trim()));
+    const row = names.map((n) => named({ name: n }));
+    assert.deepEqual(row, ROW, 'the row this test walks');
+    // Down from the scrub bar (where the controls open) lands on the row's first control.
+    let f = await press(b, 'ArrowDown');
+    assert.equal(named(f), 'Pause', 'Down reaches the row');
+    await shot(b, '0-pause');
+    const walked = [named(f)];
+    for (let i = 1; i < ROW.length; i++) {
+      f = await press(b, 'ArrowRight');
+      walked.push(named(f));
+      assert.equal(named(f), ROW[i], `Right from ${ROW[i - 1]} goes to ${ROW[i]} (went to ${f && f.name}); walked ${walked.join(' > ')}`);
+      assert.ok(f.inView && !f.hidden, `${ROW[i]} is on screen when focused: ${JSON.stringify(f)}`);
+      assert.ok(f.ring, `${ROW[i]} shows its focus`);
+      assert.equal(f.count, 1, 'one control looks focused at a time');
+      assert.ok(f.width >= 80 && f.height >= 80, `${ROW[i]} is a full-size target (${f.width}x${f.height})`);
+      await shot(b, `${i}-${ROW[i].toLowerCase().replace(/\W+/g, '-')}`);
+    }
+    f = await press(b, 'ArrowRight');
+    assert.equal(named(f), 'Next episode', 'Right at the end stays on Next episode');
+    for (let i = ROW.length - 2; i >= 0; i--) {
+      f = await press(b, 'ArrowLeft');
+      assert.equal(named(f), ROW[i], `Left goes back to ${ROW[i]} (went to ${f && f.name})`);
+    }
+    // Up from a control on the right reaches the scrub bar; Down comes back to that same control.
+    for (const at of ['Subtitles', 'Next episode']) {
+      while (named(f) !== at) f = await press(b, 'ArrowRight');
+      f = await press(b, 'ArrowUp');
+      assert.equal(f.name, 'Playback position', `Up from ${at} reaches the scrub bar`);
+      f = await press(b, 'ArrowDown');
+      assert.equal(named(f), at, `Down from the scrub bar returns to ${at}`);
+    }
+    assert.deepEqual(await b.errors(), [], 'no page errors');
+  } finally {
+    await b.close();
+  }
+});
+
+test('D3: OK on Next episode and Subtitles works; Back closes the menu, then the player', { skip, timeout: 60000 }, async () => {
+  const b = await tvPlayer();
+  try {
+    let f = await press(b, 'ArrowDown');
+    while (named(f) !== 'Subtitles') { const was = f && f.name; f = await press(b, 'ArrowRight'); assert.notEqual(f && f.name, was, 'Right moves'); }
+    await press(b, 'Enter');
+    assert.ok(await b.evaluate(() => { const m = document.querySelector('.player .menu'); return !!m && !m.classList.contains('hidden') && m.getBoundingClientRect().height > 0; }),
+      'Subtitles opens its menu');
+    await shot(b, 'subs-menu');
+    await press(b, 'Escape');
+    f = await b.evaluate(focusNow);
+    assert.equal(named(f), 'Subtitles', 'Back closes the menu and leaves the focus on Subtitles');
+    while (named(f) !== 'Next episode') f = await press(b, 'ArrowRight');
+    const asked = b.hls.length;
+    await press(b, 'Enter');
+    const until = Date.now() + 5000;
+    while (!b.hls.slice(asked).includes(12) && Date.now() < until) await frames(b);
+    assert.ok(b.hls.slice(asked).includes(12), `Next episode asks for episode 2 (asked: ${b.hls.join(',')})`);
+    await press(b, 'Escape');
+    await b.waitFor(() => !window.__tvHarness.player.active, { what: 'Back to close the player' });
+    assert.deepEqual(await b.errors(), [], 'no page errors');
+  } finally {
+    await b.close();
+  }
+});

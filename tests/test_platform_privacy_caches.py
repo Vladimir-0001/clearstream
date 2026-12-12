@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from app.privacy_manifest import DEBT, SCOPES, STORES
+from tests.ast_cache import is_cached_tree, parse_file, read_and_parse, walk_nodes
 
 NAS = Path(__file__).resolve().parent.parent
 APP = NAS / "app"
@@ -115,10 +116,11 @@ def aliases(fn: ast.AST) -> dict[str, str]:
     return out
 
 
-def mutated_names(fn: ast.AST, mutators: set[str] = MUTATORS) -> set[str]:
+def mutated_names(fn: ast.AST, mutators: set[str] | frozenset[str] = MUTATORS) -> set[str]:
     """Dotted names whose container ``fn`` changes: ``X[k] = v``, ``del X[k]``, ``X[k] += 1``, ``X.add(v)``...
     A change through a local alias counts for what it names."""
     out: set[str] = set()
+    named: dict[str, str] = {}
     for node in ast.walk(fn):
         targets: list[ast.AST] = []
         if isinstance(node, ast.Assign):
@@ -133,10 +135,25 @@ def mutated_names(fn: ast.AST, mutators: set[str] = MUTATORS) -> set[str]:
                     out.add(dotted(t.value))
                 elif isinstance(node, ast.AugAssign) and isinstance(t, ast.Name | ast.Attribute):
                     out.add(dotted(t))  # X += [...] / X |= {...} on a list or set changes it in place
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            value = node.value
+            if (isinstance(value, ast.Call) and dotted(value.func) == "getattr" and len(value.args) >= 2
+                    and isinstance(value.args[1], ast.Constant)):
+                source = f"{dotted(value.args[0])}.{value.args[1].value}"
+            elif (isinstance(value, ast.Call) and dotted(value.func).endswith(".__dict__.setdefault") and value.args
+                  and isinstance(value.args[0], ast.Constant)):  # cache = self.__dict__.setdefault("_x", {})
+                source = f"{dotted(value.func).removesuffix('.__dict__.setdefault')}.{value.args[0].value}"
+            elif isinstance(value, ast.Name | ast.Attribute):
+                source = dotted(value)
+            else:
+                source = ""
+            if source:
+                for t in targets:
+                    if isinstance(t, ast.Name):
+                        named[t.id] = source
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in mutators:
             out.add(dotted(node.func.value))
     out.discard("")
-    named = aliases(fn)
     return out | {named[n] for n in out if n in named}
 
 
@@ -168,27 +185,51 @@ def assigned(stmt: ast.stmt) -> list[tuple[str, ast.AST | None]]:
     return []
 
 
+_CHANGED_SHARED: dict[tuple[int, frozenset[str]], set[str]] = {}
+_STATE_FILE_CACHE: dict[tuple[int, frozenset[str], frozenset[str]], tuple[dict[str, tuple[str, int]], set[str]]] = {}
+
+
 class Tree:
     """Every file under ``root`` parsed once, with the class index the long-lived search needs."""
 
     def __init__(self, root: Path, files: dict[str, str] | None = None) -> None:
-        sources = files if files is not None else {
-            p.relative_to(root.parent).as_posix(): p.read_text() for p in sorted(root.rglob("*.py"))}
-        self.trees = {rel: ast.parse(src, filename=rel) for rel, src in sources.items()}
+        if files is None:
+            self.trees = {
+                (rel := p.relative_to(root.parent).as_posix()): parse_file(p, filename=rel)
+                for p in sorted(root.rglob("*.py"))
+            }
+        else:
+            self.trees = {}
+            for rel, src in files.items():
+                candidate = root.parent / rel
+                if candidate.is_file():
+                    disk_src, disk_tree = read_and_parse(candidate, filename=rel)
+                    if disk_src == src:
+                        self.trees[rel] = disk_tree
+                        continue
+                self.trees[rel] = ast.parse(src, filename=rel)
         self.classes: dict[str, list[tuple[str, ast.ClassDef]]] = {}
+        self.functions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        self._cached_fns: set[int] = set()
         for rel, tree in self.trees.items():
-            for node in ast.walk(tree):
+            cached = is_cached_tree(tree)
+            fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+            for node in walk_nodes(tree):
                 if isinstance(node, ast.ClassDef):
                     self.classes.setdefault(node.name, []).append((rel, node))
+                elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    fns.append(node)
+                    if cached:
+                        self._cached_fns.add(id(node))
+            self.functions[rel] = fns
         # The app's own containers (ratelimit._LRU is an OrderedDict), so ``self._hits = _LRU(n)`` is one.
         self.kinds = set(CONTAINER_CALLS)
         while more := {name for name, defs in self.classes.items() if name not in self.kinds
                        and any(dotted(b).rsplit(".", 1)[-1] in self.kinds for _rel, c in defs for b in c.bases)}:
             self.kinds |= more
         # ... and their own methods change them (``_LRU.touch``).
-        self.mutators = MUTATORS | {m.name for name in self.kinds for _rel, c in self.classes.get(name, [])
-                                    for m in c.body if isinstance(m, ast.FunctionDef | ast.AsyncFunctionDef)}
-        self.functions = {rel: functions(mod) for rel, mod in self.trees.items()}
+        self.mutators = frozenset(MUTATORS | {m.name for name in self.kinds for _rel, c in self.classes.get(name, [])
+                                              for m in c.body if isinstance(m, ast.FunctionDef | ast.AsyncFunctionDef)})
         self._changed: dict[int, set[str]] = {}  # by id(): the trees live as long as this Tree
         self._module_changes: dict[str, frozenset[str]] = {}
 
@@ -196,9 +237,18 @@ class Tree:
         return is_container(node, self.kinds)
 
     def changed(self, fn: ast.AST) -> set[str]:
-        if id(fn) not in self._changed:
-            self._changed[id(fn)] = mutated_names(fn, self.mutators)
-        return self._changed[id(fn)]
+        fn_id = id(fn)
+        if fn_id not in self._changed:
+            if fn_id in self._cached_fns:
+                skey = (fn_id, self.mutators)
+                found = _CHANGED_SHARED.get(skey)
+                if found is None:
+                    found = mutated_names(fn, self.mutators)
+                    _CHANGED_SHARED[skey] = found
+                self._changed[fn_id] = found
+            else:
+                self._changed[fn_id] = mutated_names(fn, self.mutators)
+        return self._changed[fn_id]
 
     def module_changes(self, rel: str) -> frozenset[str]:
         if rel not in self._module_changes:
@@ -263,18 +313,44 @@ def state_fields(tree: Tree) -> dict[str, str]:
 
 def scan_state(tree: Tree) -> tuple[dict[str, tuple[str, int]], set[str]]:
     """Attributes set on the AppState, and the app classes stored there."""
-    fields = state_fields(tree)
+    fields = frozenset(state_fields(tree))
+    app_classes = frozenset(set(tree.classes) - tree.kinds)
     found: dict[str, tuple[str, int]] = {}
     kept: set[str] = set()
     for rel, fns in tree.functions.items():
+        mod = tree.trees[rel]
+        cached = is_cached_tree(mod)
+        ckey = (id(mod), fields, app_classes)
+        if cached and ckey in _STATE_FILE_CACHE:
+            f_found, f_kept = _STATE_FILE_CACHE[ckey]
+            for k, v in f_found.items():
+                found.setdefault(k, v)
+            kept |= f_kept
+            continue
+        f_found_local: dict[str, tuple[str, int]] = {}
+        f_kept_local: set[str] = set()
         for fn in fns:
+            made: dict[str, str] = {}
+            state_name_assigns: list[str] = []
             for node in ast.walk(fn):
                 pairs: list[tuple[str, ast.AST | None, int]] = []
                 if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                    for t in targets:
-                        if isinstance(t, ast.Attribute) and is_state(t.value):
-                            pairs.append((t.attr, node.value, node.lineno))
+                    if isinstance(node, ast.Assign):
+                        cls_val = tree.app_class(node.value)
+                        has_state_target = False
+                        for t in targets:
+                            if isinstance(t, ast.Attribute) and is_state(t.value):
+                                pairs.append((t.attr, node.value, node.lineno))
+                                has_state_target = True
+                            elif cls_val and isinstance(t, ast.Name):
+                                made[t.id] = cls_val
+                        if has_state_target and isinstance(node.value, ast.Name):
+                            state_name_assigns.append(node.value.id)
+                    else:
+                        for t in targets:
+                            if isinstance(t, ast.Attribute) and is_state(t.value):
+                                pairs.append((t.attr, node.value, node.lineno))
                 elif (isinstance(node, ast.Call) and dotted(node.func) == "setattr" and len(node.args) == 3
                       and is_state(node.args[0])):
                     arg = node.args[1]
@@ -283,18 +359,20 @@ def scan_state(tree: Tree) -> tuple[dict[str, tuple[str, int]], set[str]]:
                 for name, value, line in pairs:
                     if name in fields:
                         continue
-                    found.setdefault(f"state.{name}" if not name.startswith("<") else f"{rel}:state.{name}",
-                                     ("state", line))
+                    f_found_local.setdefault(f"state.{name}" if not name.startswith("<") else f"{rel}:state.{name}",
+                                             ("state", line))
                     cls = tree.app_class(value) if value is not None else None
                     if cls:
-                        kept.add(cls)
+                        f_kept_local.add(cls)
             # ``x = state._y = Foo()`` and ``found = Foo(); state._y = found`` both store a Foo.
-            made = {t.id: tree.app_class(n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                    for t in n.targets if isinstance(t, ast.Name) and tree.app_class(n.value)}
-            for node in ast.walk(fn):
-                if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in made
-                        and any(isinstance(t, ast.Attribute) and is_state(t.value) for t in node.targets)):
-                    kept.add(made[node.value.id])  # type: ignore[arg-type]
+            for var in state_name_assigns:
+                if var in made:
+                    f_kept_local.add(made[var])
+        if cached:
+            _STATE_FILE_CACHE[ckey] = (f_found_local, f_kept_local)
+        for k, v in f_found_local.items():
+            found.setdefault(k, v)
+        kept |= f_kept_local
     return found, kept
 
 
@@ -310,22 +388,33 @@ def long_lived(tree: Tree, kept: set[str]) -> set[str]:
         for fn in tree.functions[rel]:
             if fn.name.startswith("build_") or fn.name == "create_app":
                 live |= {c for n in ast.walk(fn) if (c := tree.app_class(n)) and c != "AppState"}
+    self_made: dict[str, set[str]] = {}
+    subclasses: dict[str, set[str]] = {}
+    for name, defs in tree.classes.items():
+        made_in_cls: set[str] = set()
+        for _rel, cls in defs:
+            for b in cls.bases:
+                subclasses.setdefault(dotted(b).rsplit(".", 1)[-1], set()).add(name)
+            for node in ast.walk(cls):
+                if (isinstance(node, ast.Assign) and (c := tree.app_class(node.value))
+                        and any(isinstance(t, ast.Attribute) and dotted(t.value) == "self" for t in node.targets)):
+                    made_in_cls.add(c)
+        if made_in_cls:
+            self_made[name] = made_in_cls
+    # Made for a long-lived object's constructor: ``Gate(Pieces(state.qbit))`` keeps its Pieces.
+    nested_calls: dict[str, set[str]] = {}
+    for mod in tree.trees.values():
+        for node in walk_nodes(mod):
+            if (outer := tree.app_class(node)) is not None:
+                inner = {c for arg in ast.walk(node) if arg is not node and (c := tree.app_class(arg))}
+                if inner:
+                    nested_calls.setdefault(outer, set()).update(inner)
     while True:
         more = set(live)
         for name in live:
-            for _rel, cls in tree.classes.get(name, []):
-                for node in ast.walk(cls):
-                    if (isinstance(node, ast.Assign) and (c := tree.app_class(node.value))
-                            and any(isinstance(t, ast.Attribute) and dotted(t.value) == "self" for t in node.targets)):
-                        more.add(c)
-        for name, defs in tree.classes.items():
-            if any(dotted(b).rsplit(".", 1)[-1] in live for _rel, cls in defs for b in cls.bases):
-                more.add(name)
-        # Made for a long-lived object's constructor: ``Gate(Pieces(state.qbit))`` keeps its Pieces.
-        for mod in tree.trees.values():
-            for node in ast.walk(mod):
-                if tree.app_class(node) in live:
-                    more |= {c for arg in ast.walk(node) if arg is not node and (c := tree.app_class(arg))}
+            more |= self_made.get(name, set())
+            more |= subclasses.get(name, set())
+            more |= nested_calls.get(name, set())
         if more == live:
             return live
         live = more
@@ -394,7 +483,7 @@ def scan_tables(tree: Tree) -> dict[str, tuple[str, int]]:
     """The SQLite tables (every request shares the one database; PT-88's Cinemeta rows were ``entertainment_cache``)."""
     found: dict[str, tuple[str, int]] = {}
     for mod in tree.trees.values():
-        for node in ast.walk(mod):
+        for node in walk_nodes(mod):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 for match in TABLE.finditer(node.value):
                     found.setdefault(f"table:{match.group(1)}", ("table", node.lineno))
@@ -574,7 +663,7 @@ NEW_CACHE = "_recent = {}\n\ndef answer(account, query):\n    _recent[account] =
 def test_the_deliberate_breaks_fail_with_how_to_fix_them() -> None:
     """Each break fails exactly its own check, and the message says what to do. The first is the real tree with a new
     module whose route writes a module-level dict that the manifest doesn't list."""
-    files = {p.relative_to(NAS).as_posix(): p.read_text() for p in sorted(APP.rglob("*.py"))}
+    files = {p.relative_to(NAS).as_posix(): read_and_parse(p)[0] for p in sorted(APP.rglob("*.py"))}
     with_new = scan(Tree(APP, {**files, "app/new_feature.py": NEW_CACHE}))
     today = {k: v for k, v in with_new.items() if k != "app/new_feature.py:_recent"}
     assert set(with_new) - set(today) == {"app/new_feature.py:_recent"}

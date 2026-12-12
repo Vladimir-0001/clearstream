@@ -96,7 +96,7 @@ class GetPlayRun(
         } catch (e: ApiException) {
             return when (e.status) {
                 503 -> Outcome.Fail("No sources are connected yet.", retry = false)
-                507 -> Outcome.Fail("The NAS is full. Free some space in Downloads.", retry = false)
+                507 -> Outcome.Fail("Your library is full. Free some space in Downloads.", retry = false)
                 else -> Outcome.Fail("Couldn’t start this one. Try again in a moment.", retry = true)
             }
         } catch (e: IllegalArgumentException) {
@@ -226,7 +226,7 @@ class GetPlayRun(
     private fun upper(s: String) = s.replaceFirstChar { it.uppercaseChar() }
 
     private fun noCopy(network: com.clearstream.android.api.NetworkFacts?): Outcome {
-        val cause = if (GetPlay.offline(network)) " The NAS’s download client has lost its connection, so no copy could be reached." else ""
+        val cause = if (GetPlay.offline(network)) " Your library’s download client has lost its connection, so no copy could be reached." else ""
         val told = notes.joinToString(". ") { upper(it) }
         return Outcome.Fail("No working copy found.${if (told.isNotEmpty()) " $told." else ""}$cause Try again later or choose a different version.", retry = true)
     }
@@ -381,7 +381,8 @@ class GetPlayRun(
                     val label = copyName(lead.hash)
                     val took = GetPlay.age((port.now() - (racing[lead.hash] ?: others[lead.hash] ?: started)) / 1000.0)
                     if (notes.none { it.startsWith("$label:") })
-                        notes.add("$label: ${if (lead.wait?.connected == true) "connected, but nothing arrived" else "nobody sharing it could be reached"} in $took")
+                        notes.add("$label: " + if (lead.wait?.stage == "paused") GetPlay.swapReason(lead)  // day 38
+                            else "${if (lead.wait?.connected == true) "connected, but nothing arrived" else "nobody sharing it could be reached"} in $took")
                     (racing.keys + others.keys).toList().forEach { letGo(it) }
                     return noCopy(avail.network)
                 }

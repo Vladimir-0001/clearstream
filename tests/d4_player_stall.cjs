@@ -176,7 +176,7 @@ test('S5. no "Download file" beside "Reconnecting…" (d3_player_errors.cjs: a d
 
 // ---------- tools team: 429s and hls.js's own re-attaches
 
-const SLOW = 'Your NAS asked this screen to slow down. Going on in a moment…';
+const SLOW = 'Your library asked this screen to slow down. Going on in a moment…';
 const limited = () => Object.assign(new Error('Too many requests, slow down.'), { status: 429, retryAfter: 3, body: { retry_after: 3 } });
 
 test('S6. a 429 on a session ask (a repair step\'s too) waits its Retry-After and goes on: never "couldn\'t be converted"', async () => {

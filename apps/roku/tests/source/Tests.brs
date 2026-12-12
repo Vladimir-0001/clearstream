@@ -130,7 +130,8 @@ sub unitTests()
     ' Day 8: "Play here instead" on the screen limit's card.
     limit = "Your account is already playing on 2 other screens. Playback here stopped when one of them started."
     share = "The NAS converts 2 films at once, and other accounts are using both. Try again when one finishes."
-    eq("taken asked for the screen limit", [csAsksTaken(409, limit), csAsksTaken(409, share), csAsksTaken(503, limit), csAsksTaken(422, "x")], [true, false, false, false])
+    share2 = "Your library converts 2 films at once, and other accounts are using both. Try again when one finishes."
+    eq("taken asked for the screen limit", [csAsksTaken(409, limit), csAsksTaken(409, share), csAsksTaken(409, share2), csAsksTaken(503, limit), csAsksTaken(422, "x")], [true, false, false, false, false])
     taken = "Your other screen (Chrome on Linux) took this screen's place 1 s ago: one account can play on 2 screens at once. Play here instead to stop it there, or watch here once one of your screens stops."
     eq("taken text", [csTakenText({ text: taken, holds: true, ago: 1.2 }), csTakenText({ text: invalid }), csTakenText(invalid), csTakenText([])], [taken, "", "", ""])
     takenClockTests(taken)

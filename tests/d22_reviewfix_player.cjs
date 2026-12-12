@@ -20,7 +20,7 @@ const harness = require('./player_harness.js');
 const LEVEL = 'hlsLevelLoaded';
 const APPLE = { vendor: 'Apple Computer, Inc.', userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 clearstream-app' };
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
-const SLOW = 'Waiting for the download · your NAS is slow to answer right now';
+const SLOW = 'Held at what has downloaded · your library is slow to answer right now';
 const stageClasses = (t) => t.classesOf(t.elements.filter((e) => t.classesOf(e).includes('player-stage')).find((e) => t.classesOf(e).includes('is-active')));
 const bar = (t) => t.elements.find((e) => e.tag === 'input' && e.attrs?.type === 'range');
 const seekTo = async (t, to) => { const b = bar(t); b.value = to; b.emit('input'); b.emit('change'); await t.flush(); };
@@ -193,7 +193,7 @@ test('R4. Apple\'s own player waiting at its ended element: a seek back plays at
   const classes = stageClasses(t);
   assert.ok(!classes.includes('is-loading') && !classes.includes('is-paused'), `playing (${classes})`);
   a.answer = () => Promise.resolve({ ...t.info, downloading: { fraction: 160 / 270, playable_seconds: 160, speed: 900000, arriving: true } });
-  await t.advance(11000);
+  for (let s = 0; s < 11; s++) { v.currentTime += 0.5; await t.advance(1000); } // element keeps playing after seek back
   assert.equal(t.requests.length, 1, 'no new session at the old spot');
 });
 

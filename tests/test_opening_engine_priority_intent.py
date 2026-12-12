@@ -29,6 +29,8 @@ class PriorityIntentTests(unittest.TestCase):
         lt = ModuleType("libtorrent")
         lt.torrent_flags = NS(paused=1, auto_managed=2, sequential_download=4, upload_mode=8)
         lt.save_resume_flags_t = NS(flush_disk_cache=1)
+        lt.status_flags_t = NS(query_pieces=1)
+        lt.file_storage = NS(flag_pad_file=1)
         lt.read_resume_data = lambda data: self.params()
         lt.add_torrent_params = self.params
         name = "opening_engine._priority_control"
@@ -89,6 +91,12 @@ class PriorityIntentTests(unittest.TestCase):
                 self.pending = list(values)
                 control.trace.append(("accepted_vector", list(values)))
 
+            def prioritize_pieces(self, values):
+                self.piece_prios = list(values)
+
+            def get_piece_priorities(self):
+                return list(getattr(self, "piece_prios", [4, 4]))
+
             def get_file_priorities(self):
                 return list(self.visible)
 
@@ -97,9 +105,10 @@ class PriorityIntentTests(unittest.TestCase):
                     self.visible, self.pending = self.pending, None
                 self.completed.set()
 
-            def status(self):
+            def status(self, flags=0):
                 return NS(has_metadata=self.metadata, flags=self.flags, errc=NS(value=lambda: 0),
-                          is_finished=False, save_path=str(control.root))
+                          is_finished=False, save_path=str(control.root), download_rate=0,
+                          total_wanted_done=0, total_payload_download=0, num_peers=0, pieces=[False, False])
 
             def is_valid(self):
                 return self.valid
@@ -107,11 +116,16 @@ class PriorityIntentTests(unittest.TestCase):
             def trackers(self):
                 return [{"url": "http://synthetic.invalid/announce"}]
 
+            def info_hash(self):
+                return "synthetic"
+
             def info_hashes(self):
                 return "synthetic"
 
             def torrent_file(self):
-                return NS(num_files=lambda: 2)
+                fs = NS(num_files=lambda: 2, file_flags=lambda _i: 0, file_size=lambda _i: 1024,
+                        file_offset=lambda i: i * 1024)
+                return NS(num_files=lambda: 2, num_pieces=lambda: 2, piece_length=lambda: 1024, files=lambda: fs)
 
             def pause(self):
                 self.flags |= 1

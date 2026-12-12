@@ -91,6 +91,10 @@ class Backend:
         """A save path under the engine's downloads folder (day 28: a warm's ``.cs-warm/<slot>``)."""
         return f"{SAVE}/{sub}" if sub else SAVE
 
+    def advance_clock(self, seconds: float) -> bool:
+        """Advance an in-process double/fake's clock without sleeping. Returns True if clock is virtual."""
+        return False
+
     def close(self) -> None:
         pass
 
@@ -141,9 +145,16 @@ class Double(Backend):
 
     def __init__(self, tmp: Path, fake: Any = None) -> None:
         self.fake = fake or OpeningDouble()
+        self._now = 1_000.0
+        if hasattr(self.fake, "clock"):
+            self.fake.clock = lambda: self._now
         self.film = _film(tmp)
         if hasattr(self.fake, "seed"):
             self.fake.seed(self.film.torrent)
+
+    def advance_clock(self, seconds: float) -> bool:
+        self._now += seconds
+        return True
 
     def client(self, token: str | None = None) -> DeadlineEngine:
         return DeadlineEngine(token or self.token, transport=httpx.MockTransport(self.fake.handler))
@@ -506,7 +517,12 @@ def test_a_warm_s_lease_ends_it_with_its_files(backend):
         if backend.name == "engine":
             backend.metadata(key)  # (its files are on disk once a piece is in: the check below has files to see)
             await _until_async(lambda: _pieces(c, key, {0}), 4.0)
-        gone = await _until_async(lambda: _gone(c, key), 20.0)
+        if backend.advance_clock(6.0):
+            # In-process doubles/fakes have no background timer: once the virtual clock passes the lease, one read
+            # proves expiry (or immediate xfail for FakeOpening, instead of polling 20 s against a static mock).
+            gone = await _gone(c, key)
+        else:
+            gone = await _until_async(lambda: _gone(c, key), 20.0)
         if gone and backend.on_disk(key, ".cs-warm/0") is not None:  # libtorrent removes the files a moment after
             until(lambda: backend.on_disk(key, ".cs-warm/0") is False, 30, what="the warm's files gone")
         return gone, backend.on_disk(key, ".cs-warm/0")

@@ -29,7 +29,12 @@ def _frozen_ask(authed: TestClient, fake_qbit: FakeQbit) -> None:
     assert authed.app.state.cs.qbit._down_until == 0.0, "the breaker stays closed"
 
 
-def test_a_timed_out_ask_is_said_at_the_next_status_not_ok_from_memory(authed: TestClient, fake_qbit: FakeQbit) -> None:
+def test_a_timed_out_ask_is_said_at_the_next_status_not_ok_from_memory(authed: TestClient, fake_qbit: FakeQbit,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    # Day 37 (flake team; CI 5389): on a stalled worker the failed version ask took longer than STATUS_QBIT_WAIT
+    # (2.0 s; the answer took 3.2 s), so the status said "slow to answer" before the failure was in. This test is
+    # about which words a failed ask gives, not the bound (the slow tests below are): the bound waits for the ask.
+    monkeypatch.setattr(system, "STATUS_QBIT_WAIT", 30.0)
     assert authed.get("/api/system/status").json()["qbittorrent"] == "ok"
     _frozen_ask(authed, fake_qbit)
     body = authed.get("/api/system/status").json()

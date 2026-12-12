@@ -164,7 +164,21 @@ def test_the_version_doesnt_follow_qbittorrents_order() -> None:
 # ----- 10: the watchdog's first run
 
 
-def _watchdog(tmp_path: Path, state: Path, tun: str) -> tuple[str, list[str]]:
+def _fake_proc(proc: Path, tun: str, comm: str = "gluetun-entrypo", device: str = "tun0", igmp: bool = True) -> None:
+    """Gluetun's /proc as the host sees it (day 37: the watchdog reads tun0's index there, never by exec)."""
+    (proc / "4242" / "net").mkdir(parents=True, exist_ok=True)
+    (proc / "4242" / "comm").write_text(f"{comm}\n")
+    if not igmp:  # readable, but awk fails on it (as when Gluetun exits between the check and the read)
+        (proc / "4242" / "net" / "igmp").unlink(missing_ok=True)
+        (proc / "4242" / "net" / "igmp").mkdir(exist_ok=True)
+        return
+    (proc / "4242" / "net" / "igmp").write_text(
+        "Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n1\tlo        :     1      V3\n"
+        f"{tun}\t{device}      :     1      V3\n\t\t\t\t010000E0     1 0:00000000\t\t0\n")
+
+
+def _watchdog(tmp_path: Path, state: Path, tun: str, comm: str = "gluetun-entrypo", *, pid: str = "4242",
+              device: str = "tun0", checks: str = "99", igmp: bool = True) -> tuple[str, list[str]]:
     """Run qbit-watchdog.sh against a fake ``docker``: qBittorrent has no network (0 DHT nodes), its way out
     through the VPN works, Gluetun's tun0 has index ``tun``. Returns the script's output and the docker commands it ran."""
     bin_dir, log = tmp_path / "bin", tmp_path / "docker.log"
@@ -173,16 +187,16 @@ def _watchdog(tmp_path: Path, state: Path, tun: str) -> tuple[str, list[str]]:
     fake.write_text(f"""#!/usr/bin/env bash
 echo "$*" >> {log}
 case "$1 $2" in
-  "inspect -f") echo true ;;
+  "inspect -f") case "$3" in *Pid*) echo {pid} ;; *) echo true ;; esac ;;
   "exec -i") echo '{json.dumps({"conn": "firewalled", "dht": 0, "wanting": 0})}' ;;
-  "exec clearstream-gluetun") echo {tun} ;;
   "exec clearstream-qbittorrent") echo 200 ;;  # day 31: the egress check (curl's status code) through the VPN
 esac
 """)
     fake.chmod(0o755)
+    _fake_proc(tmp_path / "proc", tun, comm, device, igmp)
     # CHECKS_NEEDED out of reach: only the new-tunnel rule can restart here.
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE_DIR": str(state), "NODE": "/bin/true",
-           "CHECKS_NEEDED": "99"}
+           "CHECKS_NEEDED": checks, "PROC_ROOT": str(tmp_path / "proc")}
     script = ROOT / "deployment/qbit-watchdog/qbit-watchdog.sh"
     out = subprocess.run([shutil.which("bash") or "/bin/bash", str(script)], env=env,  # noqa: S603
                          capture_output=True, text=True, timeout=30, check=True).stdout
@@ -204,3 +218,38 @@ def test_the_watchdogs_first_run_takes_the_tunnel_already_up_as_handled(tmp_path
     out, restarts = _watchdog(tmp_path, state, "8")
     assert restarts == ["restart clearstream-qbittorrent"], out
     assert (state / "qbit-watchdog" / "tun-handled").read_text().strip() == "8"
+    assert "exec clearstream-gluetun" not in (tmp_path / "docker.log").read_text()  # day 37: /proc, never an exec
+
+
+def test_the_watchdog_reads_no_tunnel_from_a_pid_that_isnt_gluetuns(tmp_path) -> None:
+    """Day 37: under Docker-in-Docker the PID is the inner daemon's; another process's /proc reads as no tunnel."""
+    state = tmp_path / "state"
+    _watchdog(tmp_path, state, "7")
+    _watchdog(tmp_path, state, "8", comm="dockerd")
+    assert (state / "qbit-watchdog" / "tun").read_text().strip() == "none"
+    (state / "qbit-watchdog" / "tun-since").write_text(str(int(time.time()) - 120))
+    out, restarts = _watchdog(tmp_path, state, "8", comm="dockerd")
+    assert restarts == [], out  # #542 review 3: no tunnel read, so no fast restart
+
+
+@pytest.mark.parametrize("case", ["tun0 not listed", "pid 0", "awk fails mid-read"])
+def test_the_watchdog_reads_no_tunnel_when_proc_cant_show_one(tmp_path, case: str) -> None:
+    """#542 review 1, 3: Gluetun stopped (PID 0), tun0 not up yet, or its /proc gone mid-read: no tunnel, and the
+    unit still exits 0 (``_watchdog`` runs it with check=True)."""
+    state = tmp_path / "state"
+    _watchdog(tmp_path, state, "7")
+    kw: dict[str, Any] = {"tun0 not listed": {"device": "wg0"}, "pid 0": {"pid": "0"}, "awk fails mid-read": {"igmp": False}}
+    out, restarts = _watchdog(tmp_path, state, "8", **kw[case])
+    assert restarts == [], out
+    assert (state / "qbit-watchdog" / "tun").read_text().strip() == "none"
+    assert (state / "qbit-watchdog" / "tun-handled").read_text().strip() == "7"
+
+
+def test_an_ordinary_restart_with_no_tunnel_read_keeps_the_handled_tunnel(tmp_path) -> None:
+    """#542 review 2: before, a restart on CHECKS_NEEDED with no tunnel read wrote `none` into tun-handled, so the
+    next real reading (the same tunnel) counted as new and restarted qBittorrent again on one bad check."""
+    state = tmp_path / "state"
+    _watchdog(tmp_path, state, "7")
+    out, restarts = _watchdog(tmp_path, state, "7", pid="0", checks="1")
+    assert restarts == ["restart clearstream-qbittorrent"], out
+    assert (state / "qbit-watchdog" / "tun-handled").read_text().strip() == "7"

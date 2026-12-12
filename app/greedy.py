@@ -55,16 +55,66 @@ TAG = "cs-warm"
 FOLDER = ".cs-warm"  # under the save path: the library scan skips dot-folders (indexer._walk)
 SLOTS = 8  # folders a warm may use in turn, so a new one never writes where a removed one is still being deleted
 TRICKLE = 16 * 1024  # bytes/s once a warm's opening is in: its peers stay connected for the press
-SHEET_TTL = 180.0  # a sheet's warm goes this long after its member last asked about the title
+SHEET_TTL = 90.0  # sheet warm TTL after last ask (closed sheets also cancel immediately)
 NEXT_LEAD = 600.0  # an episode's next one is warmed from this many seconds before its end
 NEXT_IDLE = 180.0  # ... and goes this long after the playing episode's last progress save
 MAX_AGE = 3600.0  # no warm is kept longer, pressed or not
 RETRY = (5.0, 20.0)  # s, drawn per loss: a warm another account's lookup removed starts again this long after
 DUMMY = "0" * 40  # the hash a press removes when no other account's warm of its copy is there (the same work)
 TEND = 2.0
+PICK_POLL = 0.25  # fast poll between tend rounds while a season-pack pick warm waits for its file list
+SEARCH_WAIT = 15.0  # s to await an account's own in-flight Play lookup before giving up on sheet warmup
 GONE_WAIT = 5.0  # a removal waits this long for qBittorrent to stop listing the warm
 MOVE_WAIT = 5.0  # an adoption waits this long for the warm's data to reach the save path
 CLAIM_HOLD = 60.0  # day 29 P0 (desk review): no warm of a copy its own account's press claimed starts for this long
+
+
+class _Token:
+    """Identity token for an in-flight warm start or search wait, tagging its title key and kind."""
+
+    __slots__ = ("key", "kind")
+
+    def __init__(self, key: tuple[Any, ...], kind: str = "sheet") -> None:
+        self.key = key
+        self.kind = kind
+
+
+def _streams_busy() -> bool:
+    """True while anyone in the household is actively streaming (HLS/VOD session or conversion in flight).
+    Content- and identity-blind: a household-wide presence bit so browsing warms yield to active playback."""
+    from app import transcode, vod
+
+    cutoff = time.monotonic() - transcode.HLS_ACTIVE_SECONDS
+    sessions = (*transcode._hls.values(), *vod._sessions.values())
+    if any(s.last_access > cutoff for s in sessions):
+        return True
+    return getattr(transcode._sessions, "_value", transcode.MAX_SESSIONS) < transcode.MAX_SESSIONS
+
+
+_SEEDING_STATES = frozenset({"uploading", "stalledup", "queuedup", "forcedup", "checkingup"})
+
+
+def _busy_reason(torrents: list[dict[str, Any]]) -> str | None:
+    """What a household (non-warm) download makes a sheet warm yield to, for the log: "opening deadline" (an opening
+    press waits on deadlines; it wins), "other download" (one pulling bytes), or None. Who yields is unchanged (day
+    38): before, every yield logged "active playback", even for a download that was not one."""
+    reason = None
+    for t in torrents:
+        if float(t.get("progress") or 0) >= 1.0:
+            continue
+        state = str(t.get("state") or "").lower()
+        if state.startswith(("stopped", "paused", "error", "missing")) or state in _SEEDING_STATES:
+            continue
+        if t.get("engine") == "opening" and int(t.get("deadlines") or 0) > 0:
+            return "opening deadline"
+        if int(t.get("dlspeed") or 0) > 0:
+            reason = "other download"
+    return reason
+
+
+def _downloads_busy(torrents: list[dict[str, Any]]) -> bool:
+    """True while any household (non-warm) download is actively pulling bytes or waiting on opening deadlines."""
+    return _busy_reason(torrents) is not None
 
 
 @dataclass
@@ -85,6 +135,7 @@ class Warm:
     episode: tuple[int, int] | None = None
     file: int | None = None
     named: float = 0.0  # round 5: when ``file`` was named (monotonic): a pick warm fetches nothing before it
+    piece_size: int = 0  # observed torrent piece_length (bytes); recorded in releases only after adopt_warm succeeds
 
 
 @dataclass
@@ -141,6 +192,16 @@ def _refused(exc: QbitError) -> bool:
     return isinstance(exc, QbitRequestError) and ("not found" in text or any(f"HTTP 4{d}" in text for d in range(10)))
 
 
+def refused_for_sure(exc: QbitError) -> bool:
+    """Round 5 (the desk's security review of #512 r4, Minor 1): an add or a move that certainly placed nothing, so its
+    placement record goes (``torrents.placement``): any request error but a 5xx, which may have done it. That is a
+    4xx or 404 (``_refused``: the engine's 409 over a held name, a gone copy), qBittorrent's "Fails." or invalid file,
+    and a read-only client's own refusal (``QbitReadOnly``: never sent). Not a timeout, no answer or a 5xx."""
+    from app.qbit import QbitRequestError
+
+    return isinstance(exc, QbitRequestError) and not any(f"HTTP 5{d}" in str(exc) for d in range(10))
+
+
 async def _engine(coro: Any) -> Any:
     """Day 28: one call to the opening engine, as no account, bounded as the router bounds its reads (HEALTH_WAIT): an
     engine that doesn't answer is ``QbitUnavailable``, so a warm never holds a press up for the client's 10 s."""
@@ -151,6 +212,10 @@ async def _engine(coro: Any) -> Any:
         return await asyncio.wait_for(_neutral(coro), HEALTH_WAIT)
     except asyncio.TimeoutError as exc:
         raise QbitUnavailable("the opening engine didn't answer in time") from exc
+    except ValueError as exc:
+        # Day 37 round 4 (the desk's security review of #512 r3, m4): an answer that isn't JSON fails open as no answer
+        # does (the router's lists do the same), never a 500 to the press
+        raise QbitUnavailable("the opening engine's answer wasn't JSON") from exc
 
 
 SWEEP_TRIES, SWEEP_GAP = 10, 30.0  # start-up's removal of warms left from before, while qBittorrent doesn't answer
@@ -170,15 +235,73 @@ def _moving(row: dict[str, Any]) -> bool:
     return str(row.get("state") or "") == "moving"
 
 
-def _taken(state: Any, files: list[dict[str, Any]]) -> bool:
+async def warm_rows(state: Any) -> list[dict[str, Any]]:
+    """Day 37 round 3 (the desk's review of #512 r2, MUST), narrowed in round 4 (the desk's security review of r3,
+    Major 1): qBittorrent's ``TAG`` rows the taken-name check (``torrents._taken_by_others``) counts, which
+    ``torrents()`` leaves out (``hidden_tag``): only an adoption's, moving into the save path (``_moving``) or moved
+    there but not yet untagged. A warm at rest in its own ``.cs-warm/<n>`` folder shares no folder with anything and
+    counts for no one: a 409 over it told a member WHAT another account had open (SECURITY.md rule 10), and a press of
+    another copy 409'd against the presser's own warm. An adoption between its check and qBittorrent's move starting
+    is in the placement record instead (``torrents.placed``, under ``torrents.placing``). The opening engine's warms
+    are not asked: at rest they count for no one either, and an adoption makes one a listed copy in the same step (the
+    router's list, its last answer standing in while the engine is quiet). Raises QbitError when qBittorrent can't
+    list them."""
+    client = getattr(state.qbit, "qbittorrent", state.qbit)
+    tagged = getattr(client, "tagged", None)
+    rows = list(await tagged(TAG)) if tagged is not None else []
+    save_root = state.settings.qbit_save_path
+    return [r for r in rows if _moving(r) or not in_warm_folder(r, save_root)]
+
+
+def _own_name(name: Any, info_hash: str) -> list[dict[str, Any]]:
+    """A warm without metadata as ``_taken``'s file rows: its name, the top name its files will take (a magnet's dn);
+    none when it has no name of its own yet (qBittorrent then shows the hash)."""
+    name = str(name or "")
+    return [] if not name or name.lower() == info_hash.lower() else [{"name": name}]
+
+
+def _tops(files: list[dict[str, Any]]) -> set[str]:
+    """The first path element of each of these file rows: the names a move or an add of them takes in the save path."""
+    return {PurePosixPath(str(row.get("name") or "")).parts[0] for row in files
+            if PurePosixPath(str(row.get("name") or "")).parts}
+
+
+def placing(state: Any) -> Any:
+    """``torrents.placing``: the one placement lock (imported late: the router imports this module)."""
+    from app.routers.torrents import placing as lock
+
+    return lock(state)
+
+
+def placement(state: Any, info_hash: str, names: set[str]) -> Any:
+    """``torrents.placement``: around one adoption's move, its placement record (imported late, as ``placing``)."""
+    from app.routers.torrents import placement as record
+
+    return record(state, info_hash, names)
+
+
+def _listed(row: dict[str, Any] | None, files: list[dict[str, Any]]) -> set[str]:
+    """The names a list will show this warm under once it is moved (what ``placement`` holds, as a listed copy counts
+    in ``torrents._taken_by_others``): its row's name, and the one top folder its files share. Not each file's name of
+    a pack with no root folder (round 5, the desk's nit: ``E01.mkv``); with no row and no shared folder (an engine
+    warm's list without one), its files' top names."""
+    tops = _tops(files)
+    names = {str(row.get("name"))} if row and row.get("name") else set()
+    names |= tops if len(tops) == 1 else set()
+    return names or tops
+
+
+async def _taken(state: Any, files: list[dict[str, Any]], info_hash: str) -> bool:
     """Day 28 warm-cleanup (TORRENT-ENGINES.md "Day 28: qBittorrent's move keeps same-named files"): a name these
     torrent files would take in the save path (each one's first path element) is there already, by the rule a
     member's add is refused with (``torrents._names_land``, PT-60/PT-62: as libtorrent writes the name). qBittorrent
     5.1's setLocation keeps such a file and takes it as the torrent's own, and a later removal with files deletes it.
-    A name that can't be told, or no downloads folder to look in (the app's read-only view of it), counts as taken."""
-    from app.routers.torrents import _names_land
+    A name that can't be told, or no downloads folder to look in (the app's read-only view of it), counts as taken.
+    Day 37 round 2 (the desk's MAJOR): ``torrents._names_taken``, which also reads qBittorrent's list, so an empty
+    leftover folder another download still owns is taken here too (``_names_land`` alone let a warm move into it)."""
+    from app.routers.torrents import _names_taken
 
-    if not Path(state.settings.downloads_dir).is_dir():
+    if not await asyncio.to_thread(Path(state.settings.downloads_dir).is_dir):
         return True
     names = set()
     for row in files:
@@ -186,7 +309,7 @@ def _taken(state: Any, files: list[dict[str, Any]]) -> bool:
         if not parts or parts[0] == "/" or ".." in parts:
             return True
         names.add(parts[0])
-    return _names_land(state, names)
+    return await _names_taken(state, names, info_hash)
 
 
 async def sweep_left(state: Any) -> int:
@@ -326,24 +449,55 @@ class Greedy:
                 if in_warm_folder(t, save_root)}
 
     # ------------------------------------------------------------------ hooks
-    def browse(self, account: str) -> None:
+    def browse(self, account: str, key: tuple[Any, ...] | None = None) -> None:
         """``account``'s Play lookup (a title sheet, the TV's Get & play; never a prefetch) is under way: every other
         account's warm goes, and every other account's start is dropped, whatever they warmed, so nothing this
-        account's offer then warms can meet one (the module's privacy rule). Out of the lookup's way: the warms leave
-        ``_warms`` now and qBittorrent removes them in the background, so this lookup takes the same time whether or
-        not anyone else had a warm (SECURITY.md "Day 27: presence channels", channel G2)."""
+        account's offer then warms can meet one (the module's privacy rule). When ``key`` names a different title than
+        ``account``'s own sheet warm (e.g. moving to a library title or another sheet), ``account``'s old sheet warm is
+        cancelled promptly too. Out of the lookup's way: the warms leave ``_warms`` now and removals run in the
+        background, so this lookup takes the same time whether or not anyone else had a warm (SECURITY.md "Day 27:
+        presence channels", channel G2)."""
         for who in [who for who in self._starting if who != account]:
             self._starting.pop(who, None)  # overtaken: its ``_start`` adds nothing
+        if key is not None and (cur := self._starting.get(account)) is not None:
+            cur_key = getattr(cur, "key", None)
+            if cur_key is not None and cur_key != key and getattr(cur, "kind", "sheet") == "sheet":
+                self._starting.pop(account, None)
         gone = [w for w in self._warms.values() if w.account != account]
-        if not gone:
-            return
         now = time.monotonic()
         for w in gone:
             self._warms.pop(w.account, None)
             if w.release is not None and now - w.started < MAX_AGE:
                 w.retry = now + random.uniform(*RETRY)  # noqa: S311 - jitter, not a secret
                 self._lost[w.account] = w
+        if key is not None:
+            own = self._warms.get(account)
+            if own is not None and own.kind == "sheet" and own.key != key:
+                self._warms.pop(account, None)
+                gone.append(own)
+            lost = self._lost.get(account)
+            if lost is not None and lost.kind == "sheet" and lost.key != key:
+                self._lost.pop(account, None)
+        if not gone:
+            return
         task = self._spawn(self._remove(gone))
+        self._removing.add(task)
+        task.add_done_callback(self._removing.discard)
+
+    def cancel(self, account: str) -> None:
+        """Cancel ``account``'s own title-sheet warm when they close the sheet (never touches other accounts or
+        next-episode warms). Removal runs in the background."""
+        cur = self._starting.get(account)
+        if cur is not None and getattr(cur, "kind", "sheet") == "sheet":
+            self._starting.pop(account, None)
+        lost = self._lost.get(account)
+        if lost is not None and lost.kind == "sheet":
+            self._lost.pop(account, None)
+        own = self._warms.get(account)
+        if own is None or own.kind != "sheet":
+            return
+        self._warms.pop(account, None)
+        task = self._spawn(self._remove([own]))
         self._removing.add(task)
         task.add_done_callback(self._removing.discard)
 
@@ -366,8 +520,51 @@ class Greedy:
         release = eligible(found, packs=self._packs())
         if release is not None:
             self._lost.pop(account, None)  # this lookup's own warm replaces one lost earlier
-            self._starting[account] = token = object()
+            self._starting[account] = token = _Token(key, "sheet")
             self._spawn(self._start(account, key, "sheet", release, token))
+
+    def offer_inflight(self, account: str, key: tuple[Any, ...], search: Any) -> None:
+        """When a Play lookup returned early (e.g. sheet open's ``wait=0``) while ``account``'s own ``search`` is
+        still running, wait on ``search.settled`` / ``search.done`` so warmup starts as soon as the local index
+        answers instead of waiting for the client's next poll."""
+        if search is None:
+            return
+        warm = self._warms.get(account)
+        if (warm is not None and warm.key == key) or account in self._starting:
+            return
+        self._lost.pop(account, None)
+        self._starting[account] = token = _Token(key, "sheet")
+        self._spawn(self._wait_offer(account, key, search, token))
+
+    async def _wait_offer(self, account: str, key: tuple[Any, ...], search: Any, token: object) -> None:
+        """Await ``account``'s own in-flight Search and start the sheet warm the instant an eligible copy lands."""
+        def mine() -> bool:
+            return self._starting.get(account) is token and not any(w != account for w in self._warms)
+
+        release: dict[str, Any] | None = None
+        try:
+            deadline = time.monotonic() + SEARCH_WAIT
+            for event in (search.settled, search.done):
+                if not mine():
+                    return
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                if not event.is_set():
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(event.wait(), timeout=left)
+                if not mine():
+                    return
+                release = eligible(search.snapshot(), packs=self._packs())
+                if release is not None:
+                    break
+            if release is not None and mine():
+                await self._start(account, key, "sheet", release, token)
+        except Exception as exc:  # noqa: BLE001 - only a head start
+            log.info("greedy warm wait failed", extra={"error": repr(exc)[:200]})
+        finally:
+            if self._starting.get(account) is token:
+                self._starting.pop(account, None)
 
     def watching(self, account: str, media_id: int, title_id: str, season: int, episode: int) -> None:
         """``/display``: ``account`` plays ``media_id``, an episode whose next one (``season``, ``episode``) is
@@ -456,6 +653,9 @@ class Greedy:
             return self._starting.get(account) is token and not any(w != account for w in self._warms)
 
         try:
+            if kind == "sheet" and _streams_busy():
+                log.info("greedy warm yielded", extra={"kind": kind, "yielded_to": "playback"})
+                return
             # The link first, outside the lock: an indexer's slow answer never holds another account's lookup.
             resolved = await self._resolve(release) if mine() else None
             if resolved is None:
@@ -466,7 +666,13 @@ class Greedy:
                     return
                 if self._claimed_by(account, info_hash):
                     return  # its own press claimed this copy: the press adds it (day 29 P0, the desk's review)
-                present = {str(t.get("hash", "")).lower() for t in await self.state.qbit.torrents()}
+                active = await self.state.qbit.torrents()
+                busy = "playback" if kind == "sheet" and _streams_busy() else None
+                busy = busy or (_busy_reason(active) if kind == "sheet" else None)
+                if busy:
+                    log.info("greedy warm yielded", extra={"kind": kind, "yielded_to": busy})
+                    return
+                present = {str(t.get("hash", "")).lower() for t in active}
                 if (info_hash in present or info_hash in self._kept or info_hash in await self._rows()
                         or any(w.info_hash == info_hash for w in self._warms.values())):
                     return  # a household download (it shows as one) or a warm already
@@ -548,14 +754,22 @@ class Greedy:
             # 409 for the same). Then nothing is moved: the warm goes with its own files, from its folder only, and the
             # press adds afresh. No file list yet (no metadata): nothing to move, as an ordinary add of the magnet.
             files = await self.qbit.files(warm.info_hash)
-            if await asyncio.to_thread(_taken, self.state, files):
+            # Day 37 round 3: no file list yet (no metadata): the name its files will take is its name (a magnet's dn)
+            named = files or _own_name(tagged.get("name"), warm.info_hash)
+            # Round 4 (the desk's security review of #512 r3): the check and the move under the placement lock every
+            # add takes, the move recorded before it is let go (qBittorrent's row reads at rest until its move starts)
+            async with placing(self.state):
+                taken = await _taken(self.state, named, warm.info_hash)
+                if not taken:
+                    with placement(self.state, warm.info_hash, _listed(tagged, named)):
+                        sent = True
+                        await self.qbit.set_location([warm.info_hash], save)
+                        moved = True
+            if taken:
                 log.info("greedy warm not adopted: a name is taken in the save path",
                          extra={"hash": warm.info_hash[:8]})
                 await self._drop([warm])
                 return False
-            sent = True
-            await self.qbit.set_location([warm.info_hash], save)
-            moved = True
             deadline = time.monotonic() + MOVE_WAIT
             while time.monotonic() < deadline:
                 row = (await self._rows(fresh=True)).get(warm.info_hash)
@@ -612,6 +826,9 @@ class Greedy:
                 return
             if self._warms.get(warm.account) is not warm:
                 return  # adopted or gone meanwhile: never a focus on the press's own copy
+            # Riptide Neon audit item 2 (docs/GET-AND-PLAY.md "Riptide Neon v2 audit fixes"): index=[], no tail guess.
+            # With None the engine's 2-piece guess at the file's end went before its head: 32-64 MiB on a pack's
+            # 16-32 MiB pieces (opening_engine/plan.py on ``index: []``). Play's own focus names the real index.
             await _engine(opening.focus(warm.info_hash, file=int(found["index"]), index=[], need=MIN_START_BYTES,
                                         position=0))
         except QbitError as exc:
@@ -621,17 +838,24 @@ class Greedy:
         warm.named = time.monotonic()  # round 5: its fetching starts here (``_adopt_engine``'s weak rule)
         log.info("greedy pack warm on its episode's file", extra={"hash": warm.info_hash[:8], "file": warm.file})
 
-    async def _warmed(self, opening: Any, warm: Warm) -> dict[str, int]:
+    async def _warmed(self, opening: Any, warm: Warm, *,
+                      files: list[dict[str, Any]] | None = None) -> dict[str, int]:
         """Round 4: what the warm holds at its adoption: ``head_bytes``, its file's opening on disk without a gap
         (whole pieces, from the file's first piece: the pack's episode, else the largest file), and ``disk_bytes``,
         every whole piece. Empty when the engine can't say (no metadata, no answer): never holds up the press."""
         try:
-            files, pieces, props = await asyncio.gather(_engine(opening.files(warm.info_hash)),
-                                                        _engine(opening.piece_states(warm.info_hash)),
-                                                        _engine(opening.properties(warm.info_hash)))
+            if files is None:
+                files, pieces, props = await asyncio.gather(_engine(opening.files(warm.info_hash)),
+                                                            _engine(opening.piece_states(warm.info_hash)),
+                                                            _engine(opening.properties(warm.info_hash)))
+            else:
+                pieces, props = await asyncio.gather(_engine(opening.piece_states(warm.info_hash)),
+                                                     _engine(opening.properties(warm.info_hash)))
         except QbitError:
             return {}
         size = int(props.get("piece_size") or 0)
+        if size > 0:
+            warm.piece_size = size
         if not files or not pieces or not size:
             return {}
         chosen = next((f for f in files if int(f["index"]) == warm.file), None) if warm.file is not None else None
@@ -655,10 +879,67 @@ class Greedy:
                 return False  # gone meanwhile (its lease ended, the engine restarted): an ordinary add
         except QbitError:
             return False  # the engine doesn't answer: no adopt and no removal (its lease ends it); an ordinary add
-        warmed = await self._warmed(opening, warm)  # round 4: what it holds, read before the adopt changes anything
+        known_files: list[dict[str, Any]] | None = None
+        if warm.episode is not None and warm.file is None:
+            # P0-6: never adopt an unnamed season-pack pick warm (picked=None in opening_engine enables every episode
+            # in the pack). Name the episode's file via focus() before adopt_warm(); if metadata isn't in yet, the pack
+            # lacks that episode, or files()/focus() fails, abort adoption cleanly so the press adds afresh.
+            from app.partial import MIN_START_BYTES
+            from app.watch import episode_file
+
+            try:
+                known_files = await _engine(opening.files(warm.info_hash))
+            except QbitError as exc:
+                log.info("greedy pack warm not adopted: file list unavailable", extra={"error": repr(exc)[:200]})
+                if _refused(exc):
+                    await self._drop([warm])
+                return False
+            if not known_files:
+                log.info("greedy pack warm not adopted: metadata not ready", extra={"hash": warm.info_hash[:8]})
+                await self._drop([warm])
+                return False
+            found = episode_file(known_files, *warm.episode)
+            if found is None:
+                log.info("greedy pack warm not adopted: missing episode", extra={"hash": warm.info_hash[:8]})
+                await self._drop([warm])
+                return False
+            try:
+                await _engine(opening.focus(warm.info_hash, file=int(found["index"]), index=[],  # head first (audit 2)
+                                            need=MIN_START_BYTES, position=0))
+            except QbitError as exc:
+                log.info("greedy pack warm not adopted: focus failed", extra={"error": repr(exc)[:200]})
+                if _refused(exc):
+                    await self._drop([warm])
+                return False
+            warm.file = int(found["index"])
+            warm.named = time.monotonic()
+        # Day 37 round 3 (the desk's review of #512 r2, MUST): the engine's adoption reads names as qBittorrent's does
+        # (``_taken``: the disk, every listed download and every other warm). The engine's own check saw only files
+        # already written, so a press of another copy of its name, its files not in yet, shared the folder (day 28).
         try:
-            # The engine answers once the move is done or a moment later (``moved``): no polling here (round 2).
-            await _engine(opening.adopt_warm(warm.info_hash, save))
+            named = known_files if known_files is not None else await _engine(opening.files(warm.info_hash))
+        except QbitError as exc:
+            log.info("greedy warm not adopted: file list unavailable", extra={"error": repr(exc)[:200]})
+            return False  # its lease ends it; the press adds afresh
+        if not named:  # no metadata yet: the name its files will take is its magnet's dn (round 4: the release's own)
+            from app.routers.torrents import _magnet_names
+
+            named = [{"name": n} for n in sorted(_magnet_names(str((warm.release or {}).get("magnet_url") or "")))]
+        warmed = await self._warmed(opening, warm, files=known_files)  # round 4: read before adopt changes anything
+        try:
+            # Round 4 (the desk's security review of #512 r3): the check and the adopt under the placement lock every
+            # add takes, the adopt recorded before it is let go
+            async with placing(self.state):
+                taken = await _taken(self.state, named, warm.info_hash)
+                if not taken:
+                    # The engine answers once the move is done or a moment later (``moved``): no polling (round 2).
+                    with placement(self.state, warm.info_hash, _listed(None, named)):
+                        await _engine(opening.adopt_warm(warm.info_hash, save))
+            if taken:
+                log.info("greedy warm not adopted: a name is taken in the save path",
+                         extra={"hash": warm.info_hash[:8], "engine": True})
+                await self._drop([warm])
+                return False
         except QbitError as exc:
             if _refused(exc):
                 # The engine answered no (409: files of the same names already in the save path; 404: gone): it is
@@ -676,6 +957,10 @@ class Greedy:
                 uncertain(warm.info_hash)
             return False
         self.state.qbit.hold(warm.info_hash)
+        if warm.piece_size > 0:
+            from app.releases import note_piece_size
+
+            note_piece_size(warm.info_hash, warm.piece_size)
         self._lost.pop(warm.account, None)
         age = time.monotonic() - warm.started
         # Round 4: a warm that had its dwell and holds almost nothing is a slow copy already: its press is told so at
@@ -799,6 +1084,13 @@ class Greedy:
             # Round 4: a pack's warm learns its episode's file once the engine has the pack's file list
             for warm in [w for w in self._warms.values() if w.episode and w.file is None and w.info_hash in held]:
                 await self._pick_file(warm)
+            # Yield active sheet warms immediately whenever anyone in the household is actively playing or downloading.
+            sheet_busy: str | None = None  # what running sheet warms yield to (for the log), or None
+            if any(w.kind == "sheet" for w in self._warms.values()):
+                sheet_busy = "playback" if _streams_busy() else None
+                if not sheet_busy:
+                    with contextlib.suppress(QbitError):
+                        sheet_busy = _busy_reason(await self.state.qbit.torrents())
             for warm in list(self._warms.values()):
                 row = rows.get(warm.info_hash)
                 watch = self._watching.get(warm.account)
@@ -808,7 +1100,9 @@ class Greedy:
                     self._warms.pop(warm.account, None)  # its lease ended, or the engine restarted: nothing to do
                 elif not warm.engine and row is None and now - warm.started > LISTED_WAIT:
                     self._warms.pop(warm.account, None)  # removed in qBittorrent: nothing left to do
-                elif gone or now - warm.started > MAX_AGE:
+                elif gone or now - warm.started > MAX_AGE or (warm.kind == "sheet" and sheet_busy):
+                    if warm.kind == "sheet" and sheet_busy and not gone and now - warm.started <= MAX_AGE:
+                        log.info("greedy warm stopped, yielded", extra={"kind": warm.kind, "yielded_to": sheet_busy})
                     stale.append(warm)
                 elif row is not None and not warm.engine:
                     if not row.get("force_start"):
@@ -830,7 +1124,8 @@ class Greedy:
             elif (not watch.asked and watch.duration > 0 and watch.duration - watch.position <= NEXT_LEAD
                   and account not in self._warms and account not in self._starting and not self._others(account)):
                 watch.asked = True
-                self._starting[account] = token = object()
+                key_next = ("series", watch.title_id, watch.season, watch.episode)
+                self._starting[account] = token = _Token(key_next, "next")
                 self._spawn(self._next(account, watch, token), _as(account))
         for account, lost in list(self._lost.items()):
             # A warm another account's lookup removed starts again once no other account's warm is there (a start
@@ -843,7 +1138,7 @@ class Greedy:
                 self._lost.pop(account, None)
             elif now >= lost.retry and account not in self._starting and not self._others(account):
                 self._lost.pop(account, None)
-                self._starting[account] = token = object()
+                self._starting[account] = token = _Token(lost.key, lost.kind)
                 self._spawn(self._start(account, lost.key, lost.kind, lost.release or {}, token), _as(account))
 
     async def _next(self, account: str, watch: Watching, token: object) -> None:
@@ -867,6 +1162,11 @@ class Greedy:
         """Start-up: warms live in memory, so any tagged copy left from before a restart goes, with its files."""
         await sweep_left(self.state)
 
+    async def pick_pending(self) -> None:
+        """Fast-path file naming for season-pack pick warms waiting on metadata between ``tend`` rounds."""
+        for warm in [w for w in self._warms.values() if w.engine and w.episode and w.file is None]:
+            await self._pick_file(warm)
+
     async def run_forever(self) -> None:
         # (start-up's sweep is ``service``'s, which runs whatever the flag)
         while True:
@@ -876,7 +1176,18 @@ class Greedy:
                 log.debug("greedy round failed", extra={"error": repr(exc)[:200]})
             except Exception:  # a round's failure must never stop the layer
                 log.exception("greedy round failed")
-            await asyncio.sleep(TEND)
+            next_tend = time.monotonic() + TEND
+            while True:
+                left = next_tend - time.monotonic()
+                if left <= 0:
+                    break
+                if any(w.engine and w.episode and w.file is None for w in self._warms.values()):
+                    await asyncio.sleep(min(PICK_POLL, left))
+                    with contextlib.suppress(Exception):
+                        await self.pick_pending()
+                else:
+                    await asyncio.sleep(left)
+                    break
 
 
 LISTED_WAIT = 30.0  # a warm qBittorrent hasn't listed (as tagged) this long after its add is forgotten

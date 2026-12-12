@@ -168,7 +168,7 @@ def test_my_list_s_copy_answers_for_a_title_saved_before_a_restart(net, upstream
 
 
 @pytest.mark.parametrize(("free", "primed", "words"), [
-    (False, 0, "Paused: your NAS needs about 21 GB free to get openings ready."),
+    (False, 0, "Paused: your library needs about 21 GB free to get openings ready."),
     (True, 0, "Getting your list ready…"),
     (False, 2, "2 titles are ready to play instantly."),
 ])

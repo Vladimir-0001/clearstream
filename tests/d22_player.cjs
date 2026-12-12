@@ -20,7 +20,7 @@ const LEVEL = 'hlsLevelLoaded';
 const APPLE = { vendor: 'Apple Computer, Inc.', userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 clearstream-app' };
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
 const stageClasses = (t) => t.classesOf(t.elements.filter((e) => t.classesOf(e).includes('player-stage')).find((e) => t.classesOf(e).includes('is-active')));
-const SLOW = 'Your NAS is slow to answer right now. Waiting for it…';
+const SLOW = 'Your library is slow to answer right now. Waiting for it…';
 const CLAIMS = /damaged|ends early|stopped early|can’t be read/;
 
 // ---------- U: a NAS that doesn't know the download

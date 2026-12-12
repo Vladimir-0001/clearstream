@@ -78,7 +78,7 @@ def test_each_person_links_once_and_the_tv_lists_them_in_link_order(app) -> None
     with app.state.cs.db.connect() as conn:
         ids = {r[1]: r[0] for r in conn.execute("SELECT rowid, username FROM sessions WHERE kind = 'device'")}
     assert {p["name"]: p["id"] for p in listed} == ids
-    assert set(listed[0]) == {"id", "name", "current"}
+    assert set(listed[0]) == {"id", "name", "current", "asks", "pin"}  # day 36: "asks" (the ratings lock), no secret
 
 
 def test_the_jar_is_httponly_and_goes_only_to_the_who_s_watching_routes_over_the_lan(app) -> None:

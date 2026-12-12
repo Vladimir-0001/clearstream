@@ -267,3 +267,74 @@ async def test_an_empty_fragment_restarts_the_encoder_at_most_once(tmp_path, mon
     with pytest.raises(transcode.TranscodeUnavailable):
         await vod._from_run(session, 4)
     assert restarted == [3]
+
+
+@pytest.mark.anyio
+async def test_a_seek_during_a_pending_fragments_scan_does_not_end_the_session(tmp_path, monkeypatch):
+    """Day 37 audit: ``_from_run``'s wait checked the run's identity before its ``_scan`` await. A seek (``_stop_run``
+    from another request's ``_start_run``) that killed the encoder during that await left the old request reading a
+    -9 exit, so it recorded "encoder" and raised 404: the whole session ended on a seek. The seek is raced for real:
+    the pending request's scan is held in its worker thread while the seek's ``_stop_run`` runs to completion."""
+    import asyncio
+    import threading
+
+    session, run = copy_run(tmp_path, listed=1)  # fragment 4 not written yet: the request waits on the run
+    real, calls, entered, release = vod._scan, [0], threading.Event(), threading.Event()
+
+    def held(s, r):
+        calls[0] += 1
+        if calls[0] == 2:  # the wait loop's first scan (the first is under run_lock, before the wait)
+            entered.set()
+            release.wait(5)
+        if r.directory.exists():
+            real(s, r)
+
+    monkeypatch.setattr(vod, "_scan", held)
+    pending = asyncio.ensure_future(vod._from_run(session, 4))
+    assert await asyncio.to_thread(entered.wait, 5), "the pending request never reached its wait"
+    async with session.run_lock:  # the seek, as _start_run does it
+        await vod._stop_run(session)
+    assert run.proc.returncode == -9
+    release.set()
+    with pytest.raises(transcode.TranscodePending):
+        await pending
+    assert session.id not in transcode._stopped, "a seek ended the session as if its encoder had failed"
+
+
+@pytest.mark.anyio
+async def test_a_seek_during_a_fragment_read_never_restarts_over_the_seeks_run(tmp_path, monkeypatch):
+    """#507 review m5: after its wait, ``_from_run`` read the fragment without asking whether the run was still the
+    session's. A seek during that read (its ``_stop_run`` removes the old run's pieces, so the read comes back empty)
+    sent the stale request into the empty-fragment retry, whose ``_from_run`` saw the seek's run as "elsewhere" and
+    started a run of its own over it. The read is held in its worker thread while the seek completes."""
+    import asyncio
+    import threading
+
+    session, run = copy_run(tmp_path)  # fragment 3 is complete (the run began at 2): straight to the read
+    real, entered, release = vod._read_fragment_media, threading.Event(), threading.Event()
+
+    def held(s, r, index, end):
+        init, _media, offset = real(s, r, index, end)
+        entered.set()
+        release.wait(5)
+        return init, b"", offset  # the seek's _stop_run took the pieces away mid-read
+
+    starts = []
+
+    async def no_start(s, index, asked=None):
+        starts.append(index)
+        raise AssertionError("the stale request started a run over the seek's")
+
+    monkeypatch.setattr(vod, "_read_fragment_media", held)
+    monkeypatch.setattr(vod, "_start_run", no_start)
+    pending = asyncio.ensure_future(vod._from_run(session, 3))
+    assert await asyncio.to_thread(entered.wait, 5), "the request never reached its read"
+    seek = vod._Run(5, tmp_path / "seek", FakeEncoder(pid=4343), copy=True, high=4, tidied=4)
+    async with session.run_lock:  # the seek, as _start_run does it: the old run stopped, the new one in its place
+        await vod._stop_run(session)
+        session.run = seek
+    release.set()
+    with pytest.raises(transcode.TranscodePending):
+        await pending
+    assert starts == [], "a run was started over the seek's"
+    assert session.run is seek and 3 not in session.retried

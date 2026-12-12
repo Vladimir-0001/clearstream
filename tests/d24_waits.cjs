@@ -15,7 +15,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const harness = require('./player_harness.js');
 
-const QUIET = 'Nothing is arriving from your NAS. Waiting for the connection…';
+const QUIET = 'Nothing is arriving. Waiting for the connection…';
 
 // ---------- F: the greedy feed on a held link (sandbox wslow: `net slow 1500`, a 90 s hold 60 s in)
 
@@ -60,7 +60,7 @@ test('F2. guards: a slow link whose bytes keep moving says no "Nothing is arrivi
 // ---------- K: a seek while the download isn't known (tests/d22_player.cjs U1's world)
 
 const LEVEL = 'hlsLevelLoaded';
-const SLOW = 'Your NAS is slow to answer right now. Waiting for it…';
+const SLOW = 'Your library is slow to answer right now. Waiting for it…';
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
 const bar = (t) => t.elements.find((e) => e.tag === 'input' && e.attrs?.type === 'range');
 const seekTo = async (t, to) => { const b = bar(t); b.value = to; b.emit('input'); b.emit('change'); await t.flush(); };
@@ -99,7 +99,7 @@ test('K1. the download not known: a seek\'s new load takes the wait\'s words awa
 
 test('T1. the waits\' words table: none of its words is written anywhere else in openPlayer (a wording change is one line)', () => {
   const src = harness.between('const SAY = {', '\n  };\n');
-  const say = vm.runInNewContext(`(${src.slice('const SAY = '.length)}\n})`);
+  const say = vm.runInNewContext(`${harness.between('const SLOW_SAY = ', '\n')}\n(${src.slice('const SAY = '.length)}\n})`); // day 32: the calm sentences it starts with
   const words = [];
   for (const [state, reasons] of Object.entries(say)) {
     for (const [why, word] of Object.entries(reasons)) words.push([`${state}.${why}`, typeof word === 'function' ? word('{x}', '{y}') : word]);

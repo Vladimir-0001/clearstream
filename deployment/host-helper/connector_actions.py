@@ -153,9 +153,25 @@ def refused(state: str) -> bool:
     return code.strip() == str(GUARD_EXIT) and status.strip() in ("restarting", "exited")
 
 
+# #528 review m1 (lead decision): no restart, recreate or exec of the VPN stack unless the person opts in, the same
+# switch as the helper's VPN Fix it buttons (clearstream_helper.VPN_FIXES_ENV, in helper.env; production never sets
+# it). Off: no `docker exec` into gluetun, and Switch (apply-vpn) never recreates gluetun or qBittorrent. The one
+# exception (#528 r2 review, the lead's day-31 decision): the watchdog's start-exited-container may still `docker
+# start` an already-stopped qBittorrent or engine while Gluetun runs healthy (clearstream_helper.Host.start_exited);
+# it never stops, restarts or recreates anything, and no press can ask for it.
+VPN_FIXES_ENV = "CLEARSTREAM_HELPER_VPN_FIXES"
+
+
+def vpn_fixes_on() -> bool:
+    return os.environ.get(VPN_FIXES_ENV, "").strip() == "1"
+
+
 def live_key_hash(runner: Runner, fresh: bool = False, clock: Callable[[], float] = time.monotonic) -> str:
-    """The running gluetun's WireGuard key, fingerprinted inside it; "" when there is none, gluetun isn't running, or
-    the read failed. Reused for KEY_CACHE seconds unless ``fresh`` (a test always reads it afresh)."""
+    """The running gluetun's WireGuard key, fingerprinted inside it; "" when there is none, gluetun isn't running, the
+    read failed, or the VPN fixes are off here (#528 m1: then no `docker exec` into gluetun at all, and test-vpn's key
+    check fails closed with "key_unchecked"). Reused for KEY_CACHE seconds unless ``fresh``."""
+    if not vpn_fixes_on():
+        return ""
     cached = _key_cache.get(GLUETUN)
     if not fresh and cached and clock() - cached[0] < KEY_CACHE:
         return cached[1]
@@ -294,6 +310,8 @@ def perform(action: str, runner: Runner, *, compose_file: str, state_dir: Path, 
             _write_json(state_dir / "vpn-test.json", {**result, "at": time.time()})
         return result["ok"], "done" if result["ok"] else str(result["error"])
     else:  # apply-vpn: gluetun from its new set-up, then qBittorrent in its namespace (Compose waits for healthy)
+        if not vpn_fixes_on():  # #528 m1: the helper's socket refuses it first; here too, whoever calls
+            return False, "turned off on this server"
         if not vpn_managed(runner, compose_file):
             return False, "the running VPN wasn't created from this Compose file; not switched"
         rc, _ = runner.run(compose("up", "-d", "--force-recreate", "gluetun", "qbittorrent", compose_file=compose_file),
@@ -489,7 +507,11 @@ def read(action: str, runner: Runner, *, compose_file: str = COMPOSE_FILE, state
     return {"compose": bool(compose_file), "containers": states, "tailscale_name": name,
             "outside_serve": outside_serve(runner, app_port), "vpn_test": _read_json(store / "vpn-test.json") or None,
             "last_action": _read_json(store / "last-action.json") or None, "live_vpn": live,
-            "gluetun_created": created, "live_key_hash": live_key_hash(runner) if keyed(live) else "",
+            # Day 37 (desk review of fbcebcbc, M3): the key's fingerprint needs a `docker exec` into gluetun, so only
+            # where this helper acts on a Compose file (CLEARSTREAM_COMPOSE_FILE) AND the person turned the VPN fixes
+            # on (#528 m1); production sets neither, so access-status there never execs into its VPN.
+            "gluetun_created": created,
+            "live_key_hash": live_key_hash(runner) if compose_file and vpn_fixes_on() and keyed(live) else "",
             "vpn_managed": vpn_managed(runner, compose_file)}
 
 

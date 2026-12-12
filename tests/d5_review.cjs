@@ -17,7 +17,7 @@ const { launch, chrome, reply, DEFAULTS } = require('./sheet_browser.js');
 const buffered = (from, to) => ({ length: 1, start: () => from, end: () => to });
 const ENDED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-ended' ? 'encoder' : null) };
 const playlistEnded = () => ({ type: 'networkError', details: 'levelLoadError', fatal: true, response: { code: 404 }, networkDetails: ENDED });
-const RESTART = /^Your NAS stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
+const RESTART = /^Your library stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
 
 function player(options = {}) {
   const t = harness.player({ watchdog: true, ...options, context: { responses: new Map(), HEALTH_URL: '/api/health', ...options.context } });

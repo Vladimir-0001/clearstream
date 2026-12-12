@@ -24,7 +24,9 @@ A stranger goes from `docker compose up` to watching without a terminal or an ad
      below).
    - **Where films come from** (day 32, [SOURCES.md](SOURCES.md)): what a source is, every source with its state,
      one click to keep or turn off the public-domain source, and forms to add an indexer (with **Test**) or a magnet
-     list.
+     list. Since 2026-12-07 the indexer form reads "Add your own indexer (Rackett, Jackett, Prowlarr)" and opens with
+     one line recommending Rackett, with a **Set up Rackett** link
+     ([SOURCES.md "Rackett"](SOURCES.md#rackett-the-recommended-indexer)); it still takes any Torznab feed.
    - **Downloads and VPN:** "Without a VPN you can play your own files; downloads need one" (day 32: it said "A VPN is
      optional"); whether qBittorrent answers, and the VPN card's reading (app/access.py, as the Health
      page has it). The VPN is set up on its card in Settings → Connectors (bring your own); never a command.
@@ -199,6 +201,12 @@ The desk carries #409 (branch `feature-branch`) with these fixed:
     has it before the first Home.*
   - N2: a stranger who adds `docker-compose.override.yml` and then installs the helper must list both files in
     `CLEARSTREAM_COMPOSE_FILE`, or Switch refuses safely ("wasn't created from this Compose file").
+
+## Free films after the guide (day 32)
+
+With `CLEARSTREAM_FREE_FILMS=true` (the `.env.example` default) the guide's last page and Home both lead somewhere you
+can press Play at once: ten public-domain and open-licence films from the Internet Archive, no VPN, no torrent. Design
+and limits: [docs/FREE-FILMS.md](FREE-FILMS.md).
 
 ## Not yet (next steps)
 

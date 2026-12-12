@@ -26,6 +26,9 @@ const between = (from, to) => {
   assert.ok(end > at, `app.js has ${to} after ${from}`);
   return SOURCE.slice(at, end);
 };
+// Day 37 lean: Settings' page (Library health's panel) is system.js's.
+const SYSTEM = fs.readFileSync(process.env.D16R_SYSTEM || 'app/static/system.js', 'utf8');
+const sysBetween = (from, to) => SYSTEM.slice(SYSTEM.indexOf(from), SYSTEM.indexOf(to, SYSTEM.indexOf(from)));
 const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate); };
 
 // ---------- a small DOM (tests/d16_web2.cjs's, with replaceWith and prepend)
@@ -370,10 +373,10 @@ function settings() {
     toast() {}, openTitle() {}, timeEl: () => h('time'), playerReportsList: () => [],
   });
   vm.runInContext(`const HEALTH_URL = "/api/health";
-    ${between('const healthWords = ', 'function playerReportsList(')}
+    ${between('const healthWords = ', 'const warmedPlayback')}
     ${between('function fmtClock(', 'function sheetFor(')}
     function panel() {
-      ${between('    const healthBox = h("div", { class: "health-list" }', '    if (state.admin) showHealth();')}
+      ${sysBetween('  const healthBox = h("div", { class: "health-list" }', '  if (state.admin) showHealth();')}
       return { healthBox, showHealth };
     }
     this.panel = panel;`, ctx);

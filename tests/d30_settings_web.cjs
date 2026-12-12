@@ -10,6 +10,8 @@ const path = require('node:path');
 const source = fs.readFileSync(process.env.D30_APP || 'app/static/app.js', 'utf8');
 const css = fs.readFileSync(process.env.D30_CSS || 'app/static/styles.css', 'utf8');
 const part = (a, b) => source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a)));
+// Day 37 lean: Settings' page is system.js's (app.js's loadSystem imports it with the status and settings.js).
+const system = fs.readFileSync(process.env.D30_SYSTEM || 'app/static/system.js', 'utf8');
 const settingsFile = process.env.D30_SETTINGS || path.resolve('app/static/settings.js');
 
 // A small DOM: elements, simple selectors (tag, .class, [attr], :checked, comma lists, descendant "a b").
@@ -145,20 +147,20 @@ test('the index names every card, a member\'s and the administrator\'s (one stil
 });
 
 test('Settings draws the card first under Your account, with the index, from settings.js (asked with the status)', () => {
-  const settings = part('async function loadSystem()', '// ---------- link a TV');
-  assert.match(settings, /const more = import\("\/static\/settings\.js"\)\.catch\(\(\) => \(\{\}\)\);/);
-  assert.match(settings, /const s = await api\("\/api\/system\/status"\), m = await more;/);
+  assert.match(part('async function loadSystem()', '// ---------- link a TV'),
+    /new URL\("\/static\/system\.js", location\.href\)[\s\S]*await Promise\.all\(\[api\("\/api\/system\/status"\), import\("\/static\/settings\.js"\)\.catch\(\(\) => \(\{\}\)\),\s+import\(url\.href\)/);
+  const settings = system;
   assert.match(settings, /settingsGroup\("Your account", m\.language\?\.\(/);
   assert.match(settings, /m\.index\?\.\(h, root\);/);
   assert.doesNotMatch(settings, /Your language/, 'no longer inside "Ready before you press Play"');
 });
 
 test('card titles are h3 under their group\'s h2', () => {
-  assert.match(part('function panel(', 'function storageDisks'), /h\("h3", \{ class: "panel-title" \}/);
+  assert.match(part('function panel(', '\n}\n'), /h\("h3", \{ class: "panel-title" \}/);
 });
 
 test('Library health: the rows behind one disclosure, the same element across redraws', () => {
-  const settings = part('async function loadSystem()', '// ---------- link a TV');
+  const settings = system;
   assert.match(settings, /healthMore = h\("details", \{\}\)/);
   assert.match(settings, /healthMore\.replaceChildren\(h\("summary", \{\}, `Files to look at \(\$\{n\}\)`\), \.\.\.rows, \.\.\.subRows\);/);
   assert.match(settings, /healthBox\.replaceChildren\(summaryLine, healthDone, n \? healthMore : "",/);

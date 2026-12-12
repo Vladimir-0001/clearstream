@@ -119,7 +119,7 @@ test('the phone\'s point 4 min ago is the laptop\'s hero: true words, how far, C
   assert.ok(hero.classList.contains('is-pickup') && !hero.classList.contains('is-loading'));
   assert.equal(words(hero), 'From your iPhone · 4 min ago', 'paused or left there: never "Playing on"');
   assert.equal(hero.querySelector('.hero-title').textContent, 'Dune: Part Two');
-  assert.equal(hero.querySelector('.pickup-progress').textContent, '1:12:04 · 1 h 34 min left');
+  assert.equal(hero.querySelector('.pickup-progress').textContent, '1:12:04 · 1h 34m left');
   assert.equal(hero.querySelector('.pickup-bar').children[0].style.width, `${(100 * 4324) / 9960}%`);
   assert.equal(hero.querySelector('.hero-art').attrs.src, 'https://image.tmdb.org/dune2.jpg', 'the film\'s own backdrop');
   assert.equal(hero.querySelector('.pickup-episode'), null, 'a film has no episode line');
@@ -250,7 +250,7 @@ test('a show\'s episode names the episode; "min left" under an hour', async () =
   await a.ctx.pickUp(a.current);
   assert.equal(words(a.hero), 'From your Samsung TV · 1 min ago');
   assert.equal(a.hero.querySelector('.pickup-episode').textContent, 'S2 E3 · rory/lena');
-  assert.equal(a.hero.querySelector('.pickup-progress').textContent, '10:00 · 20 min left');
+  assert.equal(a.hero.querySelector('.pickup-progress').textContent, '10:00 · 20m left');
   assert.equal(a.hero.querySelector('.hero-art').attrs.src, '/api/media/9/thumbnail?v=1', 'no catalog art: the file\'s own frame');
 });
 

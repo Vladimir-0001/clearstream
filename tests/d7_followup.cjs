@@ -132,7 +132,7 @@ test('L1. guard: Apple\'s own player shows no fragments, so nothing is claimed',
 // ---------- E1: the encoder-stopped time
 
 const ENDED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-ended' ? 'encoder' : null) };
-const RESTART = /^Your NAS stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
+const RESTART = /^Your library stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
 
 function encoderPlayer() {
   const t = harness.player({ watchdog: true, position: 300, context: { responses: new Map(), HEALTH_URL: '/api/health' } });
@@ -250,7 +250,9 @@ test('X1. guard: a catalog show still takes Next from the catalog (no library as
 
 // ---------- P1: Settings → Player's Picture in Picture line
 
-const PIP_SOURCE = harness.between('function autoPipOffered(', '// ----- Greedy cache.');
+const fs = require('node:fs');
+const SYSTEM = fs.readFileSync('app/static/system.js', 'utf8'); // day 37 lean: Settings' page's own file
+const PIP_SOURCE = harness.between('function autoPipOffered(', '// ----- Greedy cache.') + harness.between('function pipSettingsHelp(', '\n}\n', SYSTEM) + '\n}';
 function pipLine({ vendor = 'Apple Computer, Inc.', userAgent, standalone, displayStandalone = false, maxTouchPoints = 5, chrome = false, rn = false }) {
   const mediaSession = { setActionHandler: (name) => { if (!chrome || name !== 'enterpictureinpicture') throw new TypeError('unknown action'); } };
   const ctx = vm.createContext({
@@ -282,7 +284,7 @@ test('P1. guards: Safari on iPhone, the iPhone app\'s web view, a Mac and Androi
 test('P1. desktop Chrome: its checkbox says "tab" and no line repeats it; Settings draws the line only when there is one', () => {
   const line = pipLine({ vendor: 'Google Inc.', userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/142', chrome: true });
   assert.equal(line, '');
-  const settings = harness.between('async function loadSystem(', '\n}\n');
+  const settings = harness.between('export default function draw(', '\n}\n', SYSTEM);
   assert.match(settings, /Keep playing in Picture in Picture when I switch tabs/);
   assert.match(settings, /pipSettingsHelp\(\) \? h\("p", \{ class: "muted small" \}, pipSettingsHelp\(\)\) : null/);
 });

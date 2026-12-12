@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import weakref
 from collections.abc import Callable, Iterator
@@ -18,6 +19,7 @@ from app import gpu, security
 from app.config import Settings
 from app.main import build_state, create_app
 from app.security import hash_password
+from tests import leakguard
 
 # Sign-in pads a stored hash cheaper than today's scrypt cost up to it (PT-17); the test administrator's hash below is
 # 2^12 so the suite stays fast. tests/test_security_d7.py checks the padding at the real cost.
@@ -51,7 +53,20 @@ def _exit_once(self: TestClient, *exc: Any) -> Any:
 
 TestClient.__enter__ = _enter_once  # type: ignore[method-assign]
 TestClient.__exit__ = _exit_once  # type: ignore[method-assign]
+
+# Day 37 (docs/CI.md "Day 37: the leaked-transport guard"): a subprocess transport left open on a test's closed loop
+# is closed after that test and named (LEAKED-TRANSPORT <nodeid> ...), instead of failing a later test's setup.
+leakguard.install()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Iterator[None]:
+    yield
+    leakguard.report(item.nodeid)
+
 ADMIN_PASSWORD = "correct-horse-battery-staple"
+# CI Turbo Slice 1: hash the test admin password once per worker instead of running scrypt(2**12) in every test.
+_ADMIN_PASSWORD_HASH = hash_password(ADMIN_PASSWORD, n=2**12)
 FAKE_QBIT_USER = "qbit-user"
 FAKE_QBIT_PASS = "qbit-test-password"  # test-only fixture value, not a real credential
 
@@ -218,6 +233,20 @@ class Upstream:
 
 
 @pytest.fixture(autouse=True)
+def reset_root_log_level() -> Iterator[None]:
+    """CI Turbo Slice 1: restore the root logger level around every test so a harness that raises it to ERROR
+    (``tests/fuzz/h_http.py``) never drops WARNING records on later tests in the same xdist worker (such as
+    ``tests/test_vod_fragments.py``'s ``asyncio`` lost-status filter)."""
+    root = logging.getLogger()
+    saved = root.level
+    if saved > logging.WARNING:
+        root.setLevel(logging.WARNING)
+    yield
+    if root.level > logging.WARNING:
+        root.setLevel(logging.WARNING)
+
+
+@pytest.fixture(autouse=True)
 def close_screens() -> Iterator[None]:
     """Exit every ``tests.helpers.Screen`` a test left entered (``member()`` returns one): its portal thread kept the
     pytest process alive after the summary, locally and in CI's 3.12 (day-22 release run)."""
@@ -247,13 +276,31 @@ def cpu_encoding() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def opening_speeds() -> Iterator[None]:
-    """Day 27: ``partial.steady_speed``'s readings (5 s per file) never carry from one test into the next, whose
-    files share hashes such as "c" * 40. As cpu_encoding: without monkeypatch."""
+    """Day 27: ``partial.steady_speed``'s readings (5 s per file) and Slice 1 fast/container caches never carry
+    from one test into the next, whose files share hashes such as "c" * 40. As cpu_encoding: without monkeypatch."""
     from app import partial
 
     partial._speeds.clear()
+    with partial._state_lock:
+        partial._fast_keys.clear()
+        partial._container_rates.clear()
     yield
     partial._speeds.clear()
+    with partial._state_lock:
+        partial._fast_keys.clear()
+        partial._container_rates.clear()
+
+
+@pytest.fixture(autouse=True)
+def language_choices() -> Iterator[None]:
+    """Day 32: ``language._known`` (each account's remembered language) never carries from one test into the next.
+    It is keyed by the database object now (it was ``id(db)``, which a new database could alias). As
+    cpu_encoding: without monkeypatch."""
+    from app import language
+
+    language._known.clear()
+    yield
+    language._known.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -348,7 +395,7 @@ def settings(tmp_path: Path, media_root: Path) -> Settings:
         data_dir=tmp_path / "data",
         downloads_dir=media_root,
         admin_username="admin",
-        admin_password_hash=hash_password(ADMIN_PASSWORD, n=2**12),
+        admin_password_hash=_ADMIN_PASSWORD_HASH,
         qbit_url="http://qbittorrent:8080",
         qbit_username=FAKE_QBIT_USER,
         qbit_password=FAKE_QBIT_PASS,
@@ -374,6 +421,16 @@ def make_client(fake_qbit: FakeQbit, upstream: Upstream) -> Iterator[Callable[[S
             qbit_transport=httpx.MockTransport(fake_qbit.handler),
             http_transport=httpx.MockTransport(upstream.handler),
         )
+        # CI Turbo Slice 1: ephemeral test databases in tmp_path never need power-loss fsyncs.
+        # Production ``Database._open`` (and direct ``Database`` tests like test_security_resilience) stay NORMAL.
+        orig_open = state.db._open
+
+        def _fast_open() -> Any:
+            conn = orig_open()
+            conn.execute("PRAGMA synchronous=OFF")
+            return conn
+
+        state.db._open = _fast_open  # type: ignore[method-assign]
         client = TestClient(create_app(state=state, start_background=False))
         client.__enter__()
         clients.append(client)
@@ -401,6 +458,16 @@ def login(client: TestClient, password: str = ADMIN_PASSWORD) -> str:
 def authed(client: TestClient) -> TestClient:
     login(client)
     return client
+
+
+@pytest.fixture(autouse=True)
+def learned_piece_sizes() -> Iterator[None]:
+    """Slice 2: ``releases._piece_sizes`` never carries observed piece lengths from one test into the next."""
+    from app import releases
+
+    releases._piece_sizes.clear()
+    yield
+    releases._piece_sizes.clear()
 
 
 # Public source export: tests listed in private_only.txt need the maintainers' private test tooling.

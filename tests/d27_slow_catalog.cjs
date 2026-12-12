@@ -68,7 +68,7 @@ test('F2: a title whose full details have no synopsis still says so', { skip }, 
 });
 
 test('F3: Settings shows the server’s sentence for ready-ahead, a pause for free space included', { skip }, async () => {
-  const paused = 'Paused: your NAS needs about 21 GB free to get openings ready.';
+  const paused = 'Paused: your library needs about 21 GB free to get openings ready.';
   const b = await launch({ answers: { '/api/ready-ahead': { enabled: true, titles: [], note: paused } } });
   try {
     await b.open('#/settings');

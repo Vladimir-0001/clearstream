@@ -288,7 +288,7 @@ def test_dismiss_and_restore_in_a_stall_answer_the_disk_busy_503(authed: TestCli
     assert resp.status_code == 503, (resp.status_code, took)
     assert resp.headers["Retry-After"] == "5"
     body = resp.json()
-    assert body["detail"] == "Your NAS is busy writing to its disk. Try again in a moment."
+    assert body["detail"] == "Your library is busy writing to its disk. Try again in a moment."
     assert body["reason"] == "disk" and body["retry_after"] == 5 and "request_id" in body
     assert 0.25 < took < 1.4, took
     warned = [r for r in caplog.records if r.getMessage() == "continue-watching change not saved: the database stayed busy"]

@@ -250,8 +250,8 @@ test('N1. Apple\'s player, nothing arriving after the first frame: "Reconnecting
   assert.ok(cardAt !== null, `ends on a card (fb5f97f..27205bd: reconnected for ever; ${t.requests.length} loads)`);
   assert.ok(cardAt >= 100, `not before LOST_MIN_MS (deploy floor), got ${cardAt} s`);
   assert.ok(t.requests.length >= 5, `LOST_TRIES reconnects first, got ${t.requests.length - 1}`);
-  assert.equal(t.card().title, 'Lost the connection to your NAS');
-  assert.match(t.card().text, /^Your NAS stopped sending the film in time\. The film stopped at 20:\d\d\. Check your connection, then try again\.$/);
+  assert.equal(t.card().title, 'Lost the connection');
+  assert.match(t.card().text, /^Your library stopped sending the film in time\. The film stopped at 20:\d\d\. Check your connection, then try again\.$/);
   assert.ok(t.requests.every((r) => !/force=true/.test(r.path)), 'never a conversion');
 });
 

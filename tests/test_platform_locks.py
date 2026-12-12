@@ -25,7 +25,10 @@ from app.config import Settings
 from app.db import Database
 from app.entertainment import EntertainmentCatalog
 from app.security import AuthService
-from tests.test_recommend import install_pool, keys
+try:
+    from tests.test_recommend import install_pool, keys
+except ImportError:  # public export: private test tooling, see private_only.txt
+    install_pool = keys = None
 
 IDENTITY = "tt0111161"
 

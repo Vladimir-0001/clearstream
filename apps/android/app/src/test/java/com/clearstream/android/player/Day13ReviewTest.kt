@@ -48,7 +48,7 @@ class Day13ReviewTest {
 
         private suspend fun playlist(): String {
             delay(readyMs)
-            if (playlistFails) throw ApiException(503, "The NAS is busy. Try again in a minute.")
+            if (playlistFails) throw ApiException(503, "Your library is busy. Try again in a minute.")
             return "#EXTM3U"
         }
 

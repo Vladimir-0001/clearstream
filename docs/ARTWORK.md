@@ -266,3 +266,139 @@ Not done: asking TMDB for a sized logo (`w500`) instead of `original`. `w500` al
 
 Tests: `tests/test_d30_artwork_lasting.py`: too large and over 40 MP fetched once a day, not every round; a 503 still
 retried after 10 minutes (a guard).
+
+## Day 33: the title sheet's backdrop on a 3x phone (2026-12-06)
+
+The sheet's backdrop asked for at most 2x density (`ART_MAX_DPR`), so a 390 px, 3x phone got the 828 px width drawn 1170
+px wide. The title sheet now asks for up to 2.8x (`artAttrs(url, sizes, 2.8)`), which picks the 1280 px width on a 3x
+phone, and the sheet's art is a band 281 px tall (390 wide), not the whole header (UI.md "Day 33: the phone title hero").
+Home's hero and every card keep 2x; a 2x phone still gets 828 px. Cost: the larger WebP width for the sheet's one
+picture on a 3x phone.
+
+## Day 33: title logos arrive with the sheet (2026-12-06, perceived speed)
+
+**Why.** The owner: "custom font titles load noticeably slower when inspecting a title card". A title's name is drawn as
+its logo artwork on the title sheet and on Home's hero (the day-29 artwork connectors). On a tap the sheet drew at once,
+but the logo came late and the heading was an empty box until it did.
+
+**Cause** (measured in a rig, see Results). Three things added up:
+
+1. The logo `<img>` was created only when the sheet rendered, so its request started after the tap.
+2. The browse, Home and detail pre-encode hooks named the backdrop only. Of the logos, only the sweep's top 300 titles
+   (`app/artsource.py`) were made ahead, so a tap usually found its logo not made.
+3. A miss answers `307` to the picture's own URL, and for a TMDB logo that is the `original` PNG: a median 110 KB, up to
+   1.73 MB (20 sampled logos; `w500`: median 31 KB, max 97 KB; our WebP at 800 px: median 25 KB, max 79 KB). On Slow 4G
+   (1.6 Mbit/s) the 1.7 MB one took 9.6 s.
+
+**What changed.**
+
+- `app/routers/entertainment.py`: the browse (first 12 cards), Home (hero and shelf) and detail hooks name each title's
+  `logo` next to its `backdrop`, so the WebP is usually made before the tap. They go through the same per-member
+  `artwork.prewarm` as before (not charged to the session budget; `PENDING_MAX` 64 and `CONCURRENT` 4 still cap it).
+- `app/artwork.py:fallback` and the route's miss: a TMDB logo not made yet redirects to the same file's `w500` rendition
+  (`/t/p/original/` → `/t/p/w500/`), never the original. The encode still starts in the background and the next view gets
+  the immutable WebP. Backdrops and every other picture still redirect to their own URL. `w500` upscales a tiny
+  original (one sample went from 12.6 KB to 24 KB), still far under the 133 KB median of the originals that mattered.
+- `app/static/app.js:logoArt`, `warmLogo`: the logo is a box (`span.title-logo` / `span.hero-logo`) holding the title's
+  name from the first frame, with the logo `<img>` (empty `alt`, so a reader hears the name once) lying over it at
+  opacity 0. When it loads the box gets `is-loaded`: the picture fades in (0.25 s) and the name fades out. A logo that
+  fails or never arrives leaves the name where it was. The box keeps the reserved height (120 px, 72 px on a phone), the
+  name sits at the bottom like the logo, and the logo is drawn at the same size as before, so nothing moves. A cached
+  logo (`img.complete`) shows without a fade. The sheet and the hero use one URL (`w=1280`, which the server serves at
+  its 800 px variant), so a logo fetched for one is cached for the other.
+- Prefetch on the signals the app already has: a card's `pointerdown` (press-start of a tap), a mouse's hover dwell
+  (`warmOnIntent`, the same dwell that looks up releases) and `warmReleases` when a prefetch is allowed.
+  `warmLogo` uses `fetch(url, {redirect: "manual"})`, so a logo that is not made yet gets its `307` and the browser
+  does **not** follow it to TMDB: the NAS still starts the encode behind it, so the ask-ahead itself reaches no third
+  party. A cold `<img>` that was not asked ahead is still sent to the picture's own site by the same instant `307` as
+  before (now to the 500 px file); that is the day-29 behaviour, not a new exposure. One ask per logo is in flight at a
+  time (`warming`), so a press after the hover dwell's ask is not a second request.
+- `app/static/styles.css`: the logo block (the box, the absolute logo, the fade, the phone height). No `onerror` swap
+  any more.
+
+**Decisions and why.**
+
+- Text-first fixed box, crossfade, instead of waiting for the logo: PRODUCT.md "calm, phone-instant": the sheet's
+  heading is readable at the first frame and never jumps. A title has no logo until the catalog gives one, so a title
+  without one is exactly the plain heading as before.
+- `w500` for a miss, not `original`: the smallest TMDB logo rendition that still covers the logo's drawn width on a 3× phone (about 280 css px).
+- Formats: kept WebP at 400/800. AVIF is not in the image's ffmpeg 5.1; WebP encoder tweaks (quality 50–70, compression
+  level 6, lossless for the PNG's flat colours) moved a 20-logo set's total by 3–8 % (lossless was 45 % bigger), not worth
+  the risk to a cache that is already made.
+- Not done: asking TMDB for a sized logo from the start (the catalog gives `original`; `w500` is only the miss path) and
+  a service worker cache for logos (the immutable response header already makes the second view free).
+
+**Results.** Rig (outside the repo; evidence under `~/.local/state/clearstream/title-logos/`): the real `app/static`
+files and canned API answers behind one shaped link (normal: 40 ms RTT, 20 Mbit/s; slow: 150 ms RTT, 1.6 Mbit/s; both
+one shared link), a stand-in for the art route that behaves as `artwork.py` (hit: WebP, immutable; miss: instant `307`,
+encode started 1.8 s later), Playwright Chromium and WebKit, iPhone 13 viewport (390×844) and a 1440×900 desktop, a
+133 KB and a 1.73 MB logo, 2 runs each (median). Tap → logo drawn, in ms (before → after, one tap on a Home card whose
+logo was not made; "Home hook" models the prewarm having run by the tap; "not hooked" a title no hook named, so the
+`w500` miss path alone):
+
+| Engine | Device | Net | Logo | Tap on a card: before → after (Home hook) → after (not hooked) | Shared link (sheet first): before → after |
+|---|---|---|---|---|---|
+| Chromium | phone | normal | 133 KB | 179 → 66 → 140 | 884 → 840 |
+| Chromium | phone | normal | 1.73 MB | 825 → 111 → 153 | 1536 → 855 |
+| Chromium | phone | slow | 133 KB | 1495 → 542 → 715 | 8904 → 7918 |
+| Chromium | phone | slow | 1.73 MB | 9608 → 962 → 1073 | 17012 → 8277 |
+| Chromium | desktop | normal | 133 KB | 186 → 76 → 140 | 928 → 827 |
+| Chromium | desktop | normal | 1.73 MB | 826 → 95 → 150 | 1552 → 854 |
+| Chromium | desktop | slow | 133 KB | 1498 → 538 → 712 | 8790 → 8000 |
+| Chromium | desktop | slow | 1.73 MB | 9629 → 960 → 1072 | 23092 → 8318 |
+| WebKit | phone | normal | 133 KB | 365 → 331 → 272 | 1330 → 1104 |
+| WebKit | phone | normal | 1.73 MB | 1017 → 330 → 264 | 1846 → 1268 |
+| WebKit | phone | slow | 133 KB | 2174 → 966 → 733 | 10820 → 8278 |
+| WebKit | phone | slow | 1.73 MB | 10262 → 1790 → 1286 | 18162 → 8920 |
+| WebKit | desktop | normal | 133 KB | 704 → 260 → 235 | 1688 → 1062 |
+| WebKit | desktop | normal | 1.73 MB | 1307 → 226 → 224 | 1838 → 1128 |
+| WebKit | desktop | slow | 133 KB | 2228 → 968 → 726 | 9716 → 8310 |
+| WebKit | desktop | slow | 1.73 MB | 10302 → 1786 → 1274 | 18064 → 8979 |
+
+- Bytes of the logo a tap pays for: 133 KB PNG → 26 KB (`w500`) on a miss or 39 KB (WebP 800) when made; the 1.73 MB PNG
+  → 62 KB or 79 KB. Across the 20 samples: median 110 KB → 31 KB / 25 KB; the worst 1.73 MB → 97 KB / 79 KB.
+- Layout: Play's position moved 0 px after the sheet first showed and the late layout shift was 0 in every tap case,
+  both before and after, except one of 16 desktop hover rows (8.7 px, shift 0.001; five reruns of that exact case gave 0 px
+  and 0) (Chromium; the shared-link slow rows show the same 0.0165 phone / 0.001 desktop before and after,
+  from the sheet's own backdrop and text, not the logo). The render test (`tests/d33_title_logos.cjs`) asserts the box's
+  size and position and Play's position at the first frame and after the logo, on a phone and a laptop viewport.
+- Hover (desktop, 800 ms rest on the card, then click) did **not** shorten a miss in the rig (e.g. 712 → 706 ms): the
+  ask-ahead is a `redirect: "manual"` fetch, so it starts the encode but cannot pre-download the `w500` file from
+  another site. It helps when the logo is already made (it warms the browser cache with the immutable WebP, as the
+  press-start does) and starts the encode earlier than the sheet would. Honest limit: the big win is the prewarm hooks
+  plus `w500`, not the ask-ahead.
+- Caveat: the rig's client code is the real app, but its art route is modelled on measured sizes over plain HTTP/1.1
+  (production is HTTP/2 through Cloudflare). The real server logic is covered by pytest and the browser gate. The load
+  average was 5.5 at the start of the matrix and 1.4 at the end (`uptime`, 03:51 and 04:21 on 12-06).
+- The shared-link rows are dominated by the page's own bundle on the slow link (the sheet draws at about 7 s); the logo's
+  gain there is the gap after the sheet: 1.6 s → 0.7 s (133 KB) and 9.8–15.9 s → 1.1 s (1.73 MB) on Chromium.
+
+**Tests.** `tests/test_d33_title_logos.py` (5): `artwork.fallback` cases, the route's `w500` redirect for a cold TMDB logo
+and the self redirect for a backdrop, and the browse, Home and detail hooks name the logos (fail before: no `fallback`,
+and only backdrops were named). `tests/d33_title_logos.cjs` (5, real headless Chrome): on a phone and a laptop the name is
+in the reserved box at the first frame, the logo fades in over it and nothing moves, a failed logo leaves the name in
+the same box, a card's press-start asks for the logo with `redirect: "manual"` before the sheet opens, and a hover dwell
+asks for it while a pass across the card does not. All five fail on the base. Updated for the new shapes:
+`tests/test_d29_connectors.py` (the cold logo's redirect), `d29_artwork_web.cjs`, `d29_ui_r6.cjs`, `d30_area9.cjs`.
+Budget (`scripts/perf-budget.py`, merged on the default after #453, review round included): app.js 162,562 → 162,648
+served gzip-9 (+86 B; Brotli 135,753 of 135,770; ceilings 162,690 / 135,770), paid for in part by dropping the `onerror` swap
+and the sticky bar's alt fallback; styles.css 19,731 → 19,757 (+26 B over the default after the grain, #449; ceiling 19,805; Brotli 16,849 → 16,875 of 16,920).
+
+**Limits / next.** A logo no hook named and a first-ever view still pay the `w500` download (26–62 KB in the rig, 0.7–1.3 s
+on Slow 4G); the sweep's top 300 titles cover most of what is browsed. Logos are never pre-fetched for a search result
+(search is not hooked). A title whose logo TMDB lacks in English still gets its plain heading.
+
+**Review round (2026-12-06).** (a) `ArtCache.prewarm` looked only in the member's own folder, so a logo the household
+sweep had already made (the top 300 titles) was downloaded and encoded again once per member that opened a title; the
+disk check in `_make` now also accepts a complete household set (`ArtCache._made`), and a member's views are served from
+it as before. Test: `tests/test_d33_title_logos.py::test_a_logo_the_sweep_made_is_not_fetched_again_for_each_member` (fails
+before: one fetch and one encode per member). (b) The hero's `text-shadow` is inherited by the hidden name, so a faint ghost
+of the name could show behind the logo; `.hero-logo.is-loaded` and `.title-logo.is-loaded` now set `text-shadow:none`.
+Test: `tests/d33_title_logos.cjs` (real Chrome, computed style on Home's hero, no console error; fails before). Also the
+`warming` dedupe above (test: three presses while the ask is in flight make one request; fails before).
+
+## Day 34: the card glow's colours (2026-12-06, UI)
+
+Every title the server sends carries `tint`, four hex colours (its corners) read from its poster (`app/arttint.py`; design and tests in
+docs/UI.md "Day 34: the card glow"). The poster is downloaded a second time only by that worker, through `ArtCache._download`
+under the same slots, one at a time, 0.25 s apart, and kept as 27 characters (four hex colours, validated on load, in `Title.tint` and in the client) in `tints.json` beside the art cache.

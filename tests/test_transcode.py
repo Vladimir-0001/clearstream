@@ -267,12 +267,20 @@ def test_hls_session_limit_keeps_viewers_and_reclaims_idle(mkv_client: tuple[Tes
     monkeypatch.setattr(transcode, "hls_args", lambda *_a, **_k: [sys.executable, "-c", "import time; time.sleep(30)"])
     monkeypatch.setattr(transcode, "MAX_HLS_SESSIONS", 2)
     monkeypatch.setattr(transcode, "ACCOUNT_STREAMS", 3)  # the server's cap, not one account's (tests/test_security_d2)
-    ids = [client.get(f"/api/media/{mid}/hls").json()["session"] for _ in range(2)]
-    busy = client.get(f"/api/media/{mid}/hls")
+    # Distinct client_ids represent distinct viewers (legacy same-media without client_id supersedes its own ghost).
+    ids = [
+        client.get(
+            f"/api/media/{mid}/hls", headers={"X-Clearstream-Client-Id": f"viewer-slot-{i:04d}"}
+        ).json()["session"]
+        for i in range(2)
+    ]
+    busy = client.get(f"/api/media/{mid}/hls", headers={"X-Clearstream-Client-Id": "viewer-slot-0002"})
     assert busy.status_code == 503 and busy.headers["retry-after"] == "5"  # both are being watched
     assert set(ids) <= set(transcode._hls)
     transcode._hls[ids[0]].last_access -= transcode.HLS_ACTIVE_SECONDS + 1  # that viewer left
-    third = client.get(f"/api/media/{mid}/hls").json()["session"]
+    third = client.get(
+        f"/api/media/{mid}/hls", headers={"X-Clearstream-Client-Id": "viewer-slot-0002"}
+    ).json()["session"]
     assert ids[0] not in transcode._hls and {ids[1], third} <= set(transcode._hls)
     for sid in (ids[1], third):
         assert client.delete(f"/api/media/hls/{sid}").status_code == 204

@@ -37,6 +37,7 @@ def test_contiguous_counts_bytes_up_to_the_first_missing_piece(tmp_path: Path) -
 
 def test_readiness_needs_the_start_and_for_mp4_its_index(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("app.partial.READY_BYTES", 2 * PIECE)
+    (tmp_path / "f.mkv").write_bytes(b"X" * (10 * PIECE))
     mkv = partial_file(tmp_path / "f.mkv", 10 * PIECE)
     head_only = [HAVE, HAVE, HAVE] + [0] * 7
     assert readiness(mkv, head_only)["ready"] is True

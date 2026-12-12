@@ -5,6 +5,13 @@ This doc covers the catalog team's fixes from the round-2 live audit (2026-11-20
 was made, the API fields other code depends on, and the tests that cover them. The cross-team interfaces
 are listed under "Contracts" below.
 
+## Search sources: Rackett recommended (2026-12-07)
+
+Rackett, the maintainer's own Torznab proxy, is now the recommended indexer in the README, the Sources page and the
+first-run guide, as one calm line beside the generic Torznab form. Search, release lookups and the local-index-first
+order below are unchanged: Rackett is one more Torznab feed to them. Positioning, setup and the compose-profile
+investigation: [SOURCES.md "Rackett, the recommended indexer"](SOURCES.md#rackett-the-recommended-indexer).
+
 ## Browse no longer drops titles (P1)
 
 **Finding.** Movies showed "37 movies · Some titles could not be loaded", and four requests returned 33, 33, 35
@@ -503,6 +510,8 @@ not one office.
   the typed search found nothing at all. So it costs at most one more Cinemeta request, cached like any search.
 - A respelled answer also refetches the other kind's search under the new spelling, for the namesake labels.
 - The response carries `corrected: "the office"`, or null when the query was not respelled.
+- Day 34 (PLAY-NOW.md "Day 34: find what you own"): never when the query names a title in the library (the title index's
+  library titles, or a library file's name): "Sintel" was respelled to "Intel" over the film the NAS holds.
 - On the web, the search page says **Showing results for “the office”** above the groups, and that group's "See
   all" link opens the respelled query. Typeahead labels the group "TV Shows · for “the office”".
 - No dependencies were added. No dictionary was added either: the words come from the catalog itself.
@@ -841,7 +850,9 @@ to open `https://www.youtube.com/watch?v=<id>` in a new tab, leaving the app. Ci
   around it removes the frame, which stops it, and puts the focus back on Trailer. Back has its own history entry,
   so it closes only the trailer, not the sheet. Keyboard: the focus starts on ×, Tab reaches the player and the link,
   and Esc closes. The dialog is 960 px wide at most, and narrower when the window is short, so a phone held sideways
-  shows the whole 16:9 picture.
+  shows the whole 16:9 picture. **Day 33:** the dialog has no card around the player any more: the 16:9 picture alone, its
+  title and × above and the link under it, the player clear (the title's backdrop behind it) until YouTube says it is
+  playing, then a fade; a player that never plays or errors becomes one calm line over the backdrop and the link ([UI.md "Day 33: the trailer is its picture"](UI.md#day-33-the-trailer-is-its-picture-2026-12-06-owner-the-preview-looks-ugly-in-its-focus-card-huge-border-around-the-yt-iframe)).
 - **iPhone app:** its WebView refused every outside frame. `mobile/src/navigation.ts` `trailerFrame` lets the player
   through (it ships with the next mobile release).
 - **Not built:** the TV app and the native Android app have no trailers (the TV app's title page has no Trailer).
@@ -1060,6 +1071,10 @@ Day 29: the 2 s re-ask timer isn't cancelled when the user moves to another sear
 It's harmless, and fixing it costs app.js bytes.
 
 ## Day 29: artwork connectors (2026-12-02)
+
+> Day 35: a fifth connection joined the list, the first with no key: **Apple TV movie chart** (off until turned on), the
+> regional chart behind the idle screen's "#1 movie on Apple TV in the US". See IDLE.md "The chart" and SECURITY.md
+> "Day 35: the idle chart connection".
 
 The owner asked: "is there any site or saas that would let you get more creatives for each film". Then: "these need to
 be setup as connectors controllable in settings".

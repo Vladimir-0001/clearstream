@@ -13,6 +13,7 @@ isn't on the NAS (missing, not aired yet, another account's download) in ``GET /
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import types
 from typing import Any
@@ -36,6 +37,15 @@ from tests.test_episodes_library import (  # noqa: F401 - fixture
 )
 
 pytestmark = pytest.mark.usefixtures("fresh_playback")
+
+
+@pytest.fixture(autouse=True)
+def _next_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 37 (flake team; CI 5384): the next-episode lookups get NEXT_WAIT_SECONDS (2.5 s), then the list answers
+    without them. A loaded CI worker outlasted it once on the read after E04 was scanned (``[] == [(9, 0, 'ready')]``;
+    a 3 s lookup on that read gives exactly that). These tests check what the lookups find, not how fast: the bound has
+    its own test (``test_next_episodes_past_the_wait_are_left_out_then_listed``)."""
+    monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", 30.0)
 EPISODE = 1500.0  # 25-minute episodes: the two-minute rule alone would list any of them
 SHOW = "Binge Show"
 
@@ -158,7 +168,7 @@ def test_a_missing_next_episode_is_a_next_up_entry_then_a_card_once_it_is_here(n
     assert (entry["title"]["id"], entry["show"], entry["season"], entry["episode"], entry["state"]) == (
         KESTRELYN, "Kestrelyn", 1, 4, "missing")
     assert entry["words"] == "Next: S1 E4 · The Common Good"
-    assert entry["status_words"] == "Not on your NAS yet"
+    assert entry["status_words"] == "Not in your library yet"
     assert entry["after_media_id"] == ids[CH_FILES[2]] and entry["played_at"] == pytest.approx(finished)
     # The same answer /display gives the player and the title page (its Play then offers Get & play S1 E4).
     assert _status(client, ids[CH_FILES[2]])["state"] == "missing"
@@ -170,6 +180,32 @@ def test_a_missing_next_episode_is_a_next_up_entry_then_a_card_once_it_is_here(n
     assert [(c["media"]["id"], c["position"], c["up_next"]["state"]) for c in cards] == [(e04, 0, "ready")]
     assert cards[0]["up_next"]["words"] == "Next: S1 E4 · The Common Good"
     assert _next_up(client) == []
+
+
+def test_next_episodes_past_the_wait_are_left_out_then_listed(net, media_root, named_afresh,  # noqa: F811
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 37: the bound the tests here no longer bet on. A next-episode lookup that hasn't answered within
+    NEXT_WAIT_SECONDS leaves its card out (the list never waits longer for it); the next read lists it."""
+    client, ids = _kestrelyn(net)
+    _watch(client, ids[CH_FILES[2]], EPISODE, 5)
+    _file(media_root, f"{CH_DIR}/Kestrelyn.S01.E04.The.Common.Good.1080p.BluRay.x264-QFX.mkv")
+    client.app.state.cs.indexer.scan()
+    e04 = _media(client)["Kestrelyn.S01.E04.The.Common.Good.1080p.BluRay.x264-QFX.mkv"]
+    release = threading.Event()
+    real = playback._catalog_title
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.to_thread(release.wait, 60)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(playback, "_catalog_title", held)
+    try:
+        assert _cards(client) == [], "a lookup past the wait: the list answers without its card"
+    finally:
+        release.set()
+    monkeypatch.setattr(playback, "_catalog_title", real)
+    assert [(c["media"]["id"], c["up_next"]["state"]) for c in _cards(client)] == [(e04, "ready")]
 
 
 def test_hiding_a_missing_next_episode_hides_the_finished_one(net, named_afresh) -> None:  # noqa: F811

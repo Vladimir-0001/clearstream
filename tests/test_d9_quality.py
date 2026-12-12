@@ -63,8 +63,10 @@ def vod_runs(monkeypatch) -> _VodRuns:
     return seen
 
 
-def _low_vod(client, mid: int, **params: Any) -> dict[str, Any]:
-    return client.get(f"/api/media/{mid}/hls", params={"quality": "low", "native_vod": "true", **params}).json()
+def _low_vod(client, mid: int, *, client_id: str = "", **params: Any) -> dict[str, Any]:
+    headers = {"X-Clearstream-Client-Id": client_id} if client_id else {}
+    return client.get(f"/api/media/{mid}/hls", params={"quality": "low", "native_vod": "true", **params},
+                      headers=headers).json()
 
 
 def _fragment(client, body: dict[str, Any], index: int, **headers: str):
@@ -144,9 +146,11 @@ def test_route_native_vod_low_of_a_copied_film_holds_one_gpu_session_for_its_lif
 def test_route_a_session_replaced_for_the_account_s_share_hands_its_hold_on(mkv_client, vod_runs,  # noqa: F811
                                                                           nvenc) -> None:  # noqa: F811
     client, mid = mkv_client
-    first, second = _low_vod(client, mid), _low_vod(client, mid, start=300)
+    # Distinct client_ids represent distinct tabs/screens (same client_id or legacy same-media supersedes its own ghost).
+    first = _low_vod(client, mid, client_id="screen-one-1111")
+    second = _low_vod(client, mid, start=300, client_id="screen-two-2222")
     assert gpu._active == 2 and set(transcode._gpu_holds) == {first["session"], second["session"]}
-    third = _low_vod(client, mid, start=900)  # past the account's two screens: one of them is replaced
+    third = _low_vod(client, mid, start=900, client_id="screen-three-333")  # past the account's two screens: one of them is replaced
     assert third["quality"] == "low" and len(vod._sessions) == 2
     assert gpu._active == 2 and set(transcode._gpu_holds) == set(vod._sessions), "handed on, never a third"
     for sid in list(vod._sessions):

@@ -342,7 +342,7 @@ test('G3. the feed\'s fetches get no answer while the picture waits: "Reconnecti
   assert.equal(t.note(), '', 'not at once');
   await t.advance(2000);
   // Day 15 (tests/d15_player.cjs G4): the words for a dropped feed are event HLS's quiet-link words, not "Reconnecting…".
-  assert.equal(t.note(), 'Nothing is arriving from your NAS. Waiting for the connection…');
+  assert.equal(t.note(), 'Nothing is arriving. Waiting for the connection…');
   assert.doesNotMatch(t.note(), SLOW, 'a dropped link is no slow link');
   t.down(false);
   await t.fragment(102);
@@ -372,13 +372,13 @@ test('G3. guards: an aborted fetch (a seek) is no drop; a feed that answers says
 
 const linked = (t) => (t.$('#player-note').shown ?? []).some((n) => n?.tag === 'a');
 
-test('D4. after the first frame, "The NAS is busy with other films…" and "The stream stopped early…" offer no download', async () => {
+test('D4. after the first frame, "Your library is busy with other films…" and "The stream stopped early…" offer no download', async () => {
   const busy = harness.player({ session: (r, i) => (i === 1 ? Object.assign(new Error('busy'), { status: 503 }) : answering()(r, i)) });
   await busy.open(); await busy.answer(); await busy.plays(30);
   busy.client().raise({ type: 'networkError', details: 'fragLoadError', fatal: false, response: { code: 410 } }); // a new session here
   await busy.flush();
   await busy.answer();
-  assert.equal(busy.note(), 'The NAS is busy with other films. Starting in a moment…');
+  assert.equal(busy.note(), 'Your library is busy with other films. Starting in a moment…');
   assert.equal(linked(busy), false);
   const early = harness.player({ session: answering() });
   await early.open(); await early.answer(); await early.plays(30);

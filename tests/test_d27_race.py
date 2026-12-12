@@ -30,6 +30,34 @@ GRACE = 4.0  # race.READY_GRACE here
 RACE_OFF = {"test_with_the_flag_off_no_race_code_runs_and_qbittorrent_sees_one_add"}  # CLEARSTREAM_RACE's default
 
 
+class VirtualClock:
+    """Monotonic clock proxy for ``app.race`` and ``SwarmQbit``: starts at real monotonic time (so dataclass
+    ``default_factory=time.monotonic`` fields agree at creation) and advances deterministically via ``advance()``
+    without sleeping."""
+
+    def __init__(self) -> None:
+        self._real = time.monotonic
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return self._real() + self.offset
+
+    def advance(self, seconds: float) -> None:
+        self.offset += seconds
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+def install_race_clock(monkeypatch: pytest.MonkeyPatch, fake_qbit: SwarmQbit) -> VirtualClock:
+    """Bind ``app.race`` and ``fake_qbit`` to one shared ``VirtualClock`` (zero real-time sleeps)."""
+    clock = VirtualClock()
+    if race is not None:
+        monkeypatch.setattr(race, "time", clock)
+    fake_qbit.clock = clock.monotonic
+    return clock
+
+
 class SwarmQbit(TimedQbit):
     """TimedQbit (the add, the queue, the file details) whose downloading copies fetch at ``speed`` bytes/s from
     ``peers`` connected peers, both set per copy by the test: ``downloaded`` and ``progress`` grow between reads."""
@@ -40,6 +68,7 @@ class SwarmQbit(TimedQbit):
         self.peers: dict[str, int] = {}
         self.read_at: dict[str, float] = {}
         self.touched: list[tuple[str, str]] = []  # (setForceStart | addTags | removeTags, hash)
+        self.clock = time.monotonic
 
     def slot_free(self, digest: str) -> bool:
         """A download slot for ``digest``: forced copies don't count toward ``max_active`` (as in qBittorrent)."""
@@ -79,7 +108,7 @@ class SwarmQbit(TimedQbit):
             return answer
         if request.url.path == "/api/v2/torrents/info":
             self._settle()
-            now = time.monotonic()
+            now = self.clock()
             for digest, t in self.torrents.items():
                 last = self.read_at.get(digest, now)
                 self.read_at[digest] = now
@@ -173,51 +202,65 @@ def _start(net, fake_qbit, speeds: dict[str, tuple[float, int]]) -> tuple[str, d
     return own, by_tier
 
 
-def test_three_copies_race_from_the_press_and_a_one_peer_burst_loses_to_a_steady_copy(net, fake_qbit) -> None:  # noqa: F811
+def test_three_copies_race_from_the_press_and_a_one_peer_burst_loses_to_a_steady_copy(
+        net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """The owner's concern: "a good burst from one peer, then he drops". The press's own copy (1080p) bursts at
     8 MB/s from one peer and has its opening first; the 720p copy, from 3 peers at 3 MB/s, has it a moment later and
     wins. The 1080p copy is kept paused as the reserve with its opening; the 2160p copy, still far from its opening,
     is removed with its data at once."""
+    clock = install_race_clock(monkeypatch, fake_qbit)
     own, tier = _start(net, fake_qbit, {"1080": (8 * MB, 1), "720": (3 * MB, 3), "2160": (0.2 * MB, 3)})
-    assert _until(lambda: len(fake_qbit.added_links) == 3, then=lambda: _ask(net.client, own)), \
+    assert _until(lambda: len(fake_qbit.added_links) == 3, step=0.02, then=lambda: _ask(net.client, own)), \
         "two more copies of the same title join the press's own from the start"
+    assert _until(lambda: len(fake_qbit.torrents) == 3 and all(
+        t["state"] in {"downloading", "forcedDL"} for t in fake_qbit.torrents.values()),
+        step=0.02, then=lambda: _ask(net.client, own))
     partners = [f for f in fake_qbit.added_links[1:]]
     assert all(f.get("addToTopOfQueue") != ["true"] for f in partners), "partners never jump the family's queue"
     assert {h for h, _ in fake_qbit.top} == {own}, "nor are they moved up: only the press's own copy is"
     seen: list[dict[str, Any]] = []
 
     def played():
+        clock.advance(0.4)
         rows = _ask(net.client, own)["downloads"]
         seen.append({d["hash"]: d for d in rows})
         row = seen[-1].get(own)
         return row if (row or {}).get("stream") and row["stream"]["ready"] else None
 
-    row = _until(played)
+    row = _until(played, step=0.02)
     assert row is not None, "a copy wins"
     assert all(set(s) <= {own} for s in seen), "the page sees one copy for the press: the partners' rows stay out"
     assert any(own in s and s[own]["progress"] * SIZE >= NEED and not s[own]["stream"] for s in seen), \
         "the bursting copy's opening was in first, and not offered while its one peer couldn't be trusted"
     assert row["stream"]["media"]["rel_path"].endswith(f"{tier['720']}.mkv"), "the steady 720p copy plays"
-    assert _until(lambda: tier["2160"] not in fake_qbit.torrents), "the third copy is removed at once"
-    assert _until(lambda: fake_qbit.torrents[own]["state"] == "stoppedDL"), "the burst copy waits, paused, as reserve"
+    assert _until(lambda: tier["2160"] not in fake_qbit.torrents, step=0.02), "the third copy is removed at once"
+    assert _until(lambda: fake_qbit.torrents[own]["state"] == "stoppedDL", step=0.02), "the burst copy waits, paused, as reserve"
     assert fake_qbit.torrents[own]["downloaded"] >= NEED, "with its opening on disk"
     def removed() -> list[str]:
         with net.client.app.state.cs.db.connect() as conn:
             return [r[0] for r in conn.execute("SELECT action FROM audit WHERE detail = ?", (tier["2160"],))]
 
     # Desk (CI 3511): the row is written after the removal, in the background; wait for it, as for every audit row
-    assert _until(lambda: removed() == ["cancel-download"]), f"the third copy's data went, as Play's cancel does: {removed()}"
+    assert _until(lambda: removed() == ["cancel-download"], step=0.02), f"the third copy's data went, as Play's cancel does: {removed()}"
 
 
-def test_a_lone_copy_without_a_steady_rate_still_plays_after_the_grace(net, fake_qbit) -> None:  # noqa: F811
+def test_a_lone_copy_without_a_steady_rate_still_plays_after_the_grace(net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """Never stranded: no copy looks sustainable (each has one peer), so the first ready one plays READY_GRACE
     after its opening, and the others go."""
+    clock = install_race_clock(monkeypatch, fake_qbit)
     own, tier = _start(net, fake_qbit, {"1080": (6 * MB, 1), "720": (0.1 * MB, 1), "2160": (0.1 * MB, 1)})
-    started = time.monotonic()
-    row = _until(lambda: (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
-                 (r.get("stream") or {}).get("ready") and r)
+    assert _until(lambda: fake_qbit.torrents.get(own, {}).get("state") in {"downloading", "forcedDL"},
+                  then=lambda: _ask(net.client, own))
+    started = clock.monotonic()
+
+    def _ready_after_step():
+        clock.advance(0.4)
+        r = {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)
+        return r if r and (r.get("stream") or {}).get("ready") else None
+
+    row = _until(_ready_after_step, step=0.02)
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{own}.mkv"), "the press's own copy plays"
-    waited_ms = round((time.monotonic() - started) * 1000)  # desk: whole milliseconds (the timing lint)
+    waited_ms = round((clock.monotonic() - started) * 1000)  # desk: whole milliseconds (the timing lint)
     assert waited_ms >= round((GRACE - 1.5) * 1000), f"after the grace, not at its opening ({waited_ms} ms)"
 
 
@@ -236,19 +279,40 @@ def test_copies_all_ready_before_their_rate_is_known_wait_for_it() -> None:
     assert race.judge(r, 100.0 + race.RATE_SPAN) == "bb" * 20, "the first steady one, not the one-peer burst"
 
 
-def test_after_the_win_a_weak_winner_resumes_the_reserve_and_a_dead_one_hands_the_press_over(net, fake_qbit) -> None:  # noqa: F811
+def test_after_the_win_a_weak_winner_resumes_the_reserve_and_a_dead_one_hands_the_press_over(
+        net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """The post-win watch. The press's own copy wins (steady, 3 peers); the 720p copy fills its opening and waits
     paused. The viewer plays on while the winner slows below the film's bitrate: its lead shrinks, so the reserve is
     resumed. Then the winner loses every peer: the reserve becomes the press's copy at the same film time, with the
     server's words, and the dead one is paused and kept."""
+    clock = install_race_clock(monkeypatch, fake_qbit)
+    # Drive _look() exclusively via manual _tick_look() so background _watch() ticks never race with it.
+    monkeypatch.setattr(race, "TICK", 3600.0)
     own, tier = _start(net, fake_qbit, {"1080": (6 * MB, 3), "720": (2 * MB, 3), "2160": (0.1 * MB, 3)})
-    row = _until(lambda: (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
-                 (r.get("stream") or {}).get("ready") and r)
+    assert _until(lambda: len(fake_qbit.torrents) == 3 and all(
+        t["state"] in {"downloading", "forcedDL"} for t in fake_qbit.torrents.values()),
+        step=0.02, then=lambda: _ask(net.client, own))
+
+    def _win_step():
+        clock.advance(0.4)
+        r = {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)
+        return r if r and (r.get("stream") or {}).get("ready") else None
+
+    row = _until(_win_step, step=0.02)
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{own}.mkv")
     reserve = tier["720"]
-    assert _until(lambda: fake_qbit.torrents.get(reserve, {}).get("state") == "stoppedDL"), "the reserve waits"
+    cs = net.client.app.state.cs
+    active_race = next(r for r in cs._races.values() if r.handle == own)
+
+    def _tick_look() -> None:
+        clock.advance(0.4)
+        cs.qbit._read_cache.clear()
+        net.client.portal.call(race._look, cs, active_race)
+
+    assert _until(lambda: fake_qbit.torrents.get(reserve, {}).get("state") == "stoppedDL",
+                  step=0.02, then=_tick_look), "the reserve waits"
     assert fake_qbit.torrents[reserve]["downloaded"] >= NEED, "with its opening"
-    db, media = net.client.app.state.cs.db, row["stream"]["media"]["id"]
+    db, media = cs.db, row["stream"]["media"]["id"]
     played = {"at": 30.0}
 
     def playing() -> None:  # the player saves its point as the film plays, faster than the download now arrives
@@ -257,14 +321,15 @@ def test_after_the_win_a_weak_winner_resumes_the_reserve_and_a_dead_one_hands_th
             conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) "
                          "VALUES('admin', ?, ?, 8880, ?) ON CONFLICT(username, media_id) DO UPDATE SET "
                          "position=excluded.position, updated_at=excluded.updated_at", (media, played["at"], time.time()))
+        _tick_look()
 
     fake_qbit.speed[own] = 0.3 * MB  # under FALLBACK_RATE (the bitrate here)
-    assert _until(lambda: fake_qbit.torrents[reserve]["state"] == "downloading", then=playing), \
+    assert _until(lambda: fake_qbit.torrents[reserve]["state"] == "downloading", step=0.02, then=playing), \
         "a winner slower than the film with a shrinking lead has the reserve resumed"
     fake_qbit.peers[own], fake_qbit.speed[own] = 0, 0.0
     answer = _until(lambda: (r := {d["hash"]: d for d in _ask(net.client, own, plan=False)["downloads"]}.get(own))
                     and r["stream"] and r["stream"]["media"]["rel_path"].endswith(f"{reserve}.mkv") and r,
-                    then=playing)
+                    step=0.02, then=playing)
     assert answer, "the reserve stands for the press once the winner died"
     assert answer["label"] == race.SWITCHED, "with the server's own words"
     with db.connect() as conn:
@@ -278,9 +343,9 @@ def test_after_the_win_a_weak_winner_resumes_the_reserve_and_a_dead_one_hands_th
             audit = [r[0] for r in conn.execute("SELECT action FROM audit WHERE detail = ?", (own,))]
         return fake_qbit.torrents[own]["state"] == "stoppedDL" and audit == ["kept-download"]
 
-    assert _until(dead_copy_kept), \
+    assert _until(dead_copy_kept, step=0.02), \
         "the dead copy is paused and kept, as Play keeps one on close (the sweep removes it unplayed)"
-    assert _until(lambda: fake_qbit.top and fake_qbit.top[-1][0] == reserve), \
+    assert _until(lambda: fake_qbit.top and fake_qbit.top[-1][0] == reserve, step=0.02), \
         "the press's copy now: at the front of the queue"
 
 
@@ -294,18 +359,38 @@ def test_a_hand_over_on_a_full_queue_is_force_started_tagged_and_cleared_as_the_
     wasn't handed over is never forced."""
     from app import watch
 
+    clock = install_race_clock(monkeypatch, fake_qbit)
+    # Drive _look() exclusively via manual _tick_look() so background _watch() ticks never race with it.
+    monkeypatch.setattr(race, "TICK", 3600.0)
     own, tier = _start(net, fake_qbit, {"1080": (6 * MB, 3), "720": (2 * MB, 3), "2160": (0.1 * MB, 3)})
-    assert _until(lambda: (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
-                  (r.get("stream") or {}).get("ready"))
+    assert _until(lambda: len(fake_qbit.torrents) == 3 and all(
+        t["state"] in {"downloading", "forcedDL"} for t in fake_qbit.torrents.values()),
+        step=0.02, then=lambda: _ask(net.client, own))
+
+    def _win_step():
+        clock.advance(0.4)
+        r = {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)
+        return r if r and (r.get("stream") or {}).get("ready") else None
+
+    assert _until(_win_step, step=0.02)
     reserve = tier["720"]
-    assert _until(lambda: fake_qbit.torrents.get(reserve, {}).get("state") == "stoppedDL"), "the reserve waits"
+    cs = net.client.app.state.cs
+    active_race = next(r for r in cs._races.values() if r.handle == own)
+
+    def _tick_look() -> None:
+        clock.advance(0.4)
+        cs.qbit._read_cache.clear()
+        net.client.portal.call(race._look, cs, active_race)
+
+    assert _until(lambda: fake_qbit.torrents.get(reserve, {}).get("state") == "stoppedDL",
+                  step=0.02, then=_tick_look), "the reserve waits"
     fake_qbit.busy(1)  # a family download in the one slot left
     fake_qbit.max_active = 1
     fake_qbit.peers[own], fake_qbit.speed[own] = 0, 0.0  # the winner dies
-    assert _until(lambda: fake_qbit.torrents[reserve].get("force_start"), seconds=15), "the hand-over is forced"
+    assert _until(lambda: fake_qbit.torrents[reserve].get("force_start"), seconds=15, step=0.02, then=_tick_look), \
+        "the hand-over is forced"
     assert fake_qbit.torrents[reserve]["state"] == "forcedDL", "out of the full queue"
     assert watch.FORCED_TAG in fake_qbit.torrents[reserve].get("tags", ""), "tagged as Play's forced copy"
-    cs = net.client.app.state.cs
     assert watch._play_stages(cs)[reserve].get("forced"), "recorded as the press's forced wait"
     assert fake_qbit.torrents["0" * 40]["state"] == "downloading", "the family's download keeps its slot"
     assert not any(h == tier["2160"] for a, h in fake_qbit.touched), "the other partner is never forced"
@@ -363,53 +448,64 @@ def test_a_far_better_shared_unknown_copy_races_and_wins_only_once_its_probe_sho
     assert lead["tier"] == "1080"
     fake_qbit.speed.update({_hash(lead): 0.2 * MB, _hash(other): 6 * MB})
     fake_qbit.peers.update({_hash(lead): 1, _hash(other): 3})
+    clock = install_race_clock(monkeypatch, fake_qbit)
     monkeypatch.setattr(race, "_probed_tier", lambda state, c: probed)
     own = _press(net.client, fake_qbit, lead)
     _ask(net.client, own)
-    assert _until(lambda: _hash(other) in fake_qbit.torrents, then=lambda: _ask(net.client, own)), "the unknown copy races"
+    assert _until(lambda: _hash(other) in fake_qbit.torrents, step=0.02, then=lambda: _ask(net.client, own)), "the unknown copy races"
     assert len(fake_qbit.added_links) == 2, "nothing else: the public copies nobody shares never race"
     if probed == "720":
-        assert _until(lambda: _hash(other) not in fake_qbit.torrents, then=lambda: _ask(net.client, own)), \
+        assert _until(lambda: _hash(other) not in fake_qbit.torrents, step=0.02, then=lambda: _ask(net.client, own)), \
             "a lower probe takes it out of the race, with its data"
         row = {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)
         assert not (row or {}).get("stream") or not row["stream"]["ready"], "and it never plays"
         return
-    row = _until(lambda: (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
-                 (r.get("stream") or {}).get("ready") and r)
+    assert _until(lambda: fake_qbit.torrents.get(_hash(other), {}).get("state") in {"downloading", "forcedDL"},
+                  step=0.02, then=lambda: _ask(net.client, own))
+    row = _until(lambda: (clock.advance(0.4), (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
+                 (r.get("stream") or {}).get("ready") and r)[1], step=0.02)
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{_hash(other)}.mkv"), "probed 1080p: it wins"
 
 
-def test_a_fast_first_copy_pays_nothing_for_the_race(net, fake_qbit) -> None:  # noqa: F811
+def test_a_fast_first_copy_pays_nothing_for_the_race(net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """Round 2 (the lead): the press's own copy has its opening before any partner and 2+ peers: it plays on the very
     ask that sees its opening, with no wait for 5 s of rate samples. The partners stay only as the post-win reserve."""
+    clock = install_race_clock(monkeypatch, fake_qbit)
     own, tier = _start(net, fake_qbit, {"1080": (8 * MB, 2), "720": (0.5 * MB, 3), "2160": (0.5 * MB, 3)})
+    assert _until(lambda: len(fake_qbit.torrents) == 3 and fake_qbit.torrents[own]["state"] in {"downloading", "forcedDL"},
+                  step=0.02, then=lambda: _ask(net.client, own))
     seen: list[dict[str, Any]] = []
 
     def offered():
+        clock.advance(0.4)
         row = {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)
         if not row:
             return None
         seen.append(row)
         return row if (row.get("stream") or {}).get("ready") else None
 
-    row = _until(offered)
+    row = _until(offered, step=0.02)
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{own}.mkv")
     assert not any(r["progress"] * SIZE >= NEED and not r["stream"] for r in seen), \
         "never held back once its opening was in: the first ask that saw it offered it"
-    assert _until(lambda: len({tier["720"], tier["2160"]} & set(fake_qbit.torrents)) == 1), "one partner stays, as reserve"
+    assert _until(lambda: len({tier["720"], tier["2160"]} & set(fake_qbit.torrents)) == 1, step=0.02), "one partner stays, as reserve"
 
 
 def test_with_the_flag_off_no_race_code_runs_and_qbittorrent_sees_one_add(net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """CLEARSTREAM_RACE's default (off): a press is exactly as before the race. No race function is called (each
     raises here), qBittorrent gets one add and nothing the race would do, and no race state is made."""
+    clock = VirtualClock()
+    fake_qbit.clock = clock.monotonic
     for name in ("note_add", "hand_over", "pressed", "observe", "partner_hashes", "rewrite", "partners", "judge"):
         monkeypatch.setattr(race, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("race code ran")))
     releases = _releases(net.client)
     for r in releases:
         fake_qbit.speed[_hash(r)], fake_qbit.peers[_hash(r)] = 6 * MB, 1
     own = _press(net.client, fake_qbit, releases[0])
-    row = _until(lambda: (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
-                 (r.get("stream") or {}).get("ready") and r)
+    assert _until(lambda: fake_qbit.torrents.get(own, {}).get("state") in {"downloading", "forcedDL"},
+                  step=0.02, then=lambda: _ask(net.client, own))
+    row = _until(lambda: (clock.advance(0.5), (r := {d["hash"]: d for d in _ask(net.client, own)["downloads"]}.get(own)) and
+                 (r.get("stream") or {}).get("ready") and r)[1], step=0.02)
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{own}.mkv"), "the one copy plays, unmasked"
     assert net.client.post(f"/api/torrents/{own}/cancel").status_code == 204
     assert len(fake_qbit.added_links) == 1, "one add: no partner"
@@ -451,10 +547,13 @@ def _member(net, name: str):  # noqa: F811
     return other
 
 
-def test_b_never_sees_drives_or_loses_to_a_s_race(net, fake_qbit) -> None:  # noqa: F811
+def test_b_never_sees_drives_or_loses_to_a_s_race(net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """Rule 9, member A/B. A presses Get & play; B, on the same title, presses Get & play on the very 720p copy A's
     race added (a join). B's answer carries none of A's race (no stand-in row, A's copies by opaque id only), B's asks
     start no race work, and when A's race is decided the copy B joined is neither paused nor removed."""
+    clock = install_race_clock(monkeypatch, fake_qbit)
+    # Drive _look() exclusively via manual _tick_look() so background _watch() ticks never race with it.
+    monkeypatch.setattr(race, "TICK", 3600.0)
     a, b = _member(net, "member-a"), _member(net, "member-b")
     releases = _releases(a)
     by_tier = {r["tier"]: _hash(r) for r in releases}
@@ -462,22 +561,28 @@ def test_b_never_sees_drives_or_loses_to_a_s_race(net, fake_qbit) -> None:  # no
     fake_qbit.peers.update({by_tier["1080"]: 3, by_tier["720"]: 3, by_tier["2160"]: 3})
     own = _press(a, fake_qbit, releases[0])
     _ask(a, own)
-    assert _until(lambda: len(fake_qbit.added_links) == 3, then=lambda: _ask(a, own)), "A's race has its copies"
+    assert _until(lambda: len(fake_qbit.added_links) == 3, step=0.02, then=lambda: _ask(a, own)), "A's race has its copies"
     calls = len(fake_qbit.calls)
     b_answer = _ask(b, "", plan=True)
     work = [c for c in fake_qbit.calls[calls:] if c.rsplit("/", 1)[-1] in {"add", "stop", "pause", "delete", "topPrio"}]
     assert work == [], "B's ask does no race work"
     assert all(d["hash"].startswith("r") for d in b_answer["downloads"]), "A's copies are opaque ids to B"
     joined = next(r for r in _releases(b) if r["tier"] == "720")
-    assert _until(lambda: by_tier["720"] in fake_qbit.torrents, then=lambda: _ask(a, own)), "listed: B joins it"
+    assert _until(lambda: len(fake_qbit.torrents) == 3 and all(
+        t["state"] in {"downloading", "forcedDL"} for t in fake_qbit.torrents.values()),
+        step=0.02, then=lambda: _ask(a, own)), "listed: B joins it"
     res = b.post("/api/torrents/from-result", json={"provider": joined["provider"], "magnet_url": joined["magnet_url"],
                                                    "title": joined["title"], "attest_rights": True})
     assert res.status_code == 201 and res.json()["joined"] is True
-    row = _until(lambda: (r := {d["hash"]: d for d in _ask(a, own)["downloads"]}.get(own)) and
-                 (r.get("stream") or {}).get("ready") and r)
+    row = _until(lambda: (clock.advance(0.4), (r := {d["hash"]: d for d in _ask(a, own)["downloads"]}.get(own)) and
+                 (r.get("stream") or {}).get("ready") and r)[1], step=0.02)
     assert row, "A's own copy wins"
-    assert _until(lambda: by_tier["2160"] not in fake_qbit.torrents), "A's other copy goes"
-    time.sleep(1.0)  # the reserve's look runs every TICK
+    assert _until(lambda: by_tier["2160"] not in fake_qbit.torrents, step=0.02), "A's other copy goes"
+    cs = net.client.app.state.cs
+    active_race = next(r for r in cs._races.values() if r.handle == own)
+    for _ in range(3):
+        cs.qbit._read_cache.clear()
+        net.client.portal.call(race._look, cs, active_race)
     assert fake_qbit.torrents[by_tier["720"]]["state"] == "downloading", "the copy B joined is B's too: left alone"
     assert all(set(d) >= {"hash"} and d["hash"] != own for d in _ask(b, by_tier["720"])["downloads"]), \
         "B never sees A's stand-in row"

@@ -170,7 +170,8 @@ test('F5. a second finger added during a scrub is not a pinch (and neither is a 
 test('F6. Android TV never loads this page: its shell opens the TV app (apps/tv-web), which has no Fill', () => {
   const fs = require('node:fs'), path = require('node:path');
   const shell = fs.readFileSync(path.join(__dirname, '..', 'apps', 'android', 'app', 'src', 'main', 'java', 'com', 'clearstream', 'android', 'shell', 'Shell.kt'), 'utf8');
-  assert.match(shell, /fun appUrl\(server: String\): String = "\$server\/tv\/\?launcher=android"/, 'the Android TV WebView opens SERVER/tv/ only');
+  // day 34: appUrl may add the home row's "&play=<id>" (a number), and nothing else
+  assert.match(shell, /fun appUrl\(server: String, playId: Long\? = null\): String =\s*"\$server\/tv\/\?launcher=android" \+ \(playId\?\.let \{ "&play=\$it" \} \?: ""\)/, 'the Android TV WebView opens SERVER/tv/ only');
   const tvApp = fs.readdirSync(path.join(__dirname, '..', 'apps', 'tv-web', 'www', 'js')).map((f) => fs.readFileSync(path.join(__dirname, '..', 'apps', 'tv-web', 'www', 'js', f), 'utf8')).join('\n');
   assert.ok(!/player\.fill|pointer: coarse/.test(tvApp), 'the TV app has no Fill, so a TV remote never meets the button');
 });

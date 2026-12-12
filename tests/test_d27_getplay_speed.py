@@ -201,6 +201,7 @@ def test_a_copy_play_kept_paused_is_never_restarted_by_its_force_start(show, fak
     digest = _forced_wait(client, fake_qbit, media_root)
     assert client.post(f"/api/torrents/{digest}/keep").status_code == 204
     fake_qbit.torrents[digest]["state"] = "stoppedDL"
+    kept_at = len(fake_qbit.calls)
     monkeypatch.setattr(watch, "PLAY_STAGES_SECONDS", 0.0)  # the wait runs out at the next answer
     _fresh(client)
     client.get(AVAILABILITY, params={"hashes": digest, "plan": "true"})
@@ -208,6 +209,49 @@ def test_a_copy_play_kept_paused_is_never_restarted_by_its_force_start(show, fak
     assert wait_until(lambda: fake_qbit.torrents[digest].get("tags") == ""), "its tag goes"
     assert fake_qbit.forced == [(digest, "true")], "never switched off, which would have started it"
     assert fake_qbit.torrents[digest]["state"] == "stoppedDL"
+    assert not [p for p in fake_qbit.calls[kept_at:] if p.endswith(("/start", "/resume"))], "the kept copy: no start"
+
+
+def _stopped(fake_qbit, digest: str) -> bool:
+    return fake_qbit.torrents[digest]["state"] == "stoppedDL"
+
+
+def test_back_then_a_play_wait_poll_leaves_the_kept_copy_stopped_and_let_go(show, fake_qbit, media_root) -> None:  # noqa: F811
+    """Review B1 of #574 (day 38): Play's wait now starts its own stopped copy. A poll of the wait Back left (one in
+    flight at Back) must not: the kept copy stays stopped, and Back's release stands (no force-on, no wake)."""
+    client = show.client
+    state = client.app.state.cs
+    digest = _forced_wait(client, fake_qbit, media_root)
+    assert client.post(f"/api/torrents/{digest}/keep").status_code == 204
+    fake_qbit.torrents[digest]["state"] = "stoppedDL"
+    kept_at = len(fake_qbit.calls)
+    for _ in range(2):
+        _fresh(client)
+        client.get(AVAILABILITY, params={"hashes": digest, "plan": "true"})
+        client.portal.call(watch.drain_background)
+    assert _stopped(fake_qbit, digest)
+    assert watch._play_stages(state)[digest]["released"] is True
+    assert not [p for p in fake_qbit.calls[kept_at:] if p.endswith(("/start", "/resume"))], "the kept copy: no start"
+
+
+def test_a_new_play_press_on_the_kept_copy_starts_it_and_ends_the_keep(show, fake_qbit, media_root) -> None:  # noqa: F811
+    """The lead's round-2 rule: a new Play press is a fresh ask. Its /resume starts the copy Back kept and ends the
+    keep, so when qBittorrent stops it again, that press's wait starts it again itself."""
+    client = show.client
+    state = client.app.state.cs
+    digest = _forced_wait(client, fake_qbit, media_root)
+    assert client.post(f"/api/torrents/{digest}/keep").status_code == 204
+    fake_qbit.torrents[digest]["state"] = "stoppedDL"
+    assert digest in watch.kept_held(state, {digest})
+    assert client.post(f"/api/torrents/{digest}/resume").status_code == 204  # the new press
+    assert not _stopped(fake_qbit, digest)
+    assert watch.kept_held(state, {digest}) == set(), "the keep has ended"
+    state._kept_asked = None
+    assert watch.kept_held(state, {digest}) == set(), "and a restart remembers it"
+    fake_qbit.torrents[digest]["state"] = "stoppedDL"
+    _fresh(client)
+    client.get(AVAILABILITY, params={"hashes": digest, "plan": "true"})
+    assert wait_until(lambda: not _stopped(fake_qbit, digest)), "the new press's wait starts it again"
 
 
 def test_a_restart_switches_off_force_start_left_on_by_a_wait_it_forgot(

@@ -9,7 +9,7 @@ import org.junit.Test
 class SpinnerTest {
     @Test fun aFrameOrAMovingPictureEndsAnyLoad() {
         // setAudio / skipDamage leave `loading` set; the old rule cleared it only for the first start (pressedAt).
-        val switching = PlayerState(active = true, loading = true, audio = 1, note = "Your NAS stopped preparing the film at 0:41. Starting it again…")
+        val switching = PlayerState(active = true, loading = true, audio = 1, note = "Your library stopped preparing the film at 0:41. Starting it again…")
         val shown = Spinner.shown(switching)
         assertFalse(shown.loading)
         assertEquals("the words have their own rule (encoderNote)", switching.note, shown.note)

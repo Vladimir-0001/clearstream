@@ -785,7 +785,7 @@ internal object EndCardKeys {
 /**
  * Day 18 (docs/PLAY-NOW.md "Day 18: Android TV", item 3): words over a long wait. Device QA froze the NAS for about 25 s
  * at an Up next hand-over, and the player showed a bare spinner the whole time, where the web says "Nothing is arriving
- * from your NAS…". One watch per wait (the spinner up, no error), [sample]d every [EVERY_MS]. After [SAY_MS] of waiting:
+ * from your library…". One watch per wait (the spinner up, no error), [sample]d every [EVERY_MS]. After [SAY_MS] of waiting:
  * - nothing arrived in the last [SAY_MS] ([quiet]: the app received under [QUIET_BYTES] and the player's buffered end
  *   didn't move): [QUIET], or [NEXT_QUIET] at a hand-over;
  * - bytes are arriving (a slow link, a slow start) at a hand-over: [NEXT], which claims nothing about the link;
@@ -850,13 +850,13 @@ internal class WaitWatch {
         const val EVERY_MS = 1_000L
         /** Less than this in [SAY_MS] is nothing arriving: the app's own asks and saves are a few kB. */
         const val QUIET_BYTES = 64L * 1024
-        const val QUIET = "Nothing is arriving from your NAS. Waiting for the connection…" // the web's QUIET_WORDS
+        const val QUIET = "Nothing is arriving from your library. Waiting for the connection…" // the web's QUIET_WORDS
         const val NEXT = "Waiting for the next episode…"
-        const val NEXT_QUIET = "Waiting for the next episode. Nothing is arriving from your NAS…"
-        const val STARTING = "Still starting. Nothing has arrived from your NAS yet…"
-        const val STARTING_OK = "Your NAS is answering and still preparing this…"
-        const val NAS_DOWN = "Your NAS isn’t answering right now. Waiting for it…" // the web's NAS_DOWN_WORDS
-        const val UNREACHABLE = "Can’t reach your NAS. Waiting for the connection…"
+        const val NEXT_QUIET = "Waiting for the next episode. Nothing is arriving from your library…"
+        const val STARTING = "Still starting. Nothing has arrived from your library yet…"
+        const val STARTING_OK = "Your library is answering and still preparing this…"
+        const val NAS_DOWN = "Your library isn’t answering right now. Waiting for it…" // the web's NAS_DOWN_WORDS
+        const val UNREACHABLE = "Can’t reach your library. Waiting for the connection…"
         /** The web's PROBE_LEAD_MS and PROBE_EVERY_MS (app.js). */
         const val PROBE_LEAD_MS = 2_000L
         const val PROBE_EVERY_MS = 5_000L

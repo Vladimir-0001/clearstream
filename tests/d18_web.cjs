@@ -210,7 +210,7 @@ function home({ snap }) {
       return section;
     },
     cachedApi: async (path) => ctx.answers[path], routeSignal: () => undefined, isAbort: (ex) => ex?.name === 'AbortError',
-    HOME_TTL: 60000, answers: {},
+    HOME_TTL: 60000, answers: {}, hintContinue: () => {}, forgetNewEpisodes: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
     // Day 18 review: the finger wait's cap (FINGER_WAIT_MS); `run(ms)` fires the timers due within ms.
     timers: [], setTimeout: (fn, ms) => ctx.timers.push({ fn, ms }), clearTimeout: (i) => { if (ctx.timers[i - 1]) ctx.timers[i - 1].fn = null; },
   });
@@ -352,6 +352,7 @@ function reachApp() {
   const body = new El('body');
   const calls = { enter: 0, asked: [] };
   const ctx = vm.createContext({
+    AbortController, // #508: every check has its own (no fallback for a browser without one)
     // A warm start (day 29 round 9): the splash goes at once, as these tests always had it.
     document: { hidden: false, body, addEventListener: ev.add, removeEventListener: ev.remove,
       documentElement: { classList: { contains: (c) => c === 'warm' } } },
@@ -436,7 +437,9 @@ test('U18-9: a cut link comes back within 2 s of the link, not at the next 3/6/1
   assert.deepEqual(busy.calls.asked.slice(1, 4).map((t, i) => t - busy.calls.asked[i]), [3000, 6000, 15000]);
 });
 
-test('U18-9: back online (or on screen) while a check is still out: it asks again the moment that check ends', async () => {
+test('U18-9: back online (or on screen) while a check is still out: a check goes out beside it at once', async () => {
+  // Day 37 audit (item 4): the wake no longer aborts the check already out (a slow NAS's answer may be on its way);
+  // it sends one beside it, and the first answer wins.
   for (const back of ['online', 'visibilitychange']) {
     const a = reachApp();
     a.ctx.answer = () => apiError(0);
@@ -448,18 +451,13 @@ test('U18-9: back online (or on screen) while a check is still out: it asks agai
     a.clock.timers.shift().fn(); // the 1 s retry goes out, and hangs (the link is still down)
     a.clock.now = 1400;
     a.ctx.navigator.onLine = true;
-    (back === 'online' ? a.win : a.ev).fire(back); // before: ignored while asking, so it waited for the next step
-    assert.equal(a.calls.asked.length, 2, `${back}: one check at a time`);
     a.ctx.refreshSession = async () => { a.calls.asked.push(a.clock.now); return signedIn; };
-    a.clock.now = 1500;
-    answer.reject(apiError(0));
+    (back === 'online' ? a.win : a.ev).fire(back); // before day 18: ignored while asking, so it waited for the next step
     await flush();
-    const next = a.clock.timers.find((t) => t.ms === 0);
-    assert.ok(next, `${back}: asked again at once, not after 2 s`);
-    a.clock.timers = [];
-    next.fn();
+    assert.deepEqual([a.calls.enter, a.note(), a.calls.asked.at(-1)], [1, null, 1400], `${back}: in at once`);
+    answer.reject(apiError(0)); // the hung one, dropped, ends late: says nothing
     await flush();
-    assert.deepEqual([a.calls.enter, a.note(), a.calls.asked.at(-1)], [1, null, 1500]);
+    assert.deepEqual([a.calls.enter, a.note()], [1, null]);
   }
 });
 

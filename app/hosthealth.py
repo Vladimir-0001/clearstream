@@ -23,6 +23,10 @@ from app import grab, health
 log = logging.getLogger(__name__)
 
 STATUS_WAIT = 4.0  # seconds for the helper's snapshot (it reuses one for 5 s)
+# Day 37 (desk, 6 cold samples on production 12-09): a helper with no snapshot under 5 s old measures afresh: 0.56-0.75
+# s normally, 3.3 s once under load above 8 (a gate plus a deploy). That cold call gets 6 s; a warm one keeps 4 s.
+STATUS_WAIT_COLD = 6.0
+SNAPSHOT_REUSE = 5.0  # the helper's own reuse window (clearstream_helper SNAPSHOT_TTL)
 RECHECK_WAIT = 20.0  # "Check again" measures everything afresh, `docker system df` included
 FIX_WAIT = 5.0  # a fix is answered once accepted; it runs on after the answer
 PART_WAIT = 3.0  # seconds for qBittorrent's and the engine's own answers
@@ -52,6 +56,16 @@ ALWAYS_ASK = {
 PART_OF = {"restart-app": "app", "restart-engine": "engine", "restart-downloads": "downloads",
            "restart-vpn": "downloads", "restart-outside-access": "outside", "prune-build-cache": "storage",
            "clean-up": "storage"}
+# Day 37 (b): the helper's watchdog-only restart of a stuck qBittorrent (clearstream_helper.QBIT_ACTION) is shown as the
+# restart it is; never a press (the router's FIXES only), so not in FIXES itself.
+SHOWN_AS = {"restart-stuck-downloads": "restart-downloads"}
+
+
+def _shown(e: dict[str, Any]) -> str | None:
+    action = e.get("action")
+    return SHOWN_AS.get(action, action) if isinstance(action, str) else None
+
+
 HEADLINES = {"ok": "Everything’s working", "look": "Something needs a look", "broken": "Something’s broken"}
 # Day 32: said to a stranger, so "host helper" is explained once, in plain words (no "ask the lead").
 NO_HELPER = ("Can’t check from here without the host helper, a small optional service on the server machine that lets "
@@ -176,6 +190,8 @@ def parts(snap: dict[str, Any] | None, qbit: dict[str, Any] | Exception | None,
         rows.append(_part("downloads", "Downloads (VPN)", "Gets films safely through the VPN", "ok", "Working",
                           (qb or {}).get("since")))  # fine: no restart offered (B1)
 
+    rows.extend(_vpn_steady(snap, no_vpn))
+
     if engine is not None:
         en = _container(snap, "clearstream-engine")
         if isinstance(engine, Exception):
@@ -214,7 +230,7 @@ def parts(snap: dict[str, Any] | None, qbit: dict[str, Any] | Exception | None,
         rows.append(_part("tailnet", "Private network", "Your own devices, anywhere", "look",
                           "Off. There’s no Fix it for this here: start Tailscale on the server machine."))
 
-    rows.append(_storage(snap, volumes, min_free))
+    rows.append(_still_measuring(snap, _storage(snap, volumes, min_free)))
 
     bm, db = _container(snap, "bitmagnet"), _container(snap, "bitmagnet-postgres")
     if snap and (_unread(bm) or _unread(db)):
@@ -235,7 +251,55 @@ def parts(snap: dict[str, Any] | None, qbit: dict[str, Any] | Exception | None,
     if snap is None:  # only the helper can run a fix: without it, the page is read-only
         for row in rows:
             row["fix"] = None
+    _drop_fixes_off(rows, snap)
     return rows
+
+
+# Day 37 (desk review of fbcebcbc, M1): a helper whose unit doesn't turn the VPN stack's fixes on lists them in its
+# snapshot's "fixes_off" (production: always). Those rows offer no button; one that isn't working says what to do
+# instead, calmly (#528 review: the Health page is the administrator's, PRODUCT.md "How it talks"). Day 37, the
+# lead's one switch: it also says how to turn the automatic fixes on (install.sh's one question, asked again).
+# #554 review 4: two short sentences, and where to run it (the path is relative to Clearstream's folder)
+FIX_OFF = (" If it stays like this, restart the server computer. To let Clearstream restart it for you, run"
+           " deployment/host-helper/install.sh --vpn-fixes=yes in Clearstream’s folder on the server.")
+
+
+# Day 37: the helper's watchdog counts the VPN's new tunnels (clearstream_helper.Host.vpn_tunnel). More than this
+# many in an hour is a storm: the person can do something about it (usually Wi-Fi), so the row says what.
+VPN_STORM = 3
+# #531 review 2, the lead's words: true for Wi-Fi (11-21's storms) and for an upstream outage (11-19's), which no
+# cable fixes
+VPN_STORM_FIX = ("On Wi-Fi, a wired connection usually fixes this. If it keeps happening on a wired connection, "
+                 "the VPN service itself may be having trouble.")
+
+
+def _vpn_steady(snap: dict[str, Any] | None, no_vpn: bool) -> list[dict[str, Any]]:
+    """The VPN connection row, only where the watchdog measured a tunnel (none without a VPN or a helper). Never a
+    button: reconnecting is Gluetun's own job, and what fixes a storm is the network, not a restart."""
+    tun = (snap or {}).get("vpn_tunnel")
+    if no_vpn or not isinstance(tun, dict) or tun.get("state") != "up" or tun.get("changes_1h") is None:
+        return []  # down: the Downloads row says so already
+    n = int(tun["changes_1h"])
+    if n > VPN_STORM:
+        return [_part("vpn", "VPN connection", "Keeps downloads private", "look",
+                      f"It reconnected {n} times in the last hour, so downloads keep pausing. {VPN_STORM_FIX}",
+                      tun.get("last_change"))]
+    return [_part("vpn", "VPN connection", "Keeps downloads private", "ok",
+                  "Steady" if n == 0 else f"Steady (reconnected {n} {'time' if n == 1 else 'times'} in the last hour)",
+                  tun.get("last_change"))]
+
+
+def _drop_fixes_off(rows: list[dict[str, Any]], snap: dict[str, Any] | None) -> None:
+    off = {f for f in ((snap or {}).get("fixes_off") or []) if isinstance(f, str)}
+    if not off:
+        return
+    for row in rows:
+        if row["fix"] in off:
+            row["fix"] = None
+            if row["state"] != "ok":  # #528 review M-A: a Working row just loses its button
+                row["words"] = row["words"] + FIX_OFF
+        elif row["id"] == "finding" and "restart-vpn" in off:
+            row["words"] = row["words"].replace(" Restarting the VPN restarts it too.", "")
 
 
 def _storage(snap: dict[str, Any] | None, volumes: list[Any], min_free: int) -> dict[str, Any]:
@@ -252,28 +316,122 @@ def _storage(snap: dict[str, Any] | None, volumes: list[Any], min_free: int) -> 
     if isinstance(plan, dict) or unworked:
         fix = "clean-up" if frees >= PRUNE_WORTH else None
     least = min(known, key=lambda v: v.free_bytes) if known else None
-    row = _storage_row(low, free, total, tight, least, fix)
+    # Day 37 (desk, production 12-09): the words name the drive that crossed its line, not the one with the fewest
+    # bytes free (a 230 GB system disk at 10.4 % read "Getting full: 22 GB free" while /downloads was the one under
+    # 10 %). Almost full: the fewest bytes free; getting full: the lowest share free among those over the line.
+    low = sorted(low, key=lambda v: v.free_bytes)
+    tight = sorted(tight, key=lambda v: v.free_bytes / v.total_bytes)
+    device = disk.get("device") if isinstance(disk.get("device"), int) else None
+    row = _storage_row(low, free, total, tight, least, fix, device)
     if row["fix"] == "clean-up":
         row["frees"] = frees
-    if unworked:  # said on this row only; every other row, and its own state, as measured
-        row["words"] = f"{row['words']} Clean up can’t work out what it would free right now."
+    # #540 nit: not on a row where only another drive is over its line (a films drive alone): Clean up can't help there
+    if unworked and (_docker_tight(free, total) or not (low or tight)):
+        # #552 review nit 1: before the films advice, so "Clean up" never follows it on a row without the button
+        said, advice = row["words"], f" {FILMS_ADVICE}"
+        head = said[:-len(advice)] if said.endswith(advice) else said
+        row["words"] = f"{head} Clean up can’t work out what it would free right now.{said[len(head):]}"
     return row
 
 
+DRIVES = {"downloads": "The downloads drive", "data": "The disk with Clearstream’s database",
+          "config": "The disk with Clearstream’s settings"}
+
+
+FILMS_DRIVE = "downloads"  # the drive films are saved to; the others hold the app (often Docker's own disk)
+LIBRARY_PREFIX = "media"  # media1..N, the films library drives (app/routers/system.py): films drives too
+FILMS_ADVICE = "Remove films you’re done with, or add a drive."  # never an offer to delete them for the person
+
+
+def _drive(volume: Any) -> str:
+    """Which drive, in plain words (app/routers/system.py's volume names)."""
+    name = getattr(volume, "name", "")
+    # #552 r3 (the lead: a 200 TB server has 12-24 identical drives): a library drive by its number, the order the
+    # settings list them in (media1..N), so the one that's full is named, not "a" drive
+    number = name[len(LIBRARY_PREFIX):]
+    if name.startswith(LIBRARY_PREFIX):
+        return f"Films library drive {number}" if number.isdigit() else "A films library drive"
+    return DRIVES.get(name, "A drive")
+
+
+def _is_films(volume: Any) -> bool:
+    """A drive films are on: the downloads drive or a library drive (#552 review Minor 1)."""
+    name = getattr(volume, "name", "")
+    return name == FILMS_DRIVE or name.startswith(LIBRARY_PREFIX)
+
+
+def _docker_tight(free: int | None, total: int | None) -> bool:
+    return free is not None and (free < LOW_FREE or bool(total and free < LOW_SHARE * total))
+
+
 def _storage_row(low: list[Any], free: int | None, total: int | None, tight: list[Any], least: Any,
-                 fix: str | None) -> dict[str, Any]:
+                 fix: str | None, docker_device: int | None = None) -> dict[str, Any]:
+    """Day 37 B (the lead): each drive over its line is named with its own free space, both when both are; a films
+    drive alone gets calm advice and no button. Clean up and Free up space free Docker's disk only (desk,
+    production 12-09: offered for a films drive alone, a press left the row as it was), so they're offered only while
+    Docker's disk is under its own line, and say so when a films drive is over its line too (#540 review 1)."""
+    docker_low = free is not None and free < LOW_FREE
+    docker_tight = _docker_tight(free, total)
+    offer = fix if docker_tight else None  # a row over its line; the "ok" row keeps "Can free up to …" (day 31)
+    films_low = [v for v in low if _is_films(v)]
+    films_tight = [v for v in tight if _is_films(v)]
+    films = (films_low or films_tight or [None])[0]
+    films_level = "almost full" if films_low else "getting full"
+    # #552 review Major 1: on one disk (the usual OSS install) the films folder, the app's folders and Docker's disk are
+    # the same disk: named once. Folders share a disk by st_dev, and Docker's disk too: the helper reports its st_dev.
+    # #552 r3 (the lead): never by size, since a 1 TB system SSD and a 1 TB USB drive are two disks. A device that
+    # isn't known (an older helper, no reading) means two disks: the safe side keeps "system disk only".
+    films_dev = getattr(films, "device", None)
+
+    def other_disk(v: Any) -> bool:
+        return not _is_films(v) and (films_dev is None or getattr(v, "device", None) != films_dev)
+
+    docker_is_films = films is not None and docker_device is not None and films_dev == docker_device
+    # The other side: an app drive over its line (named by its own figure), else Docker's system disk.
+    other_low = [v for v in low if other_disk(v)]
+    other_tight = [v for v in tight if other_disk(v)]
+    other: tuple[str, int, str] | None = None
+    for drives, docker, level in ((other_low, docker_low, "almost full"), (other_tight, docker_tight, "getting full")):
+        if other is None and drives:
+            other = (_drive(drives[0]), drives[0].free_bytes, level)
+        elif other is None and docker and not docker_is_films:
+            other = ("The system disk", int(free or 0), level)
+    if films is None and other is None:
+        words = f"{_gb(least.free_bytes)} free for films" if least else "Working"
+        return _part("storage", "Storage space", "Room for films and the app", "ok", words, fix=fix)
+    state = "broken" if low or docker_low else "look"
+    if other is None:  # the films drive alone: no button unless it is Docker's disk too, and what a person can do
+        words = f"{_drive(films)} is {films_level}: {_gb(films.free_bytes)} free."
+    elif films is None:
+        name, left, level = other
+        words = (f"The system disk is {level} ({_gb(left)} free)." if name == "The system disk" else
+                 f"{name} is {level}: {_gb(left)} free.")
+    else:
+        name, left, level = other
+        second = f"{name[0].lower()}{name[1:]}"
+        if level == films_level:
+            words = f"{_drive(films)} ({_gb(films.free_bytes)} free) and {second} ({_gb(left)} free) are both {level}."
+        else:
+            words = (f"{_drive(films)} is {films_level} ({_gb(films.free_bytes)} free), and {second} is {level} "
+                     f"({_gb(left)} free).")
     if low:
-        return _part("storage", "Storage space", "Room for films and the app", "broken",
-                     f"Almost full: {_gb(low[0].free_bytes)} free. New downloads wait until space is freed.")
-    if free is not None and free < LOW_FREE:
-        return _part("storage", "Storage space", "Room for films and the app", "broken",
-                     f"The system disk is almost full ({_gb(free)} free).", fix=fix)
-    if tight or (free is not None and total and free < LOW_SHARE * total):
-        words = f"Getting full: {_gb(least.free_bytes)} free." if tight and least else \
-            f"The system disk is getting full ({_gb(free or 0)} free)."
-        return _part("storage", "Storage space", "Room for films and the app", "look", words, fix=fix)
-    words = f"{_gb(least.free_bytes)} free for films" if least else "Working"
-    return _part("storage", "Storage space", "Room for films and the app", "ok", words, fix=fix)
+        words += " New downloads wait until space is freed."
+    if films is not None and other is not None and offer and not docker_is_films:
+        words += f" {'Clean up' if offer == 'clean-up' else 'Free up space'} frees space on the system disk only."
+    if films is not None:
+        words += f" {FILMS_ADVICE}"
+    return _part("storage", "Storage space", "Room for films and the app", state, words, fix=offer)
+
+
+def _still_measuring(snap: dict[str, Any] | None, row: dict[str, Any]) -> dict[str, Any]:
+    """#547 round 3 (desk Minor 2): a helper that hasn't measured Clean up yet sends {"measuring": true}. No button
+    (it frees 0 so far); while Docker's disk is tight, the row says it's still being worked out, not "nothing"."""
+    plan, disk = (snap or {}).get("cleanup"), (snap or {}).get("disk") or {}
+    free, total = disk.get("free"), disk.get("total")
+    tight = free is not None and (free < LOW_FREE or bool(total and free < LOW_SHARE * total))
+    if isinstance(plan, dict) and plan.get("measuring") and row["state"] != "ok" and tight:
+        row["words"] = f"{row['words']} Clean up is still working out what it can free."
+    return row
 
 
 def overall(rows: list[dict[str, Any]]) -> tuple[str, str]:
@@ -289,21 +447,22 @@ def events(snap: dict[str, Any] | None) -> list[dict[str, Any]]:
     """The helper's log, newest first, in words: "Fixed itself at 21:04: restarted outside access"."""
     out = []
     for e in reversed((snap or {}).get("events", [])):
-        if not isinstance(e, dict) or e.get("action") not in FIXES:
+        action = _shown(e) if isinstance(e, dict) else None
+        if action not in FIXES:
             continue
         out.append({"at": e.get("at"), "automatic": e.get("by") == "watchdog", "ok": bool(e.get("ok")),
-                    "part": PART_OF[e["action"]],
-                    "words": FIXES[e["action"]][0] + " " + FIXES[e["action"]][1], "why": str(e.get("why") or "")[:200]})
+                    "part": PART_OF[action],
+                    "words": FIXES[action][0] + " " + FIXES[action][1], "why": str(e.get("why") or "")[:200]})
     return out[:10]
 
 
 def record_automatic(state: Any, snap: dict[str, Any] | None) -> None:
     """Copies the watchdogs' fixes into the administrator's activity log, once each (by the helper's event id)."""
     for e in (snap or {}).get("events", []):
-        if not isinstance(e, dict) or e.get("by") != "watchdog" or e.get("action") not in FIXES:
+        if not isinstance(e, dict) or e.get("by") != "watchdog" or _shown(e) not in FIXES:
             continue
         key = str(e.get("id", ""))[:80]
-        verb, what = FIXES[e["action"]][:2]
+        verb, what = FIXES[_shown(e)][:2]  # type: ignore[index]
         at = e.get("at") if isinstance(e.get("at"), int | float) else time.time()
         try:
             with state.db.connect() as conn:  # at the fix's own time, not when the page was first opened after it

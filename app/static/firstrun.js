@@ -46,12 +46,12 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
   };
   const field = (label, attrs) => h("label", { class: "field" }, h("span", {}, label), h(attrs.rows ? "textarea" : "input", attrs));
   const addIndexer = () => {
-    const name = field("Name", { value: "My indexer", maxlength: "100" }), url = field("Feed address (Torznab)", { type: "url", placeholder: "http://jackett:9117/api/v2.0/indexers/all/results/torznab/" }),
+    const name = field("Name", { value: "My indexer", maxlength: "100" }), url = field("Feed address (Torznab)", { type: "url", placeholder: "https://rackett.example.com/api/v2.0/indexers/all/results/torznab/api" }),
       key = field("API key", { type: "password", autocomplete: "off" }), said = h("p", { class: "muted small", role: "status" });
     const v = (f) => f.lastChild.value.trim(), body = () => ({ url: v(url), api_key: key.lastChild.value });
     const test = async () => { said.textContent = "Testing…"; try { said.textContent = (await api("/api/catalogs/test", { method: "POST", json: body() })).words; } catch (ex) { said.textContent = ex.message; } };
     return h("form", { class: "firstrun-form", onsubmit: (e) => { e.preventDefault(); redo(() => api("/api/catalogs", { method: "PUT", json: { id: `catalog_${Date.now().toString(36)}`, name: v(name) || "My indexer", ...body() } }), "Indexer added."); } },
-      name, url, key, said, h("div", { class: "firstrun-foot" }, h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: test }, "Test"), h("button", { class: "btn btn-primary btn-sm" }, "Add indexer")));
+      h("p", { class: "muted small" }, "No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your torrent sites. ", h("a", { href: "https://github.com/Vladimir-0001/rackett#quick-start", target: "_blank", rel: "noopener" }, "Set up Rackett")), name, url, key, said, h("div", { class: "firstrun-foot" }, h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: test }, "Test"), h("button", { class: "btn btn-primary btn-sm" }, "Add indexer")));
   };
   const addList = () => {
     const list = field("Magnet links, one per line", { rows: "4", placeholder: "magnet:?xt=urn:btih:…" });
@@ -75,7 +75,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
         c.public ? h("div", { class: "firstrun-foot" }, h("button", { class: `btn btn-sm ${c.on ? "btn-quiet" : "btn-primary"}`, type: "button",
           onclick: () => redo(() => api(`/api/sources/public/${encodeURIComponent(c.id)}`, { method: "PUT", json: { on: !c.on } }), c.on ? "Turned off." : "Kept: search any film and press Get & play.") },
           c.on ? "Turn off" : "Keep this source")) : null))),
-      h("details", {}, h("summary", {}, "Add your own indexer (Jackett, Prowlarr)"), addIndexer()),
+      h("details", {}, h("summary", {}, "Add your own indexer (Rackett, Jackett, Prowlarr)"), addIndexer()),
       h("details", {}, h("summary", {}, "Add a magnet list"), addList())],
     downloads: () => [h("ul", { class: "firstrun-rows" }, row(data.downloads.state, data.downloads.name, data.downloads.words),
       data.vpn ? row(data.vpn.state, data.vpn.name, data.vpn.words) : null), settings("VPN in Connectors")],

@@ -60,6 +60,7 @@ data class WaitFacts(
     val dead: String? = null,
     @SerialName("dead_after") val deadAfter: Double = 20.0,
     val queue: Int? = null,
+    val held: String? = null,  // day 38 P0: why a stopped copy can't start again ("disk"), never the viewer's doing
 )
 
 @Serializable

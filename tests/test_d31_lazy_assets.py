@@ -11,14 +11,17 @@ from fastapi.testclient import TestClient
 from app.assets import Assets
 from app.main import STATIC_DIR
 
-# #394: the first-run guide too; day 32: the iPhone app's player (native.js)
-LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js", "native.js")
+# #394: the first-run guide too; day 37: Settings' page (system.js), which now imports Connectors, and Get missing
+# episodes' dialog (completion.js)
+LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js", "system.js", "completion.js")
+IMPORTER = {"connectors.js": "system.js"}
 
 
 @pytest.mark.parametrize("name", LAZY)
 def test_a_lazy_page_is_versioned_compressed_and_stripped(client: TestClient, name: str) -> None:
     assets = Assets(STATIC_DIR)
-    assert assets.url(name) in assets.bodies["app.js"].decode(), "app.js imports this build's file"
+    importer = IMPORTER.get(name, "app.js")
+    assert assets.url(name) in assets.bodies[importer].decode(), f"{importer} imports this build's file"
     response = client.get(assets.url(name), headers={"Accept-Encoding": "gzip"})
     assert response.headers.get("content-encoding") == "gzip"
     assert "immutable" in response.headers["cache-control"]

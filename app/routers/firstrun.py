@@ -148,7 +148,8 @@ async def firstrun_view(state: StateDep, _: AdminDep) -> dict[str, Any]:
     """Everything the guide shows, in its words; never a secret."""
     store = await asyncio.to_thread(connectors.of, state)
     keys = [{"name": c["name"], "label": c["label"], "use": c["use"], "ready": c["ready"],
-             "without": WITHOUT.get(c["name"], "")} for c in await asyncio.to_thread(store.view)]
+             "without": WITHOUT.get(c["name"], "")} for c in await asyncio.to_thread(store.view)
+            if c["fields"]]  # a connection with no key to add (the chart) is not a missing key
     rows, downloads, libraries, sources = await asyncio.gather(
         _access_rows(state), _downloads(state), asyncio.to_thread(folders, state), asyncio.to_thread(_sources, state))
     by = {r["id"]: r for r in rows}

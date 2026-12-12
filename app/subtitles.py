@@ -39,7 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from app import jobs, subfinder, subsync, subtitle_ads, transcode
+from app import health, jobs, subfinder, subsync, subtitle_ads, transcode
+from app.formats import SUBTITLE_VIDEO_SUFFIXES
 
 TEXT_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"}
 SIDECAR_SUFFIXES = {".srt", ".vtt", ".ass", ".ssa"}
@@ -65,6 +66,7 @@ WINDOW_WAIT = 1.0
 # an empty answer only makes the player ask again 1.5 s later (round 3).
 WINDOW_FIRST = 4.0
 WINDOW_TIMEOUT = 60.0
+WINDOW_DRAIN = 2.0  # grace period for ffmpeg to flush final cues and exit cleanly before SIGKILL
 MAX_WINDOWS = 8  # per track; older windows are forgotten first
 MAX_WINDOW_TRACKS = 64
 # Text tracks one window read pulls out at once (round 5), the asked one included; a file with more reads the rest
@@ -211,16 +213,47 @@ def _release_like(text: str) -> bool:
 
 _FORMAT_TAG = re.compile(r"\s*[\[(]\s*(?:srt|subrip|pgs|sup|ass|ssa|vobsub|vob|idx|webvtt|vtt|utf-?8|text)\s*[\])]\s*",
                          re.IGNORECASE)
+# Mixed-case ripper/encoder handles (e.g. "GuiVGA", "SubsPlease", "Reelsmith", "RARBG") that are not a language or variant.
+_CAMEL_HANDLE = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
+_KEEP_VARIANT = frozenset({
+    "sdh", "cc", "hi", "forced", "full", "signs", "songs", "commentary", "castellano", "latino", "latin",
+    "brazil", "brasil", "portugal", "spain", "france", "canada", "uk", "us", "simplified", "traditional",
+    "european", "europe", "mexico", "argentina", "colombia", "brazilian", "cantonese", "mandarin",
+    "english", "spanish", "french", "german", "italian", "portuguese", "japanese", "korean", "chinese",
+    "russian", "arabic", "dutch", "swedish", "norwegian", "danish", "finnish", "polish", "turkish",
+    "czech", "hungarian", "romanian", "greek", "hebrew", "thai", "vietnamese", "hindi", "indonesian",
+})
+
+
+def _looks_like_ripper_tag(text: str) -> bool:
+    """Single-token mixed-case or alphanumeric encoder/ripper handle like 'GuiVGA' or 'SubsPlease'."""
+    token = text.strip()
+    if not token or " " in token or not _CAMEL_HANDLE.match(token):
+        return False
+    if token.casefold() in _KEEP_VARIANT or token.casefold() in _NAME_TO_CODE:
+        return False
+    # Mixed inner uppercase (GuiVGA, SubsPlease, xRed) or digits mixed with letters (Group24, v2).
+    return bool(re.search(r"[a-z][A-Z]|[A-Z]{2,}[a-z]|[a-zA-Z]\d|\d[a-zA-Z]", token))
+
+
 OUT_OF_SYNC = "may be out of sync"  # day 30: a found track whose timing fit stood out nowhere (app/subsync.py)
 
 
 def _label(language: str, title: str | None, forced: bool, hearing: bool) -> str:
     """"French (SDH)", "English (Forced)", or a short descriptive title such as "Spanish (Latin America)". A title that
-    reads like a release name is left out; with no language either, the track is just "Subtitles"."""
+    reads like a release name or ripper handle is left out; with no language either, the track is just "Subtitles"."""
     name = _LANGUAGES.get(language, "")
     # Day 30 (the Chrome debug agent): a format tag in the title ("English [SRT]", "Eng (PGS)") is the file's
     # plumbing, not a name: dropped
     title = _FORMAT_TAG.sub(" ", unicodedata.normalize("NFC", (title or "").strip())).strip(" -–")
+    # Strip standalone or parenthesized ripper/group handles like "GuiVGA" or "Portuguese (GuiVGA)".
+    title = re.sub(
+        r"\s*[\[(]([^)\]]+)[\])]",
+        lambda m: "" if _looks_like_ripper_tag(m.group(1)) else m.group(0),
+        title,
+    ).strip(" -–")
+    if _looks_like_ripper_tag(title):
+        title = ""
     for native in _NATIVE.get(_code(language), ()):
         # "Español" is "Spanish"; "Español (Latinoamérica)" is "Spanish (Latinoamérica)". Castellano or Latino stay,
         # and so do "Español Latino" and "Español - Latino" (review: "Spanish Latino"): only a bracket may follow.
@@ -294,7 +327,7 @@ def _source(path: Path, track: str, media_root: Path | None) -> Path:
 
 
 _NAME_SEPARATORS = frozenset("._- [(")
-VIDEO_SUFFIXES = {".mkv", ".mp4", ".m4v", ".webm", ".mov", ".avi", ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg"}
+VIDEO_SUFFIXES = SUBTITLE_VIDEO_SUFFIXES  # day 38: one list (app/formats.py)
 
 
 def _named_after(name: str, stem: str) -> bool:
@@ -368,7 +401,8 @@ _probe_runs = threading.BoundedSemaphore(PROBE_RUNS)  # tracks() runs in threads
 
 def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[int, float] | None = None,
            keep: Callable[[dict[str, Any]], None] | None = None,
-           media_root: Path | None = None) -> list[dict[str, Any]]:
+           media_root: Path | None = None,
+           probe_ok: list[bool] | None = None) -> list[dict[str, Any]]:
     """Offerable text subtitle tracks: embedded ones (``e<n>``, n = subtitle stream index) and
     sidecar files (``s<n>``). Then embedded picture tracks (``i<n>``), only so the menu can say they can't be
     shown: they carry ``unavailable`` (the reason) and no language, so no player picks one by itself.
@@ -378,12 +412,14 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
     Otherwise ffprobe runs as before, and ``keep`` is handed its output when the file is that version (to store).
     Raises Busy when PROBE_RUNS other ffprobes kept it waiting PROBE_QUEUE_WAIT seconds."""
     streams: list[dict[str, Any]] | None = None
+    probed = False
     try:
         st = path.stat()
     except OSError:
         st = None
     if st is not None and stored is not None and _same_version(st, stamp):
         streams = stored
+        probed = True
     elif st is not None:
         # Capped for everyone (round-5 security review): a list asked for file after file ran one ffprobe each.
         if not _probe_runs.acquire(timeout=PROBE_QUEUE_WAIT):
@@ -395,9 +431,12 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
         finally:
             _probe_runs.release()
         if raw is not None:
+            probed = True
             streams = raw.get("streams", []) or None  # an empty answer is not remembered, as before
             if keep is not None and _same_version(st, stamp):
                 keep(raw)  # transcode's plan store never raises: a cache must not fail the list
+    if probe_ok is not None:
+        probe_ok.append(probed)
     out, pictures = _embedded_tracks(streams or [])
     if st is not None and streams is not None:
         # The track list the player fetched first also answers vtt()'s question, so the press that follows runs no
@@ -654,44 +693,107 @@ def _extraction(exe: str, path: Path, st: Any, cache_root: Path, embedded: list[
     return task
 
 
-async def warm(path: Path, cache_root: Path) -> None:
+async def warm(path: Path, cache_root: Path, *, state: Any = None) -> None:
     """Extract every embedded text track of ``path`` now (a finished download, a new import), so its first
-    play shows subtitles at once. Does nothing when they are cached or ffmpeg is missing."""
+    play shows subtitles at once. Defers while ``health.busy`` is active so live playback owns the disk."""
     exe = shutil.which("ffmpeg")
     if exe is None:
+        return
+    if await asyncio.to_thread(health.busy, state):
         return
     st = await asyncio.to_thread(path.stat)
     embedded = await _embedded(path, st)
     cached = [await asyncio.to_thread((cache_root / _cache_name(path, st, f"e{n}")).exists) for n in embedded]
     if embedded and not all(cached):
+        if await asyncio.to_thread(health.busy, state):
+            return
         with contextlib.suppress(transcode.TranscodeUnavailable):
             await asyncio.shield(_extraction(exe, path, st, cache_root, embedded))
 
 
 _track_memo: dict[tuple[str, int, int], list[int]] = {}
+_embedded_inflight: dict[tuple[str, int, int], tuple[asyncio.Task[list[int]], set[tuple[_ChoiceLock, int]]]] = {}
 
 
 Stored = Callable[[], tuple[tuple[int, float], list[dict[str, Any]] | None]]
 
 
-async def _embedded(path: Path, st: Any, stored: Stored | None = None) -> list[int]:
+async def _probe_embedded(path: Path) -> list[int]:
+    """Run the embedded-track ffprobe in a standalone task so one caller's cancellation never breaks waiters."""
+    async with _gate("probe", PROBE_RUNS):
+        return [int(t["id"][1:]) for t in await jobs.probe(tracks, path) if t["id"][0] == "e"]
+
+
+async def _embedded(path: Path, st: Any, stored: Stored | None = None, *,
+                    choice_lock: _ChoiceLock | None = None,
+                    release: Callable[[], None] | None = None,
+                    reacquire: Callable[[], Awaitable[None]] | None = None) -> list[int]:
     """The embedded text tracks' numbers. Remembered per file version: the player asks for a cold track several
     times (a window, then the rest), and each ffprobe of a cold file can take seconds on the library disk.
 
     ``stored`` (blocking, run in a thread on a miss only) gives the indexed stamp and the subtitle streams the playback
-    probe kept for it, which answer without ffprobe when the file is that version (round 4)."""
-    found = _track_memo.get((str(path), st.st_size, st.st_mtime_ns))
+    probe kept for it, which answer without ffprobe when the file is that version (round 4).
+    ``release``/``reacquire`` let callers drop ``_choosing_lock`` across an uncached ffprobe (up to 35 s) without
+    breaking arrival order for concurrent callers waiting on the same file."""
+    memo_key = (str(path), st.st_size, st.st_mtime_ns)
+    found = _track_memo.get(memo_key)
     if found is None and stored is not None:
         stamp, streams = await asyncio.to_thread(stored)
         # A download's tracks are in its header, which its later pieces never change (day 20): any stored stamp holds.
         if streams is not None and (_same_version(st, stamp) or isinstance(st, _Growing)):
             found = [int(t["id"][1:]) for t in _embedded_tracks(streams)[0]]
             _remember_embedded(path, st, found)
-    if found is None:
-        # Queued here rather than in a probe-pool thread, which Play's own ffprobe needs (tracks() caps the runs).
-        async with _gate("probe", PROBE_RUNS):
-            found = [int(t["id"][1:]) for t in await jobs.probe(tracks, path) if t["id"][0] == "e"]
-        _remember_embedded(path, st, found)
+    if found is not None:
+        if choice_lock is not None and choice_lock.reacquiring > 0 and release is not None and reacquire is not None:
+            release()
+            await asyncio.sleep(0)
+            await reacquire()
+        return found
+    loop = asyncio.get_running_loop()
+    entry = _embedded_inflight.get(memo_key)
+    if entry is None or entry[0].done() or entry[0].get_loop() is not loop:
+        task = loop.create_task(_probe_embedded(path))
+        waiters: set[tuple[_ChoiceLock, int]] = set()
+        _embedded_inflight[memo_key] = (task, waiters)
+
+        def _done(finished: asyncio.Task[list[int]], key: tuple[str, int, int] = memo_key,
+                  pending_waiters: set[tuple[_ChoiceLock, int]] = waiters) -> None:
+            if (_embedded_inflight.get(key) or (None,))[0] is finished:
+                _embedded_inflight.pop(key, None)
+            if not finished.cancelled() and finished.exception() is None:
+                _remember_embedded(path, st, finished.result())
+            for lock_item, _tid in list(pending_waiters):
+                lock_item.probing = max(0, lock_item.probing - 1)
+                lock_item.reacquiring += 1
+            pending_waiters.clear()
+
+        task.add_done_callback(_done)
+    else:
+        task, waiters = entry
+    waiter_key = (choice_lock, id(asyncio.current_task())) if choice_lock is not None else None
+    if waiter_key is not None:
+        waiters.add(waiter_key)
+        waiter_key[0].probing += 1
+    if release is not None:
+        release()
+    try:
+        found = await asyncio.shield(task)
+    except BaseException:
+        if waiter_key is not None:
+            if waiter_key in waiters:
+                waiters.discard(waiter_key)
+                waiter_key[0].probing = max(0, waiter_key[0].probing - 1)
+            else:
+                waiter_key[0].reacquiring = max(0, waiter_key[0].reacquiring - 1)
+        raise
+    if reacquire is not None:
+        try:
+            await reacquire()
+        finally:
+            if waiter_key is not None:
+                waiter_key[0].reacquiring = max(0, waiter_key[0].reacquiring - 1)
+    elif waiter_key is not None:
+        waiter_key[0].reacquiring = max(0, waiter_key[0].reacquiring - 1)
     return found
 
 
@@ -790,10 +892,33 @@ def _slots() -> asyncio.Semaphore:
     return _window_slots[1]
 
 
-_choosing: tuple[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] | None = None
+class _ChoiceLock:
+    """Wrapper around asyncio.Lock tracking callers probing off-lock or reacquiring after ``_embedded()``."""
+
+    __slots__ = ("_lock", "probing", "reacquiring")
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self.reacquiring = 0
+        self.probing = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def idle(self) -> bool:
+        return not self._lock.locked() and self.reacquiring == 0 and self.probing == 0
+
+    async def acquire(self) -> bool:
+        return await self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
 
 
-def _choosing_lock(key: str) -> asyncio.Lock:
+_choosing: tuple[asyncio.AbstractEventLoop, dict[str, _ChoiceLock]] | None = None
+
+
+def _choosing_lock(key: str) -> _ChoiceLock:
     """Per file and event loop: requests pick (or start) their window in the order they arrived. The partial-file
     read before the pick runs in a thread, and threads finish in any order, so without this a later request at 1210 s
     could start its window first and one at 1200 s would start a second read of the film just behind it."""
@@ -804,9 +929,9 @@ def _choosing_lock(key: str) -> asyncio.Lock:
     locks = _choosing[1]
     if key not in locks:
         if len(locks) > MAX_WINDOW_TRACKS * 4:
-            for old in [k for k, lock in locks.items() if not lock.locked()]:
+            for old in [k for k, lock in locks.items() if lock.idle()]:
                 del locks[old]
-        locks[key] = asyncio.Lock()
+        locks[key] = _ChoiceLock()
     return locks[key]
 
 
@@ -936,25 +1061,37 @@ async def _read_window_now(exe: str, path: Path | str, number: int, window: _Win
     reading = asyncio.ensure_future(asyncio.gather(
         cues(), *(side(sibling, file) for sibling, file in zip(window.siblings.values(), files, strict=True))))
     watching = asyncio.ensure_future(progress())
+    proc_wait = asyncio.create_task(proc.wait())
     killed = whole_failure = False
     try:
-        finished, _pending = await asyncio.wait({reading, watching}, timeout=WINDOW_TIMEOUT,
-                                                return_when=asyncio.FIRST_COMPLETED)
+        finished, pending = await asyncio.wait({reading, watching}, timeout=WINDOW_TIMEOUT,
+                                               return_when=asyncio.FIRST_COMPLETED)
         if not finished:
             for each in group:
                 each.failed = True
+        else:
+            # Drain cleanly without cancelling pending tasks so ffmpeg can flush final cues and exit before SIGKILL.
+            await asyncio.wait({*pending, proc_wait}, timeout=WINDOW_DRAIN)
     finally:
         if proc.returncode is None:
             killed = True
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(reading, 2)  # what ffmpeg wrote before it stopped
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(watching, 1)  # its last progress line: how far a read cut at the edge got (day 21)
+        for drain_task, limit in ((reading, 2.0), (watching, 1.0)):
+            if not drain_task.done():
+                await asyncio.wait({drain_task}, timeout=limit)
+                if not drain_task.done():
+                    drain_task.cancel()
+            with contextlib.suppress(BaseException):
+                await drain_task
         for file in files:
-            file.close()
-        await proc.wait()
+            with contextlib.suppress(OSError):
+                file.close()
+        if not proc_wait.done():
+            await proc_wait
+        else:
+            with contextlib.suppress(BaseException):
+                await proc_wait
         # ffmpeg could not open, seek or read this file. (Python 3.10's child watcher can report 255 for a run that
         # ended well and fast, so a run that wrote its header counts as read.) A run with siblings that read nothing
         # at all (no cue, no progress) failed as a whole: one track ffmpeg cannot write stops every output. Judged by
@@ -1060,8 +1197,9 @@ async def _around(exe: str, path: Path, st: Any, cache_root: Path, embedded: lis
     so_far = await asyncio.to_thread(_partial_blocks, path, st, cache_root, number) if whole_read else []
     if so_far and so_far[-1][0] >= at + WINDOW_READY:
         # The whole-track read has passed this place already: no window needed.
-        blocks, covers = _held(path, st, number)
-        return _compose(blocks + so_far, [*covers, (0.0, so_far[-1][0])])
+        snaps = _window_snapshots(path, st, number)
+        chosen()
+        return await asyncio.to_thread(_compose_held, snaps, so_far, [(0.0, so_far[-1][0])], None)
     # Every text track of the file is read in the same run, also one cached already (it costs a pipe, not a read of
     # the film; checking the cache would cost a stat per track per ask on the library disk, where the cache lives).
     window = _window_for(exe, path, st, number, at, low=ahead, others=embedded, source=source, reach=reach)
@@ -1114,30 +1252,67 @@ async def _around(exe: str, path: Path, st: Any, cache_root: Path, embedded: lis
     if not ahead and whole_read:
         # The rest of the track fills in behind the window (one read of the file for everyone, then cached). It
         # starts once the window is read: two reads at different places of a spinning disk slow both, and playback.
+        # Defer full-file extraction while live playback is active (``health.busy()``) so spinning disks serve Play.
         def start_whole(_done: object = None) -> None:
+            if health.busy(None):
+                return
             if _failed.get(whole, 0.0) < time.monotonic():  # asked when it starts: it may have failed meanwhile
                 with contextlib.suppress(Busy):  # this account has WHOLE_PER_ACCOUNT reads going already
-                    _extraction(exe, path, st, cache_root, embedded, owner)  # joins the read in flight, if any
+                    _extraction(exe, path, st, cache_root, embedded, owner)  # joins in flight, if any
 
         if not window.done and window.task is not None:
             window.task.add_done_callback(start_whole)
         else:
             start_whole()
-    blocks, covers = _held(path, st, number)
     so_far = await asyncio.to_thread(_partial_blocks, path, st, cache_root, number) if whole_read else []
-    if so_far:
-        blocks += so_far
-        covers.append((0.0, so_far[-1][0]))
-    notes = []
-    if window.done and window.failed and not any(low <= at < high for low, high in covers):
-        notes.append(f"{FAILED_NOTE} {WINDOW_FAILED}")  # the player says so once, instead of "Loading…" for good
+    extra_covers = [(0.0, so_far[-1][0])] if so_far else []
+    snaps = _window_snapshots(path, st, number)
+    notes: list[str] = []
     if _failed.get(whole, 0.0) >= time.monotonic():
         notes.append(WINDOWS_ONLY_NOTE)
     if window.cut:
         notes.append(f"{EDGE_NOTE} {window.end:.3f}")  # day 21: the player says nothing there, and asks as it plays
     elif stopped_at is not None and not window.done:
         notes.append(f"{EDGE_NOTE} {stopped_at:.3f}")  # day 22, edge truth: the run's own cut follows (window.cut)
-    return _compose(blocks, covers, notes)
+    return await asyncio.to_thread(
+        _compose_held, snaps, so_far, extra_covers, notes,
+        failed_at=at if window.done and window.failed else None,
+    )
+
+
+def _window_snapshots(path: Path, st: Any, number: int
+                      ) -> list[tuple[bytes, bool, bool, bool, bool, float, float, float]]:
+    return [
+        (bytes(w.raw), w.done, w.failed, w.stopped, w.full, w.start, w.read_to, w.end)
+        for w in _windows.get(_cache_name(path, st, f"e{number}"), [])
+    ]
+
+
+def _compose_held(snaps: list[tuple[bytes, bool, bool, bool, bool, float, float, float]],
+                  so_far: list[tuple[float, bytes]],
+                  extra_covers: list[tuple[float, float]], notes: list[str] | None, *,
+                  failed_at: float | None = None) -> bytes:
+    """Off-loop cue parsing and composition for ``_around`` so multi-MB WebVTT regex scans never stall the loop."""
+    blocks: list[tuple[float, bytes]] = []
+    covers: list[tuple[float, float]] = []
+    for raw, done, failed, stopped, full, start, read_to, end in snaps:
+        found = _blocks(raw, whole=(done and not failed) or stopped)
+        blocks += found
+        low = 0.0 if start <= 0 else start + WINDOW_LEAD
+        if full or (failed and not raw):
+            high = low
+        else:
+            raw_high = end if done and not failed else max(read_to - 2.0, found[-1][0] if found else 0.0)
+            high = min(end, max(low, raw_high))
+        if high > low:
+            covers.append((low, high))
+    if so_far:
+        blocks += so_far
+        covers += extra_covers
+    out_notes = list(notes or [])
+    if failed_at is not None and not any(low <= failed_at < high for low, high in covers):
+        out_notes.insert(0, f"{FAILED_NOTE} {WINDOW_FAILED}")
+    return _compose(blocks, covers, out_notes)
 
 
 def _held(path: Path, st: Any, number: int) -> tuple[list[tuple[float, bytes]], list[tuple[float, float]]]:
@@ -1272,9 +1447,9 @@ async def vtt(path: Path, track: str, cache_root: Path, at: float | None = None,
     :func:`_sidecars`). Raises LookupError for an unknown track.
 
     ``source`` (day 20, docs/STREAMING.md "Day 20: downloading films"): the partial-file gate's URL of a file still
-    downloading (``partial.Gate.url``). An embedded track asked with ``at`` is then answered from windows read through
-    the gate (it waits for a missing piece; the raw file has zeros there), keyed by the file's size alone (``_Growing``)
-    so the next ask finds them, and never from or into the disk cache. Without ``at`` it is not used.
+    downloading (``partial.Gate.url``). Embedded tracks are answered from windows read through the gate (even when
+    ``at`` is omitted, starting at 0.0) so raw sparse zeros are never read or cached on disk as whole, keyed by the
+    file's size alone (``_Growing``).
     ``reach`` (day 22): how far that download reaches now, in seconds (None: not known), so a read stalled short of it
     isn't its edge.
 
@@ -1287,10 +1462,15 @@ async def vtt(path: Path, track: str, cache_root: Path, at: float | None = None,
     exe = shutil.which("ffmpeg")
     if exe is None:
         raise transcode.TranscodeUnavailable("ffmpeg is not installed on the server")
-    if at is None or track[0] != "e":  # a sidecar is converted whole; ``at`` plays no part
-        return await _clean(await _vtt(exe, path, track, cache_root, at, ahead, lambda: None, stored, owner,
-                                       media_root), _hearing(path, track, stored, media_root))
+    if track[0] != "e" or (at is None and source is None):
+        # Sidecars (or whole-track requests on finished files) do not pick a window; ``_choosing_lock`` is unused.
+        body = await _vtt(exe, path, track, cache_root, at, ahead, lambda: None, stored, owner,
+                          media_root, source=source if track[0] == "e" else None,
+                          reach=reach if track[0] == "e" else None)
+        return await _clean(body, _hearing(path, track, stored, media_root))
     # Per file, not per track: one window read serves every text track of the file (round 5).
+    # Acquired before the first await on a thread to keep arrival order, but released across any uncached
+    # ``_embedded()`` ffprobe (up to 35 s) so other requests for this file are never stalled behind a probe.
     lock, held = _choosing_lock(str(path)), [True]
 
     def chosen() -> None:
@@ -1298,9 +1478,15 @@ async def vtt(path: Path, track: str, cache_root: Path, at: float | None = None,
             held[0] = False
             lock.release()
 
-    await lock.acquire()  # before the first await on a thread, so arrival order is kept (see _choosing_lock)
+    async def reacquire() -> None:
+        if not held[0]:
+            await lock.acquire()
+            held[0] = True
+
+    await lock.acquire()
     try:
-        body = await _vtt(exe, path, track, cache_root, at, ahead, chosen, stored, owner, source=source, reach=reach)
+        body = await _vtt(exe, path, track, cache_root, at, ahead, chosen, stored, owner,
+                          source=source, reach=reach, choice_lock=lock, reacquire=reacquire)
     finally:
         chosen()
     return await _clean(body, _hearing(path, track, stored, media_root))
@@ -1310,7 +1496,8 @@ async def _clean(body: bytes, hearing: Callable[[], Awaitable[bool]] | None = No
     """Day 28: every answer without its advertisement cues (app/subtitle_ads.py). A partial answer or a window is not
     the whole track, so its last cues are not the film's end. Round 12: and without speakers' names ("RAY: …") unless
     the track is one for the hard of hearing (``hearing``, asked only when a name is there)."""
-    unnamed = hearing is not None and bool(subtitle_ads.SPEAKER.search(body)) and not await hearing()
+    has_speaker = hearing is not None and bool(await asyncio.to_thread(subtitle_ads.SPEAKER.search, body))
+    unnamed = has_speaker and not await hearing()
     return await asyncio.to_thread(subtitle_ads.clean, body, PARTIAL_NOTE not in body[:64], unnamed)
 
 
@@ -1349,11 +1536,13 @@ def _hearing(path: Path, track: str, stored: Stored | None, media_root: Path | N
 
 async def _vtt(exe: str, path: Path, track: str, cache_root: Path, at: float | None, ahead: bool,
                chosen: Callable[[], None], stored: Stored | None = None, owner: str | None = None,
-               media_root: Path | None = None, source: str | None = None, reach: Reach | None = None) -> bytes:
+               media_root: Path | None = None, source: str | None = None, reach: Reach | None = None,
+               choice_lock: _ChoiceLock | None = None,
+               reacquire: Callable[[], Awaitable[None]] | None = None) -> bytes:
     st = await asyncio.to_thread(path.stat)
     if source is not None:  # a download (day 20): nothing of it is cached on disk, and its version is its size
         st = _Growing(st.st_size)
-        embedded = await _embedded(path, st, stored)
+        embedded = await _embedded(path, st, stored, choice_lock=choice_lock, release=chosen, reacquire=reacquire)
         if int(track[1:]) not in embedded:
             raise LookupError(track)
         return await _around(exe, path, st, cache_root, embedded, int(track[1:]), at or 0.0, ahead, chosen, owner,
@@ -1378,7 +1567,7 @@ async def _vtt(exe: str, path: Path, track: str, cache_root: Path, at: float | N
         return body
     if track[0] == "e":
         number = int(track[1:])
-        embedded = await _embedded(path, st, stored)
+        embedded = await _embedded(path, st, stored, choice_lock=choice_lock, release=chosen, reacquire=reacquire)
         if number not in embedded:
             raise LookupError(track)
         if at is not None:

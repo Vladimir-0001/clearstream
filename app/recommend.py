@@ -20,6 +20,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from app import legalhold
 from app.entertainment import GENRES, Title
 from app.providers import ProviderError
 
@@ -249,7 +250,23 @@ async def recommendations(state: Any, username: str, *, refresh: bool = False) -
         public = {k: v for k, v in result.items() if not k.startswith("_")}
         for section in ("for_you", "explore"):
             public[section] = [t for t in public[section] if t is not None]
+        return _within_level(state, username, public)
+
+
+def _within_level(state: Any, username: str, public: dict[str, Any]) -> dict[str, Any]:
+    """Day 36 (docs/PARENTAL.md): a person with a ratings level is offered nothing above it, nothing unrated. The
+    slate is stored whole (and returned as stored while it is fresh), so this is applied on the way out, every time."""
+    from app import ratings
+
+    if not ratings.restricted(state, username):
         return public
+    keep = ratings.keeper(state, username)
+    hero = public.get("hero")
+    out = {**public, "hero": hero if isinstance(hero, dict) and keep(hero.get("id")) else None}
+    for section in ("for_you", "explore"):
+        out[section] = [t for t in public.get(section) or [] if isinstance(t, dict) and keep(t.get("id"))]
+    ratings.counted("recommendations", sum(len(public.get(s) or []) - len(out[s]) for s in ("for_you", "explore")))
+    return out
 
 
 async def _recommendations(state: Any, username: str, *, refresh: bool, expected_stamp: float) -> dict[str, Any]:
@@ -310,7 +327,10 @@ async def _recommendations(state: Any, username: str, *, refresh: bool, expected
             return old
         if not candidates:
             raise ProviderError("Recommendations are unavailable right now.")
-    pool = [t for k, t in candidates.items() if k not in excluded]
+    from app import ratings
+
+    keep = ratings.keeper(state, username)  # day 36: a person's level narrows what can be picked, not only shown
+    pool = [t for k, t in candidates.items() if k not in excluded and keep(t.id)]
     salt = f"{username}:{generation}"
     heroes = select_diverse([t for t in pool if t.backdrop or t.poster], seeds, shown, salt, now, 1)
     used = {key(t) for t in heroes}
@@ -322,7 +342,8 @@ async def _recommendations(state: Any, username: str, *, refresh: bool, expected
 
     def card(t: Title, discovery: bool = False) -> dict[str, Any]:
         reason = score(t, taste)[1] if seeds and not discovery else ""
-        return {**t.model_dump(exclude={"episodes"}), "episodes": [], "reason": reason or discovery_reason(t, taste)}
+        return {**t.model_dump(exclude={"episodes"}, context={"raw_poster": True}), "episodes": [],
+                "reason": reason or discovery_reason(t, taste)}
 
     result: dict[str, Any] = {"hero": card(heroes[0]) if heroes else None, "for_you": [card(t) for t in personal],
               "explore": [card(t, True) for t in explore], "because": None, "stale": degraded,
@@ -365,8 +386,9 @@ async def _recommendations(state: Any, username: str, *, refresh: bool, expected
                     "ON CONFLICT(username,kind,title_id) DO UPDATE SET shown_at=excluded.shown_at",
                     (username, title["kind"], title["id"], now),
                 )
-            conn.execute("DELETE FROM recommendation_feedback WHERE username=? AND dismissed=0 AND shown_at<?",
-                         (username, now - REPEAT_COOLDOWN))
+            if not legalhold.active():  # legal hold: cooled rows stay; select_diverse compares shown_at itself
+                conn.execute("DELETE FROM recommendation_feedback WHERE username=? AND dismissed=0 AND shown_at<?",
+                             (username, now - REPEAT_COOLDOWN))
             conn.execute("COMMIT")
 
     await asyncio.to_thread(_try_save, save)

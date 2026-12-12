@@ -124,6 +124,6 @@ test('N4. a hold at the end of the buffer while the NAS has answered nothing for
   w.off = true;
   await w.seconds(40);
   assert.ok(stage(w.t).includes('is-loading'), `held at the end of what it has (${stage(w.t)})`);
-  assert.equal(w.t.note(), 'Can’t reach your NAS right now · waiting for it');
+  assert.equal(w.t.note(), 'Nothing from your library for a while · waiting for it');
   assert.ok(![...w.notes].some((n) => /download/i.test(n) && !/^Still downloading/.test(n)), JSON.stringify([...w.notes]));
 });

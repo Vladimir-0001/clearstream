@@ -14,14 +14,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import secrets
+import struct
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from app.formats import DOWNLOAD_SUFFIXES
 
 log = logging.getLogger(__name__)
 
@@ -32,24 +37,34 @@ PIECES_TTL = 1.0  # seconds a piece map is reused
 WAIT_POLL = 0.25  # a reader waiting on a missing piece looks again this often, with a piece map this fresh
 WAIT_SECONDS = 1800.0  # a reader waits this long for a missing piece before giving up
 TOKENS_MAX = 64
-# How much of the opening "Play now" needs (docs/PLAY-NOW.md, "Streaming threshold"). Without a probe of the file,
-# or while the download runs slower than the film plays, the old fixed cushion: READY_BYTES. Once ffprobe has read
-# the file's header (in the background, as soon as PROBE_START_BYTES are on disk), START_SECONDS of the film at its
-# average bitrate, never less than MIN_START_BYTES (ffprobe's and ffmpeg's own 5 MB probe plus a first segment).
+# How much of the opening "Play now" needs (docs/PLAY-NOW.md, "Streaming threshold"; docs/OPENING-ENGINE.md,
+# "Riptide Neon v2 Slice 1"). Without a bitrate (neither container header nor ffprobe), or while the download runs
+# slower than the film plays, the old fixed cushion: READY_BYTES. On a fast opening-engine swarm (>= FAST_MIN_PEERS
+# peers and steady speed >= FAST_SPEED_MARGIN * rate), a tighter adaptive floor (FAST_START_SECONDS, min
+# FAST_MIN_START_BYTES and 1 piece, always >= first_segment_bytes). Moderate / thin / qBittorrent swarms keep the
+# conservative START_SECONDS cushion (min MIN_START_BYTES). Background ffprobe starts at PROBE_START_BYTES (2 MiB).
 READY_BYTES = 24 * 1024 * 1024
 MIN_START_BYTES = 8 * 1024 * 1024
+FAST_MIN_START_BYTES = 3 * 1024 * 1024
 START_SECONDS = 15.0
+FAST_START_SECONDS = 6.0
 SPEED_MARGIN = 1.15  # "fast enough" as the availability answer's ``smooth`` says it (watch.py)
+FAST_SPEED_MARGIN = 2.5  # fast engine swarm: >= 2.5x bitrate on >= FAST_MIN_PEERS peers -> tighter opening
+FAST_MIN_PEERS = 2
+FAST_KEEP_MARGIN = 2.0  # a fast verdict stands while the swarm keeps >= 2x bitrate (#511 follow-up: no flip back)
+FAST_HOLD_SECONDS = 30.0  # how long playback-info (speed=None) honors a recent Tier-1 fast qualification
 # Day 27: the opening is judged on this many seconds of readings (``steady_speed``): one low reading (a ramp, a peer's
 # pause: 0.0 MB/s once in the kit) no longer turns 8 MiB into 24, and a download that stays slow still gets 24.
 STEADY_SECONDS = 5.0
-PROBE_START_BYTES = 6 * 1024 * 1024
+PROBE_START_BYTES = 2 * 1024 * 1024
 PROBE_WAIT = 1.0  # an availability poll waits this long for a probe it started, so Play is offered in that poll
 PROBE_RETRY = 30.0  # a probe that failed (the opening was not readable yet) is tried again after this
 PROBE_SLOTS = 2  # background probes at once: the probe pool (4 threads) stays free for someone pressing Play
 OPENINGS_KEPT = 64  # downloads whose latest opening look ``last_opening`` remembers (watch.PLAY_STAGES_KEPT)
 HELD_SECONDS = 30.0  # day 27: an opening that hasn't grown this long while its download moves is "held"
 FOCUS_EVERY = 2.0  # s between the gate's deadline-window updates while reads go on (docs/OPENING-ENGINE.md, "focus")
+HEARTBEAT_EVERY = 30.0  # s between keepalive focus refreshes while a playing reader blocks in writer.drain() (SIGSTOP)
+PROBE_RANGE_BYTES = 256 * 1024  # short probe/EOF Range requests smaller than this don't displace a sequential cursor
 WINDOW_HOLD = 10.0  # s a file Play waits for keeps a per-torrent engine's one window after its last ask (item 9)
 
 
@@ -183,18 +198,52 @@ def moov_hint(pf: PartialFile, pieces: list[int]) -> tuple[int, int] | None:
     return walk.waiting, pf.size
 
 
-def focus_ranges(pf: PartialFile, pieces: list[int] | None) -> list[tuple[int, int]]:
-    """The index ranges the opening engine is told to fetch first (``Gate._send_focus``): the file's index once known
-    (``index_ranges``), else an MP4's ranges known so far and its tail past ``mdat`` (``moov_hint``), else [] (the
-    engine guesses its tail). Only for the deadlines: readiness still waits for the exact index."""
+def focus_ranges(pf: PartialFile, pieces: list[int] | None) -> list[tuple[int, int]] | None:
+    """The Tier-1 index ranges the opening engine is told to fetch first (``Gate._send_focus``): the file's index
+    once known (``index_ranges``; ``[]`` means known no tail needed — no tail guess), else an MP4's ranges known so
+    far and its tail past ``mdat`` (``moov_hint``), else an MKV's SeekHead target hints (``mkv_hint``), else None
+    (unknown: the engine guesses its last 2 pieces). Only for deadlines: readiness still waits for the exact index."""
     if pieces is None:
-        return []
+        return None
     known = index_ranges(pf, pieces)
-    if known:
-        return known
-    if pf.path.suffix.lower() in MP4_SUFFIXES and (hint := moov_hint(pf, pieces)) is not None:
-        return [*_mp4_walk(pf, pieces).ranges, hint]
-    return []
+    if known is not None:
+        return known[:64]
+    suffix = pf.path.suffix.lower()
+    if suffix in MP4_SUFFIXES and (hint := moov_hint(pf, pieces)) is not None:
+        return [*_mp4_walk(pf, pieces).ranges, hint][:64]
+    if suffix in MKV_SUFFIXES and (hints := mkv_hint(pf, pieces)) is not None:
+        return hints[:64]
+    return None
+
+
+def seek_ranges(pf: PartialFile, pieces: list[int] | None) -> list[tuple[int, int]]:
+    """Tier-2 seek index ranges (currently MKV ``Cues``): never required for initial ``0:00`` Play, sent separately
+    as ``seek_index`` so the engine fetches them right after the opening completes (or during mid-file seeks)."""
+    if pieces is None or pf.path.suffix.lower() not in MKV_SUFFIXES:
+        return []
+    return _mkv_walk(pf, pieces).cues[:64]
+
+
+def _focus_plan(
+    pf: PartialFile, pieces: list[int] | None,
+) -> tuple[list[tuple[int, int]] | None, list[tuple[int, int]]]:
+    """Single-pass (Tier-1 focus_ranges, Tier-2 seek_ranges) for ``Gate._send_focus``, also populating
+    ``_container_rates`` off the event loop when ffprobe has not answered yet."""
+    if pieces is None:
+        return None, []
+    from app import transcode
+
+    need_rate = _probed_byte_rate(pf, transcode.partial_raw(pf.key)) is None
+    if pf.path.suffix.lower() in MKV_SUFFIXES:
+        walk = _mkv_walk(pf, pieces)
+        if need_rate and walk.duration is not None:
+            _remember_container_rate(pf, walk.duration)
+        if walk.required is not None:
+            return walk.required[:64], walk.cues[:64]
+        return (walk.hints[:64] if walk.hints else None), walk.cues[:64]
+    if need_rate:
+        container_byte_rate(pf, pieces)
+    return focus_ranges(pf, pieces), []
 
 
 MOOV_READ_MAX = 64 * 1024 * 1024  # the largest MP4 index read to find the first keyframe (real ones: a few MiB)
@@ -337,11 +386,173 @@ def first_segment_bytes(pf: PartialFile, pieces: list[int]) -> int:
 
 _segments: dict[tuple[str, int], int] = {}  # (path, size) -> first_segment_bytes, once its moov was read
 
+# Instant container header bitrate reader (MP4 mvhd + MKV Info): <2 ms, zero subprocess, bounded on malformed files.
+_MIN_CONTAINER_DURATION = 1.0  # s
+_MAX_CONTAINER_DURATION = 24 * 3600.0  # 24 h (rejects uint32/uint64 sentinels & corrupt values)
+_MIN_CONTAINER_RATE = 1_000.0  # 8 kbps
+_MAX_CONTAINER_RATE = 250_000_000.0  # 2 Gbps
+_MOOV_CHILDREN_WALKED = 256  # direct child boxes inside moov (real files have ~5-15)
+_MKV_INFO_READ_MAX = 64 * 1024  # real Matroska Info elements are ~50-500 bytes
+_MKV_INFO_CHILDREN_WALKED = 512
+_MKV_INFO_CHECKS_MAX = 4  # cap SeekHead _INFO parse attempts per walk against forged multi-Info files
+_state_lock = threading.Lock()  # guards _container_rates and _fast_keys across event loop & asyncio.to_thread workers
+_container_rates: dict[tuple[str, int], float] = {}  # (path, size) -> bytes/s from container header
+
+
+def _valid_container_rate(pf: PartialFile, duration: float | None) -> float | None:
+    if duration is None or not math.isfinite(duration):
+        return None
+    if not (_MIN_CONTAINER_DURATION <= duration <= _MAX_CONTAINER_DURATION):
+        return None
+    if pf.size <= 0:
+        return None
+    rate = pf.size / duration
+    if not math.isfinite(rate) or not (_MIN_CONTAINER_RATE <= rate <= _MAX_CONTAINER_RATE):
+        return None
+    return rate
+
+
+def _remember_container_rate(pf: PartialFile, duration: float | None) -> float | None:
+    rate = _valid_container_rate(pf, duration)
+    if rate is not None:
+        with _state_lock:
+            if len(_container_rates) > 256:
+                _container_rates.clear()
+            _container_rates[(str(pf.path), pf.size)] = rate
+    return rate
+
+
+def _mp4_duration(pf: PartialFile, pieces: list[int]) -> float | None:
+    """Duration in seconds from an MP4's ``moov`` -> ``mvhd`` box (v0 or v1), walking only box headers (<1 ms,
+    no full-moov allocation, never reads unverified pieces). None when not yet on disk or malformed."""
+    try:
+        box = moov_range(pf, pieces)
+    except OSError:
+        return None
+    if box is None:
+        return None
+    moov_start, moov_end = box
+    if moov_end - moov_start < 16:
+        return None
+    try:
+        with pf.path.open("rb") as fh:
+            hdr_len = min(16, moov_end - moov_start)
+            if contiguous(pf, pieces, moov_start, moov_start + hdr_len) < hdr_len:
+                return None
+            moov_hdr = _read_at(fh, moov_start, hdr_len)
+            if len(moov_hdr) < 8:
+                return None
+            head = 16 if int.from_bytes(moov_hdr[:4], "big") == 1 else 8
+            pos = moov_start + head
+            for _ in range(_MOOV_CHILDREN_WALKED):
+                if pos + 8 > moov_end:
+                    break
+                n = min(16, moov_end - pos)
+                if contiguous(pf, pieces, pos, pos + n) < n:
+                    return None
+                chdr = _read_at(fh, pos, n)
+                if len(chdr) < 8:
+                    return None
+                raw_size = int.from_bytes(chdr[:4], "big")
+                ckind = chdr[4:8]
+                chead = 8
+                if raw_size == 1:
+                    if len(chdr) < 16:
+                        return None
+                    csize = int.from_bytes(chdr[8:16], "big")
+                    chead = 16
+                elif raw_size == 0:
+                    csize = moov_end - pos
+                else:
+                    csize = raw_size
+                if csize < chead or pos + csize > moov_end:
+                    break
+                if ckind == b"mvhd":
+                    pstart = pos + chead
+                    plen = csize - chead
+                    want = min(32, plen)
+                    if want < 20 or contiguous(pf, pieces, pstart, pstart + want) < want:
+                        return None
+                    mvhd = _read_at(fh, pstart, want)
+                    if len(mvhd) < 20:
+                        return None
+                    version = mvhd[0]
+                    if version == 0:
+                        timescale = int.from_bytes(mvhd[12:16], "big")
+                        duration = int.from_bytes(mvhd[16:20], "big")
+                        if timescale <= 0 or duration <= 0 or duration == 0xFFFFFFFF:
+                            return None
+                        return duration / timescale
+                    if version == 1:
+                        if len(mvhd) < 32:
+                            return None
+                        timescale = int.from_bytes(mvhd[20:24], "big")
+                        duration = int.from_bytes(mvhd[24:32], "big")
+                        if timescale <= 0 or duration <= 0 or duration == 0xFFFFFFFFFFFFFFFF:
+                            return None
+                        return duration / timescale
+                    return None
+                pos += csize
+    except OSError:
+        return None
+    return None
+
+
+def _mkv_info_duration(body: bytes) -> float | None:
+    """Duration in seconds from a Matroska ``Info`` element's body (``TimestampScale`` + IEEE float ``Duration``)."""
+    scale = 1_000_000  # Matroska default TimestampScale: 1,000,000 ns (1 ms per tick)
+    duration: float | None = None
+    at = 0
+    for _ in range(_MKV_INFO_CHILDREN_WALKED):
+        head = _vint(body, at, marker=True)
+        size = _vint(body, at + head[1]) if head else None
+        if head is None or size is None or size[0] < 0:
+            break
+        start = at + head[1] + size[1]
+        end = start + size[0]
+        if end > len(body):
+            break
+        if head[0] == _TIMESTAMPSCALE and 1 <= size[0] <= 8:
+            val = int.from_bytes(body[start:end], "big")
+            if val > 0:
+                scale = val
+        elif head[0] == _DURATION:
+            if size[0] == 4:
+                duration = struct.unpack(">f", body[start:end])[0]
+            elif size[0] == 8:
+                duration = struct.unpack(">d", body[start:end])[0]
+        at = end
+        if at >= len(body):
+            break
+    if duration is None or not math.isfinite(duration) or duration <= 0:
+        return None
+    return duration * (scale / 1_000_000_000.0)
+
+
+def container_byte_rate(pf: PartialFile, pieces: list[int]) -> float | None:
+    """Instant (<2 ms, zero-subprocess) container header bitrate estimate from MP4 ``mvhd`` or MKV ``Info``,
+    cached by ``(path, size)`` once valid. Call from a worker thread (``readiness`` / ``_focus_plan``)."""
+    key = (str(pf.path), pf.size)
+    with _state_lock:
+        cached = _container_rates.get(key)
+    if cached is not None:
+        return cached
+    suffix = pf.path.suffix.lower()
+    duration: float | None = None
+    if suffix in MP4_SUFFIXES:
+        duration = _mp4_duration(pf, pieces)
+    elif suffix in MKV_SUFFIXES:
+        duration = _mkv_walk(pf, pieces).duration
+    return _remember_container_rate(pf, duration)
+
 
 MKV_SUFFIXES = {".mkv", ".webm", ".mk3d", ".mka"}
 _EBML = 0x1A45DFA3
 _SEGMENT = 0x18538067
 _SEEKHEAD = 0x114D9B74
+_INFO = 0x1549A966
+_TIMESTAMPSCALE = 0x2AD7B1
+_DURATION = 0x4489
 _CUES = 0x1C53BB6B
 _CLUSTER = 0x1F43B675
 HEADER_SCAN = 64 * 1024  # a Matroska SeekHead sits in the first few KB; never look further than this for it
@@ -390,41 +601,48 @@ def _seek_entries(body: bytes) -> list[tuple[int, int]]:
     return out
 
 
-def mkv_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | None:
-    """Byte ranges beyond the opening that ffmpeg reads while it opens a Matroska file: the top-level elements its
-    SeekHead points to (Tags, Chapters, Attachments), except Cues, which it reads only on the first seek. mkvmerge
-    writes the Tags last, after the Cues, so nearly every release needs the file's last bytes before ffprobe can
-    answer (docs/PLAY-NOW.md). The last 1 % of the file is in qBittorrent's "first and last pieces" set, so they
-    arrive early. None while the bytes saying where those are have not arrived; [] when nothing else is needed (or
-    the file is not Matroska after all: ffmpeg then decides)."""
+@dataclass(frozen=True)
+class _MkvWalk:
+    required: list[tuple[int, int]] | None  # None while header or any required SeekHead target is missing; [] if none
+    hints: list[tuple[int, int]]  # known + missing-target hints when required is None (for focus_ranges)
+    cues: list[tuple[int, int]]  # Tier-2 Cues ranges (exact if header on disk, else 16-byte header hint)
+    duration: float | None = None  # Duration in seconds from Info (TimestampScale + Duration), if present
+
+
+def _mkv_walk(pf: PartialFile, pieces: list[int]) -> _MkvWalk:
+    """Walk an MKV's EBML + SeekHead(s) for both Tier-1 required elements (Tags, Chapters, Attachments, SeekHead #2),
+    Tier-2 ``Cues`` (for post-opening seeking without slowing initial 0:00 Play), and ``Info`` duration for instant
+    container bitrate estimation. Returns ``required=None`` on OSError so unreadable/uncreated files never claim false
+    ``index_ready=True``."""
     scan = min(pf.size, HEADER_SCAN)
     have = contiguous(pf, pieces, 0, scan)
     try:
         with pf.path.open("rb") as fh:
             buf = _read_at(fh, 0, have)
+            if len(buf) < min(4, pf.size):
+                return _MkvWalk(None, [], [])
             ebml = _vint(buf, 0, marker=True)
-            if ebml is None:
-                return None if have < scan else []
-            if ebml[0] != _EBML:
-                return []
+            if ebml is None or ebml[0] != _EBML:
+                return _MkvWalk([], [], [])
             size = _vint(buf, ebml[1])
             seg = None if size is None or size[0] < 0 else _vint(buf, ebml[1] + size[1] + size[0], marker=True)
             if seg is None or size is None:
-                return None if have < scan else []
+                return _MkvWalk(None if have < scan else [], [], [])
             if seg[0] != _SEGMENT:
-                return []
+                return _MkvWalk([], [], [])
             seg_size = _vint(buf, ebml[1] + size[1] + size[0] + seg[1])
             if seg_size is None:
-                return None if have < scan else []
+                return _MkvWalk(None if have < scan else [], [], [])
             origin = ebml[1] + size[1] + size[0] + seg[1] + seg_size[1]  # positions in a SeekHead count from here
             entries: list[tuple[int, int]] = []
+            info_duration: float | None = None
             at, front = origin, False
-            while True:  # the top-level elements before the first Cluster: the SeekHead is one of the first
+            while True:  # the top-level elements before the first Cluster: the SeekHead and Info are among the first
                 head = _vint(buf, at, marker=True)
                 length = _vint(buf, at + head[1]) if head else None
                 if head is None or length is None:
                     if have < scan:
-                        return None
+                        return _MkvWalk(None, [], [], info_duration)
                     break
                 if head[0] == _CLUSTER or length[0] < 0:
                     front = True
@@ -432,23 +650,48 @@ def mkv_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | No
                 end = at + head[1] + length[1] + length[0]
                 if head[0] == _SEEKHEAD:
                     if end > len(buf):
-                        return None if have < scan else []
+                        return _MkvWalk(None if have < scan else [], [], [], info_duration)
                     entries += _seek_entries(buf[at + head[1] + length[1]:end])
+                elif head[0] == _INFO and end <= len(buf) and length[0] <= _MKV_INFO_READ_MAX:
+                    info_duration = _mkv_info_duration(buf[at + head[1] + length[1]:end])
                 at = end
                 if at >= len(buf):
                     break
             if not entries and not front and have < scan:
-                return None
+                return _MkvWalk(None, [], [], info_duration)
             ranges: list[tuple[int, int]] = []
+            hints: list[tuple[int, int]] = []
+            cues: list[tuple[int, int]] = []
+            missing_required = False
             seen: set[int] = set()
+            info_checks = 0
             while entries:
                 kind, pos = entries.pop(0)
                 where = origin + pos
-                if kind in (_CUES, _CLUSTER) or where in seen or where >= pf.size:
+                if kind == _CLUSTER or where in seen or where >= pf.size:
                     continue
                 seen.add(where)
-                if contiguous(pf, pieces, where, min(pf.size, where + 16)) < min(16, pf.size - where):
-                    return None
+                if kind == _CUES:
+                    # Tier-2 seek index: never blocks initial 0:00 readiness; exact range if header is on disk, else
+                    # a 16-byte header hint so opening_engine fetches Cues right after the opening completes.
+                    n = min(16, pf.size - where)
+                    if contiguous(pf, pieces, where, where + n) >= n:
+                        head_bytes = _read_at(fh, where, 16)
+                        head = _vint(head_bytes, 0, marker=True)
+                        length = _vint(head_bytes, head[1]) if head else None
+                        if head is not None and length is not None and length[0] >= 0:
+                            stop = min(pf.size, where + head[1] + length[1] + length[0])
+                            if stop > where and stop - where <= SEEKHEAD_READ_MAX and len(cues) < 64:
+                                cues.append((where, stop))
+                    elif len(cues) < 64:
+                        cues.append((where, where + n))
+                    continue
+                n = min(16, pf.size - where)
+                if contiguous(pf, pieces, where, where + n) < n:
+                    missing_required = True
+                    if len(hints) < 64:
+                        hints.append((where, where + n))
+                    continue
                 head_bytes = _read_at(fh, where, 16)
                 head = _vint(head_bytes, 0, marker=True)
                 length = _vint(head_bytes, head[1]) if head else None
@@ -460,14 +703,46 @@ def mkv_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | No
                     # gigabyte for a 1 GiB file); no real SeekHead is that big (SEEKHEAD_READ_MAX).
                     continue
                 ranges.append((where, stop))
+                if (info_duration is None and info_checks < _MKV_INFO_CHECKS_MAX
+                        and head[0] == _INFO and length[0] <= _MKV_INFO_READ_MAX
+                        and contiguous(pf, pieces, where, stop) == stop - where):
+                    info_checks += 1
+                    body = _read_at(fh, where + head[1] + length[1], stop - where - head[1] - length[1])
+                    info_duration = _mkv_info_duration(body)
                 if head[0] == _SEEKHEAD:  # a second SeekHead (often at the end) lists more of them
                     if contiguous(pf, pieces, where, stop) < stop - where:
-                        return None
+                        missing_required = True
+                        if len(hints) < 64:
+                            hints.append((where, stop))
+                        continue
                     body = _read_at(fh, where + head[1] + length[1], stop - where - head[1] - length[1])
                     entries += _seek_entries(body)
-            return ranges
+            if info_duration is not None:
+                _remember_container_rate(pf, info_duration)
+            return _MkvWalk(
+                required=None if missing_required else ranges,
+                hints=(hints + ranges)[:64] if missing_required else [],
+                cues=cues,
+                duration=info_duration,
+            )
     except OSError:
-        return []
+        return _MkvWalk(None, [], [])
+
+
+def mkv_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | None:
+    """Byte ranges beyond the opening that ffmpeg reads while it opens a Matroska file: the top-level elements its
+    SeekHead points to (Tags, Chapters, Attachments), except Cues, which it reads only on the first seek. mkvmerge
+    writes the Tags last, after the Cues, so nearly every release needs the file's last bytes before ffprobe can
+    answer (docs/PLAY-NOW.md). None while the bytes saying where those are have not arrived (or on OSError); [] when
+    nothing else is needed (or the file is not Matroska after all: ffmpeg then decides)."""
+    return _mkv_walk(pf, pieces).required
+
+
+def mkv_hint(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | None:
+    """Known required elements plus missing-target header hints from an MKV's SeekHead while ``mkv_ranges`` is still
+    None (e.g. tail ``Tags``/``Attachments``/second ``SeekHead`` more than 2 pieces before EOF)."""
+    walk = _mkv_walk(pf, pieces)
+    return walk.hints or None
 
 
 AVI_CHUNKS_WALKED = 4096  # an AVI has a handful of top-level chunks (hdrl, INFO, JUNK, movi, idx1)
@@ -497,7 +772,7 @@ def avi_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] | No
                 position += 8 + size + (size & 1)
             return []
     except OSError:
-        return []
+        return None
 
 
 _ranges: dict[tuple[str, int], list[tuple[int, int]]] = {}  # (path, size) -> index_ranges, once known
@@ -531,8 +806,8 @@ def _index_ranges(pf: PartialFile, pieces: list[int]) -> list[tuple[int, int]] |
     return []
 
 
-def byte_rate(pf: PartialFile, raw: dict[str, Any] | None) -> float | None:
-    """The film's average bytes per second, from ffprobe's answer (its size over its duration)."""
+def _probed_byte_rate(pf: PartialFile, raw: dict[str, Any] | None) -> float | None:
+    """Average bytes/s strictly from ffprobe's answer (``raw``), or None if not yet probed."""
     fmt = (raw or {}).get("format") or {}
     try:
         duration = float(fmt.get("duration") or 0)
@@ -541,56 +816,177 @@ def byte_rate(pf: PartialFile, raw: dict[str, Any] | None) -> float | None:
         return None
     if bits > 0:
         return bits / 8
-    return pf.size / duration if duration > 0 else None
+    if duration > 0:
+        return pf.size / duration
+    return None
 
 
-_speeds: dict[str, list[tuple[float, float]]] = {}  # per file: its download speed readings of the last STEADY_SECONDS
+def byte_rate(pf: PartialFile, raw: dict[str, Any] | None) -> float | None:
+    """The film's average bytes per second: ffprobe's answer once probed, else the cached container header rate
+    (MP4 ``mvhd`` / MKV ``Info``, populated off-loop by ``container_byte_rate``). Pure in-memory lookup."""
+    probed = _probed_byte_rate(pf, raw)
+    if probed is not None:
+        return probed
+    with _state_lock:
+        return _container_rates.get((str(pf.path), pf.size))
 
 
-def steady_speed(key: str, speed: float | None, now: float | None = None) -> float | None:
+# per file: its download speed readings of the last STEADY_SECONDS, each (time, speed, carried): ``carried`` marks an
+# engine reading that is a capped warm's old rate (``dlspeed_carried``), not one the swarm sends now
+_speeds: dict[str, list[tuple[float, float, bool]]] = {}
+_fast_keys: dict[str, float] = {}  # per file: monotonic timestamp of last Tier-1 fast qualification (pruned by time)
+
+
+def steady_speed(key: str, speed: float | None, now: float | None = None, *, carried: bool = False) -> float | None:
     """``speed`` (a download's reading now) as the opening judges it: the upper median of this file's readings of the
     last STEADY_SECONDS. One low reading among fast ones is ignored; once most of them are slow, ``start_bytes`` asks
     for READY_BYTES again (merge desk review: the team's best-of-5-s reading kept the 8 MiB opening for 5 s after a
     download slowed below the film's bitrate, an early start that could stall). Per file and pruned by time alone,
     with no shared cap: one account's polls never change another file's answer (rule 9); a joined download's readers
-    already share its speed."""
+    already share its speed. ``carried``: this reading is a capped warm's old rate (``current_speed`` leaves it out)."""
     if speed is None:
         return None
     now = time.monotonic() if now is None else now
     for stale in [k for k, seen in _speeds.items() if seen[-1][0] < now - STEADY_SECONDS]:
         del _speeds[stale]
-    seen = [(t, s) for t, s in _speeds.get(key, []) if t >= now - STEADY_SECONDS] + [(now, speed)]
+    seen = [r for r in _speeds.get(key, []) if r[0] >= now - STEADY_SECONDS] + [(now, speed, carried)]
     _speeds[key] = seen
-    return sorted(s for _t, s in seen)[len(seen) // 2]
+    return sorted(r[1] for r in seen)[len(seen) // 2]
 
 
-def start_bytes(pf: PartialFile, speed: float | None = None) -> int:
-    """How much of the opening must be on disk before playback starts. ``speed``: the torrent's download speed
-    (bytes/s); slower than the film plays (or unknown bitrate) keeps the old READY_BYTES cushion. Leaving it out
-    (playback-info, which follows the availability answer) never asks for more than the answer with it did."""
+def current_speed(key: str, now: float | None = None) -> float | None:
+    """Riptide Neon audit item 1 (docs/GET-AND-PLAY.md "Riptide Neon v2 audit fixes"): ``steady_speed``'s upper median
+    over the readings the swarm sent (no ``carried`` one), the evidence the fast tier needs; None when there is none.
+    A capped warm adopted over connected but choked peers reported its old peak for a few seconds: one such reading
+    passed the fast tier (3 MiB) and Play stalled right after its first picture.
+
+    r5 (docs/GET-AND-PLAY.md "Riptide r5"): a fast hold follows the swarm within a poll. None while the newest reading
+    is carried (the swarm's own rate is unproven again), and never above the newest reading: a swarm that falls (or a
+    counter that stops, which the engine reads as 0) drops the fast tier on that poll, not after most of 5 s."""
+    now = time.monotonic() if now is None else now
+    seen = [r for r in _speeds.get(key, []) if r[0] >= now - STEADY_SECONDS]
+    sent = sorted(r[1] for r in seen if not r[2])
+    if not sent or seen[-1][2]:
+        return None
+    return min(sent[len(sent) // 2], seen[-1][1])
+
+
+def row_carried(row: dict[str, Any] | None) -> bool:
+    """Whether an engine row's ``dlspeed`` is a capped warm's old rate (``dlspeed_carried``; never on qBittorrent's)."""
+    return bool(isinstance(row, dict) and row.get("dlspeed_carried"))
+
+
+SAME_SPEED = -1.0  # ``start_bytes``'s ``fast_speed`` default: the fast tier judges ``speed`` itself
+
+
+def start_bytes(
+    pf: PartialFile,
+    speed: float | None = None,
+    *,
+    engine: bool = False,
+    peers: int | None = None,
+    seeds: int | None = None,
+    head_bytes: int | None = None,
+    warm_grace: bool = False,
+    fast_speed: float | None = SAME_SPEED,
+) -> int:
+    """How much of the opening must be on disk before playback starts (3-tier rate-adaptive rule).
+
+    - Fast engine swarm (``engine=True``, ``peers >= FAST_MIN_PEERS``, ``speed >= rate * FAST_SPEED_MARGIN``):
+      ``min(moderate, max(fast_min, int(rate * FAST_START_SECONDS), 1 piece))`` (always <= moderate). Once fast,
+      it stays fast while the judged speed holds ``rate * FAST_KEEP_MARGIN`` (2x) on >= FAST_MIN_PEERS peers.
+    - Moderate swarm (``rate * SPEED_MARGIN <= speed < rate * FAST_SPEED_MARGIN``, or ``< FAST_MIN_PEERS``, or qBit):
+      ``min(pf.size, READY_BYTES, max(MIN_START_BYTES, int(rate * START_SECONDS)))``.
+      Also preserved strictly for a freshly-adopted capped engine warm (``warm_grace=True``, ``speed == 0``,
+      ``seeds >= 1``, ``peers >= FAST_MIN_PEERS``) whose full moderate cushion is already on disk
+      (``head_bytes >= moderate``). Stalled, 0-seed, or previously-degraded copies keep full ``READY_BYTES``.
+    - Slow / unknown (``rate is None`` or ``speed < rate * SPEED_MARGIN``): ``min(pf.size, READY_BYTES)``.
+
+    ``fast_speed`` (audit item 1): the speed the fast tier judges, the swarm's current one (``current_speed``), None
+    for no current evidence (only a capped warm's carried rate): then never the fast tier. Left out: ``speed``.
+
+    Leaving ``speed`` out (playback-info, which follows the availability answer) never asks for more than the answer
+    with it did: it honors a recent Tier-1 fast qualification for ``pf.key``."""
     from app import transcode
 
     rate = byte_rate(pf, transcode.partial_raw(pf.key))
-    if rate is None or (speed is not None and speed < rate * SPEED_MARGIN):
+    if rate is None:
         return min(pf.size, READY_BYTES)
-    return min(pf.size, READY_BYTES, max(MIN_START_BYTES, int(rate * START_SECONDS)))
+    moderate = min(pf.size, READY_BYTES, max(MIN_START_BYTES, int(rate * START_SECONDS)))
+    fast_min = min(MIN_START_BYTES, FAST_MIN_START_BYTES)
+    one_piece = min(pf.size, pf.piece_size) if pf.piece_size > 0 else 0
+    fast = min(moderate, max(fast_min, int(rate * FAST_START_SECONDS), one_piece))
+    now = time.monotonic()
+    with _state_lock:
+        for stale in [k for k, at in list(_fast_keys.items()) if at < now - FAST_HOLD_SECONDS]:
+            _fast_keys.pop(stale, None)
+        if speed is None:
+            return fast if pf.key in _fast_keys else moderate
+        judged = speed if fast_speed is not None and fast_speed < 0 else fast_speed
+        # A fast verdict stands until the swarm really slows (under FAST_KEEP_MARGIN): a reading a little under 2.5x
+        # (libtorrent's smoothed rate catching up after an in-place adopt) must not put the 8 MiB need back, nor
+        # move the wait's percentage and time left (#511 follow-up, docs/GET-AND-PLAY.md).
+        margin = FAST_KEEP_MARGIN if pf.key in _fast_keys else FAST_SPEED_MARGIN
+        if (engine and peers is not None and peers >= FAST_MIN_PEERS
+                and judged is not None and judged >= rate * margin):
+            _fast_keys[pf.key] = now
+            return fast
+        _fast_keys.pop(pf.key, None)
+    if (warm_grace and engine and speed == 0
+            and peers is not None and peers >= FAST_MIN_PEERS
+            and seeds is not None and seeds >= 1
+            and head_bytes is not None and head_bytes >= moderate):
+        return moderate
+    if speed < rate * SPEED_MARGIN:
+        return min(pf.size, READY_BYTES)
+    return moderate
 
 
-def opening_bytes(pf: PartialFile, pieces: list[int], speed: float | None = None) -> int:
+def opening_bytes(
+    pf: PartialFile,
+    pieces: list[int],
+    speed: float | None = None,
+    *,
+    engine: bool = False,
+    peers: int | None = None,
+    seeds: int | None = None,
+    head_bytes: int | None = None,
+    warm_grace: bool = False,
+    fast_speed: float | None = SAME_SPEED,
+) -> int:
     """The opening Play waits for (``readiness``'s ``need_bytes``): ``start_bytes``, and for an MP4 never less than its
     first copied segment (``first_segment_bytes``, day 27b), so "ready" and the HLS start agree."""
-    return max(start_bytes(pf, speed), first_segment_bytes(pf, pieces))
+    return max(
+        start_bytes(pf, speed, engine=engine, peers=peers, seeds=seeds, head_bytes=head_bytes, warm_grace=warm_grace,
+                    fast_speed=fast_speed),
+        first_segment_bytes(pf, pieces),
+    )
 
 
-def readiness(pf: PartialFile, pieces: list[int], speed: float | None = None) -> dict[str, Any]:
+def readiness(
+    pf: PartialFile,
+    pieces: list[int],
+    speed: float | None = None,
+    *,
+    engine: bool = False,
+    peers: int | None = None,
+    seeds: int | None = None,
+    warm_grace: bool = False,
+    fast_speed: float | None = SAME_SPEED,
+) -> dict[str, Any]:
     """Downloaded share of the file from its start, and whether playback can begin: the opening (``start_bytes``)
     plus whatever else ffmpeg reads while opening the file (``index_ranges``). Reads a few header bytes from disk:
     call it from a worker thread. ``probe_ready``: enough is on disk for ffprobe to read the header without
     waiting (the gate's warm-up probe)."""
+    from app import transcode
+
     head = contiguous(pf, pieces, 0, pf.size)
     ranges = index_ranges(pf, pieces)
     index_ready = ranges is not None and all(contiguous(pf, pieces, a, b) == b - a for a, b in ranges)
-    need = opening_bytes(pf, pieces, speed)
+    if _probed_byte_rate(pf, transcode.partial_raw(pf.key)) is None:
+        container_byte_rate(pf, pieces)
+    need = opening_bytes(pf, pieces, speed, engine=engine, peers=peers, seeds=seeds, head_bytes=head,
+                         warm_grace=warm_grace, fast_speed=fast_speed)
     probe_ready = index_ready and head >= min(pf.size, PROBE_START_BYTES) and _has_data(pf)
     ready = head >= need and index_ready
     return {"ready": ready, "head_bytes": head,
@@ -801,12 +1197,14 @@ class Pieces:
 
 def _container_path(save_path: str, name: str, save_root: str, downloads: Path) -> Path | None:
     """Map qBittorrent's path for a torrent file onto the downloads folder in this container."""
+    if not name:
+        return None
     full = PurePosixPath(save_path or save_root) / name
     try:
         rel = full.relative_to(PurePosixPath(save_root))
     except ValueError:
         return None
-    if ".." in rel.parts:
+    if not rel.parts or ".." in rel.parts:
         return None
     return downloads / rel.as_posix()
 
@@ -877,28 +1275,40 @@ def unanswered(state: Any, path: Path) -> bool:
 
 async def _find(state: Any, path: Path, torrents: list[dict[str, Any]] | None = None) -> PartialFile | None:
     """``find``'s look at qBittorrent's lists."""
+    from app.watch import parked
+
     downloads = Path(state.settings.downloads_dir)
     save_root = state.settings.qbit_save_path
     if torrents is None:
         torrents = await state.qbit.torrents()
     for t in torrents:
-        if float(t.get("progress", 0) or 0) >= 1:
+        if float(t.get("progress", 0) or 0) >= 1 and not parked(t):
+            continue
+        if t.get("state") in ("metaDL", "forcedMetaDL"):
             continue
         content = _container_path("", str(t.get("content_path") or ""), save_root, downloads)
-        if content is None or not (path == content or content in path.parents):
+        if content is None or content == downloads or not (path == content or content in path.parents):
             continue
         info_hash = str(t["hash"]).lower()
         files = sorted(await state.qbit.files(info_hash), key=lambda f: int(f.get("index", 0)))
         piece_size = int((await state.qbit.properties(info_hash)).get("piece_size") or 0)
         if piece_size <= 0:
-            return None
+            continue
         offset = 0
         for f in files:
             size = int(f.get("size") or 0)
+            pr = f.get("piece_range")
+            if isinstance(pr, list | tuple) and pr:
+                try:
+                    first = int(pr[0])
+                except (TypeError, ValueError):
+                    first = -1
+                if first >= 0 and offset // piece_size < first:
+                    offset = first * piece_size
             where = _container_path(str(t.get("save_path") or ""), str(f.get("name") or ""), save_root, downloads)
             if where == path:
                 if float(f.get("progress", 0) or 0) >= 1:
-                    return None
+                    break
                 return PartialFile(info_hash, int(f.get("index", 0)), path, size, offset, piece_size)
             offset += size
     return None
@@ -920,6 +1330,7 @@ class Gate:
         self._starting = asyncio.Lock()
         self._handlers: set[asyncio.Task[None]] = set()
         self._reading: dict[str, int] = {}  # PartialFile.key -> open reads: someone is playing that file now
+        self._token_reads: dict[str, int] = {}  # token -> open reads: active tokens are never evicted
         self._probing: dict[str, asyncio.Task[None]] = {}  # PartialFile.key -> its warm-up probe, while it runs
         self._probe_failed: dict[str, float] = {}
         self._probe_slots: asyncio.Semaphore | None = None
@@ -936,6 +1347,9 @@ class Gate:
         # Item 9: by info hash, (file index, monotonic time) of the file holding the engine's one window per torrent.
         self._windows: dict[str, tuple[int, float]] = {}
         self._focused: dict[str, tuple[float, int]] = {}
+        # Per-connection active playing readers: PartialFile.key -> {stream_task: [start, end, current_pos]}.
+        # Keeps tiny probe/EOF Range requests from overwriting the main sequential cursor and merges multi-viewer reads.
+        self._readers: dict[str, dict[asyncio.Task[None], list[int]]] = {}
         # Day 28 evening: by PartialFile.key, (offset, monotonic time) of the latest spot a read waited at for a piece
         # and wasn't served since (``waited_at``: the /hls refusal's log line says where its probe waited).
         self._waits: dict[str, tuple[int, float]] = {}
@@ -993,12 +1407,36 @@ class Gate:
 
         task.add_done_callback(done)
 
+    def _is_short_probe(self, key: str, start: int, end: int) -> bool:
+        """True when a tiny probe/EOF Range (< PROBE_RANGE_BYTES) runs alongside an active sequential reader."""
+        if end - start >= PROBE_RANGE_BYTES:
+            return False
+        readers = self._readers.get(key)
+        return bool(readers and any(r[1] - r[0] >= PROBE_RANGE_BYTES for r in readers.values()))
+
+    def _active_positions(self, key: str) -> list[int]:
+        """Sorted active cursor positions for ``key``: sequential readers when any exist, else all active readers."""
+        readers = self._readers.get(key)
+        if not readers:
+            return []
+        seq = [r[2] for r in readers.values() if r[1] - r[0] >= PROBE_RANGE_BYTES]
+        chosen = seq or [r[2] for r in readers.values()]
+        return sorted(set(chosen))
+
     def _refocus(self, pf: PartialFile, position: int) -> None:
-        """A playing read is at ``position``: the window again, at most every FOCUS_EVERY."""
+        """A playing read is at ``position``: update its cursor and refresh the window at most every FOCUS_EVERY."""
+        readers = self._readers.get(pf.key)
+        task = asyncio.current_task()
+        if readers is not None and task is not None and task in readers:
+            entry = readers[task]
+            entry[2] = position
+            if self._is_short_probe(pf.key, entry[0], entry[1]):
+                return
         at = self._focused.get(pf.key)
         if (at is None or time.monotonic() - at[0] >= FOCUS_EVERY) and engine_holds(
                 getattr(self.pieces, "qbit", None), pf.info_hash):  # (desk NIT: qBittorrent's reads stop here)
-            self.focus(pf, position=position, playing=True)
+            positions = self._active_positions(pf.key)
+            self.focus(pf, position=positions[0] if positions else position, playing=True)
 
     async def _send_focus(self, key: str) -> None:
         from app import transcode
@@ -1008,13 +1446,29 @@ class Gate:
             pf, position, playing, need = window
             pieces = self.pieces.last(pf.info_hash)
             try:
-                # the file's index (read once, then kept), else an MP4's tail past mdat (day 28 round 4: the engine's
-                # tail guess missed a moov 3 pieces before the end), else [] (the engine guesses its tail)
-                index = await asyncio.to_thread(focus_ranges, pf, pieces)
+                # Tier-1 index (known ranges, or MP4/MKV hints, else None so the engine guesses its 2-piece tail)
+                # plus Tier-2 seek_index (MKV Cues, scheduled right after opening completes).
+                index, seek = await asyncio.to_thread(_focus_plan, pf, pieces)
                 rate = byte_rate(pf, transcode.partial_raw(pf.key))
-                await self.pieces.qbit.focus(pf.info_hash, file=pf.index, index=index,
-                                             need=start_bytes(pf) if need is None else need, position=position,
-                                             bitrate=int(rate) if rate else None, playing=playing)
+                if need is None:
+                    # While unprobed (and probe hasn't failed), focus MIN_START_BYTES (8 MiB) instead of READY_BYTES
+                    # (24 MiB) so the opening gate concentrates swarm bandwidth on probe + first frame.
+                    focus_need = (min(pf.size, MIN_START_BYTES)
+                                  if (rate is None and pf.key not in self._probe_failed)
+                                  else start_bytes(pf))
+                else:
+                    focus_need = need
+                extra: dict[str, Any] = {}
+                if seek:
+                    extra["seek_index"] = seek
+                if playing:
+                    positions = self._active_positions(pf.key)
+                    if len(positions) > 1:
+                        extra["positions"] = positions
+                        position = positions[0]
+                await self.pieces.qbit.focus(pf.info_hash, file=pf.index, index=index, need=focus_need,
+                                             position=position, bitrate=int(rate) if rate else None, playing=playing,
+                                             **extra)
             except (QbitError, OSError) as exc:  # the engine places the opening itself meanwhile; Play goes on
                 log.info("deadline window not sent", extra={"hash": pf.info_hash, "error": str(exc)[:200]})
             except Exception:  # a bug here must not end the window's loop unseen (item 10)
@@ -1083,14 +1537,19 @@ class Gate:
         # picture (``playing=False``), reused and its time renewed. Each subtitle ask on a downloading film made one,
         # so after TOKENS_MAX of them (about 16 min) the oldest dropped was the playing picture's: a seek or restart
         # of its ffmpeg with that URL got 404.
-        token = next((t for t, (_, f, p) in self._files.items() if not p and not playing and f.key == pf.key), None)
-        token = token or secrets.token_urlsafe(24)
         from app.qbit import ACCOUNT
 
+        account = ACCOUNT.get()
+        token = next((t for t, (_, f, p) in self._files.items()
+                      if not p and not playing and f.key == pf.key and self._accounts.get(t) == account), None)
+        token = token or secrets.token_urlsafe(24)
         self._files[token] = (time.monotonic(), pf, playing)
-        self._accounts[token] = ACCOUNT.get()
+        self._accounts[token] = account
         while len(self._files) > TOKENS_MAX:
-            oldest = min(self._files, key=lambda k: self._files[k][0])
+            evictable = [k for k in self._files if self._token_reads.get(k, 0) == 0]
+            if not evictable:
+                break
+            oldest = min(evictable, key=lambda k: self._files[k][0])
             self._files.pop(oldest)
             self._accounts.pop(oldest, None)
         return f"http://127.0.0.1:{self._port}/{token}{pf.path.suffix.lower()}"
@@ -1116,6 +1575,8 @@ class Gate:
                 await server.wait_closed()
         self._files.clear()
         self._accounts.clear()
+        self._readers.clear()
+        self._token_reads.clear()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
@@ -1182,42 +1643,84 @@ class Gate:
         # ffmpeg sends no body. Watch EOF concurrently so missing-piece waits end
         # immediately when a probe times out, a seek replaces it, or the player closes.
         playing = entry[2]
+        self._files[token] = (time.monotonic(), pf, playing)
+        self._token_reads[token] = self._token_reads.get(token, 0) + 1
         stream = asyncio.create_task(self._stream(pf, start, end, writer, playing=playing))
         disconnected = asyncio.create_task(reader.read())
+        heartbeat: asyncio.Task[None] | None = None
+        short_probe = False
         if playing:
+            short_probe = self._is_short_probe(pf.key, start, end)
+            self._readers.setdefault(pf.key, {})[stream] = [start, end, start]
             self._open(pf)
-            self.focus(pf, position=start, playing=True)  # a read opened or seeked: the engine's window moves here
+            if not short_probe:
+                positions = self._active_positions(pf.key)
+                self.focus(pf, position=positions[0] if positions else start, playing=True)
+
+            async def _keepalive() -> None:
+                # Keep focus alive while _stream blocks in writer.drain() (ffmpeg SIGSTOPped on lead > 20 segments)
+                # so lookahead deadlines never drift out and handover.PLAYING_STALE (120 s) never fires mid-session.
+                while True:
+                    await asyncio.sleep(HEARTBEAT_EVERY)
+                    at = self._focused.get(pf.key)
+                    if (at is not None and time.monotonic() - at[0] >= HEARTBEAT_EVERY
+                            and engine_holds(getattr(self.pieces, "qbit", None), pf.info_hash)):
+                        pos = self._active_positions(pf.key)
+                        self.focus(pf, position=pos[0] if pos else at[1], playing=True)
+
+            heartbeat = asyncio.create_task(_keepalive())
         try:
             done, _ = await asyncio.wait({stream, disconnected}, return_when=asyncio.FIRST_COMPLETED)
             for finished in done:
                 finished.result()
         finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+            if token in self._files:
+                self._files[token] = (time.monotonic(), pf, playing)
+            if self._token_reads.get(token, 0) <= 1:
+                self._token_reads.pop(token, None)
+            else:
+                self._token_reads[token] -= 1
             if not playing:
                 pass
-            elif self._reading.get(pf.key, 0) <= 1:
-                self._reading.pop(pf.key, None)
-                at = self._focused.pop(pf.key, None)
-                if at is not None:  # the last read closed: the engine stops moving the window on its own
-                    self.focus(pf, position=at[1], playing=False)
-                    self._focused.pop(pf.key, None)
-                    if (self._windows.get(pf.info_hash) or (None,))[0] == pf.index:
-                        del self._windows[pf.info_hash]  # the window is free for another file of the torrent at once
             else:
-                self._reading[pf.key] -= 1
+                readers = self._readers.get(pf.key)
+                if readers is not None:
+                    readers.pop(stream, None)
+                    if not readers:
+                        self._readers.pop(pf.key, None)
+                if self._reading.get(pf.key, 0) <= 1:
+                    self._reading.pop(pf.key, None)
+                    at = self._focused.pop(pf.key, None)
+                    if at is not None:  # the last read closed: the engine stops moving the window on its own
+                        self.focus(pf, position=at[1], playing=False)
+                        self._focused.pop(pf.key, None)
+                        if (self._windows.get(pf.info_hash) or (None,))[0] == pf.index:
+                            del self._windows[pf.info_hash]  # window free for another file of the torrent at once
+                else:
+                    self._reading[pf.key] -= 1
+                    remaining = self._active_positions(pf.key)
+                    if remaining and not short_probe:
+                        self.focus(pf, position=remaining[0], playing=True)
             stream.cancel()
             disconnected.cancel()
-            await asyncio.gather(stream, disconnected, return_exceptions=True)
+            tasks = [stream, disconnected, *([heartbeat] if heartbeat is not None else [])]
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _stream(self, pf: PartialFile, position: int, end: int, writer: asyncio.StreamWriter, *,
                       playing: bool = False) -> None:
         """``playing``: a playback read (not the warm-up probe's), whose offset is the opening engine's read position
         (``focus``, every FOCUS_EVERY while it reads or waits)."""
-        from app.qbit import QbitError
+        import httpx
+
+        from app.qbit import QbitAuthError, QbitError, QbitReadOnly
 
         fh = await asyncio.to_thread(pf.path.open, "rb")
         try:
             deadline = time.monotonic() + WAIT_SECONDS
             age = PIECES_TTL
+            qbit_errors = 0
             while position < end:
                 if playing:
                     self._refocus(pf, position)
@@ -1227,16 +1730,31 @@ class Gate:
                 last = self.pieces.last(pf.info_hash) if self.pieces.frozen() else None
                 ready = 0 if last is None else contiguous(pf, last, position, end)
                 if ready <= 0:
+                    asked_at = time.monotonic()
                     try:
                         ready = contiguous(pf, await self.pieces.get(pf.info_hash, pf.piece(0), age), position, end)
-                    except QbitError:
+                        qbit_errors = 0
+                    except QbitError as exc:
                         # Day-21 review (docs/STREAMING.md "Day 21: review fixes"): qBittorrent didn't answer (a host
                         # freeze). Pieces only arrive, so what the last map shows downloaded is on disk: served from
-                        # it. Past it there is nothing known to read, and the read fails as before.
+                        # it. Past it there is nothing known to read: retry only fast transient blips (handover / swap),
+                        # never timeouts or auth/read-only errors that would turn a freeze into a 30 s hang.
                         last = self.pieces.last(pf.info_hash)
                         ready = 0 if last is None else contiguous(pf, last, position, end)
                         if ready <= 0:
-                            raise
+                            timeout_types = (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)
+                            non_retryable = (
+                                isinstance(exc, QbitAuthError | QbitReadOnly)
+                                or isinstance(exc.__cause__, timeout_types)
+                                or time.monotonic() - asked_at >= 2.0
+                            )
+                            qbit_errors += 1
+                            self._wait_at(pf, position)
+                            if non_retryable or qbit_errors > 2 or time.monotonic() > deadline:
+                                raise
+                            age = WAIT_POLL
+                            await asyncio.sleep(WAIT_POLL)
+                            continue
                 if ready <= 0:
                     self._wait_at(pf, position)
                     if time.monotonic() > deadline:
@@ -1262,10 +1780,10 @@ class Gate:
                     if playing:
                         self._refocus(pf, position)
         finally:
-            fh.close()
+            await asyncio.to_thread(fh.close)
 
 
-VIDEO_SUFFIXES = {".mkv", ".mp4", ".m4v", ".webm", ".mov", ".avi", ".ts", ".m2ts"}
+VIDEO_SUFFIXES = DOWNLOAD_SUFFIXES  # day 38: one list (app/formats.py)
 SAMPLE_BYTES = 80 * 1024 * 1024  # "sample" clips shipped with releases are not the film
 
 
@@ -1339,7 +1857,9 @@ async def stream_option(
         return None
     from app.routers.media import _item
 
-    ready = await opening(state, pf, float(torrent.get("dlspeed", 0) or 0), focus=focus, username=username)
+    peers, seeds = _torrent_peers(torrent)
+    ready = await opening(state, pf, float(torrent.get("dlspeed", 0) or 0), focus=focus, username=username,
+                          peers=peers, seeds=seeds, carried=row_carried(torrent))
     stream: dict[str, Any] = {
         "media": _item(row).model_dump(),
         "position": row["position"] or 0,
@@ -1358,24 +1878,58 @@ async def stream_option(
     return stream
 
 
+def _torrent_peers(torrent: dict[str, Any] | None) -> tuple[int | None, int | None]:
+    if not isinstance(torrent, dict) or ("num_seeds" not in torrent and "num_leechs" not in torrent):
+        return None, None
+    seeds = int(torrent.get("num_seeds") or 0)
+    leechs = int(torrent.get("num_leechs") or 0)
+    return seeds + leechs, seeds
+
+
 async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, focus: bool = False,
-                  username: str | None = None) -> dict[str, Any]:
+                  username: str | None = None, peers: int | None = None, seeds: int | None = None,
+                  carried: bool | None = None) -> dict[str, Any]:
     """``readiness`` for an availability answer, starting the gate's warm-up probe as soon as the header is on disk
     and waiting up to PROBE_WAIT for it: Play is then offered as soon as START_SECONDS are there, in this poll.
     ``focus``: Play's own wait for this account's copy (``watch.availability`` with ``play``): the opening engine is
     told this file's index ranges and opening (``Gate.focus``) unless the gate is already playing it, whose reads say
     where the window goes. Another account's poll never moves the window of a download it didn't add or join.
-    ``username``: the asking account (round 4: its press over a weak warm reads ``held`` at once, ``_weak_warm``)."""
+    ``username``: the asking account (round 4: its press over a weak warm reads ``held`` at once, ``_weak_warm``).
+    ``carried``: ``speed`` is a capped warm's old rate (``row_carried``): it counts for the moderate opening, never
+    the fast one (audit item 1). r3: the callers pass it from the same row their ``speed`` came from, so the two
+    never come from different listings; None (other callers) reads the engine's cached row, as ``peers`` do."""
     gate = gate_for(state)
     moving = bool(speed)  # (held: the download moves now, by its raw reading, as before)
-    speed = steady_speed(pf.key, speed)  # day 27: one low reading doesn't grow the opening to READY_BYTES
+    had_prior_speeds = pf.key in _speeds
+    held = engine_holds(state.qbit, pf.info_hash)
+    rows = getattr(state.qbit, "_rows", None) if held else None
+    if carried is None:
+        carried = isinstance(rows, dict) and row_carried(rows.get(pf.info_hash))
+    speed = steady_speed(pf.key, speed, carried=carried)  # day 27: one low reading doesn't grow the opening to 24 MiB
+    fast_speed = current_speed(pf.key) if speed is not None else SAME_SPEED
+    if (peers is None or seeds is None) and isinstance(rows, dict):
+        row_peers, row_seeds = _torrent_peers(rows.get(pf.info_hash))
+        if peers is None:
+            peers = row_peers
+        if seeds is None:
+            seeds = row_seeds
+    # Freshly-adopted capped-warm grace applies ONLY on the first opening poll with zero prior speed history; a copy
+    # that was already polled (e.g. trickled slowly and then stalled to 0 B/s) NEVER drops from 24 MiB to 8 MiB.
+    warm_grace = held and pf.info_hash not in gate.openings and not had_prior_speeds
     pieces = await gate.pieces.get(pf.info_hash, pf.piece(0))
-    found = await asyncio.to_thread(readiness, pf, pieces, speed)
+
+    def _check_ready() -> dict[str, Any]:
+        if held:
+            return readiness(pf, pieces, speed, engine=True, peers=peers, seeds=seeds, warm_grace=warm_grace,
+                             fast_speed=fast_speed)
+        return readiness(pf, pieces, speed)
+
+    found = await asyncio.to_thread(_check_ready)
     # Started even when the opening is already enough (a large file whose first 1 % is in): Play's probe then joins it.
     task = gate.warm(pf) if found["probe_ready"] else None
     if not found["ready"] and task is not None:
         await asyncio.wait({task}, timeout=PROBE_WAIT)
-        found = await asyncio.to_thread(readiness, pf, pieces, speed)  # the probed need (reads the moov: off the loop)
+        found = await asyncio.to_thread(_check_ready)  # the probed need (reads the moov: off the loop)
     if found.get("opening") is None and pf.key in gate._probe_failed:
         # Merge desk review: a probe that failed leaves no bitrate, so the need stays READY_BYTES for real (until a
         # retry, PROBE_RETRY later): the wait shows its share of that, never no number for the whole (slowest) wait.
@@ -1399,7 +1953,17 @@ async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, fo
         # next copy at the press instead of 30-45 s in. Another account's answer reads the copy's own state.
         found["held"] = True
     if focus and engine_holds(state.qbit, pf.info_hash) and pf.index not in gate.reading(pf.info_hash):
-        gate.focus(pf, position=0, playing=False, need=found["need_bytes"])
+        from app import transcode
+
+        # While unprobed (and probe hasn't failed), focus MIN_START_BYTES (8 MiB) instead of READY_BYTES (24 MiB)
+        # so the opening focus gate stays concentrated on the pieces needed for probe & first frame.
+        unprobed = byte_rate(pf, transcode.partial_raw(pf.key)) is None and pf.key not in gate._probe_failed
+        if unprobed:
+            first_seg = await asyncio.to_thread(first_segment_bytes, pf, pieces)
+            focus_need = min(found["need_bytes"], max(MIN_START_BYTES, first_seg))
+        else:
+            focus_need = found["need_bytes"]
+        gate.focus(pf, position=0, playing=False, need=focus_need)
     gate.openings[pf.info_hash] = {"head": head, "index": found["index_ready"], "need": found["need_bytes"],
                                    "gap": None if head >= found["need_bytes"] else pf.piece(head) - pf.piece(0),
                                    "grew": grown}
@@ -1415,12 +1979,18 @@ def forget(state: Any, info_hash: str) -> None:
     ``held`` 3.5 s after the new add, because its opening's "grew" time (``opening``) was the old copy's and its head
     was 0 both times; Play then started a needless second copy. The stuck-piece clock, the piece map and the probe
     failures go too. Nobody can be reading the hash (it wasn't in qBittorrent), so no one else's state changes."""
+    digest = info_hash.lower()
+    prefix = digest + ":"
+    with _state_lock:
+        for k in [k for k in list(_fast_keys) if k.startswith(prefix)]:
+            _fast_keys.pop(k, None)
+    for k in [k for k in _speeds if k.startswith(prefix)]:
+        _speeds.pop(k, None)
     gate: Gate | None = getattr(state, "_partial_gate", None)
     if gate is None:
         return
-    digest = info_hash.lower()
     gate.openings.pop(digest, None)
-    gate._probe_failed = {k: t for k, t in gate._probe_failed.items() if not k.startswith(digest + ":")}
+    gate._probe_failed = {k: t for k, t in gate._probe_failed.items() if not k.startswith(prefix)}
     for kept in (gate.pieces._cache, gate.pieces._first_gap, gate.pieces._nudged, gate.pieces._failed):
         kept.pop(digest, None)
 

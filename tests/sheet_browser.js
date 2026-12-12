@@ -23,7 +23,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const STATIC = path.join(__dirname, '..', 'app', 'static');
+const STATIC = process.env.CS_STATIC_DIR || path.join(__dirname, '..', 'app', 'static'); // CS_STATIC_DIR: another tree's app/static (a "fail-before" run on the base)
 const ORIGIN = 'http://clearstream.test';
 const REPLY = Symbol('reply');
 // An answer with its own status (a body alone is a 200).
@@ -48,12 +48,24 @@ const DEFAULTS = {
 const MIME = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.woff2': 'font/woff2', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
 
-// What the page records for the test: every live region's text when it changes, and page errors.
+// What the page records for the test: every live region's text when it changes, and its errors: uncaught exceptions,
+// unhandled rejections and every console.error call (day 37: before, a page that logged console.error passed a test's
+// "no console error" check; docs/SANDBOX.md "Day 37: the sheet browser sees console.error").
 const INIT = `(() => {
   const log = window.__sbxLive = [];
-  window.__sbxErrors = [];
-  addEventListener('error', (e) => window.__sbxErrors.push(String(e.message)));
-  addEventListener('unhandledrejection', (e) => window.__sbxErrors.push(String(e.reason?.stack || e.reason)));
+  const errors = window.__sbxErrors = [];
+  addEventListener('error', (e) => errors.push(String(e.message)));
+  addEventListener('unhandledrejection', (e) => errors.push(String(e.reason?.stack || e.reason)));
+  const said = (v) => {
+    if (v instanceof Error) return v.stack || String(v);
+    if (v && typeof v === 'object') { try { return JSON.stringify(v); } catch { return String(v); } }
+    return String(v);
+  };
+  const consoleError = console.error;
+  console.error = function (...args) {
+    errors.push('console.error: ' + args.map(said).join(' '));
+    return consoleError.apply(this, args);
+  };
   const last = new WeakMap();
   const name = (el) => el.id ? '#' + el.id : el.tagName.toLowerCase() + (el.className ? '.' + String(el.className).trim().split(/\\s+/).join('.') : '');
   const look = () => {
@@ -114,15 +126,20 @@ class Cdp {
   on(method, fn) { this.handlers.set(method, [...(this.handlers.get(method) || []), fn]); }
 }
 
-async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, mobile = false, storage = {}, timeout = 15000 } = {}) {
+async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, mobile = false, storage = {}, timeout = 15000, args = [], staticDir = STATIC } = {}) {
   const binary = chrome();
   if (!binary) throw new Error('sheet_browser: no Chrome or Chromium (set CHROME)');
   // Chrome's sockets (its profile's and its TMPDIR's) must fit a unix socket path (108 bytes): under a long TMPDIR
   // (a scratch folder's) it won't start, so it gets a short one.
   const tmp = os.tmpdir().length > 60 ? '/tmp' : os.tmpdir();
   const profile = fs.mkdtempSync(path.join(tmp, 'cs-sheet-browser-'));
+  // Day 37: marks the profile as ours, so the host helper's Clean up may remove it if a crash left it on /dev/shm.
+  // It names this very folder ("<device>:<inode>"), so a copy doesn't count, and appears whole (written, then renamed).
+  const made = fs.statSync(profile, { bigint: true });
+  fs.writeFileSync(path.join(profile, '.clearstream-cleanable.new'), `${made.dev}:${made.ino}`);
+  fs.renameSync(path.join(profile, '.clearstream-cleanable.new'), path.join(profile, '.clearstream-cleanable'));
   const proc = spawn(binary, ['--headless=new', '--remote-debugging-pipe', '--no-sandbox', '--disable-gpu', '--no-first-run',
-    '--no-default-browser-check', '--disable-extensions', '--mute-audio', `--user-data-dir=${profile}`, 'about:blank'],
+    '--no-default-browser-check', '--disable-extensions', '--mute-audio', `--user-data-dir=${profile}`, ...args, 'about:blank'],
   { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, TMPDIR: tmp } });
   const cdp = new Cdp(proc);
   const requests = [], unanswered = [];
@@ -135,8 +152,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
     let status = 200, body, type = 'application/json';
     // A file from app/static, unless the test answers it itself (a lazy page's file failing to load: #395's review).
     if (!(route in answers) && (route === '/' || route === '/index.html' || route.startsWith('/static/'))) {
-      const file = path.join(STATIC, route === '/' ? 'index.html' : route.slice('/static/'.length));
-      if (file.startsWith(STATIC) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+      const file = path.join(staticDir, route === '/' ? 'index.html' : route.slice('/static/'.length));
+      if (file.startsWith(staticDir) && fs.existsSync(file) && fs.statSync(file).isFile()) {
         body = fs.readFileSync(file); type = MIME[path.extname(file)] ?? 'application/octet-stream';
       } else { status = 404; body = Buffer.from(''); }
     } else {
@@ -243,6 +260,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
     }),
     // Live-region changes since the page loaded (or since the last `since` mark): { region, role, text, t }.
     announcements: ({ clear = false } = {}) => evaluate((c) => { const out = [...window.__sbxLive]; if (c) window.__sbxLive.length = 0; return out; }, clear),
+    // The page's errors since it loaded: uncaught exceptions, unhandled rejections, and console.error calls
+    // ("console.error: <its arguments>").
     errors: () => evaluate(() => [...window.__sbxErrors]),
   };
   return b;

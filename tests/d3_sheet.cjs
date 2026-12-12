@@ -89,8 +89,8 @@ function runRows(scenarios, before = '') {
     const fmtDay = () => 'Jan 1, 2024', fmtWhen = () => '', followState = () => null, episodeSeen = () => null;
     const libraryEpisodes = () => ({ episodes: 0, specials: 0 }), episodeCount = (n) => \`\${n} episodes\`;
     const healthProblem = () => null; // day 16, web 2: no damaged copy here (tests/d16_web2.cjs)
-    const primaryTarget = () => ({ season: 1, episode: 1 }), localFor = () => null, downloadFor = () => null;
-    const playButton = () => document.createElement('button'), warmOnIntent = () => {}, openCompletionPlan = () => {};
+    const primaryTarget = () => ({ season: 1, episode: 1 }), sheetTarget = primaryTarget /* day 32: New episodes' hint */, localFor = () => null, downloadFor = () => null;
+    const playButton = () => document.createElement('button'), warmOnIntent = () => {}, openCompletionPlan = () => {}, warmCompletion = () => {};
     const $ = (sel) => (sel === '#player-dialog' ? { open: false } : null);
     const log = { lookups: [], plays: [], chooser: [] };
     let rights = false, nextAnswer = null;
@@ -285,7 +285,7 @@ test('R8. guard: two seasons with one episode here keep the Season picker, the f
     sheet.avail.episodes = [{ season: 1, episode: 1, status: 'ready' }, { season: 1, episode: 2, status: 'missing' },
       { season: 2, episode: 1, status: 'missing' }];`);
   assert.deepEqual(out.hidden, [false, false], 'two seasons to pick from, and something here to filter by');
-  assert.equal(out.counts, '1 not downloaded', 'the season\'s own count, as before');
+  assert.equal(out.counts, '1 ready · 1 not downloaded', 'the season\'s own count, adding up to its 2 episodes (day 37)');
 });
 
 // Day 30 P0 (the owner's screenshot: "24 episodes · 3 seasons", then "8 episodes" again under the Season picker).

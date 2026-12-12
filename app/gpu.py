@@ -23,17 +23,20 @@ Settings (environment):
 * ``CLEARSTREAM_GPU_MAX_SESSIONS``: concurrent GPU encodes (default 4; GeForce drivers cap NVENC sessions per
   system, and the fallback covers anything else using them).
 * ``CUDA_CACHE_PATH``: where CUDA keeps compiled ``scale_cuda`` kernels (without a writable cache every ffmpeg
-  start recompiles them, about 3.5 s). Defaults to a folder in the system temp directory.
+  start recompiles them, about 3.5 s). Defaults to ``<data_dir>/cuda-cache`` (persisting across container
+  recreates; falls back to the system temp directory if no writable ``data_dir`` is available).
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -59,13 +62,20 @@ MEMORY_FAILURE_LIMIT = 5
 OUTPUT_POLL = 0.5
 RECHECK_SECONDS = 600.0
 DEVICE = Path("/dev/nvidiactl")
-# NVDEC decodes these on every GPU NVENC runs on (Turing and later); anything else is decoded on the CPU.
+# NVDEC decodes these on Ampere/Ada+ (and Turing for H.264/HEVC/VP9/MPEG-2). ``av1`` is gated at runtime by
+# ``Status.decode_av1`` (probed in ``detect()``) so Turing cards and Debian FFmpeg 5.1 (defaulting to libdav1d
+# without CUDA hwaccel) never pay a failing spawn or trip ``FAILURE_LIMIT``.
 GPU_DECODE = {
     "hevc": {"yuv420p", "yuvj420p", "yuv420p10le"},
     "h264": {"yuv420p", "yuvj420p"},  # NVDEC has no 10-bit or 4:2:2 H.264
     "vp9": {"yuv420p", "yuv420p10le"},
+    "av1": {"yuv420p", "yuv420p10le"},
     "mpeg2video": {"yuv420p"},
 }
+# Valid 128x128 1-frame AV1 IVF (77 bytes) used by detect() to probe hardware AV1 NVDEC without needing an AV1 encoder.
+_AV1_SAMPLE = base64.b64decode(
+    "REtJRgAAIABBVjAxgACAAAEAAAABAAAAAQAAAAAAAAAhAAAAAAAAAAAAAAASAAoKAAAAAzf/5//MAjIREACP4AAAkAAAgAHFeFKYzSw="
+)
 # The failure came from NVENC itself (session limit, driver/API mismatch, no device): another GPU encoder
 # would fail the same way. Anything else (a decode problem) may still work with CPU decoding + NVENC.
 _ENCODER_FAILURE = re.compile(r"nvenc|OpenEncodeSession|InitializeEncoder|NV_ENC|No capable devices|CUDA_ERROR", re.I)
@@ -96,7 +106,8 @@ _SESSION_LIMIT = re.compile(r"OpenEncodeSessionEx failed: out of memory|incompat
 # own it counts. And a real GPU failure in the same output (``_GPU_BROKEN``) counts whatever else it says.
 _STREAM_REFUSED = re.compile(
     r"not within range from \d+ to \d+|Frame Dimension (?:less|greater) than|(?:Width|Height) \d+ (?:exceeds|below)"
-    r"|Hardware is lacking required capabilities|macroblock count \d+ exceeds", re.I)
+    r"|Hardware is lacking required capabilities|macroblock count \d+ exceeds"
+    r"|No support for codec \w+|Codec not supported|does not support (?:codec )?av1", re.I)
 # The device, driver, session or CUDA failing: the GPU's fault even beside a size refusal (day-12 review). Day 13
 # (PT-42): every CUDA error but running out of memory, which is ``_GPU_MEMORY``'s.
 _GPU_BROKEN = re.compile(r"CUDA_ERROR_(?!OUT_OF_MEMORY\b)\w+|OpenEncodeSessionEx failed|No capable devices"
@@ -128,6 +139,7 @@ class Status:
     # Day-13 review: out-of-memory failures in a row on a GPU nothing else of ours used (``failed``). Kept on this
     # answer, so a new detection (or a test's own Status) starts from none.
     memory_failures: int = 0
+    decode_av1: bool = False  # True only when detect() proved hardware AV1 NVDEC works with this ffmpeg build
 
 
 _status: Status | None = None
@@ -135,6 +147,37 @@ _detection: asyncio.Task[Status] | None = None
 _active = 0
 _failures = 0
 _recheck_at = 0.0
+_data_dir: Path | None = None
+
+
+def configure(data_dir: Path | None) -> None:
+    """Remember the app's persistent ``data_dir`` so ``CUDA_CACHE_PATH`` survives container recreates."""
+    global _data_dir
+    _data_dir = Path(data_dir) if data_dir is not None else None
+
+
+def _writable_dir(path: Path) -> bool:
+    """True when ``path`` (or its nearest existing ancestor) is a writable directory."""
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return probe.is_dir() and os.access(probe, os.W_OK)
+
+
+def default_cuda_cache_path(data_dir: Path | None = None) -> Path:
+    """Persistent folder for compiled CUDA kernels (avoids ~3.5 s JIT recompile after container recreates)."""
+    candidates: list[Path] = []
+    chosen = data_dir if data_dir is not None else _data_dir
+    if chosen is not None:
+        candidates.append(Path(chosen))
+    env_dir = os.environ.get("CLEARSTREAM_DATA_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(Path("/data"))
+    for folder in candidates:
+        if _writable_dir(folder):
+            return folder / "cuda-cache"
+    return Path(tempfile.gettempdir()) / "clearstream-cuda-cache"
 
 
 def _setting(name: str, default: str) -> str:
@@ -157,7 +200,7 @@ def _run(args: list[str]) -> str | None:
     return None if done.returncode == 0 else done.stderr.decode(errors="replace").strip()[-300:] or "failed"
 
 
-def detect() -> Status:
+def detect(data_dir: Path | None = None) -> Status:
     """Prove NVENC (and NVDEC + scale_cuda) work with real tiny encodes. Blocking; call from a thread."""
     if _setting("CLEARSTREAM_GPU", "auto") in {"off", "cpu", "0", "false", "no"}:
         return Status(reason="switched off (CLEARSTREAM_GPU=off)")
@@ -166,7 +209,9 @@ def detect() -> Status:
         return Status(reason="ffmpeg is not installed")
     if not DEVICE.exists():
         return Status(reason=f"no NVIDIA device ({DEVICE} is missing)")
-    os.environ.setdefault("CUDA_CACHE_PATH", str(Path(tempfile.gettempdir()) / "clearstream-cuda-cache"))
+    cache_path = Path(os.environ.setdefault("CUDA_CACHE_PATH", str(default_cuda_cache_path(data_dir))))
+    with contextlib.suppress(OSError):
+        cache_path.mkdir(parents=True, exist_ok=True)
     base = [exe, "-hide_banner", "-nostdin", "-loglevel", "error"]
     # Encode with the session options so a driver too old for them fails here, not at Play.
     nvenc = [*nvenc_options(25), "-forced-idr", "1", "-force_key_frames", "expr:gte(t,n_forced*1)"]
@@ -178,15 +223,26 @@ def detect() -> Status:
         return Status(encode=True, reason="NVENC encode; decoding on the CPU (CLEARSTREAM_GPU_DECODE=off)")
     with tempfile.TemporaryDirectory(prefix="clearstream-gpu-") as tmp:
         sample = str(Path(tmp) / "sample.mp4")
-        # A 10-bit HEVC sample (the hardest common source), decoded and converted back on the GPU. This also
-        # compiles scale_cuda's kernels into CUDA_CACHE_PATH before the first viewer needs them.
-        error = _run([*base, "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.5", "-pix_fmt", "p010le",
-                      "-c:v", "hevc_nvenc", "-profile:v", "main10", sample]) or _run(
+        # Prefer a 10-bit HEVC sample (warms 10-bit scale_cuda kernels too), but decouple NVDEC detection from
+        # 10-bit hevc_nvenc: cards without 10-bit HEVC encode still have working NVDEC + scale_cuda for H.264/HEVC.
+        sample_error = _run([*base, "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.5", "-pix_fmt", "p010le",
+                             "-c:v", "hevc_nvenc", "-profile:v", "main10", sample])
+        if sample_error is not None:
+            sample_error = _run([*base, "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.5", "-pix_fmt", "yuv420p",
+                                 "-c:v", "h264_nvenc", sample])
+        error = sample_error or _run(
             [*base, *cuda_input(), "-i", sample, "-vf", "scale_cuda=w=160:h=120:format=nv12", *nvenc,
              "-f", "null", "-"])
-    if error is not None:
-        return Status(encode=True, reason=f"NVENC encode; GPU decoding unavailable: {error}")
-    return Status(encode=True, decode=True, reason="NVDEC decode, CUDA scaling and NVENC encode")
+        if error is not None:
+            return Status(encode=True, reason=f"NVENC encode; GPU decoding unavailable: {error}")
+        av1_sample = Path(tmp) / "sample.ivf"
+        av1_sample.write_bytes(_AV1_SAMPLE)
+        # Probe AV1 NVDEC with the exact input flags sessions use (no -c:v override): fails cleanly on Turing
+        # and on Debian FFmpeg 5.1 (default libdav1d without CUDA hwaccel) so AV1 stays on NVENC there.
+        decode_av1 = _run([*base, *cuda_input(), "-i", str(av1_sample),
+                           "-vf", "scale_cuda=w=64:h=64:format=nv12", "-f", "null", "-"]) is None
+    return Status(encode=True, decode=True, decode_av1=decode_av1,
+                  reason="NVDEC decode, CUDA scaling and NVENC encode")
 
 
 def nvenc_options(quality: int) -> list[str]:
@@ -271,6 +327,16 @@ async def ready(timeout: float = READY_TIMEOUT) -> Status:
     return _status or Status(reason="detection still running")
 
 
+def can_decode(found: Status, video: dict[str, Any] | None) -> bool:
+    """True when NVDEC + scale_cuda can decode ``video`` on this host GPU and FFmpeg build."""
+    if not found.decode or not video:
+        return False
+    codec = str(video.get("codec") or "")
+    if codec == "av1" and not found.decode_av1:
+        return False
+    return video.get("pix_fmt") in GPU_DECODE.get(codec, set())
+
+
 async def chain(info: dict[str, Any]) -> list[str]:
     """Encoders to try for one session, best first. Copied video needs no video encoder."""
     if info.get("copy_video"):
@@ -278,8 +344,7 @@ async def chain(info: dict[str, Any]) -> list[str]:
     found = await ready()
     if not found.encode:
         return [CPU]
-    video = info.get("video") or {}
-    decodable = found.decode and video.get("pix_fmt") in GPU_DECODE.get(str(video.get("codec")), set())
+    decodable = can_decode(found, info.get("video"))
     return [CUDA, NVENC, CPU] if decodable else [NVENC, CPU]
 
 
@@ -440,6 +505,7 @@ class Encoder:
         self._proc: asyncio.subprocess.Process | None = None
         self._supervisor: asyncio.Task[int] | None = None
         self._killed = False
+        self._paused = False
         self.encoder = CPU
         self.returncode: int | None = None
         self.stderr_tail = ""
@@ -462,6 +528,9 @@ class Encoder:
                 release(encoder, self._held)
                 raise
             self.encoder = encoder
+            if self._paused and not self._killed and self._proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    self._proc.send_signal(signal.SIGSTOP)
             if encoder != CPU:
                 log.info("gpu encode started", extra={"encoder": encoder, "path": self._label})
             return
@@ -510,11 +579,21 @@ class Encoder:
             if failed(encoder, self.stderr_tail):
                 self._pending = [e for e in self._pending if e not in GPU_ENCODERS]
             await self._spawn()
+            if self._killed:
+                self.kill()
 
-    def send_signal(self, sig: int) -> None:
+    def send_signal(self, sig: int) -> bool:
+        if sig == signal.SIGSTOP:
+            self._paused = True
+        elif sig == signal.SIGCONT:
+            self._paused = False
         if self._proc is not None and self._proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
+            try:
                 self._proc.send_signal(sig)
+                return True
+            except ProcessLookupError:
+                return False
+        return False
 
     def kill(self) -> None:
         self._killed = True

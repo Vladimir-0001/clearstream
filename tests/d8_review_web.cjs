@@ -15,7 +15,7 @@ const harness = require('./player_harness.js');
 const buffered = (from, to) => ({ length: 1, start: () => from, end: () => to });
 const LOADING = /^Loading ahead while paused(?:…|: (\d+) s ready)$/; // day 17, player words (U17-6): no number under 5 s; was /^Loading ahead while paused: (\d+) s ready$/;
 const LOADED = /^Loaded (\d+) s ahead$/;
-const LOW_FAILED = 'Your NAS couldn’t start the lower quality. Going on at the film’s own quality…';
+const LOW_FAILED = 'Your library couldn’t start the lower quality. Going on at the film’s own quality…';
 const STEPPING = 'Your connection is slow. Switching to a lower quality…';
 const low = (r) => /[?&]quality=low(&|$)/.test(r.path);
 const forced = (r) => /[?&]force=true(&|$)/.test(r.path);

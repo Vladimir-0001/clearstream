@@ -45,7 +45,7 @@ test("its encoder stopped: what is held plays, then one new start where it ran o
   await t.advance(1000, { answer: false });
   assert.equal(t.sessions.length, 2, "one new start");
   assert.match(t.sessions[1].query, /^start=45\.80&audio=0/, "where the picture is");
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 0:51. Starting it again…", "names where it stopped");
+  assert.equal(t.note(), "Your library stopped preparing the film at 0:51. Starting it again…", "names where it stopped");
   assert.equal(t.asked(/^\/api\/media\/hls\/s0$/).filter((r) => r.method === "DELETE").length, 1, "its place is freed");
   await t.answer();
   await t.manifest();
@@ -62,7 +62,7 @@ test("a fragment it never wrote names that fragment and stops hls.js loading", a
   await t.flush();
   assert.equal(t.clients[0].stoppedLoad, 1);
   assert.equal(t.sessions.length, 2, "nothing held: at once");
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 0:48. Starting it again…");
+  assert.equal(t.note(), "Your library stopped preparing the film at 0:48. Starting it again…");
 });
 
 test("a second stop near the first is the copy: the damage card, with a way past it and Back", async () => {
@@ -76,7 +76,7 @@ test("a second stop near the first is the copy: the damage card, with a way past
   const card = modal(t);
   assert.ok(card, "the card shows");
   assert.equal(card.querySelector("h2").textContent, "This copy is damaged");
-  assert.equal(card.querySelector("p").textContent, "It’s damaged around 0:53: your NAS stopped preparing the film there twice.");
+  assert.equal(card.querySelector("p").textContent, "It’s damaged around 0:53: your library stopped preparing the film there twice.");
   assert.equal(t.note(), "This copy is damaged around 0:53.");
   assert.equal(t.sessions.length, 2, "no third start behind the card");
   assert.equal(t.spinner(), false);
@@ -116,7 +116,7 @@ test("a stop well past the last one is a first stop again", async () => {
   await t.plays(45); // 85 s into the film: 34 s of film past the stop
   await stops(t, 95);
   assert.equal(modal(t), null);
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 1:35. Starting it again…");
+  assert.equal(t.note(), "Your library stopped preparing the film at 1:35. Starting it again…");
   assert.equal(t.sessions.length, 3);
 });
 
@@ -153,7 +153,7 @@ test("a download in progress only starts again, with the words", async () => {
   await t.manifest();
   await t.plays(40);
   await stops(t, 51);
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 0:51. Starting it again…");
+  assert.equal(t.note(), "Your library stopped preparing the film at 0:51. Starting it again…");
   await t.advance(1000);
   assert.equal(t.sessions.length, 2);
   await t.answer();
@@ -176,7 +176,7 @@ test("the TV's own player: its error asks /stats, and the encoder's stop starts 
   v.emit("error");
   await t.flush();
   assert.equal(t.sessions.length, 2);
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 0:40. Starting it again…");
+  assert.equal(t.note(), "Your library stopped preparing the film at 0:40. Starting it again…");
 });
 
 test("the beat hears the stop for a film held in the buffer, and the film plays on to its end first", async () => {
@@ -189,7 +189,7 @@ test("the beat hears the stop for a film held in the buffer, and the film plays 
   v.currentTime = 69.9;
   await t.advance(1000, { answer: false });
   assert.equal(t.sessions.length, 2);
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 1:09. Starting it again…");
+  assert.equal(t.note(), "Your library stopped preparing the film at 1:09. Starting it again…");
 });
 
 test("unreadable sound: said once the picture plays, for 10 s, once a viewing", async () => {
@@ -298,7 +298,7 @@ test("review 4: one stop, then a start again the NAS can't convert (422): the ca
   const card = modal(t);
   assert.ok(card);
   assert.equal(card.querySelector("p").textContent,
-    "It’s damaged around 4:57: your NAS stopped preparing the film there, and can’t convert it from that point.");
+    "It’s damaged around 4:57: your library stopped preparing the film there, and can’t convert it from that point.");
 });
 
 test("review 5: a fatal media error while a stop waits on what is held: the start again comes at once", async () => {
@@ -310,7 +310,7 @@ test("review 5: a fatal media error while a stop waits on what is held: the star
   t.client().raise({ fatal: true, type: t.Hls.ErrorTypes.MEDIA_ERROR, details: "bufferAppendError" });
   await t.flush();
   assert.equal(t.sessions.length, 2, "what it holds won't play: not waited on for good");
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 0:51. Starting it again…", "with the words");
+  assert.equal(t.note(), "Your library stopped preparing the film at 0:51. Starting it again…", "with the words");
   await t.advance(10000, { answer: false });
   assert.equal(t.sessions.length, 2, "once");
 });

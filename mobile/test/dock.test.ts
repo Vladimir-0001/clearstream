@@ -184,10 +184,12 @@ test("guard: the shell lets the page run to the edges, never rubber-bands, and l
   assert.match(shell, /overScrollMode="never"/);
   assert.doesNotMatch(shell, /pullToRefreshEnabled/); // it forces the bounce back on
   // Top inset natively (the site's header has none); no bottom inset, so the page scrolls under the dock.
+  // Day 34: unless the build sets EXPO_PUBLIC_GLASS_TOPBAR=1 (default off) on a portrait phone, when the web's glass bar pads itself.
   assert.match(
     shell,
-    /edges=\{immersive \? \[\] : \["top", "left", "right"\]\}/,
+    /edges=\{\s*immersive\s*\? \[\]\s*: glass\s*\? \["left", "right"\]\s*: \["top", "left", "right"\]\s*\}/,
   );
+  assert.match(shell, /const GLASS_TOPBAR = process\.env\.EXPO_PUBLIC_GLASS_TOPBAR === "1"/);
   // One surface colour: the site's --bg, under the status bar, behind the page and on the error screen.
   assert.match(base, /--bg:\s*#0a0a0c/);
   assert.equal([...shell.matchAll(/#09090[0-9a-f]"/g)].length, 0);

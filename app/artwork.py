@@ -72,9 +72,10 @@ class ArtUnavailable(Exception):
     """This image can't be made here (upstream failed, not an image, or ffmpeg is missing). ``lasting``: the image
     itself is the cause, so a retry fails the same way (day 30: LASTING_FAILURE_TTL)."""
 
-    def __init__(self, message: str = "", *, lasting: bool = False) -> None:
+    def __init__(self, message: str = "", *, lasting: bool = False, missing: bool = False) -> None:
         super().__init__(message)
         self.lasting = lasting
+        self.missing = missing
 
 
 def canonical(url: str) -> str:
@@ -97,6 +98,17 @@ def role(url: str) -> str:
     if parts.hostname == "assets.fanart.tv" and parts.path.endswith(".png"):
         return "logo"
     return "backdrop"
+
+
+def fallback(url: str) -> str:
+    """Where a miss sends the browser while the WebP is made (day 33): a TMDB logo's 500 px rendition, never its
+    ``original`` PNG (median 133 KB, up to 1.7 MB against 33 KB, up to 97 KB); any other picture, its own URL.
+    Same host, same CSP, and still the browser fetching the picture's own site as it did before."""
+    parts = urlsplit(url)
+    if role(url) == "logo" and parts.hostname == "image.tmdb.org" and parts.path.startswith("/t/p/original/"):
+        return urlunsplit((parts.scheme, parts.netloc, "/t/p/w500/" + parts.path[len("/t/p/original/"):], parts.query,
+                           parts.fragment))
+    return url
 
 
 def widths_for(url: str) -> tuple[int, ...]:
@@ -314,13 +326,21 @@ class ArtCache:
     def _complete(self, key: str, widths: tuple[int, ...] = WIDTHS, folder: Path | None = None) -> bool:
         return all(((folder or self.directory) / f"{key}-{w}.webp").is_file() for w in widths)
 
+    def _made(self, url: str, name: str, folder: Path | None) -> bool:
+        """Day 33: already on disk for this prewarm: in ``folder``, or (a member's prewarm) in the household folder the
+        sweep made, which every member's ``get`` serves, so a logo the sweep made is not fetched again per member."""
+        widths = widths_for(url)
+        if self._complete(name, widths, folder):
+            return True
+        return folder is None and self._complete(self.key(url), widths, self.household)
+
     async def _make(self, url: str, key: str, check_disk: bool = False, folder: Path | None = None) -> None:
         """Download and encode every width of the image into ``folder`` (the members' folder, or the household one,
         day 29). ``key`` names the work; its file names drop the household work's "h:"."""
         name = key.removeprefix("h:")
         try:
             async with self._slots:
-                if check_disk and await asyncio.to_thread(self._complete, name, widths_for(url), folder):
+                if check_disk and await asyncio.to_thread(self._made, url, name, folder):
                     return
                 self.busy += 1
                 self.peak = max(self.peak, self.busy)
@@ -352,7 +372,9 @@ class ArtCache:
                         url = str(response.url.join(response.headers["location"]))
                         continue
                     if response.status_code != 200:
-                        raise ArtUnavailable(f"Artwork host answered HTTP {response.status_code}")
+                        missing = response.status_code in (404, 410)
+                        raise ArtUnavailable(f"Artwork host answered HTTP {response.status_code}",
+                                             lasting=missing, missing=missing)
                     data = bytearray()
                     async for chunk in response.aiter_bytes():
                         data.extend(chunk)

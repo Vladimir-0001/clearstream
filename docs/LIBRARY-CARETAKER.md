@@ -957,3 +957,151 @@ were set at the first show, long before 12 h ago); the first quiet-window tick t
 cannot judge for days keeps its card, however stale, until the reason ends (a card for a copy that can't act is
 harmless; a ROADMAP line tracks showing it as waiting). A group with a copy in flight does nothing that pass, even for
 its other copies: a 3-copy group waits for the third.
+
+## Day 32: a copy judged not whole on one account's report (action 8, 12-05 22:11 UTC)
+
+**What happened.** In the override window the caretaker set aside media 80102 (3.49 GB, 1080p, English, full length) and
+kept media 80185 (1.17 GB, 1080p, English, full length) with the reason "kept the complete copy". Both copies are the
+same resolution tier and language, so by the keep order (complete, resolution, household language, more picture,
+smaller) the only thing that could decide for the small copy was `complete`: the big one was judged not complete. Read
+today, 80102 is healthy (health `ok`, timestamps fine, full length), and its qBittorrent torrent is intact (finished,
+stopped, `save_path` in the hold folder), so the move through `set_location` did not break it. Moving a finished
+download through qBittorrent is the day-31 design; the torrent follows its file.
+
+**Cause (the confirmed defect).** `_spots` asked `health._played_spots` for the administrator's view
+(`viewer=None`), which returns every reported spot, including a spot one account reported that no second account
+or the administrator confirmed. The day-4 review rule is the opposite: a spot is shown to everyone only once two
+accounts, or the administrator, reported it, so one account's report cannot warn everyone off a healthy file. The
+caretaker counted such a spot as damage (`repair_plan` returns remux/replace for any spot), so the copy lost
+`complete` and lost the keep order's first rule to a copy with a third of the picture. On 12-05 production three more
+copies were read this way (one account's report each); two copies had confirmed spots.
+
+**What cannot be proven.** Setting a copy aside erases its `media_health` and `media_damage` rows (ON DELETE CASCADE
+from `media`), so the exact condition that made 80102 not complete was gone before anyone looked. The unconfirmed spot
+is the one defect the code shows; a transient decode warning on that probe is the other possibility. The action's
+stamp recorded no verdict, which is why this had to be inferred.
+
+**The fix.**
+- Only confirmed spots count (`NO_VIEWER`: no named viewer, so `_played_spots` returns the confirmed ones). A
+  confirmed spot still makes a copy not whole, as before.
+- The action's stamp now keeps the verdict that decided it: `stamp["verdict"] = {"set_aside": {...}, "kept": {...}}`,
+  each with `complete`, `status`, the issue `codes`, `spots` and `timestamps_broken` (codes and numbers only, no free
+  text, no titles). The "caretaker set a copy aside" log line carries it as `verdict`. Read it with
+  `SELECT stamp FROM caretaker_actions WHERE id = ?`.
+
+- One warning of decoding errors is not yet damage. When a copy's only defect is a warning-level `decode_errors` (a
+  few errors in short samples; no spot, timestamps fine), the dedupe pass looks again before ranking
+  (`decodes_again`: a fresh Library health check of that file). The look is in the night's probe budget
+  (`PROBES_PER_NIGHT` / the look's own); with none left, or if it can't be made (a check that fails or times out), the
+  copy is not judged that pass: nothing is set aside on a guess, a failed look waits `RETRY_FAILED` like a failed
+  probe, and the card counts it as not read. Only if the errors repeat (any severity) is the copy not whole; a clean
+  second look keeps it whole. The answer is kept with the copy's probes (`save_facts`, per file version), so a
+  restart does not look again. A bad-severity verdict (10 or more errors, or errors at every sample point) is not
+  second-guessed. The fix pass (remux) is unchanged: it still acts on the warning. The verdict records
+  `decode_repeat` (`true`/`false`/absent when no second look was needed).
+
+**Tests.** `test_one_warning_of_decoding_errors_does_not_demote_a_clean_full_copy_unless_a_second_look_repeats_it`
+(and its bad-severity guard `test_a_bad_severity_decoding_verdict_is_never_second_guessed` and
+`test_a_second_look_that_cannot_be_made_judges_nothing_and_is_not_repeated_all_night`),
+`test_one_accounts_unconfirmed_damage_report_does_not_make_the_better_copy_not_whole` (fails on the base:
+the clean smaller copy is kept, "kept the complete copy") and
+`test_a_confirmed_spot_still_makes_a_copy_not_whole_and_the_action_records_why` (guard for the confirmed case, and the
+stamp's verdict).
+
+**Is there a working restore path? Yes, usually one step; here is when it refuses.** Settings' caretaker card shows "Undo" on every set-aside row that is
+`held` (`caretaker.js`, `lately`'s `undo`), which calls `POST /api/caretaker/undo/{id}` (administrator, CSRF;
+`routers/caretaker.undo` -> `caretaker.undo`). For a download qBittorrent owns it moves the file back by
+`set_location` to the save path (the torrent follows), re-indexes the copy, and leaves it alone from then on until
+"Tidy again". Manual fallback if the page is unreachable: the file is in `<root>/.clearstream-removed/<action id>/`
+and the same API call does the rest. Sandbox test:
+`test_the_administrators_undo_route_puts_a_set_aside_download_back_in_one_step_and_it_stays` (action 8's shape: a
+finished qBittorrent download set aside through the router, Undo through the route handler, file and torrent back,
+card says restored, the next pass leaves it, and the torrent itself reports the save path). Undo is refused with a
+reason, never half-done:
+- "try again in a minute" while the downloader can't be reached or is in the middle of a move (its reported place is
+  the old one until the move ends);
+- `lost` when the download is gone from the downloader and the library root is read-only: nothing can move the file back,
+  the file is the downloader's now, and Undo is gone for good (the row is never purged either);
+- `restoring` (answer: "still moving it back, look again in a few minutes") when a long move back outlasts Undo's wait:
+  `settle` finishes it by the disk, and Undo is not offered meanwhile;
+- when another file sits in its place, the removed copy is gone, or the action was purged or already undone ("can't
+  be undone any more").
+
+**Recommendation for action 8.** Undo it through the caretaker's own Undo (the file and torrent are intact in the hold
+folder). After the fix, dedupe will not set 80102 aside again for one account's report (it counts only confirmed spots; the
+fix pass's narrower single-account rule is below).
+
+**Limits.** A copy that really is damaged on one account's report stays unflagged until a second account or the
+administrator confirms it (the day-4 rule; the viewer's own player still skips it for them). The second look costs one
+full Library health check per such copy (once per file version, inside the night's probe budget), and two
+transient warnings in a row would still demote a copy; the stamp's verdict shows which happened.
+
+**The fix pass counts one more report than dedupe (day 32, the lead; narrowed after the desk's review).** Dedupe
+(`_spots`) counts confirmed spots only (above). The fix pass (`_fix_spots`) counts the confirmed ones, and in
+addition a spot reported by **one account alone** only when ALL of these hold:
+- it is a "can't be played at all" report: a spot in the first seconds (`PLAYED_START_SECONDS`), flagged `start`,
+  not the sound's;
+- and either the **server's own evidence** made it (`media_damage.server_start`: playback-info's press on a finished,
+  unreadable file, `routers/media.py`, `report_played(server=True)`), **or** the file's Library health already
+  implies a glitch (`caretaker.doubted`: warning-level `decode_errors`/`played_damage`, any bad-severity issue, or
+  broken timestamps). A harmless warning (silent credits, a second soundtrack, no audio track) does not count;
+- and fewer than `SINGLE_FIXES_PER_NIGHT` (3) such fixes ran in the last 20 hours (counted from the actions' stamp,
+  `single`, so restarts don't reset it).
+A player's own "unplayable" at the start (`start` without `server_start`, which one device that can't decode a codec
+can post) on a file health calls ok is a spot like any other: it waits for a second account or the administrator, so
+it can never chain remux, replace and a dedupe set-aside of a copy the family plays fine. A single account's mid-film
+spot, or a sound-only one, waits as before. Without the server-evidenced path a household of one (which can't confirm
+anything) would never get the day-31 "This copy can't be played" press acted on overnight.
+The fix's `single` tag goes into the action's stamp when the action is recorded, not after it ran, so a crash
+mid-fix still counts toward the night's cap.
+`delete_user` removes the deleted account from every spot's `reporters`, so its reports stop driving anything: an
+unconfirmed spot left with no name goes; a confirmed one stays confirmed (with the other names, or none: the
+administrator's confirmation adds no name, and two accounts' confirmation is not undone by one leaving). A row whose
+`reporters` can't be read is skipped and never blocks the deletion. Tests:
+`test_a_one_account_household_cant_play_report_gets_the_copy_fixed_overnight`,
+`test_a_players_own_unplayable_report_waits_unless_library_health_already_doubts_the_file`,
+`test_one_accounts_reports_drive_only_a_few_fixes_a_night`,
+`test_a_single_accounts_mid_film_spot_still_waits_for_confirmation_in_the_fix_pass`,
+`test_a_deleted_accounts_reports_stop_driving_the_fix_pass`.
+
+### Day 32 (the desk, after Undo of action 8): resume points, the empty hold folder, three-copy groups
+
+The desk's Undo of action 8 brought the copy back as a new library row (media 80236; the old row, 80102, was deleted
+by the set-aside) and showed two gaps.
+
+**Resume points.** The set-aside moves each account's resume point to the copy kept; Undo left them there, so the
+restored copy started everyone at 0:00. Now `_aside_done` keeps the points it moves in the action's stamp
+(`resume`: account, position, duration, time, hidden) and Undo gives them to the restored copy
+(`_give_back_resume_points`; an account that already has a point on it keeps that one; the kept copy keeps its own).
+Only actions set aside after this change carry `resume`: action 8 does not, its accounts' points stay on the kept
+copy (a one-off copy of those rows to 80236 is the desk's to do by hand, if wanted). Test: `test_undo_gives_the_resume_points_back_to_the_restored_copy`.
+
+**The empty hold folder.** Production mounts `/downloads` read-only in the app (`ro` flag set, `W_OK` false), so the
+app's `rmdir` of `.clearstream-removed/<action>` after Undo or a purge can never work; only qBittorrent writes there
+and it has no way to remove a folder. Instead of one folder per action, a qBittorrent-routed set-aside now takes over
+the lowest empty hold folder no live action uses (`free_slot`, kept in the stamp's `slot`), else its own id. The
+folders are bounded by the most copies ever held at once. Where the app can write (a rename route), `rmdir` still
+removes the folder at once. Test: `test_the_empty_hold_folder_undo_cannot_remove_is_used_again_not_left_to_pile_up`.
+The folder that action 8 left, if still there, is reused by the next set-aside. A failed `rmdir` is never an error: one
+debug line (`caretaker left an empty hold folder`, the errno name only), and the Undo or purge goes on.
+
+Privacy of the resume points kept for Undo (the desk's re-check): the stamp's `resume` holds usernames and positions, so
+it is member data. `security.delete_user` scrubs the account's entries from every stamp in the same transaction that
+deletes its `user_playback` rows (`security._forget_resume_points`), and Undo gives points back only to the
+administrator and accounts that exist now, so a name created again inherits nothing (the give-back checks too, for a
+stamp the scrub missed). An account that went on watching the copy kept gets that newer point, not the snapshot.
+The give-back is one write transaction (the stamp read again, the accounts checked, the rows inserted), so a deletion
+that lands in between wins; the points leave the stamp when they are given back, and when an action can't be undone
+any more (purged, deleted, lost, also when `lost` is set by Undo's or the purge's claim). The scrub lives in `security.py`, not the caretaker, because the CI test map counts a
+lazy import of the caretaker as an edge to most of the app (`tests/test_ci_testmap.py`); a stamp it can't parse is
+skipped, so one bad row never stops an account's deletion.
+`table:caretaker_actions` in `privacy_manifest.py` says so, with the two tests. Known limits: if the re-index in Undo
+fails, the next scan lists the file but the give-back is lost (the points stay with the copy kept); `free_slot` counts a
+deleted or queued action's folder as live, which only costs a new folder (a safe leak).
+
+**Three-copy groups with one copy left alone (B1).** The new rules (confirmed-only spots, the second decode look) act
+on the ranking only. A copy put back with Undo is still never set aside: the best copy is kept, the other loser is set
+aside, the restored copy stays and the group settles. Test:
+`test_a_three_copy_group_with_one_copy_left_alone_settles_and_never_touches_it`. A pack file ("part of a season
+download") is likewise never a loser. A restored copy that now outranks the copy kept before it makes that copy the
+loser on the next pass (its set-aside moves its points back by the same rule).

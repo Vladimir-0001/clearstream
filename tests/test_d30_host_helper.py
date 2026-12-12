@@ -36,6 +36,15 @@ INSPECT = ("/clearstream-app|running|healthy|2026-12-03T22:56:21.5Z\n/clearstrea
            "Error: No such object: bitmagnet-postgres\nError: No such object: clearstream-beta\n")
 
 
+# `docker system df -v`'s build cache records (day 37): an old unshared one the prune frees, and a shared one it can't
+BUILD_CACHE = [
+    {"ID": "old1", "Parent": "", "CacheType": "regular", "Size": "2.152GB", "Shared": "false", "InUse": "false",
+     "CreatedAt": "2026-11-01 10:00:00.5 +0000 UTC", "LastUsedAt": "2026-11-01 10:00:00.5 +0000 UTC"},
+    {"ID": "base", "Parent": "", "CacheType": "regular", "Size": "837MB", "Shared": "true", "InUse": "false",
+     "CreatedAt": "2026-11-01 10:00:00.5 +0000 UTC", "LastUsedAt": "2026-11-01 10:00:00.5 +0000 UTC"},
+]
+
+
 class FakeRunner(helper.Runner):
     """The host, scripted: every command is recorded and never run."""
 
@@ -68,6 +77,8 @@ class FakeRunner(helper.Runner):
             return 0, f"ActiveState={self.active}\nActiveEnterTimestampMonotonic={self.active_mono_us}\n"
         if argv[:2] == ["tailscale", "status"]:
             return 0, json.dumps({"BackendState": "Running", "Self": {"Online": True}})
+        if argv[:4] == ["docker", "system", "df", "-v"] and "{{json .BuildCache}}" in argv:
+            return 0, json.dumps(BUILD_CACHE)  # day 37: what the prune can free (prunable_cache): 2.152 GB
         if argv[:3] == ["docker", "system", "df"]:
             return 0, "Images|5GB|3GB (63%)\nBuild Cache|2.989GB|2.152GB\n"
         return (1, "failed") if " ".join(argv) in self.fail else (0, "")
@@ -124,6 +135,13 @@ def qbit_watchdog_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     folder.mkdir()
     monkeypatch.setattr(helper, "QBIT_WATCHDOG_STATE", folder)
     return folder
+
+
+@pytest.fixture(autouse=True)
+def vpn_fixes_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests describe restart-vpn and restart-downloads where the helper's unit turns them on (helper.env's
+    CLEARSTREAM_HELPER_VPN_FIXES=1). Day 37 M1: off by default (production); tests/test_d37_host_helper_safety.py."""
+    monkeypatch.setenv("CLEARSTREAM_HELPER_VPN_FIXES", "1")
 
 
 @pytest.fixture
@@ -407,7 +425,13 @@ def test_status_measures_without_changing_anything_and_never_asks_docker_for_sec
     assert snap["containers"]["bitmagnet"]["status"] == "missing"
     assert snap["tunnel"]["connections"] == 4 and snap["tunnel"]["active"] == "active"
     assert snap["tunnel"]["since"] == pytest.approx(clock.now - (clock.mono - 1.0))
-    assert snap["disk"]["build_cache"] == 2_152_000_000
+    # day 37 (desk, 20:33Z): the build cache is read in the background, never while a status call waits; the next
+    # status has it (tests/test_d37_status_answers_at_once.py); #547 round 3: not measured yet is None, not 0
+    assert snap["disk"]["build_cache"] is None
+    if (slow := host._slow_thread) is not None:
+        slow.join(10)
+    clock.tick(helper.SNAPSHOT_TTL + 1)
+    assert ask(helper.Helper(host, TOKEN, background=False), "status")["snapshot"]["disk"]["build_cache"] == 2_152_000_000
     runner.metrics = None
     assert helper.tunnel_connections(None) is None and helper.tunnel_connections("other 1\n") == 0
 

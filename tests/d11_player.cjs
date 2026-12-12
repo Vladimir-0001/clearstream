@@ -226,7 +226,7 @@ test('H3. no reason from the NAS: the player\'s own words; after 2 minutes Lower
   const t = await refusing(null);
   await t.choose('Quality', 'Lower');
   await t.answer(); await t.plays(0);
-  assert.equal(qualityNote(t).textContent, 'Your NAS couldn’t play this film at a lower quality just now');
+  assert.equal(qualityNote(t).textContent, 'Your library couldn’t play this film at a lower quality just now');
   await t.advance(121_000);
   assert.equal(lowerItem(t).disabled, false);
   assert.equal(qualityNote(t).hidden, true, 'the line goes with it');

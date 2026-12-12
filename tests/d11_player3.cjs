@@ -190,7 +190,7 @@ test('L4. refused: the ask goes out while the film plays on; the reason at once,
   assert.equal(t.requests.filter(low).length, 1, 'one ask');
   assert.equal(before.destroyed, false, 'before: hls.js and its buffer were thrown away before the NAS answered');
   assert.deepEqual(deletes(calls), [], 'before: the playing session was ended before the NAS answered');
-  assert.equal(t.note(), 'Asking your NAS for a lower quality…', 'what is happening (not "your connection is slow")');
+  assert.equal(t.note(), 'Asking your library for a lower quality…', 'what is happening (not "your connection is slow")');
   assert.equal(checked(t), 'Lower', 'the viewer\'s choice, while it asks');
   await t.answer();
   assert.equal(t.note(), NO_GPU, 'before: said once the restarted film played');
@@ -236,7 +236,7 @@ test('L4. Auto picked while the NAS answers: the answer is dropped, nothing rest
 
 test('L4. a failed ask (the NAS busy): the menu back on Auto, the film plays on, Lower not greyed out', async () => {
   const t = harness.player({ position: 600, info: { mode: 'remux' },
-    session: (r, i) => (low(r) ? Object.assign(new Error('The NAS is busy with other films.'), { status: 503 }) : { ...answering(r, i), quality: 'auto' }) });
+    session: (r, i) => (low(r) ? Object.assign(new Error('Your library is busy with other films.'), { status: 503 }) : { ...answering(r, i), quality: 'auto' }) });
   await t.open(); await t.answer(); await t.plays(0);
   const before = t.client();
   await t.choose('Quality', 'Lower');
@@ -245,7 +245,7 @@ test('L4. a failed ask (the NAS busy): the menu back on Auto, the film plays on,
   assert.equal(t.requests.length, 2, 'no restart (before: "The NAS is busy…" and a restart)');
   assert.equal(checked(t), 'Auto');
   assert.ok(!lowerItem(t).disabled, 'Lower on offer');
-  assert.equal(t.note(), 'Your NAS couldn’t play this film at a lower quality just now');
+  assert.equal(t.note(), 'Your library couldn’t play this film at a lower quality just now');
 });
 
 test('L4. guard: a film the NAS converts anyway keeps the one-step Lower (its lower quality is granted)', async () => {

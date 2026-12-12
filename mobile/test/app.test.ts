@@ -96,3 +96,69 @@ test("the submit profile names the API key only through environment variables", 
     ascApiKeyId: "$EXPO_ASC_KEY_ID",
   });
 });
+
+test("guard: Shell wires AppState lifecycle, audio re-application, unmount orientation unlock, and crash recovery", () => {
+  const shell = read("App.tsx");
+  // AppState subscription is registered and cleaned up on unmount.
+  assert.match(shell, /AppState\.addEventListener\("change",/);
+  assert.match(shell, /sub\.remove\(\)/);
+  // Orientation lock has an unmount cleanup so switching/removing servers never leaves landscape stuck.
+  assert.match(
+    shell,
+    /useEffect\(\(\) => \{\s*return \(\) => \{\s*ScreenOrientation\.unlockAsync\(\)\.catch\(\(\) => \{\}\);\s*\};\s*\}, \[\]\)/,
+  );
+  // Process termination uses crash-loop-bounded silent recovery (with background pendingRecover deferral)
+  // rather than jumping straight to setError(true).
+  assert.match(
+    shell,
+    /onContentProcessDidTerminate=\{handleProcessTerminated\}/,
+  );
+  assert.match(shell, /onRenderProcessGone=\{handleProcessTerminated\}/);
+  assert.match(shell, /recordRecoveryAttempt\(/);
+  assert.match(shell, /pendingRecover\.current = true/);
+  // Stale page state is reset to INITIAL on terminate, reload/retry, top-level loadStart, error, and HTTP error.
+  assert.match(
+    shell,
+    /const resetPageState = \(\) => \{[\s\S]*?setPage\(INITIAL\)/,
+  );
+  assert.match(
+    shell,
+    /onLoadStart=\{\(\{ nativeEvent \}\) => \{[\s\S]*?resetPageState\(\)/,
+  );
+  assert.match(shell, /onError=\{\(\) => \{[\s\S]*?resetPageState\(\)/);
+  assert.match(
+    shell,
+    /onHttpError=\{\(\{ nativeEvent \}\) => \{[\s\S]*?resetPageState\(\)/,
+  );
+  assert.match(
+    shell,
+    /const handleProcessTerminated = \(\) => \{[\s\S]*?resetPageState\(\)/,
+  );
+  assert.match(
+    shell,
+    /const reloadAtLastUrl = \(\) => \{[\s\S]*?resetPageState\(\)/,
+  );
+  // WebView source object is memoized, lastTrustedUrl updates go through auth-aware helpers,
+  // and watchdog is guarded against non-root pages and transient inactive overlays.
+  assert.match(
+    shell,
+    /useMemo\(\(\) => \(\{ uri: sourceUri \}\), \[sourceUri\]\)/,
+  );
+  assert.match(shell, /source=\{webSource\}/);
+  assert.match(shell, /nextLastTrustedUrl\(/);
+  assert.match(shell, /nextLastTrustedUrlFromNav\(/);
+  assert.match(shell, /canWatchdogPing\(currentUrl\.current, origin\)/);
+  assert.match(shell, /wasBackgrounded\.current/);
+  // Foreground resume re-applies AUDIO_MODE, notifies web, and runs ping/pong blank-WebView watchdog.
+  assert.match(shell, /suspendScript\(origin\)/);
+  assert.match(shell, /resumeScript\(origin\)/);
+  assert.match(shell, /pingScript\(origin, id\)/);
+  assert.match(
+    shell,
+    /parsePong\(nativeEvent\.data, nativeEvent\.url, origin\)/,
+  );
+  assert.ok(
+    [...shell.matchAll(/setAudioModeAsync\(AUDIO_MODE\)/g)].length >= 3,
+    "AUDIO_MODE should be applied at startup, recovery, and foreground resume",
+  );
+});

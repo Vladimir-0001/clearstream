@@ -16,6 +16,9 @@ import androidx.tvprovider.media.tv.WatchNextProgram
 object WatchNext {
     fun deepLink(mediaId: Long): Uri = Uri.parse("clearstream://play/$mediaId")
 
+    /** The row the TV shell publishes opens the TV shell (AndroidManifest TvShellActivity), not the native phone app. */
+    fun tvDeepLink(mediaId: Long): Uri = Uri.parse("clearstream://tv/play/$mediaId")
+
     fun mediaIdFrom(uri: Uri?): Long? =
         uri?.takeIf { it.scheme == "clearstream" && it.host == "play" }?.lastPathSegment?.toLongOrNull()
 
@@ -67,6 +70,47 @@ object WatchNext {
                 ?.use { c -> buildList { while (c.moveToNext()) add(WatchNextProgram.fromCursor(c).id) } } ?: emptyList()
             for (id in ids) context.contentResolver.delete(TvContractCompat.buildWatchNextProgramUri(id), null, null)
         }.onFailure { Log.w("Clearstream", "watch next clear failed", it) }
+    }
+
+    /**
+     * Day 34: make the TV's row exactly [entries] (the web TV app's Continue list for whoever is watching): programs
+     * not in it go, the rest are written, each opening the TV shell on that film. Nothing is written for an empty
+     * list but the deletes.
+     */
+    @SuppressLint("RestrictedApi")
+    fun sync(context: Context, entries: List<com.clearstream.android.shell.HomeEntry>) {
+        if (!supported(context)) return
+        runCatching {
+            val existing = HashMap<String, Long>()
+            context.contentResolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, WatchNextProgram.PROJECTION, null, null, null)
+                ?.use { c -> while (c.moveToNext()) WatchNextProgram.fromCursor(c).let { p -> p.internalProviderId?.let { existing[it] = p.id } } }
+            // anything of ours with no provider id (an older build's) goes too: the row is the list, nothing else
+            val all = ArrayList<Long>()
+            context.contentResolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, WatchNextProgram.PROJECTION, null, null, null)
+                ?.use { c -> while (c.moveToNext()) all.add(WatchNextProgram.fromCursor(c).id) }
+            val stale = com.clearstream.android.shell.HomeRow.stale(existing, entries).toSet() + (all.toSet() - existing.values.toSet())
+            for (id in stale) context.contentResolver.delete(TvContractCompat.buildWatchNextProgramUri(id), null, null)
+            val now = System.currentTimeMillis()
+            // oldest first, so the newest carries the latest engagement time and leads the row
+            for ((i, e) in entries.reversed().withIndex()) {
+                val program = WatchNextProgram.Builder()
+                    .setType(if (e.episode) TvContractCompat.WatchNextPrograms.TYPE_TV_EPISODE else TvContractCompat.WatchNextPrograms.TYPE_MOVIE)
+                    .setWatchNextType(TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE)
+                    .setLastEngagementTimeUtcMillis(now - (entries.size - 1 - i) * 1000L)
+                    .setTitle(e.title)
+                    .setEpisodeTitle(e.subtitle)
+                    .setDescription(e.subtitle)
+                    .setLastPlaybackPositionMillis((e.position * 1000).toInt())
+                    .setDurationMillis((e.duration * 1000).toInt())
+                    .setInternalProviderId(e.id.toString())
+                    .setIntentUri(tvDeepLink(e.id))
+                    .apply { e.poster?.let { setPosterArtUri(Uri.parse(it)) } }
+                    .build()
+                val row = existing[e.id.toString()]
+                if (row != null) context.contentResolver.update(TvContractCompat.buildWatchNextProgramUri(row), program.toContentValues(), null, null)
+                else context.contentResolver.insert(TvContractCompat.WatchNextPrograms.CONTENT_URI, program.toContentValues())
+            }
+        }.onFailure { Log.w("Clearstream", "watch next sync failed", it) }
     }
 
     @SuppressLint("RestrictedApi")

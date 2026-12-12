@@ -38,10 +38,11 @@ log = logging.getLogger(__name__)
 # every 5 s, and cloudflared keeps idle origin connections for 90 s (``keepAliveTimeout``): a save reused a connection
 # just as uvicorn closed it. Go retries such a GET by itself, never a PUT with a body, so only saves failed. The proxy
 # port, which only the host's HTTPS proxies reach (cloudflared, Tailscale Serve: both pool for 90 s), now keeps an
-# idle connection longer than they do. The LAN port keeps uvicorn's 5 s: its clients are the TVs and browsers
-# themselves, which retry on a closed connection, and an idle socket there is any LAN client's to hold.
+# idle connection longer than they do. The LAN port keeps idle connections alive for 30 s so 6 s native-VOD fragments
+# and 5 s progress saves reuse LAN TCP connections without per-fragment handshakes or 5 s FIN-races, while staying
+# far below PROXY_KEEP_ALIVE.
 PROXY_KEEP_ALIVE = 120
-DIRECT_KEEP_ALIVE = 5
+DIRECT_KEEP_ALIVE = 30
 
 
 # Day 20, PT-67 (docs/SECURITY.md "Day 20: security"): the direct port answered every Docker network on the host (a

@@ -23,15 +23,16 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
-from itertools import count, pairwise
+from itertools import accumulate, count, pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app import gpu, transcode, vod_diagnostics
 from app.vod_diagnostics import Reason
@@ -108,12 +109,21 @@ _starting = 0
 # share, and a screen whose own start is under way waits for it instead of replacing another screen (day 3).
 _starting_by: dict[int, tuple[str, str]] = {}
 _start_keys = count()
+_run_tokens = count(1)
 _index_slots = asyncio.Semaphore(2)
+# Background ``index_ahead`` takes at most 1 of the 2 ``_index_slots`` so live Play always has a priority slot
+# immediately available and never queues up to 300 s behind background indexing.
+_ahead_index_slots = asyncio.Semaphore(1)
+VOD_INDEX_STORE_ENTRIES = 10_000
+_FFPROBE_INTERVAL_CHUNK = 1000  # <= ~20 KiB per -read_intervals arg, safely below Linux MAX_ARG_STRLEN (128 KiB)
+_FAST_INDEX_MAX_MOOV = 64 * 1024 * 1024
+_FAST_INDEX_MAX_CUES = 32 * 1024 * 1024
 _indexes: OrderedDict[tuple, tuple[tuple[float, ...], tuple[float, ...]]] = OrderedDict()
 _sessions: dict[str, VodSession] = {}
 _cache: OrderedDict[tuple[str, int], tuple[bytes, bytes]] = OrderedDict()
 _cache_size = 0
 _reaper: asyncio.Task[None] | None = None
+_retiring: set[asyncio.Task[None]] = set()  # in-flight _end() tasks from synchronous revive() and shielded _start()
 # Sessions with a live or starting encoder -> its estimated bytes on /hls (``_run_bytes``), least recent first.
 _runs: OrderedDict[str, int] = OrderedDict()
 _parked: OrderedDict[str, VodSession] = OrderedDict()  # day 9: parked sessions (``park``), oldest first
@@ -157,6 +167,8 @@ class _Run:
     keep: set[int] = field(default_factory=set)
     began: float = field(default_factory=time.monotonic)  # day 11: when its encoder started (``_run_victim``)
     pace: transcode.CpuPace | None = None  # day 19: a CPU low run's real speed (``_pace``)
+    token: int = field(default_factory=lambda: next(_run_tokens))  # distinguishes runs across seeks for LRU reuse
+    ended_ok: bool | None = None  # cached result of transcode.ended_well once returncode is set
 
 
 @dataclass
@@ -172,6 +184,7 @@ class VodSession:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     expires: float = field(default_factory=lambda: time.monotonic() + 6 * 3600)
     owner: str = field(default="", repr=False)  # sha256 hex of the sign-in token that started it (revoke)
+    client_id: str = field(default="", repr=False)  # optional X-Clearstream-Client-Id (transient, never logged)
     account: str = ""  # who started it (per-account shares, pentest PT-3: transcode.account_room)
     last_access: float = field(default_factory=time.monotonic)
     pending: dict[int, asyncio.Task[tuple[bytes, bytes]]] = field(default_factory=dict)
@@ -188,6 +201,8 @@ class VodSession:
     last_fragment: float = field(default_factory=time.monotonic)
     replaced: list[tuple[str, str]] = field(default_factory=list, repr=False)
     began: bool = False  # an encoder ran for it (only its first one starts START_BACK fragments early)
+    # Slice 4: forward-only hls.js greedy clients never request START_BACK earlier fragments; native Safari keeps False.
+    exact_start: bool = False
     # Day 9 (docs/STREAMING.md "Day 9: server"): bytes of init sections and fragments sent (the route counts what each
     # answer carried, a range only its part), and seconds of film in the fragments sent, for the players' slow-link
     # words: Apple's own player tells the page nothing about its downloads.
@@ -205,6 +220,9 @@ class VodSession:
     # Day 25 (docs/STREAMING.md "Day 25: every soundtrack in one session"): every run carries every soundtrack, in the
     # file's order (``transcode.every_audio``); fixed for the session, so its fragments all match.
     all_audio: bool = False
+    # Fragment index -> run.token that produced its cached entry, so distant cached fragments survive seeks while
+    # sequential playback on a new run never splices onto a stale fragment from an earlier encoder.
+    cached_runs: dict[int, int] = field(default_factory=dict, repr=False)
 
     @property
     def playlist(self) -> str:
@@ -229,38 +247,703 @@ class VodSession:
         return ("\n".join([*lines, "#EXT-X-ENDLIST", ""])).encode()
 
 
+def _iter_iso_boxes(buf: bytes | memoryview, start: int = 0, end: int | None = None):
+    """Walk ISO BMFF boxes in ``buf``; stops cleanly on truncation instead of raising."""
+    end = len(buf) if end is None else end
+    while start + 8 <= end:
+        size = int.from_bytes(buf[start:start + 4], "big")
+        kind = bytes(buf[start + 4:start + 8])
+        header = 8
+        if size == 1:
+            if start + 16 > end:
+                return
+            size = int.from_bytes(buf[start + 8:start + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - start
+        if size < header or start + size > end:
+            return
+        yield kind, start + header, start + size
+        start += size
+
+
+def _mp4_elst_shift(buf: memoryview, start: int, end: int, movie_scale: int, track_scale: int) -> float | None:
+    """Presentation shift (seconds) from a track's ``elst`` box, or None when complex/malformed."""
+    if end - start < 8:
+        return None
+    version = buf[start]
+    if version not in (0, 1):
+        return None
+    count_entries = int.from_bytes(buf[start + 4:start + 8], "big")
+    if count_entries == 0:
+        return 0.0
+    if count_entries > 2:
+        return None
+    entry_size = 20 if version == 1 else 12
+    if start + 8 + count_entries * entry_size > end:
+        return None
+    fmt = ">Qqhh" if version == 1 else ">Iihh"
+    entries = [struct.unpack_from(fmt, buf, start + 8 + i * entry_size) for i in range(count_entries)]
+    if count_entries == 1:
+        _dur, media_time, rate_int, rate_frac = entries[0]
+        if media_time < 0 or (rate_int, rate_frac) != (1, 0):
+            return None
+        return -media_time / track_scale
+    (dur0, media0, _r0i, _r0f), (_dur1, media1, rate1_i, rate1_f) = entries
+    if media0 != -1 or media1 < 0 or (rate1_i, rate1_f) != (1, 0) or movie_scale <= 0:
+        return None
+    return (dur0 / movie_scale) - (media1 / track_scale)
+
+
+def _mp4_keyframes(fh: BinaryIO, file_size: int) -> list[float] | None:
+    """Extract sorted video keyframe presentation times (seconds) directly from an MP4/M4V/MOV ``moov`` box.
+
+    Returns None when the file is not a standard non-fragmented MP4/MOV, lacks ``stss``/``stts``, uses complex
+    multi-segment edit lists, or has malformed metadata (caller falls back to chunked ``ffprobe``).
+    """
+    fh.seek(0)
+    moov_bytes: bytes | None = None
+    saw_ftyp = False
+    pos = 0
+    for _ in range(1024):
+        if pos + 8 > file_size:
+            break
+        fh.seek(pos)
+        head = fh.read(8)
+        if len(head) < 8:
+            break
+        size = int.from_bytes(head[:4], "big")
+        kind = head[4:8]
+        header = 8
+        if size == 1:
+            ext = fh.read(8)
+            if len(ext) < 8:
+                return None
+            size = int.from_bytes(ext, "big")
+            header = 16
+        elif size == 0:
+            size = file_size - pos
+        if size < header or pos + size > file_size:
+            return None
+        if pos == 0 and kind not in (b"ftyp", b"free", b"skip", b"wide", b"mdat", b"moov"):
+            return None
+        if kind == b"ftyp":
+            saw_ftyp = True
+        elif kind == b"moov":
+            payload_size = size - header
+            if payload_size <= 0 or payload_size > _FAST_INDEX_MAX_MOOV:
+                return None
+            moov_bytes = fh.read(payload_size)
+            if len(moov_bytes) != payload_size:
+                return None
+            break
+        pos += size
+    if moov_bytes is None or not saw_ftyp:
+        return None
+
+    mv = memoryview(moov_bytes)
+    movie_scale = 0
+    video_trak: tuple[int, int] | None = None
+    traks: list[tuple[int, int]] = []
+    for kind, s, e in _iter_iso_boxes(mv):
+        if kind == b"mvex":
+            return None  # fragmented MP4: keyframes live across moof boxes, not moov/stss
+        if kind == b"mvhd":
+            if e - s < 16:
+                return None
+            ver = mv[s]
+            if ver not in (0, 1):
+                return None
+            off = s + (20 if ver == 1 else 12)
+            if off + 4 > e:
+                return None
+            movie_scale = int.from_bytes(mv[off:off + 4], "big")
+        elif kind == b"trak":
+            traks.append((s, e))
+    if movie_scale <= 0 or not traks:
+        return None
+
+    def find_child(parent_s: int, parent_e: int, wanted: bytes) -> tuple[int, int] | None:
+        for k, cs, ce in _iter_iso_boxes(mv, parent_s, parent_e):
+            if k == wanted:
+                return cs, ce
+        return None
+
+    for ts, te in traks:
+        edts = find_child(ts, te, b"edts")
+        if edts is not None:
+            elst = find_child(edts[0], edts[1], b"elst")
+            if elst is not None and elst[1] - elst[0] >= 8:
+                ver = mv[elst[0]]
+                if ver not in (0, 1):
+                    return None
+                n_elst = int.from_bytes(mv[elst[0] + 4:elst[0] + 8], "big")
+                esize = 20 if ver == 1 else 12
+                if n_elst >= 1 and elst[0] + 8 + esize <= elst[1]:
+                    dur0, media0 = struct.unpack_from(">Qq" if ver == 1 else ">Ii", mv, elst[0] + 8)
+                    if media0 == -1 and dur0 / movie_scale > 0.1:
+                        return None  # non-zero track delay: let ffprobe verify format.start_time
+        if video_trak is None:
+            mdia = find_child(ts, te, b"mdia")
+            if mdia is not None:
+                hdlr = find_child(mdia[0], mdia[1], b"hdlr")
+                if hdlr is not None and hdlr[1] - hdlr[0] >= 12 and bytes(mv[hdlr[0] + 8:hdlr[0] + 12]) == b"vide":
+                    video_trak = (ts, te)
+    if video_trak is None:
+        return None
+
+    ts, te = video_trak
+    mdia = find_child(ts, te, b"mdia")
+    if mdia is None:
+        return None
+    mdhd = find_child(mdia[0], mdia[1], b"mdhd")
+    minf = find_child(mdia[0], mdia[1], b"minf")
+    if mdhd is None or minf is None or mdhd[1] - mdhd[0] < 16:
+        return None
+    mdhd_ver = mv[mdhd[0]]
+    if mdhd_ver not in (0, 1):
+        return None
+    scale_off = mdhd[0] + (20 if mdhd_ver == 1 else 12)
+    if scale_off + 4 > mdhd[1]:
+        return None
+    timescale = int.from_bytes(mv[scale_off:scale_off + 4], "big")
+    if timescale <= 0:
+        return None
+
+    elst_shift = 0.0
+    edts = find_child(ts, te, b"edts")
+    if edts is not None:
+        elst = find_child(edts[0], edts[1], b"elst")
+        if elst is not None:
+            parsed_shift = _mp4_elst_shift(mv, elst[0], elst[1], movie_scale, timescale)
+            if parsed_shift is None:
+                return None
+            elst_shift = parsed_shift
+
+    stbl = find_child(minf[0], minf[1], b"stbl")
+    if stbl is None:
+        return None
+    stts = find_child(stbl[0], stbl[1], b"stts")
+    stss = find_child(stbl[0], stbl[1], b"stss")
+    ctts = find_child(stbl[0], stbl[1], b"ctts")
+    if stts is None or stss is None:
+        return None
+    if stss[1] - stss[0] < 8 or stts[1] - stts[0] < 8:
+        return None
+    if mv[stss[0]] != 0 or mv[stts[0]] != 0:
+        return None
+
+    sync_n = int.from_bytes(mv[stss[0] + 4:stss[0] + 8], "big")
+    if sync_n <= 0 or stss[0] + 8 + sync_n * 4 > stss[1]:
+        return None
+    sync_samples = struct.unpack_from(f">{sync_n}I", mv, stss[0] + 8)
+    if any(b < a for a, b in pairwise(sync_samples)):
+        sync_samples = tuple(sorted(set(sync_samples)))
+    if sync_samples[0] < 1:
+        return None
+
+    stts_n = int.from_bytes(mv[stts[0] + 4:stts[0] + 8], "big")
+    if stts_n <= 0 or stts[0] + 8 + stts_n * 8 > stts[1]:
+        return None
+    stts_vals = struct.unpack_from(f">{2 * stts_n}I", mv, stts[0] + 8)
+    total_samples = sum(stts_vals[0::2])
+    if sync_samples[-1] > total_samples:
+        return None
+
+    ctts_ends: list[int] | None = None
+    ctts_offs: tuple[int, ...] | None = None
+    if ctts is not None:
+        if ctts[1] - ctts[0] < 8 or mv[ctts[0]] not in (0, 1):
+            return None
+        ctts_n = int.from_bytes(mv[ctts[0] + 4:ctts[0] + 8], "big")
+        if ctts_n < 0 or ctts[0] + 8 + ctts_n * 8 > ctts[1]:
+            return None
+        if ctts_n > 0:
+            raw_ctts = struct.unpack_from(f">{2 * ctts_n}I", mv, ctts[0] + 8)
+            ctts_ends = list(accumulate(raw_ctts[0::2]))
+            ctts_offs = raw_ctts[1::2]
+            if ctts_ends[-1] < sync_samples[-1]:
+                return None
+
+    stts_idx = 0
+    stts_cnt, stts_delta = stts_vals[0], stts_vals[1]
+    stts_pos = 0
+    stts_dts = 0
+
+    def _signed_ctts(raw_off: int) -> int:
+        return raw_off - 0x100000000 if raw_off >= 0x80000000 else raw_off
+
+    first_ctts = _signed_ctts(ctts_offs[0]) if ctts_offs is not None else 0
+    first_pts = first_ctts / timescale + elst_shift
+    if abs(first_pts) > 0.1:
+        return None
+
+    keyframes: list[float] = []
+    inv_scale = 1.0 / timescale
+    bisect_right = bisect.bisect_right
+    ctts_lo = 0
+    for sample_num in sync_samples:
+        target = sample_num - 1
+        while stts_pos + stts_cnt <= target:
+            stts_dts += stts_cnt * stts_delta
+            stts_pos += stts_cnt
+            stts_idx += 2
+            if stts_idx >= len(stts_vals):
+                return None
+            stts_cnt, stts_delta = stts_vals[stts_idx], stts_vals[stts_idx + 1]
+        dts = stts_dts + (target - stts_pos) * stts_delta
+        comp = 0
+        if ctts_ends is not None and ctts_offs is not None:
+            ctts_lo = bisect_right(ctts_ends, target, ctts_lo)
+            if ctts_lo >= len(ctts_offs):
+                return None
+            raw_off = ctts_offs[ctts_lo]
+            comp = raw_off - 0x100000000 if raw_off >= 0x80000000 else raw_off
+        keyframes.append((dts + comp) * inv_scale + elst_shift)
+    return keyframes
+
+
+def _ebml_id_buf(buf: memoryview, pos: int, end: int) -> tuple[int, int] | None:
+    if pos >= end:
+        return None
+    first = buf[pos]
+    if first == 0:
+        return None
+    length = 1
+    mask = 0x80
+    while length <= 4 and not (first & mask):
+        length += 1
+        mask >>= 1
+    if length > 4 or pos + length > end:
+        return None
+    val = int.from_bytes(buf[pos:pos + length], "big")
+    return val, pos + length
+
+
+def _ebml_size_buf(buf: memoryview, pos: int, end: int) -> tuple[int | None, int] | None:
+    if pos >= end:
+        return None
+    first = buf[pos]
+    if first == 0:
+        return None
+    length = 1
+    mask = 0x80
+    while length <= 8 and not (first & mask):
+        length += 1
+        mask >>= 1
+    if length > 8 or pos + length > end:
+        return None
+    val = first & (mask - 1)
+    all_ones = mask - 1
+    for i in range(1, length):
+        val = (val << 8) | buf[pos + i]
+        all_ones = (all_ones << 8) | 0xFF
+    return (None if val == all_ones else val), pos + length
+
+
+def _ebml_read_header(fh: BinaryIO, file_size: int) -> tuple[int, int | None, int] | None:
+    """Read one EBML element header (id, size_or_None, data_offset) at current file position."""
+    pos = fh.tell()
+    if pos >= file_size:
+        return None
+    chunk = fh.read(12)
+    if not chunk:
+        return None
+    mv = memoryview(chunk)
+    parsed_id = _ebml_id_buf(mv, 0, len(mv))
+    if parsed_id is None:
+        return None
+    elem_id, after_id = parsed_id
+    parsed_size = _ebml_size_buf(mv, after_id, len(mv))
+    if parsed_size is None:
+        return None
+    elem_size, after_size = parsed_size
+    data_off = pos + after_size
+    fh.seek(data_off)
+    return elem_id, elem_size, data_off
+
+
+def _iter_ebml(buf: memoryview, start: int = 0, end: int | None = None):
+    end = len(buf) if end is None else end
+    pos = start
+    while pos < end:
+        parsed_id = _ebml_id_buf(buf, pos, end)
+        if parsed_id is None:
+            return
+        elem_id, pos = parsed_id
+        parsed_size = _ebml_size_buf(buf, pos, end)
+        if parsed_size is None:
+            return
+        elem_size, pos = parsed_size
+        if elem_size is None or pos + elem_size > end:
+            return
+        yield elem_id, pos, pos + elem_size
+        pos += elem_size
+
+
+def _mkv_parse_seekhead(buf: memoryview, seg_start: int, targets: dict[int, int],
+                        seen_seekheads: set[int]) -> None:
+    for elem_id, s, e in _iter_ebml(buf):
+        if elem_id != 0x4DBB:  # Seek
+            continue
+        seek_id: int | None = None
+        seek_pos: int | None = None
+        for cid, cs, ce in _iter_ebml(buf, s, e):
+            if cid == 0x53AB and 1 <= ce - cs <= 4:  # SeekID
+                seek_id = int.from_bytes(buf[cs:ce], "big")
+            elif cid == 0x53AC and ce - cs <= 8:  # SeekPosition
+                seek_pos = int.from_bytes(buf[cs:ce], "big")
+        if seek_id is not None and seek_pos is not None:
+            target_pos = seg_start + seek_pos
+            if seek_id == 0x114D9B74 and target_pos in seen_seekheads:
+                continue  # skip self-reference so a chained trailing SeekHead is still discovered
+            targets.setdefault(seek_id, target_pos)
+
+
+def _mkv_read_element_at(fh: BinaryIO, file_size: int, offset: int, expected_id: int, max_bytes: int) -> bytes | None:
+    if offset < 0 or offset >= file_size:
+        return None
+    fh.seek(offset)
+    hdr = _ebml_read_header(fh, file_size)
+    if hdr is None:
+        return None
+    elem_id, elem_size, data_off = hdr
+    if elem_id != expected_id or elem_size is None or elem_size < 0 or elem_size > max_bytes:
+        return None
+    if data_off + elem_size > file_size:
+        return None
+    data = fh.read(elem_size)
+    return data if len(data) == elem_size else None
+
+
+def _mkv_keyframes(fh: BinaryIO, file_size: int) -> list[float] | None:
+    """Extract sorted video keyframe presentation times (seconds) directly from a Matroska/WebM ``Cues`` element.
+
+    Returns None when ``Cues`` or ``Tracks`` is absent/malformed or the first cluster has a non-zero start time
+    (caller falls back to chunked ``ffprobe``).
+    """
+    fh.seek(0)
+    if fh.read(4) != b"\x1a\x45\xdf\xa3":
+        return None
+    fh.seek(0)
+    ebml_hdr = _ebml_read_header(fh, file_size)
+    if ebml_hdr is None or ebml_hdr[0] != 0x1A45DFA3 or ebml_hdr[1] is None:
+        return None
+    seg_pos = ebml_hdr[2] + ebml_hdr[1]
+    if seg_pos >= file_size:
+        return None
+    fh.seek(seg_pos)
+    seg_hdr = _ebml_read_header(fh, file_size)
+    if seg_hdr is None or seg_hdr[0] != 0x18538067:  # Segment
+        return None
+    seg_start = seg_hdr[2]
+    seg_end = min(file_size, seg_start + seg_hdr[1]) if seg_hdr[1] is not None else file_size
+
+    seek_targets: dict[int, int] = {}
+    info_buf: bytes | None = None
+    tracks_buf: bytes | None = None
+    cues_buf: bytes | None = None
+    first_cluster_ts: int | None = None
+    seen_seekheads: set[int] = set()
+
+    pos = seg_start
+    for _ in range(64):
+        if pos >= seg_end:
+            break
+        fh.seek(pos)
+        hdr = _ebml_read_header(fh, seg_end)
+        if hdr is None:
+            break
+        elem_id, elem_size, data_off = hdr
+        if elem_id == 0x1F43B675:  # Cluster: peek first Timestamp child (0xE7) then stop scanning
+            peek = fh.read(64)
+            mv_peek = memoryview(peek)
+            for cid, cs, ce in _iter_ebml(mv_peek):
+                if cid == 0xE7 and ce - cs <= 8:
+                    first_cluster_ts = int.from_bytes(mv_peek[cs:ce], "big")
+                    break
+            break
+        if elem_size is None or data_off + elem_size > seg_end:
+            break
+        if elem_id == 0x114D9B74 and elem_size <= 1024 * 1024:  # SeekHead
+            seen_seekheads.add(pos)
+            data = fh.read(elem_size)
+            if len(data) == elem_size:
+                _mkv_parse_seekhead(memoryview(data), seg_start, seek_targets, seen_seekheads)
+        elif elem_id == 0x1549A966 and elem_size <= 1024 * 1024 and info_buf is None:  # Info
+            data = fh.read(elem_size)
+            if len(data) == elem_size:
+                info_buf = data
+        elif elem_id == 0x1654AE6B and elem_size <= 4 * 1024 * 1024 and tracks_buf is None:  # Tracks
+            data = fh.read(elem_size)
+            if len(data) == elem_size:
+                tracks_buf = data
+        elif elem_id == 0x1C53BB6B and elem_size <= _FAST_INDEX_MAX_CUES and cues_buf is None:  # Cues
+            data = fh.read(elem_size)
+            if len(data) == elem_size:
+                cues_buf = data
+        pos = data_off + elem_size
+
+    # Follow at most one chained SeekHead (some muxers put Cues in a trailing SeekHead).
+    if cues_buf is None and 0x114D9B74 in seek_targets and seek_targets[0x114D9B74] not in seen_seekheads:
+        sh2_pos = seek_targets[0x114D9B74]
+        seen_seekheads.add(sh2_pos)
+        sh2 = _mkv_read_element_at(fh, file_size, sh2_pos, 0x114D9B74, 1024 * 1024)
+        if sh2 is not None:
+            _mkv_parse_seekhead(memoryview(sh2), seg_start, seek_targets, seen_seekheads)
+
+    if info_buf is None and 0x1549A966 in seek_targets:
+        info_buf = _mkv_read_element_at(fh, file_size, seek_targets[0x1549A966], 0x1549A966, 1024 * 1024)
+    if tracks_buf is None and 0x1654AE6B in seek_targets:
+        tracks_buf = _mkv_read_element_at(fh, file_size, seek_targets[0x1654AE6B], 0x1654AE6B, 4 * 1024 * 1024)
+    if cues_buf is None and 0x1C53BB6B in seek_targets:
+        cues_buf = _mkv_read_element_at(fh, file_size, seek_targets[0x1C53BB6B], 0x1C53BB6B, _FAST_INDEX_MAX_CUES)
+    if tracks_buf is None or cues_buf is None:
+        return None
+
+    ts_scale = 1_000_000
+    if info_buf is not None:
+        mv_info = memoryview(info_buf)
+        for cid, cs, ce in _iter_ebml(mv_info):
+            if cid == 0x2AD7B1 and 1 <= ce - cs <= 8:  # TimestampScale
+                ts_scale = int.from_bytes(mv_info[cs:ce], "big")
+                break
+    if ts_scale <= 0:
+        return None
+    tick = ts_scale / 1_000_000_000.0
+    if first_cluster_ts is not None and first_cluster_ts * tick > 0.1:
+        return None
+
+    video_track: int | None = None
+    mv_tracks = memoryview(tracks_buf)
+    for eid, s, e in _iter_ebml(mv_tracks):
+        if eid != 0xAE:  # TrackEntry
+            continue
+        t_num: int | None = None
+        t_type: int | None = None
+        codec_delay = 0
+        for cid, cs, ce in _iter_ebml(mv_tracks, s, e):
+            if cid == 0xD7 and 1 <= ce - cs <= 8:  # TrackNumber
+                t_num = int.from_bytes(mv_tracks[cs:ce], "big")
+            elif cid == 0x83 and 1 <= ce - cs <= 8:  # TrackType
+                t_type = int.from_bytes(mv_tracks[cs:ce], "big")
+            elif cid == 0x56AA and 1 <= ce - cs <= 8:  # CodecDelay
+                codec_delay = int.from_bytes(mv_tracks[cs:ce], "big")
+        if t_type == 1 and t_num is not None:
+            if codec_delay > 0:
+                return None  # rare video codec delay: let ffprobe resolve exact PTS
+            video_track = t_num
+            break
+    if video_track is None:
+        return None
+
+    keyframes: list[float] = []
+    # Fast inline walk over Cues (CuePoint=0xBB, CueTime=0xB3, CueTrackPositions=0xB7, CueTrack=0xF7 are all 1-byte
+    # EBML IDs, and their payload sizes are almost always 1-byte VINTs with bit 7 set).
+    cb = cues_buf
+    c_len = len(cb)
+    c_pos = 0
+    from_bytes = int.from_bytes
+    while c_pos < c_len:
+        b0 = cb[c_pos]
+        if b0 & 0x80:
+            eid = b0
+            c_pos += 1
+        else:
+            parsed_id = _ebml_id_buf(memoryview(cb), c_pos, c_len)
+            if parsed_id is None:
+                return None
+            eid, c_pos = parsed_id
+        if c_pos >= c_len:
+            return None
+        sb = cb[c_pos]
+        if sb & 0x80 and sb != 0xFF:
+            esize = sb & 0x7F
+            c_pos += 1
+        else:
+            parsed_sz = _ebml_size_buf(memoryview(cb), c_pos, c_len)
+            if parsed_sz is None or parsed_sz[0] is None:
+                return None
+            esize, c_pos = parsed_sz
+        e_end = c_pos + esize
+        if e_end > c_len:
+            return None
+        if eid == 0xBB:  # CuePoint
+            cue_time: int | None = None
+            matches_video = False
+            p = c_pos
+            while p < e_end:
+                cb0 = cb[p]
+                if cb0 & 0x80:
+                    cid = cb0
+                    p += 1
+                else:
+                    parsed_id = _ebml_id_buf(memoryview(cb), p, e_end)
+                    if parsed_id is None:
+                        return None
+                    cid, p = parsed_id
+                if p >= e_end:
+                    return None
+                csb = cb[p]
+                if csb & 0x80 and csb != 0xFF:
+                    csz = csb & 0x7F
+                    p += 1
+                else:
+                    parsed_sz = _ebml_size_buf(memoryview(cb), p, e_end)
+                    if parsed_sz is None or parsed_sz[0] is None:
+                        return None
+                    csz, p = parsed_sz
+                ce = p + csz
+                if ce > e_end:
+                    return None
+                if cid == 0xB3 and csz <= 8:  # CueTime
+                    cue_time = from_bytes(cb[p:ce], "big")
+                elif cid == 0xB7:  # CueTrackPositions
+                    q = p
+                    while q < ce:
+                        qb0 = cb[q]
+                        if qb0 & 0x80:
+                            pid = qb0
+                            q += 1
+                        else:
+                            parsed_id = _ebml_id_buf(memoryview(cb), q, ce)
+                            if parsed_id is None:
+                                return None
+                            pid, q = parsed_id
+                        if q >= ce:
+                            return None
+                        qsb = cb[q]
+                        if qsb & 0x80 and qsb != 0xFF:
+                            qsz = qsb & 0x7F
+                            q += 1
+                        else:
+                            parsed_sz = _ebml_size_buf(memoryview(cb), q, ce)
+                            if parsed_sz is None or parsed_sz[0] is None:
+                                return None
+                            qsz, q = parsed_sz
+                        qe = q + qsz
+                        if qe > ce:
+                            return None
+                        if pid == 0xF7 and 1 <= qsz <= 8 and from_bytes(cb[q:qe], "big") == video_track:
+                            matches_video = True
+                        q = qe
+                p = ce
+            if matches_video and cue_time is not None:
+                keyframes.append(cue_time * tick)
+        c_pos = e_end
+    return keyframes or None
+
+
+def _keyframes_to_index(keyframes: list[float], duration: float) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+    """Turn sorted video keyframe presentation times into guarded ``(boundaries, seeks)``."""
+    if not keyframes:
+        return None
+    cleaned: list[float] = []
+    for t in sorted(keyframes):
+        if not math.isfinite(t) or t < -0.1 or t >= duration:
+            return None
+        t = max(0.0, t)
+        if not cleaned or t > cleaned[-1] + 1e-6:
+            cleaned.append(t)
+    if not cleaned or cleaned[0] > 0.1:
+        return None
+    requests = [float(t + 1) for t in range(SEGMENT_SECONDS, math.ceil(duration), SEGMENT_SECONDS)
+                if t + 3 < duration]
+    if not requests:
+        return (0.0, duration), (0.0,)
+    if duration > SEGMENT_SECONDS * 3 and len(cleaned) < 2:
+        return None
+
+    boundaries, seeks = [0.0], [0.0]
+    for req in requests:
+        r = req
+        idx = -1
+        for _ in range(4):
+            i_lo = bisect.bisect_right(cleaned, r - 0.5) - 1
+            i_hi = bisect.bisect_right(cleaned, r) - 1
+            if i_lo >= 0 and i_lo == i_hi:
+                idx = i_hi
+                break
+            r += 0.5
+        else:
+            return None  # ambiguous keyframe/preroll boundary: fall back to ffprobe
+        kf = cleaned[idx]
+        nxt = cleaned[idx + 1] if idx + 1 < len(cleaned) else duration
+        if nxt <= r + 0.01:
+            return None
+        if kf > boundaries[-1] + 0.25:
+            boundaries.append(kf)
+            seeks.append(r)
+    boundaries.append(duration)
+    if any(b - a > 60 for a, b in pairwise(boundaries)):
+        return None
+    if any(boundaries[i + 1] <= value for i, value in enumerate(seeks)):
+        return None
+    return tuple(boundaries), tuple(seeks)
+
+
+def _fast_copy_index(path: Path, duration: float) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+    """Fast (<20 ms) Python keyframe index from MP4 ``moov/stss`` or MKV ``Cues``; None to fall back to ffprobe."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 16:
+            return None
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+            if len(magic) < 4:
+                return None
+            keyframes = (_mkv_keyframes(fh, file_size) if magic == b"\x1a\x45\xdf\xa3"
+                         else _mp4_keyframes(fh, file_size))
+    except (OSError, ValueError, struct.error, OverflowError):
+        return None
+    if not keyframes:
+        return None
+    return _keyframes_to_index(keyframes, duration)
+
+
 def _copy_index(path: Path, duration: float, budget: float = PLAY_INDEX_SECONDS,
                 prefix: tuple[str, ...] = ()) -> tuple[tuple[float, ...], tuple[float, ...]]:
     """Resolve copied GOP boundaries without scanning/decoding the whole movie.
 
-    FFmpeg input seeking may include codec preroll while ffprobe seeks to PTS.
-    Probe both sides of a half-second guard and use a request away from a GOP
-    boundary. The requested input time and retained keyframe are distinct values.
+    Fast path: parse MP4/M4V/MOV ``moov`` (``stss``/``stts``/``ctts``/``elst``) or Matroska/MKV ``Cues`` directly in
+    Python (<20 ms, 1-2 disk seeks). Falls back to chunked ``ffprobe`` (bounded below Linux ``MAX_ARG_STRLEN`` so
+    long >7 h media never trips ``E2BIG``) only when container keyframe metadata is absent or malformed.
     """
     requests = [float(t + 1) for t in range(SEGMENT_SECONDS, math.ceil(duration), SEGMENT_SECONDS)
                 if t + 3 < duration]
     if not requests:
         return (0.0, duration), (0.0,)
+    fast = _fast_copy_index(path, duration)
+    if fast is not None:
+        return fast
     deadline = time.monotonic() + budget
+
     def read(points):
-        intervals = ",".join(f"{t:.6f}%+#1" for t in points)
-        out = subprocess.run(  # noqa: S603 - fixed argv, already confined media path
-            [*prefix, shutil.which("ffprobe") or "ffprobe", "-v", "error", *transcode.input_protocols(path),
-             "-select_streams", "v:0", "-read_intervals", intervals, "-show_packets", "-show_format", "-show_entries",
-             "format=start_time:packet=pts_time,flags",
-             "-of", "json", str(path)], capture_output=True,
-             timeout=max(0.1, deadline - time.monotonic()), check=True)
-        payload = json.loads(out.stdout)
-        source_start = float(payload.get("format", {}).get("start_time", "nan"))
-        if not math.isfinite(source_start) or abs(source_start) > 0.1:
-            raise ValueError("Nonzero source timeline needs exact interval encoding")
-        packets = payload["packets"]
-        if len(packets) != len(points):
-            raise ValueError("Incomplete keyframe index")
-        values = [float(p["pts_time"]) for p in packets]
-        if any("K" not in p.get("flags", "") for p in packets) or any(
-                not math.isfinite(t) or t < 0 or t >= duration for t in values):
-            raise ValueError("Invalid keyframes")
+        values: list[float] = []
+        for start_i in range(0, len(points), _FFPROBE_INTERVAL_CHUNK):
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                raise subprocess.TimeoutExpired("ffprobe", budget)
+            chunk = points[start_i:start_i + _FFPROBE_INTERVAL_CHUNK]
+            intervals = ",".join(f"{t:.6f}%+#1" for t in chunk)
+            out = subprocess.run(  # noqa: S603 - fixed argv, already confined media path
+                [*prefix, shutil.which("ffprobe") or "ffprobe", "-v", "error", *transcode.input_protocols(path),
+                 "-select_streams", "v:0", "-read_intervals", intervals, "-show_packets", "-show_format",
+                 "-show_entries", "format=start_time:packet=pts_time,flags",
+                 "-of", "json", str(path)], capture_output=True,
+                timeout=remaining_s, check=True)
+            payload = json.loads(out.stdout)
+            source_start = float(payload.get("format", {}).get("start_time", "nan"))
+            if not math.isfinite(source_start) or abs(source_start) > 0.1:
+                raise ValueError("Nonzero source timeline needs exact interval encoding")
+            packets = payload["packets"]
+            if len(packets) != len(chunk):
+                raise ValueError("Incomplete keyframe index")
+            chunk_values = [float(p["pts_time"]) for p in packets]
+            if any("K" not in p.get("flags", "") for p in packets) or any(
+                    not math.isfinite(t) or t < 0 or t >= duration for t in chunk_values):
+                raise ValueError("Invalid keyframes")
+            values.extend(chunk_values)
         return values
 
     packets = read([t for value in requests for t in (value - 0.5, value)])
@@ -326,6 +1009,9 @@ def _store_index(key: tuple, indexed: tuple[tuple[float, ...], tuple[float, ...]
         with contextlib.suppress(Exception), _db.connect() as conn:
             conn.execute("INSERT OR REPLACE INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
                          (_index_key(key), json.dumps({"boundaries": indexed[0], "seeks": indexed[1]}), time.time()))
+            conn.execute("DELETE FROM probe_cache WHERE cache_key LIKE '[\"vod-index\",%' AND cache_key NOT IN "
+                         "(SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"vod-index\",%' "
+                         "ORDER BY created_at DESC LIMIT ?)", (VOD_INDEX_STORE_ENTRIES,))
 
 
 async def _index(path: Path, duration: float, stamp: tuple[int, float] | None, budget: float,
@@ -352,14 +1038,19 @@ async def _index(path: Path, duration: float, stamp: tuple[int, float] | None, b
 
 async def index_ahead(path: Path, info: dict[str, Any], stamp: tuple[int, float],
                       prefix: tuple[str, ...] = ()) -> bool:
-    """Build and store a copyable film's keyframe index before anyone presses Play. True: an index was read."""
+    """Build and store a copyable film's keyframe index before anyone presses Play. True: an index was read.
+
+    Bounded to 1 concurrent background job via ``_ahead_index_slots`` so live Play always has a free slot on
+    ``_index_slots`` (cap 2) and never queues behind background indexing.
+    """
     duration = transcode._float(info.get("duration"))
     if not info.get("copy_video") or duration is None or duration > MAX_DURATION:
         return False
     key = (str(path), int(stamp[0]), float(stamp[1]), duration)
     if key in _indexes or await asyncio.to_thread(_load_index, key) is not None:
         return False
-    return await _index(path, duration, stamp, AHEAD_INDEX_SECONDS, prefix) is not None
+    async with _ahead_index_slots:
+        return await _index(path, duration, stamp, AHEAD_INDEX_SECONDS, prefix) is not None
 
 
 async def keyframe_before(path: Path, stamp: tuple[int, float], duration: float | None,
@@ -379,9 +1070,23 @@ async def keyframe_before(path: Path, stamp: tuple[int, float], duration: float 
     return seeks[i], boundaries[i]
 
 
+def _ghost_sessions(account: str, owner: str, media_id: int | None, client_id: str,
+                    keep: Collection[str] = ()) -> set[str]:
+    """Running native-VOD sessions owned by this same caller to supersede on a non-warm start."""
+    return {
+        s.id for s in _sessions.values()
+        if s.id not in keep and transcode.is_ghost(
+            account=account, signin=owner, media_id=media_id, client_id=client_id,
+            session_account=s.account, session_signin=s.owner,
+            session_media_id=s.media_id, session_client_id=s.client_id,
+        )
+    }
+
+
 async def start(path: Path, info: dict[str, Any], start_at: float, audio: int, root: Path,
                 stamp: tuple[int, float] | None = None, owner: str = "", media_id: int | None = None,
-                account: str = "", warm: bool = False, all_audio: bool = False) -> VodSession:
+                account: str = "", warm: bool = False, all_audio: bool = False,
+                client_id: str = "", exact_start: bool = False) -> VodSession:
     """``account``: who asks; past its share (``transcode.account_room``) one of its sessions is stopped for this
     one, or AccountLimit is raised. ``all_audio`` (day 25): every soundtrack, when ``transcode.every_audio`` allows.
 
@@ -394,13 +1099,23 @@ async def start(path: Path, info: dict[str, Any], start_at: float, audio: int, r
     keep = frozenset(transcode.warm_pick(account, owner, {
         s.id: _heard(s) for s in _sessions.values() if s.owner == owner and s.account == account
         and s.media_id == media_id})) if warm else frozenset()
+    vod_ghosts = frozenset() if warm else frozenset(_ghost_sessions(account, owner, media_id, client_id, keep))
     try:
-        _victim_kept(account, owner, None, keep)  # refused before the index work, when it would be anyway
+        _victim_kept(account, owner, None, keep, vod_ghosts)  # refused before the index work, when it would be anyway
         _starting_by[key] = (account, owner)
         if keep:
             transcode._warm_starting[key] = (owner, keep)  # day 16 (PT-53): one place of this screen meanwhile
-        session = await _start(path, info, start_at, audio, root, stamp, owner, account, key, keep, all_audio)
+        if _start is _START_DEFAULT:
+            session = await _start(path, info, start_at, audio, root, stamp, owner, account, key, keep, all_audio,
+                                   media_id=media_id, client_id=client_id, warm=warm,
+                                   **({"exact_start": True} if exact_start else {}))
+        else:
+            session = await _start(path, info, start_at, audio, root, stamp, owner, account, key, keep, all_audio)
         session.media_id = media_id
+        if client_id and not session.client_id:
+            session.client_id = client_id
+        if exact_start and not session.exact_start:
+            session.exact_start = True
         return session
     finally:
         _starting -= 1
@@ -408,23 +1123,23 @@ async def start(path: Path, info: dict[str, Any], start_at: float, audio: int, r
         transcode._warm_starting.pop(key, None)
 
 
-def _held(account: str, keep: Collection[str] = ()) -> list[transcode.Held]:
-    """This account's sessions but ``keep`` as ``transcode.account_room``'s ``held``."""
+def _held(account: str, keep: Collection[str] = (), gone: Collection[str] = ()) -> list[transcode.Held]:
+    """This account's sessions but ``keep`` and ``gone`` as ``transcode.account_room``'s ``held``."""
     return [(s.id, s.owner, s.last_fragment, s.created) for s in _sessions.values()
-            if s.account == account and s.id not in keep]
+            if s.account == account and s.id not in keep and s.id not in gone]
 
 
 def _account_victim(account: str, owner: str, key: int | None = None,
-                    keep: Collection[str] = ()) -> VodSession | None:
+                    keep: Collection[str] = (), gone: Collection[str] = ()) -> VodSession | None:
     """The session this account gives up for one more (``transcode.account_room``), or None. Its other starts under
     way (all but ``key``, this one) hold places too: a phone's second tap while its first film is still starting
     (the keyframe index takes up to PLAY_INDEX_SECONDS) is refused with 503 rather than started alongside it. Before,
     whichever finished last replaced the other, so the film tapped first could stop the one tapped second. ``keep``:
     this screen's sessions a warm switch plays on (day 14), neither counted nor stopped."""
     starting = [by for k, (who, by) in _starting_by.items() if who == account and k != key]
-    victim = transcode.account_room("vod", account, owner, _held(account, keep),
+    victim = transcode.account_room("vod", account, owner, _held(account, keep, gone),
                                     transcode.ACCOUNT_STREAMS, len(starting), starting, PLAYING_SECONDS,
-                                    keeping=any(sid in _sessions for sid in keep))  # day 16 (PT-53)
+                                    keeping=any(sid in _sessions and sid not in gone for sid in keep))  # day 16 (PT-53)
     return _sessions[victim] if victim is not None else None
 
 
@@ -441,29 +1156,30 @@ def heard(session_id: str) -> float | None:
 
 
 def _victim_kept(account: str, owner: str, key: int | None,
-                 keep: frozenset[str]) -> tuple[VodSession | None, frozenset[str]]:
+                 keep: frozenset[str], gone: Collection[str] = ()) -> tuple[VodSession | None, frozenset[str]]:
     """``_account_victim`` with a warm switch's ``keep`` (day 14), and the ``keep`` that holds: none when the account
     or the server can't make room beside it (the start then goes on as without ``warm``: its own session goes).
 
     Day 16 (PT-53): and none when beside it the account would stop another screen's session (a TV mid-switch: its new
     one) that the same start without ``warm`` leaves alone: a warm switch never stops another screen."""
+    live_count = sum(1 for sid in _sessions if sid not in gone)
     if keep:
         try:
-            victim = _account_victim(account, owner, key, keep)
-            if victim is not None and victim.owner != owner and _plain_spares(account, owner, key):
+            victim = _account_victim(account, owner, key, keep, gone)
+            if victim is not None and victim.owner != owner and _plain_spares(account, owner, key, gone):
                 pass  # without warm only this screen's own goes
-            elif len(_sessions) - (victim is not None) < transcode.MAX_HLS_SESSIONS:
+            elif live_count - (victim is not None) < transcode.MAX_HLS_SESSIONS:
                 return victim, keep
         except (transcode.TranscodeBusy, transcode.AccountLimit):
             pass
-    return _account_victim(account, owner, key), frozenset()
+    return _account_victim(account, owner, key, gone=gone), frozenset()
 
 
-def _plain_spares(account: str, owner: str, key: int | None) -> bool:
+def _plain_spares(account: str, owner: str, key: int | None, gone: Collection[str] = ()) -> bool:
     """Day 16 (PT-53): would this screen's start without ``warm`` stop none of its account's other screens' sessions
     (its own goes instead)? False when that start would be refused."""
     try:
-        plain = _account_victim(account, owner, key)
+        plain = _account_victim(account, owner, key, gone=gone)
     except (transcode.TranscodeBusy, transcode.AccountLimit):
         return False
     return plain is None or plain.owner == owner
@@ -482,11 +1198,16 @@ def starting(other_than: str) -> bool:
 
 async def _start(path: Path, info: dict[str, Any], start_at: float, audio: int, root: Path,
                  stamp: tuple[int, float] | None, owner: str = "", account: str = "",
-                 key: int | None = None, keep: frozenset[str] = frozenset(), all_audio: bool = False) -> VodSession:
+                 key: int | None = None, keep: frozenset[str] = frozenset(), all_audio: bool = False,
+                 *, media_id: int | None = None, client_id: str = "", warm: bool = False,
+                 exact_start: bool = False) -> VodSession:
     duration = transcode._float(info.get("duration"))
     if duration is None or duration > MAX_DURATION:
         raise transcode.TranscodeUnavailable("The movie has no reliable full duration")
-    if len(_sessions) >= transcode.MAX_HLS_SESSIONS:
+    # Account for this caller's own ghost(s) before checking MAX_HLS_SESSIONS so a force-quit + reopen at cap
+    # supersedes its own ghost instead of returning 503.
+    vod_ghosts = set() if warm else _ghost_sessions(account, owner, media_id, client_id, keep)
+    if len(_sessions) - len(vod_ghosts) >= transcode.MAX_HLS_SESSIONS:
         raise transcode.TranscodeBusy("All native playback sessions are in use; try again shortly")
     indexed = None
     if info["copy_video"]:
@@ -501,51 +1222,166 @@ async def _start(path: Path, info: dict[str, Any], start_at: float, audio: int, 
     else:
         boundaries = (*map(float, range(0, math.ceil(duration), SEGMENT_SECONDS)), duration)
         seeks = boundaries[:-1]
+    # Re-evaluate ghosts after the await (atomic with slot check and table update below).
+    vod_ghosts = set() if warm else _ghost_sessions(account, owner, media_id, client_id, keep)
+    hls_ghosts = set() if warm or not client_id else transcode._ghost_hls(account, owner, media_id, client_id, keep)
     # The account's share, checked and taken with the server's in one step (no await between them): its replaced
     # session leaves the table here and is stopped once this one is in. Day 14: a warm switch's own session stays.
-    victim, keep = _victim_kept(account, owner, key, keep)
-    if len(_sessions) - (victim is not None) >= transcode.MAX_HLS_SESSIONS:
+    victim, keep = _victim_kept(account, owner, key, keep, vod_ghosts)
+    if len(_sessions) - len(vod_ghosts) - (victim is not None) >= transcode.MAX_HLS_SESSIONS:
         raise transcode.TranscodeBusy("All native playback sessions are in use; try again shortly")
     session = VodSession(secrets.token_hex(12), path, info, audio, root, boundaries,
-                         max(0.0, min(start_at, duration - 0.1)), seeks, owner=owner, account=account,
-                         size=int(stamp[0]) if stamp else 0,
-                         all_audio=transcode.every_audio(info, all_audio))  # after a missing index made it convert
+                         max(0.0, min(start_at, duration - 0.1)), seeks, owner=owner, client_id=client_id,
+                         account=account, media_id=media_id, size=int(stamp[0]) if stamp else 0,
+                         all_audio=transcode.every_audio(info, all_audio),
+                         exact_start=exact_start)  # after a missing index made it convert
+    stepped: VodSession | None = None
+    ghost_sessions = [_sessions[gid] for gid in vod_ghosts if gid in _sessions]
     if transcode.optional_low(info):
         # Day 9: low of a film auto copies holds one GPU session for the session's life, in this same step (nothing
-        # awaited since the checks above). The replaced session's hold passes on (the same screen's next low); with
-        # none free, NoFreeGpu, and the route plays the copy. Day 19: a CPU low (a NAS without a GPU) holds its slot
-        # (``transcode.CpuHold``) the same way.
+        # awaited since the checks above). The superseded ghost's or replaced session's hold passes on (the same
+        # screen's next low); with none free, NoFreeGpu, and the route plays the copy. Day 19: a CPU low (a NAS
+        # without a GPU) holds its slot (``transcode.CpuHold``) the same way.
         cpu = bool(info.get(transcode.CPU_LOW))
-        held = transcode.move_hold(victim.id, session.id) if victim is not None else None
+        held = None
+        awaited_hls = False
+        for g in ghost_sessions:
+            existing = transcode._gpu_holds.get(g.id)
+            if existing is not None and existing.live and isinstance(existing, transcode.CpuHold) == cpu:
+                held = transcode.move_hold(g.id, session.id)
+                if held is not None:
+                    break
+        if held is None and victim is not None:
+            held = transcode.move_hold(victim.id, session.id)
         if held is None:
             held = transcode.hold_cpu(session.id) if cpu else transcode.hold_encode(session.id)
-        if held is None and _take_own_hold(account, owner, keep, session.id, cpu) is None:
-            # day 10: LOW_KEPT when only the last slot was left
-            raise transcode.NoFreeGpu(transcode.cpu_hold_refusal() if cpu else transcode.hold_refusal())
-    if victim is not None:
-        # Day 16: that screen's film plays on; only when ``_spares`` gave it up (day-16 review: not any pair's).
-        spare = victim.owner != owner and transcode.warm_spare(victim.id, _held(account, keep), owner, PLAYING_SECONDS)
-        if not spare:
-            transcode.replaced("vod", victim.owner, owner)
-        if victim.owner != owner:  # another screen: its player is told why, and this one what it stopped (day 3)
-            transcode.stopped(victim.id, "account")
+        if held is None:
+            # Stop this caller's own encoding Event-HLS ghost(s) before refusing when doing so can free a slot.
+            enc_hls_ghosts = {
+                gid for gid in hls_ghosts
+                if (s := transcode._hls.get(gid)) is not None and s.encoding
+            }
+            if enc_hls_ghosts:
+                gpu_hls_ghosts = {
+                    gid for gid in enc_hls_ghosts
+                    if (s := transcode._hls.get(gid)) is not None and s.process is not None
+                    and s.process.returncode is None
+                    and getattr(s.process, "encoder", gpu.CPU) in gpu.GPU_ENCODERS
+                }
+                gstat = gpu.status()
+                gpu_can_fit = cpu or (
+                    gstat["encode"] and gstat["active"] - len(gpu_hls_ghosts) < gstat["max_sessions"]
+                )
+                if (gpu_can_fit and transcode.encodes_in_use(enc_hls_ghosts) < transcode.max_hls_encodes()
+                        and transcode.leaves_encode_slot(enc_hls_ghosts)):
+                    for gid in list(enc_hls_ghosts):
+                        if gid in transcode._hls:
+                            log.info("hls ghost session superseded by same caller", extra={"session": gid})
+                            await transcode.stop_hls(gid)
+                            awaited_hls = True
+                        hls_ghosts.discard(gid)
+                    held = transcode.hold_cpu(session.id) if cpu else transcode.hold_encode(session.id)
+        if held is None:
+            # Dry-run feasibility before reclaiming any other user's parked Event-HLS encode so a refusal (NVENC
+            # still full or leaves_encode_slot() still False) never destroys parked sessions for nothing.
+            parked_all = transcode._parked_event_encodes()
+            parked_gpu = transcode._parked_gpu_encodes()
+            parked_gpu_ids = {s.id for s in parked_gpu}
+            parked_all_ids = {s.id for s in parked_all}
+            if parked_all:
+                gstat = gpu.status()
+                nvenc_full = not cpu and gstat["encode"] and gstat["active"] >= gstat["max_sessions"]
+                gpu_can_fit = cpu or (
+                    gstat["encode"] and gstat["active"] - len(parked_gpu_ids) < gstat["max_sessions"]
+                )
+                can_reclaim = (
+                    gpu_can_fit
+                    and transcode.encodes_in_use(parked_all_ids) < transcode.max_hls_encodes()
+                    and transcode.leaves_encode_slot(parked_all_ids)
+                )
+                if can_reclaim:
+                    candidates = (
+                        sorted(parked_gpu, key=lambda s: s.last_access)
+                        if nvenc_full
+                        else sorted(parked_all, key=lambda s: (s.id not in parked_gpu_ids, s.last_access))
+                    )
+                    for parked_hls in candidates:
+                        if parked_hls.id in transcode._hls:
+                            log.info("parked hls encode reclaimed for native low", extra={"session": parked_hls.id})
+                            await transcode.stop_hls(parked_hls.id)
+                            awaited_hls = True
+                        held = transcode.hold_cpu(session.id) if cpu else transcode.hold_encode(session.id)
+                        if held is not None:
+                            break
+        if held is None:
+            taken = _take_own_hold(account, owner, keep, session.id, cpu)
+            if taken is None:
+                # day 10: LOW_KEPT when only the last slot was left
+                raise transcode.NoFreeGpu(transcode.cpu_hold_refusal() if cpu else transcode.hold_refusal())
+            stepped, held = taken
+        if awaited_hls:
+            try:
+                vod_ghosts = set() if warm else _ghost_sessions(account, owner, media_id, client_id, keep)
+                victim, keep = _victim_kept(account, owner, key, keep, vod_ghosts)
+                if len(_sessions) - len(vod_ghosts) - (victim is not None) >= transcode.MAX_HLS_SESSIONS:
+                    raise transcode.TranscodeBusy("All native playback sessions are in use; try again shortly")
+                ghost_sessions = [_sessions[gid] for gid in vod_ghosts if gid in _sessions]
+            except BaseException:
+                transcode.drop_hold(session.id)
+                raise
+    unretired: list[VodSession] = []
+    try:
+        for g in ghost_sessions:
+            if _sessions.pop(g.id, None) is not None:
+                unretired.append(g)
+            log.info("native ghost session superseded by same caller", extra={"session": g.id})
+        if victim is not None:
+            # Day 16: that screen's film plays on; only when ``_spares`` gave it up (day-16 review: not any pair's).
+            spare = victim.owner != owner and transcode.warm_spare(victim.id, _held(account, keep, vod_ghosts), owner,
+                                                                   PLAYING_SECONDS)
             if not spare:
-                session.replaced.append(("vod", victim.owner))
-        _sessions.pop(victim.id, None)
-        log.info("native session replaced by another of its account's", extra={"session": victim.id})
-    _sessions[session.id] = session
-    if keep:
-        transcode.end_kept(keep, session.id, heard, stop)  # day 14: at the switch or the bound
-        transcode.warm_paired(keep, session.id)  # day 16 (PT-53): one place of its screen for the others' starts
-    global _reaper
-    if _reaper is None or _reaper.done():
-        _reaper = asyncio.create_task(_reap())
-    if victim is not None:
-        await _end(victim)
+                transcode.replaced("vod", victim.owner, owner)
+            if victim.owner != owner:  # another screen: its player is told why, and this one what it stopped (day 3)
+                transcode.stopped(victim.id, "account")
+                if not spare:
+                    session.replaced.append(("vod", victim.owner))
+            if _sessions.pop(victim.id, None) is not None:
+                unretired.append(victim)
+            log.info("native session replaced by another of its account's", extra={"session": victim.id})
+        _sessions[session.id] = session
+        if keep:
+            transcode.end_kept(keep, session.id, heard, stop)  # day 14: at the switch or the bound
+            transcode.warm_paired(keep, session.id)  # day 16 (PT-53): one place of its screen for the others' starts
+        global _reaper
+        if _reaper is None or _reaper.done():
+            _reaper = asyncio.create_task(_reap())
+        while unretired:
+            old_session = unretired.pop(0)
+            task = asyncio.create_task(_end(old_session))
+            _retiring.add(task)
+            task.add_done_callback(_retiring.discard)
+            await asyncio.shield(task)
+        for gid in list(hls_ghosts):
+            if gid in transcode._hls:
+                log.info("hls ghost session superseded by same caller", extra={"session": gid})
+                await transcode.stop_hls(gid)
+        if stepped is not None:
+            await _stop_run(stepped)
+    except BaseException:
+        for rest in unretired:
+            _retire_sync(rest)
+        unretired.clear()
+        _sessions.pop(session.id, None)
+        transcode.drop_hold(session.id)
+        raise
     return session
 
 
-def _take_own_hold(account: str, owner: str, keep: Collection[str], new_id: str, cpu: bool) -> gpu.Hold | None:
+_START_DEFAULT = _start
+
+
+def _take_own_hold(account: str, owner: str, keep: Collection[str], new_id: str,
+                   cpu: bool) -> tuple[VodSession, gpu.Hold] | None:
     """Day 19 (server 2, docs/STREAMING.md "Day 19: server 2"): this screen's own held ``low`` (not one a warm switch
     plays on) gives its encode slot to the screen's next ``low`` when no other slot may be taken, as an event start
     replaces the screen's own sessions (``transcode.low_refused``'s dry run leaves it out the same way). The old
@@ -558,7 +1394,7 @@ def _take_own_hold(account: str, owner: str, keep: Collection[str], new_id: str,
             moved = transcode.move_hold(old.id, new_id)
             step_down(old.id)
             log.info("native low handed its slot to the same screen's next low", extra={"session": old.id})
-            return moved
+            return (old, moved) if moved is not None else None
     return None
 
 
@@ -592,6 +1428,16 @@ def session_count() -> tuple[int, int]:
     return len(_sessions), sum(1 for s in _sessions.values() if s.run is not None and not s.run.copy)
 
 
+def _record_ended(session: VodSession, run: _Run, ok: bool) -> bool:
+    run.ended_ok = ok
+    if ok:
+        return False
+    transcode.stopped(session.id, "encoder")
+    log.warning("VOD encoder stopped after writing part of the film; the session ends there", extra={
+        "code": run.proc.returncode, "media": session.media_id, "fragments": run.high + 1 - run.start})
+    return True
+
+
 def ended(session: VodSession) -> bool:
     """Did this session's encoder stop with an error after writing fragments (day 5, as ``transcode.encoder_ended``)?
     The fragments it wrote are still served; its /stats and anything that needs a new run answer 404 with
@@ -601,12 +1447,43 @@ def ended(session: VodSession) -> bool:
     run = session.run
     if run is None or run.proc.returncode is None or run.high < run.start or session.closed:
         return False
-    if transcode.ended_well(run.proc, run.directory):
+    if run.ended_ok is not None:
+        return not run.ended_ok
+    return _record_ended(session, run, transcode.ended_well(run.proc, run.directory))
+
+
+async def ended_async(session: VodSession) -> bool:
+    """Async counterpart to :func:`ended`: offloads ``transcode.ended_well`` disk I/O off the event loop."""
+    if transcode._stopped.get(session.id) == "encoder":
+        return True
+    run = session.run
+    if run is None or run.proc.returncode is None or run.high < run.start or session.closed:
         return False
-    transcode.stopped(session.id, "encoder")
-    log.warning("VOD encoder stopped after writing part of the film; the session ends there", extra={
-        "code": run.proc.returncode, "media": session.media_id, "fragments": run.high + 1 - run.start})
-    return True
+    if run.ended_ok is not None:
+        return not run.ended_ok
+    if run.proc.returncode == 0:
+        return _record_ended(session, run, True)
+    if not transcode.status_lost(run.proc):
+        return _record_ended(session, run, False)
+    ok = await asyncio.to_thread(transcode.ended_well, run.proc, run.directory)
+    if session.closed or session.run is not run:
+        return False
+    return _record_ended(session, run, ok)
+
+
+async def manifest_checked(session: VodSession) -> bytes:
+    """Async wrapper for ``session.manifest()`` that checks :func:`ended_async` off the event loop first."""
+    if await ended_async(session) or transcode.low_ended(session.id):
+        raise transcode.HlsSessionNotFound(session.id)
+    return session.manifest()
+
+
+async def stats_checked(session_id: str) -> dict[str, Any] | None:
+    """Async wrapper for :func:`stats` that checks :func:`ended_async` off the event loop first."""
+    movie = _sessions.get(session_id)
+    if movie is None or await ended_async(movie) or transcode.low_ended(session_id):
+        return None
+    return stats(session_id)
 
 
 def stats(session_id: str) -> dict[str, Any] | None:
@@ -638,16 +1515,34 @@ def stats(session_id: str) -> dict[str, Any] | None:
     }
 
 
-def _remember(key: tuple[str, int], fragment: tuple[bytes, bytes]) -> None:
+def _remember(key: tuple[str, int], fragment: tuple[bytes, bytes]) -> bool:
     global _cache_size
     size = sum(map(len, fragment))
     if size > CACHE_BYTES:
-        return
+        return False
+    prev = _cache.pop(key, None)
+    if prev is not None:
+        _cache_size -= sum(map(len, prev))
     _cache[key] = fragment
     _cache_size += size
     while _cache_size > CACHE_BYTES:
-        _, old = _cache.popitem(last=False)
+        old_key, old = _cache.popitem(last=False)
         _cache_size -= sum(map(len, old))
+        owner = _sessions.get(old_key[0])
+        if owner is not None:
+            owner.cached_runs.pop(old_key[1], None)
+    return True
+
+
+def _stream_copies(session: VodSession) -> bool:
+    """True when this session copies both video and audio without re-encoding (deterministic cuts across runs)."""
+    if not session.info.get("copy_video"):
+        return False
+    tracks = session.info.get("audio") or ()
+    if session.all_audio:
+        return all(transcode._audio_copies(a, session.info) and a.get("codec") != "mp3" for a in tracks)
+    audio = tracks[session.audio] if session.audio < len(tracks) else None
+    return audio is None or (transcode._audio_copies(audio, session.info) and audio.get("codec") != "mp3")
 
 
 def _boxes(data: bytes | bytearray, start: int = 0, end: int | None = None):
@@ -743,6 +1638,8 @@ async def _stop_run(session: VodSession) -> None:
         return
     if run.pacer is not None:
         run.pacer.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await run.pacer
     if run.pace is not None:
         run.pace.close()
     if run.proc.returncode is None:
@@ -751,6 +1648,9 @@ async def _stop_run(session: VodSession) -> None:
                 run.proc.send_signal(signal.SIGCONT)
             run.proc.kill()
         await run.proc.wait()
+    elif callable(getattr(run.proc, "wait", None)):
+        with contextlib.suppress(ProcessLookupError):
+            await run.proc.wait()
     await asyncio.to_thread(shutil.rmtree, run.directory, True)
 
 
@@ -780,7 +1680,8 @@ def _run_bytes(session: VodSession) -> int:
         rate = LOW_RATE if transcode.quality(info) == "low" else CONVERTED_RATE
     fragment = duration / (len(bounds) - 1) if duration > 0 else SEGMENT_SECONDS  # copy cuts: keyframe intervals
     each = rate / 8 * fragment
-    return int(each * RUN_FRAGMENTS + (FILM_READ_RATE * PACE_LOOK_SECONDS if copy else each))
+    fragments = RUN_FRAGMENTS - START_BACK if session.exact_start else RUN_FRAGMENTS
+    return int(each * fragments + (FILM_READ_RATE * PACE_LOOK_SECONDS if copy else each))
 
 
 def _run_budget(root: Path) -> int:
@@ -910,11 +1811,14 @@ async def _start_run(session: VodSession, index: int, asked: int | None = None) 
         raise StartLimited(retry)
     await _stop_run(session)
     session.began = True
-    # Fragments of an earlier run must never be spliced next to this run's: a restarted encoder
-    # places cuts up to a frame (and an AAC frame) differently, which broke audio after seeks.
-    global _cache_size
-    for key in [key for key in _cache if key[0] == session.id]:
-        _cache_size -= sum(map(len, _cache.pop(key)))
+    # Pure stream-copy runs (copied video + copied audio) keep distant cached fragments in LRU across seeks for
+    # instant scrub-back. Runs that re-encode video or AAC audio place frame/priming boundaries differently per
+    # encoder start, so drop earlier runs' cached fragments to prevent 21-27 ms AVPlayer splice seams.
+    if not _stream_copies(session):
+        global _cache_size
+        for key in [key for key in _cache if key[0] == session.id]:
+            _cache_size -= sum(map(len, _cache.pop(key)))
+        session.cached_runs.clear()
     directory = session.root / session.id / f"run{index:05d}"
     await _reserve_run(session)  # day 11: its bytes on /hls, taken before its encoder starts
     # Day 11 review: the folder after the reservation, which raises for a session ``_end`` closed while this waited
@@ -935,6 +1839,7 @@ async def _start_run(session: VodSession, index: int, asked: int | None = None) 
         raise transcode.HlsSessionNotFound(session.id)
     copy = bool(session.info["copy_video"])
     begin = session.seeks[index] if copy else session.boundaries[index]
+    await transcode.ensure_segment_options_flag()
 
     def build(encoder: str, stage: str = transcode.AUDIO_STAGES[0]) -> list[str]:
         # Keyframes on the fragment grid make each cut independently decodable where the playlist says,
@@ -976,6 +1881,9 @@ async def _start_run(session: VodSession, index: int, asked: int | None = None) 
     try:
         # Day 11: a film whose cuda run lost its picture skips cuda from then on (``transcode.mark_cuda_lost``).
         chain = await transcode.encoders(session.info, session.path)
+        if session.closed:
+            await asyncio.to_thread(shutil.rmtree, directory, True)
+            raise transcode.HlsSessionNotFound(session.id)
         marks = {"picture_out": lambda: transcode.mark_cuda_lost(session.path)} if gpu.CUDA in chain else {}
         proc = await transcode.Conversion(chain, build, produced, label=session.path.name,
                                           stages=transcode.audio_stages(session.info), **gpu_only, **marks).start()
@@ -997,8 +1905,15 @@ async def _start_run(session: VodSession, index: int, asked: int | None = None) 
         # under the session's key, and the old run's late pacer ``finally`` popped it (``cpu_spare`` then missed it).
         run.pace = transcode.CpuPace(f"vod:{session.id}:{id(run):x}", session.info, proc)
     session.run = run
-    if session.closed or session.id not in _runs:  # ended while it started (``_end`` found no run to stop then)
+    if session.closed or session.id not in _runs or transcode.low_ended(session.id):
         await _stop_run(session)
+        if transcode.low_ended(session.id) and not session.closed:
+            raise vod_diagnostics.unavailable(
+                "The NAS couldn't keep up with the lower quality"
+                if session.info.get(transcode.CPU_LOW) else
+                "The graphics card couldn't go on with the lower quality",
+                Reason.LOW_UNAVAILABLE,
+            )
         raise transcode.HlsSessionNotFound(session.id)
     run.pacer = asyncio.create_task(_pace(session, run))
     _runs.move_to_end(session.id)
@@ -1094,6 +2009,40 @@ def _scan(session: VodSession, run: _Run) -> None:
         _scan_locked(session, run)
 
 
+def _first_times_file(init: bytes, path: Path) -> tuple[float, float]:
+    """Read only up to the first ``moof`` box from ``path`` (typically a few KB) instead of the whole 5-50 MB GOP."""
+    try:
+        with path.open("rb") as fh:
+            for _ in range(32):
+                head = fh.read(8)
+                if len(head) < 8:
+                    break
+                size = int.from_bytes(head[:4], "big")
+                kind = head[4:8]
+                header = 8
+                if size == 1:
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = int.from_bytes(ext, "big")
+                    head += ext
+                    header = 16
+                elif size == 0:
+                    break
+                if size < header:
+                    break
+                payload_size = size - header
+                if kind == b"moof" and payload_size <= 4 * 1024 * 1024:
+                    payload = fh.read(payload_size)
+                    if len(payload) == payload_size:
+                        return _first_times(init, head + payload)
+                    break
+                fh.seek(payload_size, os.SEEK_CUR)
+    except (OSError, ValueError):
+        pass
+    return _first_times(init, path.read_bytes())
+
+
 def _scan_locked(session: VodSession, run: _Run) -> None:
     boundaries = session.boundaries
     if not run.copy:
@@ -1115,11 +2064,14 @@ def _scan_locked(session: VodSession, run: _Run) -> None:
         offset = span[0] if span else None
         if offset is None and listed is not None and run.proc.returncode is None:
             break  # visible a moment before ffmpeg lists it: the next scan places it, keeping the pieces in order
-        # No readable playlist (not written yet, or unparseable) or a stopped encoder: display time from the piece.
-        decode, shown = _first_times(run.init, item.read_bytes())
-        if run.base is None:  # the run begins at its indexed keyframe
-            run.base = boundaries[run.start] - decode
-            run.shift = boundaries[run.start] - shown
+        # Only parse the GOP header when calibrating run.base/run.shift (first GOP) or falling back without a playlist;
+        # once offset is known on >99% of GOPs, skip reading the 5-50 MB GOP file completely.
+        shown = 0.0
+        if run.base is None or offset is None:
+            decode, shown = _first_times_file(run.init, item)
+            if run.base is None:  # the run begins at its indexed keyframe
+                run.base = boundaries[run.start] - decode
+                run.shift = boundaries[run.start] - shown
         # Pieces are placed by keyframe display time, as the index is. Decode time put the piece of media 78401's
         # keyframe at 1043.000 s 0.209 s early, beyond the 20 ms tolerance: it joined the fragment before (7.9 MB,
         # 16.8 s instead of 10.4 s) and its own fragment had nothing, a silent 422 the iPhone played over.
@@ -1158,8 +2110,32 @@ async def _pace(session: VodSession, run: _Run) -> None:
             run.pace.close()
 
 
+def _wake_run(session: VodSession, run: _Run) -> None:
+    """Send immediate SIGCONT when a paused VOD encoder needs to resume ahead of ``session.wanted``."""
+    if run.paused and run.proc.returncode is None and run.high - session.wanted <= RUN_AHEAD:
+        send = getattr(run.proc, "send_signal", None)
+        if callable(send):
+            with contextlib.suppress(ProcessLookupError):
+                send(signal.SIGCONT)
+        run.paused = False
+
+
+def _read_fragment_media(session: VodSession, run: _Run, index: int, end: float) -> tuple[bytes, bytes, float]:
+    """Blocking worker: read init (if needed) and assemble raw fragment media off the event loop."""
+    if run.init is None:
+        run.init = _read_init(run.directory)
+    if run.copy:
+        with run.scan_lock:
+            parts = [path for at, path in run.gops if session.boundaries[index] - 0.02 <= at < end]
+        media = b"".join(_without_index(path.read_bytes()) for path in parts)
+        offset = run.base if run.base is not None else 0.0
+    else:
+        media = (run.directory / _fragment_name(index)).read_bytes()
+        offset = session.boundaries[run.start]
+    return run.init, media, offset
+
+
 async def _from_run(session: VodSession, index: int, again: bool = True) -> tuple[bytes, bytes]:
-    session.wanted = index  # the pacer keeps the encoder a bounded distance ahead of this
     async with session.run_lock:
         run = session.run
         if run is not None:
@@ -1171,7 +2147,7 @@ async def _from_run(session: VodSession, index: int, again: bool = True) -> tupl
                     or index > max(run.high, run.start) + 3):
                 run = None
         if run is None:
-            if ended(session):  # its encoder stopped after writing part of the film (day 5): no new run here
+            if await ended_async(session):  # encoder stopped after writing part of the film (day 5): no new run
                 raise transcode.HlsSessionNotFound(session.id)
             if transcode.low_ended(session.id):  # day 9: its low ended for want of the GPU: no new run either
                 # Day 19: or its CPU low couldn't keep real time
@@ -1179,8 +2155,12 @@ async def _from_run(session: VodSession, index: int, again: bool = True) -> tupl
                                                   if session.info.get(transcode.CPU_LOW) else
                                                   "The graphics card couldn't go on with the lower quality",
                                                   Reason.LOW_UNAVAILABLE)
+            session.wanted = index
             back = _start_back(session, index)
             run = await _start_run(session, back, index if back < index else None)
+        else:
+            session.wanted = max(session.wanted, index)
+            _wake_run(session, run)
     deadline = time.monotonic() + WORK_TIMEOUT
     while True:
         if session.closed:
@@ -1190,8 +2170,13 @@ async def _from_run(session: VodSession, index: int, again: bool = True) -> tupl
         await asyncio.to_thread(_scan, session, run)
         if run.high >= index:
             break
-        if run.proc.returncode is not None and not await asyncio.to_thread(transcode.ended_well, run.proc,
-                                                                            run.directory):
+        _wake_run(session, run)
+        # Day 37 audit (docs/STREAMING.md): a seek's ``_stop_run`` can kill this run during either await here. Its -9
+        # is no encoder failure, so the run's identity is asked again after each await before an exit counts as one.
+        if run.proc.returncode is not None and session.run is run and not await asyncio.to_thread(
+                transcode.ended_well, run.proc, run.directory):
+            if session.closed or session.run is not run:
+                continue  # the loop's top says why: the session closed, or playback moved
             log.warning("VOD encoder stopped before a fragment", extra={
                 "code": run.proc.returncode, "media": session.media_id, "path": session.path.name,
                 "fragment": index, "stderr": run.proc.stderr_tail.strip()[-300:]})
@@ -1208,20 +2193,11 @@ async def _from_run(session: VodSession, index: int, again: bool = True) -> tupl
         await asyncio.sleep(0.05)
     end = session.boundaries[index + 1] - 0.02
     try:
-        if run.init is None:
-            run.init = await asyncio.to_thread(_read_init, run.directory)
-        if run.copy:
-            with run.scan_lock:
-                parts = [path for at, path in run.gops if session.boundaries[index] - 0.02 <= at < end]
-            media = b"".join([_without_index(await asyncio.to_thread(path.read_bytes)) for path in parts])
-            offset = run.base
-        else:
-            parts = [run.directory / _fragment_name(index)]
-            media = await asyncio.to_thread(parts[0].read_bytes)
-            # Decode times run from the encoder's start; place them on the movie clock.
-            offset = session.boundaries[run.start]
+        init, media, offset = await asyncio.to_thread(_read_fragment_media, session, run, index, end)
     except OSError as exc:
         raise transcode.TranscodePending("This part is still preparing; retry shortly") from exc
+    if session.run is not run:  # #507 review m5: a seek during the read; its retry would start over the seek's run
+        raise transcode.TranscodePending("Playback moved to another part; retry shortly")
     if not media:
         # Never expected (pieces sit at their keyframe's display time, and the index boundaries are those times),
         # but said out loud: this was a silent 422 that made the iPhone start a second encoder over the gap. A run
@@ -1239,23 +2215,30 @@ async def _from_run(session: VodSession, index: int, again: bool = True) -> tupl
                     await _start_run(session, index)
             return await _from_run(session, index, again=False)
         raise vod_diagnostics.unavailable("This part of the movie could not be converted", Reason.MEDIA_EMPTY,
-                                          init_bytes=len(run.init), media_bytes=0)
+                                          init_bytes=len(init), media_bytes=0)
     if len(media) >= MAX_FRAGMENT_BYTES:
         raise vod_diagnostics.unavailable("This movie's bitrate exceeds the fragment limit", Reason.FRAGMENT_LIMIT,
-                                          init_bytes=len(run.init), media_bytes=len(media))
+                                          init_bytes=len(init), media_bytes=len(media))
     try:
-        fragment = (run.init, _movie_timestamps(run.init, media, offset))
+        rewritten = await asyncio.to_thread(_movie_timestamps, init, media, offset)
+        fragment = (init, rewritten)
     except transcode.TranscodeUnavailable as exc:
-        vod_diagnostics.sizes(exc, len(run.init), len(media))
+        vod_diagnostics.sizes(exc, len(init), len(media))
         raise
 
-    def tidy():  # served and skipped output leaves RAM; the LRU keeps recent fragments
-        run.keep.discard(index)
-        bounds = session.boundaries
-        kept = [(bounds[k] - 0.02, bounds[k + 1] - 0.02) for k in run.keep]  # START_BACK's, not served yet
+    pending = {k for k in session.pending if k != index}
+    run.keep.discard(index)
+    safe_index = min([index, *(k - 1 for k in pending)])
+    kept_indices = frozenset(run.keep | pending)
+    bounds = session.boundaries
+    kept = tuple((bounds[k] - 0.02, bounds[k + 1] - 0.02) for k in kept_indices)
+    safe_end = bounds[safe_index + 1] - 0.02 if safe_index >= 0 else -math.inf
+    if safe_index >= 0:
+        run.tidied = max(run.tidied, safe_index)
 
+    def tidy():  # served and skipped output leaves RAM; the LRU keeps recent fragments
         def gone(at: float) -> bool:
-            return at < end and not any(lo <= at < hi for lo, hi in kept)
+            return at < safe_end and not any(lo <= at < hi for lo, hi in kept)
 
         if run.copy:
             with run.scan_lock:
@@ -1266,21 +2249,21 @@ async def _from_run(session: VodSession, index: int, again: bool = True) -> tupl
             for item in run.directory.glob("seg*.m4s"):
                 with contextlib.suppress(ValueError, OSError):
                     number = int(item.name[3:8])
-                    if number <= index and number not in run.keep:
+                    if number <= safe_index and number not in kept_indices:
                         item.unlink()
-        run.tidied = max(run.tidied, index)
     await asyncio.to_thread(tidy)
-    if not session.closed:
-        _remember((session.id, index), fragment)
+    if not session.closed and session.run is run and _remember((session.id, index), fragment):
+        session.cached_runs[index] = run.token
     return fragment
 
 
 def _start_back(session: VodSession, index: int) -> int:
     """Where a new encoder for ``index`` starts: START_BACK fragments earlier for the session's first encoder when it
     is asked first for the fragment its resume point (``start``, EXT-X-START) falls in (day 6: Apple's player then
-    asks for the two before it); else ``index``, as before. A session from the beginning, a seek, a restart after an
-    eviction and a retry start where they are asked."""
-    if session.began or session.start <= 0:
+    asks for the two before it); else ``index``, as before. A session from the beginning, an ``exact_start``
+    forward-only client (Slice 4: hls.js greedy), a seek, a restart after an eviction and a retry start where they
+    are asked."""
+    if session.exact_start or session.began or session.start <= 0:
         return index
     first = max(0, bisect.bisect_right(session.boundaries, session.start) - 1)
     return max(0, index - START_BACK) if index == first else index
@@ -1331,12 +2314,23 @@ async def file(session: VodSession, name: str, ahead: bool = False, probe: bool 
     index = int(match[2])
     if index >= len(session.boundaries) - 1 or session.closed:
         raise transcode.HlsSessionNotFound(name)
-    session.wanted = index
     key = (session.id, index)
     fragment = _cache.get(key)
+    # Never splice a stale cached fragment from an earlier run onto an active run's forward stream (any index >=
+    # active.start, even prefetches far ahead) or across re-encoded runs on scrub-back.
+    active = session.run
+    if (fragment is not None and active is not None and index in session.cached_runs
+            and session.cached_runs[index] != active.token
+            and (index >= active.start or not _stream_copies(session))):
+        fragment = None
     if fragment is not None:
         _cache.move_to_end(key)
+        # Do not regress session.wanted on cache hits or out-of-order init requests.
+        if match[1] == "seg" and index > session.wanted:
+            session.wanted = index
     else:
+        if match[1] == "seg" or index > session.wanted:
+            session.wanted = max(session.wanted, index) if active is not None else index
         if ahead and starting(session.id):
             raise AheadYield("Someone is starting a film; downloading ahead resumes shortly")
         task = _queue(session, index)
@@ -1381,7 +2375,7 @@ async def park(session_id: str) -> bool:
     if session is None:
         return False
     expires = session.expires
-    keep = not ended(session) and not transcode.low_ended(session_id) and time.monotonic() < expires
+    keep = not await ended_async(session) and not transcode.low_ended(session_id) and time.monotonic() < expires
     if keep:
         # Day 10, PT-32 (docs/SECURITY.md "Day 10: PT-28 to PT-32"): filed before the await, so a stop (DELETE) or a
         # revoke (sign-out, account change) while its encoder and files go finds it here and wins. Not revivable, and
@@ -1413,37 +2407,119 @@ async def park(session_id: str) -> bool:
 
 
 def parked(session_id: str) -> VodSession | None:
-    """A parked session (its record: no encoder, no places), for the playback-token check of ``_hls_access``."""
-    return _parked.get(session_id)
+    """A parked session (its record: no encoder, no places), for the playback-token check of ``_hls_access``.
+
+    Returns None while a session is still mid-``park()`` teardown (``_PARKING``) so callers never observe a
+    half-parked record before ``_end()`` finishes removing its files.
+    """
+    session = _parked.get(session_id)
+    return session if session is not None and session.expires != _PARKING else None
+
+
+def _same_revive_owner(old: VodSession, victim: VodSession) -> bool:
+    """Whether ``victim`` is this same caller's own slot blocker that ``revive`` may supersede. Day 37 audit: never one
+    its player has fetched from since the parked session was last asked for: that is the session the window plays
+    now, and the request reviving the old one is stale (an old player's late fragment, a probe from before)."""
+    if victim.served and victim.last_fragment > old.last_access:
+        return False
+    return transcode.is_ghost(
+        account=old.account,
+        signin=old.owner,
+        media_id=old.media_id,
+        client_id=old.client_id,
+        session_account=victim.account,
+        session_signin=victim.owner,
+        session_media_id=victim.media_id,
+        session_client_id=victim.client_id,
+    )
+
+
+def _retire_sync(session: VodSession) -> None:
+    """Tear down a session already popped from ``_sessions`` from synchronous ``revive``."""
+    session.closed = True
+    transcode.remember_ended(session.id, session.account)
+    run = session.run
+    if run is not None and run.proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            run.proc.kill()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        task = loop.create_task(_end(session))
+        _retiring.add(task)
+        task.add_done_callback(_retiring.discard)
+        return
+    transcode.drop_hold(session.id)
+    for task in list(session.pending.values()):
+        task.cancel()
+    session.cached_runs.clear()
+    global _cache_size
+    for key in list(_cache):
+        if key[0] == session.id:
+            _cache_size -= sum(map(len, _cache.pop(key)))
+    shutil.rmtree(session.root / session.id, ignore_errors=True)
 
 
 def revive(session_id: str, *, token: str = "", account: str = "") -> VodSession | None:
     """Day 9: a parked session back under its own id, as it was (film, timeline, soundtrack, quality, token), for a
     request with its playback token or from its account. None when it isn't parked, the request isn't its own, or it
     would need a place someone else holds: the server's sessions are full, its account plays on as many other screens
-    as it may (it never stops another screen: ``transcode.account_room`` must find room), or its ``low`` finds no GPU
-    session free. The request then gets the 404 of an ended session, and the player starts a new one, as before.
-    Nothing is awaited, so the checks and the revival are one step."""
+    as it may (it never stops another screen: only its own owner's ghost slot blocker may be superseded), or its
+    ``low`` finds no GPU session free. The request then gets the 404 of an ended session, and the player starts a new
+    one, as before. Nothing is awaited, so the checks and the revival are one step."""
     old = _parked.get(session_id)
     now = time.monotonic()
     if old is None or now >= old.expires:
         return None
     if not ((token and old.authorized(token)) or (account and account == old.account)):
         return None
-    if len(_sessions) >= transcode.MAX_HLS_SESSIONS:
-        return None
+    self_ghosts: list[VodSession] = []
+    gone: set[str] = set()
     try:
-        if _account_victim(old.account, old.owner) is not None:
-            return None
+        while (victim := _account_victim(old.account, old.owner, gone=gone)) is not None:
+            if not _same_revive_owner(old, victim):
+                return None
+            gone.add(victim.id)
+            self_ghosts.append(victim)
     except (transcode.TranscodeBusy, transcode.AccountLimit):
         return None
+    if len(_sessions) - len(gone) >= transcode.MAX_HLS_SESSIONS:
+        own_live = [s for s in _sessions.values() if s.id not in gone and _same_revive_owner(old, s)]
+        if not own_live:
+            return None
+        chosen = min(own_live, key=lambda s: (s.last_fragment, s.created))
+        gone.add(chosen.id)
+        self_ghosts.append(chosen)
     session = replace(old, last_access=now, pending={}, closed=False, run=None, run_lock=asyncio.Lock(), created=now,
                       served=0, retried=set(), replaced=[], served_bytes=0, served_seconds=0.0,
-                      resume="revived")  # last_fragment kept; day-14 review: its first run is no new start
-    hold = transcode.hold_cpu if session.info.get(transcode.CPU_LOW) else transcode.hold_encode  # day 19: a CPU low's
-    if transcode.optional_low(session.info) and hold(session.id) is None:
-        return None
+                      resume="revived", cached_runs={})  # last_fragment kept; day-14 review: first run is no new start
+    if transcode.optional_low(session.info):
+        cpu = bool(session.info.get(transcode.CPU_LOW))
+        held = None
+        for g in self_ghosts:
+            existing = transcode._gpu_holds.get(g.id)
+            running = (
+                (g.run is not None and g.run.proc.returncode is None)
+                or bool(g.pending)
+                or g.run_lock.locked()
+                or g.id in _runs
+            )
+            if (existing is not None and existing.live and not existing.busy and not running
+                    and isinstance(existing, transcode.CpuHold) == cpu):
+                held = transcode.move_hold(g.id, session.id)
+                if held is not None:
+                    break
+        if held is None:
+            hold = transcode.hold_cpu if cpu else transcode.hold_encode  # day 19: a CPU low's
+            if hold(session.id) is None:
+                return None
     del _parked[session_id]
+    for g in self_ghosts:
+        _sessions.pop(g.id, None)
+        log.info("native ghost session superseded by revival of same owner", extra={"session": g.id})
+        _retire_sync(g)
     _sessions[session.id] = session
     if transcode.optional_low(session.info):
         transcode.forget_parked(session.owner)  # day 11: its low plays again; nothing to explain
@@ -1465,6 +2541,7 @@ async def _end(session: VodSession) -> None:
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    session.cached_runs.clear()
     global _cache_size
     for key in list(_cache):
         if key[0] == session_id:
@@ -1479,6 +2556,8 @@ async def stop_all() -> None:
             await _reaper
     for session_id in list(_sessions):
         await stop(session_id)
+    if _retiring:
+        await asyncio.gather(*list(_retiring), return_exceptions=True)
     _parked.clear()
 
 

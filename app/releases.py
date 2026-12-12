@@ -21,6 +21,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Iterable
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -692,15 +693,168 @@ def altered(r: dict[str, Any], prefer: str = "balanced", runtime: str = "") -> b
     return rate is not None and rate > HUGE_MBPS
 
 
+_MIB = 1024 * 1024
+_GIB = 1024 * _MIB
+# Standard BitTorrent creator piece-size thresholds (total torrent bytes -> power-of-2 piece length).
+_PIECE_THRESHOLDS: tuple[tuple[int, int], ...] = (
+    (512 * _MIB, 512 * 1024),
+    (1 * _GIB, 1 * _MIB),
+    (4 * _GIB, 2 * _MIB),
+    (8 * _GIB, 4 * _MIB),
+    (16 * _GIB, 8 * _MIB),
+    (32 * _GIB, 16 * _MIB),
+)
+_MAX_ESTIMATED_PIECE = 32 * _MIB
+GIANT_PIECE_BYTES = 16 * _MIB  # >= 16 MiB pieces force 48-96 MiB minimum opening + tail downloads
+PIECE_CACHE_MAX = 512  # strictly bounded in-memory LRU: info_hash -> observed piece_length (bytes)
+_HASH_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_piece_sizes: OrderedDict[str, int] = OrderedDict()
+
+
+def note_piece_size(digest: str | None, piece_bytes: int | None) -> None:
+    """Record an observed real torrent piece_length (bytes) for ``digest`` in a bounded in-memory LRU.
+    Only called from real household torrent metadata (never private browsing warms)."""
+    if not isinstance(digest, str) or isinstance(piece_bytes, bool) or not isinstance(piece_bytes, int):
+        return
+    if piece_bytes <= 0:
+        return
+    key = digest.strip().lower()
+    if not _HASH_RE.fullmatch(key):
+        return
+    _piece_sizes[key] = piece_bytes
+    _piece_sizes.move_to_end(key)
+    while len(_piece_sizes) > PIECE_CACHE_MAX:
+        _piece_sizes.popitem(last=False)
+
+
+def learned_piece_bytes(digest: str | None) -> int | None:
+    """Previously observed real piece_length (bytes) for ``digest``, or None."""
+    if not isinstance(digest, str):
+        return None
+    key = digest.strip().lower()
+    value = _piece_sizes.get(key)
+    if value is not None:
+        _piece_sizes.move_to_end(key)
+    return value
+
+
+def _release_hash(r: dict[str, Any]) -> str | None:
+    """Validated lowercase hex info_hash for ``r``, if any (never titles or paths)."""
+    for candidate in (r.get("info_hash"), info_hash(r.get("magnet_url")), r.get("key")):
+        if isinstance(candidate, str):
+            key = candidate.strip().lower()
+            if _HASH_RE.fullmatch(key):
+                return key
+    return None
+
+
+def _explicit_piece_bytes(r: dict[str, Any]) -> int | None:
+    """Explicit positive integer piece length on ``r``, if any (ignoring booleans and non-integers)."""
+    for key in ("piece_length", "piece_size"):
+        value = r.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def _known_piece_bytes(r: dict[str, Any]) -> int | None:
+    """Explicit piece length on ``r``, else a previously observed real piece length for its info_hash."""
+    if (explicit := _explicit_piece_bytes(r)) is not None:
+        return explicit
+    return learned_piece_bytes(_release_hash(r))
+
+
+def torrent_size_bytes(r: dict[str, Any]) -> int | None:
+    """Total torrent byte size (whole season/series pack size when derived from a pack, else ``size_bytes``)."""
+    pack = r.get("pack")
+    if isinstance(pack, dict):
+        psize = pack.get("size_bytes")
+        if isinstance(psize, int) and not isinstance(psize, bool) and psize > 0:
+            return psize
+    size = r.get("size_bytes")
+    if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+        return size
+    return None
+
+
+def estimated_piece_bytes(r: dict[str, Any]) -> int | None:
+    """Explicit or learned torrent piece length when known, else the standard BitTorrent creator estimate."""
+    if (known := _known_piece_bytes(r)) is not None:
+        return known
+    total = torrent_size_bytes(r)
+    if total is None or total <= 0:
+        return None
+    for ceiling, piece in _PIECE_THRESHOLDS:
+        if total <= ceiling:
+            return piece
+    return _MAX_ESTIMATED_PIECE
+
+
+def _is_pack(r: dict[str, Any]) -> bool:
+    return bool(r.get("pack")) or r.get("kind") in {"season", "series"}
+
+
+def _is_multi_season(r: dict[str, Any]) -> bool:
+    return r.get("kind") == "series" or len(r.get("seasons") or ()) > 1
+
+
+def _pack_tier(r: dict[str, Any]) -> int:
+    """Opening-overhead tier: 0 for single files (<16 MiB pieces), 1 for compact single-season packs (<=8 MiB pieces),
+    2 for giant (>=16 MiB pieces) or multi-season packs."""
+    if not _is_pack(r):
+        known = _known_piece_bytes(r)
+        return 2 if (known is not None and known >= GIANT_PIECE_BYTES) else 0
+    piece = estimated_piece_bytes(r)
+    if _is_multi_season(r) or (piece is not None and piece >= GIANT_PIECE_BYTES):
+        return 2
+    return 1
+
+
+def _pack_overhead_bytes(r: dict[str, Any]) -> int:
+    """Size-equivalent opening penalty for packs and giant-piece torrents. Single movies/episodes without known
+    >=16 MiB piece metadata get 0 (preserving ``test_balanced_is_todays_ranking``)."""
+    known_piece = _known_piece_bytes(r)
+    if not _is_pack(r):
+        if known_piece is None or known_piece < GIANT_PIECE_BYTES:
+            return 0
+        return int((16.0 if known_piece >= 32 * _MIB else 6.0) * _GIB)
+    piece = estimated_piece_bytes(r)
+    if piece is None:
+        overhead = 3.0 * _GIB
+    elif piece <= 2 * _MIB:
+        overhead = 1.0 * _GIB
+    elif piece <= 4 * _MIB:
+        overhead = 1.5 * _GIB
+    elif piece <= 8 * _MIB:
+        overhead = 3.0 * _GIB
+    elif piece <= 16 * _MIB:
+        overhead = 6.5 * _GIB
+    else:
+        overhead = 16.5 * _GIB
+    if _is_multi_season(r):
+        overhead += 8.0 * _GIB
+    return int(overhead)
+
+
+def effective_start_size(r: dict[str, Any]) -> int | None:
+    """File size plus pack/piece-overhead penalty for fast-opening copy ranking (None when size is unknown)."""
+    size = r.get("size_bytes")
+    if size is None or size <= 0:
+        return None
+    return int(size) + _pack_overhead_bytes(r)
+
+
 def _pick_order(r: dict[str, Any], original: str | None, prefer: str = "balanced",
                 ours: str | None = None) -> tuple[bool, bool, bool, int]:
-    """Watchable language first, then someone sharing it, then 5+ sharing, then the smallest file. Day 31 (``prefer``,
-    ``ours``: Settings' Get & play preferences, ``preferences``): the last place is the most shared, or the biggest file
-    (best quality), instead; a copy tagged with the household's language (``ours``) is watchable too."""
+    """Watchable language first, then someone sharing it, then 5+ sharing, then the smallest opening-weighted file.
+    Day 31 (``prefer``, ``ours``: Settings' Get & play preferences, ``preferences``): the last place is the most
+    shared, or the biggest file (best quality), instead; a copy tagged with the household's language (``ours``) is
+    watchable too. Slice 2: giant multi-season/16-32 MiB-piece packs are penalized against comparable single-episode
+    and compact-pack releases in balanced/smaller modes."""
     seeds = r["seeders"]
     understood = r["english"] or (original is not None and original in r.get("languages", [])) or (
         ours is not None and ours in r.get("languages", []))
-    size = r["size_bytes"] or 1 << 62
+    size = effective_start_size(r) or 1 << 62
     last = -(seeds or 0) if prefer == "seeders" else -(r["size_bytes"] or 0) if prefer == "quality" else size
     return (not understood, seeds == 0, not (seeds or 0) >= GOOD_SEEDERS, last)
 
@@ -872,8 +1026,8 @@ def _lead(choices: list[dict[str, Any]], best: dict[str, Any], original: str | N
     choice, why = best, "tier"
     if pool:
         c, r, gains = max(pool, key=lambda p: (min(p[1]["seeders"] or 0, HEALTHY_SEEDERS), -start_cost(p[1]),
-                                                -RESOLUTION_PREFERENCE.index(p[0]["tier"]), p[1]["seeders"] or 0,
-                                                p[0] is best))
+                                                -RESOLUTION_PREFERENCE.index(p[0]["tier"]), -_pack_tier(p[1]),
+                                                p[1]["seeders"] or 0, p[0] is best))
         choice, why = _promote(c, r), "+".join(gains)
     choice["why"] = why
     if slow:
@@ -907,7 +1061,7 @@ def _play_key(r: dict[str, Any], original: str | None, prefer: str = "balanced",
     seeds = r["seeders"]
     weak = seeds is not None and seeds < WEAK_SEEDERS
     share = 2 if weak else 1 if seeds is None else 0
-    size = r["size_bytes"]
+    size = r["size_bytes"] if prefer == "quality" else effective_start_size(r)
     cost, more = start_cost(r), -seeds if weak else 0
     if prefer == "seeders":
         cost, more = -(seeds or 0), cost

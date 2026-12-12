@@ -66,7 +66,7 @@ ACTIONS: dict[str, tuple[str, bool, bool]] = {
 READS = {"update-check": ("checked for an update", False, False)}
 NAMES = frozenset(ACTIONS) | frozenset(READS)
 VERBS = {"update-app": "update", "undo-update": "undo", "update-check": "check"}
-KINDS = ("library_held", "downloads_stopped", "downloads_disk_low", "data_disk_low", "key_dead")
+KINDS = ("library_held", "downloads_stopped", "downloads_disk_low", "data_disk_low", "key_dead", "source_failing")
 
 _checking = threading.Lock()
 
@@ -202,6 +202,22 @@ def answer(action: str, runner: Runner, **kwargs: Any) -> dict[str, Any]:
 # ----- the Settings notes, for the watchdog's alert-only rules
 
 
+def _read_notes_file(folder: Path, now: float) -> set[str] | None:
+    """The kinds from a fresh ``health-notes.json``; None when the file is absent, unreadable or stale."""
+    data = _read_json(folder / NOTES_FILE)
+    if data and now - float(data.get("at") or 0) <= NOTES_FRESH:
+        return {str(n.get("kind")) for n in data.get("notes") or [] if isinstance(n, dict)} & set(KINDS)
+    return None
+
+
+def _data_disk_low(folder: Path) -> bool:
+    try:
+        st = os.statvfs(folder)
+        return st.f_bavail * st.f_frsize < DATA_FLOOR
+    except OSError:
+        return False
+
+
 def notes(app_db: str | None = None, *, now: float | None = None) -> set[str] | None:
     """The kinds of note the app has now (``health-notes.json`` beside its database), plus ``data_disk_low`` measured
     here. None when nothing can be told (no database named, or no fresh file and the disk is fine)."""
@@ -210,23 +226,28 @@ def notes(app_db: str | None = None, *, now: float | None = None) -> set[str] | 
         return None
     folder = Path(path).parent
     now = time.time() if now is None else now
-    data = _read_json(folder / NOTES_FILE)
-    kinds: set[str] | None = None
-    if data and now - float(data.get("at") or 0) <= NOTES_FRESH:
-        kinds = {str(n.get("kind")) for n in data.get("notes") or [] if isinstance(n, dict)} & set(KINDS)
-    try:
-        st = os.statvfs(folder)
-        if st.f_bavail * st.f_frsize < DATA_FLOOR:
-            kinds = (kinds or set()) | {"data_disk_low"}
-    except OSError:
-        pass
+    kinds = _read_notes_file(folder, now)
+    if _data_disk_low(folder):
+        kinds = (kinds or set()) | {"data_disk_low"}
     return kinds
 
 
-def app_note(reading: Any, cond: dict[str, Any]) -> bool | None:
-    """The signal ``app_note``: is the note ``cond["kind"]`` up now? (None: can't tell, which a rule reads as fine.)"""
-    found = notes()
-    return None if found is None else cond.get("kind") in found
+def app_note(reading: Any, cond: dict[str, Any], *, app_db: str | None = None, now: float | None = None) -> bool | None:
+    """The signal ``app_note``: is the note ``cond["kind"]`` up now? (None: can't tell, which a rule reads as fine,
+    and never triggers a recovered alert.) When ``health-notes.json`` is absent or stale, only ``data_disk_low`` is
+    measured directly here; every other kind returns None even when the data disk is low (#480 review)."""
+    kind = cond.get("kind")
+    path = app_db if app_db is not None else os.environ.get("CLEARSTREAM_HELPER_APP_DB", "")
+    if not path:
+        return None
+    folder = Path(path).parent
+    at = time.time() if now is None else now
+    from_file = _read_notes_file(folder, at)
+    if kind == "data_disk_low":
+        if _data_disk_low(folder):
+            return True
+        return None if from_file is None else ("data_disk_low" in from_file)
+    return None if from_file is None else (kind in from_file)
 
 
 _TEXTS = {
@@ -244,6 +265,15 @@ _TEXTS = {
                       "free some space on it."),
     "key_dead": ("Clearstream: a connector key stopped working",
                  "A connector key stopped working (subtitles or artwork). Update it in Settings > Connectors."),
+    # Day 34 (app/sourcehealth.py): a source behind Rackett failed 3 times in a row with no success for 30 min, or
+    # Rackett's health endpoint failed 2 polls in a row
+    "source_failing": ("Clearstream: a search source keeps failing",
+                       "A search source behind Rackett keeps failing. Connections shows which one and its last error."),
+}
+# Day 34: the notes that also say once when they clear (the brief: alert once, every 6 h while failing, one recovered)
+_RECOVERED = {
+    "source_failing": ("Clearstream: search sources working again",
+                       "The search source that kept failing is answering again."),
 }
 # Alert-only (the helper's "alert"), a 6 h cool-down and 1 an hour: the lead's terms. No names, titles or counts.
 NOTE_RULES: list[dict[str, Any]] = [
@@ -252,7 +282,8 @@ NOTE_RULES: list[dict[str, Any]] = [
      "when": [{"signal": "app_note", "kind": kind, "op": "==", "value": True}],
      "checks": 2, "span": 60, "action": "alert", "cooldown": 21600, "per_hour": 1,
      "why": "the note has been up for {minutes} min", "title": title, "alert": text,
-     "gave_up_title": title, "gave_up_alert": text}
+     "gave_up_title": title, "gave_up_alert": text,
+     **({"recovered_title": _RECOVERED[kind][0], "recovered_alert": _RECOVERED[kind][1]} if kind in _RECOVERED else {})}
     for kind, (title, text) in _TEXTS.items()
 ]
 

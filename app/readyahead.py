@@ -23,6 +23,7 @@ import time
 from datetime import date
 from typing import Any
 
+from app import ratings
 from app.qbit import QbitError
 from app.storage import has_free_space
 
@@ -47,6 +48,20 @@ MIN_TEND = 1.0  # sooner when its speed says it gets there sooner (qBittorrent's
 ADD_GRACE = 120.0
 WELL_SHARED = {"fast", "good"}
 READY_AHEAD = "ready-ahead"  # its submissions' kind (adds) and request_id (adds and joins)
+PROGRESS_SHARE = 0.5  # trigger next-episode ready-ahead once an episode passes ~50%
+PROGRESS_REMAINING = 600.0  # ...or has <= 10 minutes remaining
+PLAYBACK_YIELD_RETRY = 30.0  # re-check fill sooner after yielding to active Gate/Play traffic
+
+
+def _past_halfway(position: float, duration: float) -> bool:
+    """True once an episode is past 5 s and either past ~50% or within 10 min of the end (on >20 min episodes)."""
+    if position <= 5.0:
+        return False
+    if duration > 0:
+        return position >= duration * PROGRESS_SHARE or (
+            duration > PROGRESS_REMAINING * 2 and (duration - position) <= PROGRESS_REMAINING
+        )
+    return True
 
 
 def best_release(found: dict[str, Any]) -> dict[str, Any] | None:
@@ -102,9 +117,12 @@ class ReadyAhead:
     def __init__(self, state: Any) -> None:
         self.state = state
         self._poke = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = asyncio.Lock()
         self._soon = TEND_INTERVAL  # when the next fetching opening may reach its stop
         self._missing: dict[str, float] = {}  # info_hash -> when qBittorrent's list first left it out
+        self._progress_poked: dict[str, tuple[int, float]] = {}  # username -> (media_id, monotonic)
+        self._fill_deferred = False
 
     # ------------------------------------------------------------------ settings
     def settings(self, username: str) -> dict[str, Any]:
@@ -129,7 +147,7 @@ class ReadyAhead:
         s = self.state.settings
         need = s.min_free_bytes + RESERVE_BYTES
         if not has_free_space(s.downloads_dir, need):
-            return f"Paused: your NAS needs about {-(-need // 1024**3)} GB free to get openings ready."
+            return f"Paused: your library needs about {-(-need // 1024**3)} GB free to get openings ready."
         return "Getting your list ready…"
 
     def set_enabled(self, username: str, enabled: bool) -> list[dict[str, Any]]:
@@ -150,7 +168,28 @@ class ReadyAhead:
         return [dict(r) for r in rows if r["info_hash"]]
 
     def poke(self) -> None:
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not self._loop:
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(self._poke.set)
+                return
         self._poke.set()
+
+    def progress(self, username: str, media_id: int, position: float, duration: float) -> None:
+        """Poke ready-ahead from playback.save() once an episode passes ~50% or <= 10 min remaining.
+        Safe to call from FastAPI's sync thread pool."""
+        if duration <= 0 or not _past_halfway(position, duration):
+            return
+        now = time.monotonic()
+        last = self._progress_poked.get(username)
+        if last is not None and last[0] == media_id and now - last[1] < INTERVAL:
+            return
+        self._progress_poked[username] = (media_id, now)
+        self.poke()
 
     def played(self, info_hash: str, username: str | None = None) -> None:
         """Play resumed this download: from now on it is an ordinary download. With ``username``, only that
@@ -177,8 +216,7 @@ class ReadyAhead:
             ).fetchall()
         return {r["info_hash"]: r["state"] for r in rows}
 
-    async def forget(self, username: str, kind: str, title_id: str) -> None:
-        """A title left My List: drop its unplayed opening."""
+    def _forget_row(self, username: str, kind: str, title_id: str) -> dict[str, Any] | None:
         with self.state.db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM ready_ahead WHERE username=? AND kind=? AND title_id=?",
@@ -187,17 +225,33 @@ class ReadyAhead:
             conn.execute(
                 "DELETE FROM ready_ahead WHERE username=? AND kind=? AND title_id=?", (username, kind, title_id)
             )
+        return dict(row) if row else None
+
+    async def forget(self, username: str, kind: str, title_id: str) -> None:
+        """A title left My List: drop its unplayed opening."""
+        row = await asyncio.to_thread(self._forget_row, username, kind, title_id)
         if row and row["info_hash"] and row["state"] in ("fetching", "primed"):
-            await self._drop(dict(row))
+            await self._drop(row)
 
     async def remove_all(self, username: str, rows: list[dict[str, Any]]) -> None:
         for row in rows:
             await self._drop(row)
 
+    async def _entry_stream(self, entry: dict[str, Any], t: dict[str, Any]) -> dict[str, Any] | None:
+        """Resolve the target file's stream info for ``entry``, picking the target (season, episode) in season packs
+        rather than blindly inspecting the first unfinished file."""
+        from app import partial, watch
+
+        if entry["kind"] == "series" and entry.get("season") is not None and entry.get("episode") is not None:
+            info_hash = entry.get("info_hash") or str(t.get("hash", "")).lower()
+            files = await self.state.qbit.files(info_hash)
+            target = watch.episode_file(files, int(entry["season"]), int(entry["episode"])) if files else None
+            if target is not None:
+                return await watch.file_stream(self.state, t, target, entry["username"])
+        return await partial.stream_option(self.state, t, entry["username"], film=entry["kind"] == "movie")
+
     async def _drop(self, entry: dict[str, Any]) -> None:
         """Delete an opening with its data, unless someone has watched it since it was fetched."""
-        from app import partial
-
         torrents = []
         with contextlib.suppress(QbitError):
             torrents = await self.state.qbit.torrents()
@@ -205,16 +259,22 @@ class ReadyAhead:
         stream = None
         if t is not None:  # not listed yet (just added) cannot be playing: delete it anyway
             with contextlib.suppress(Exception):
-                stream = await partial.stream_option(self.state, t, entry["username"], film=entry["kind"] == "movie")
-        if stream and self._watched(int(stream["media"]["id"]), entry["created_at"]):
+                stream = await self._entry_stream(entry, t)
+        if stream and await asyncio.to_thread(self._watched, int(stream["media"]["id"]), entry["created_at"]):
             return  # someone is watching it: an ordinary download now
         await self._remove(entry["username"], entry["info_hash"])
 
     def _watched(self, media_id: int, since: float) -> bool:
         """Is anyone streaming this file, or has anyone saved a position in it since ``since``?"""
-        from app import transcode
+        from app import health, transcode, vod
 
         if any(session.media_id == media_id for session in list(transcode._hls.values())):
+            return True
+        if any(session.media_id == media_id for session in list(vod._sessions.values())):
+            return True
+        if any(getattr(seat, "media_id", None) == media_id for seat in list(transcode._seats)):
+            return True
+        if health.direct_stream_active(media_id):
             return True
         with self.state.db.connect() as conn:
             return conn.execute(
@@ -232,32 +292,61 @@ class ReadyAhead:
 
     async def _remove(self, username: str, info_hash: str) -> None:
         from app.attribution import record
-        from app.routers.torrents import cancellable, cleanup_keeps_files, forget_files
+        from app.routers.torrents import cancellable, cleanup_keeps_files, deleting_files, forget_files, unplaced
 
         with contextlib.suppress(Exception):
             listed = await self.state.qbit.torrents()
             raw = next((t for t in listed if str(t.get("hash", "")).lower() == info_hash), None)
-            if not cancellable(self.state, username, info_hash, raw):
+            if not await asyncio.to_thread(cancellable, self.state, username, info_hash, raw):
                 log.warning("ready-ahead left a download it did not start", extra={"info_hash": info_hash})
                 return
             # Day 28: with its files only when nothing else has them (a copy on a library film's name owns the film)
             files = not (raw and await cleanup_keeps_files(self.state, raw, listed))
-            await self.state.qbit.delete([info_hash], delete_files=files)
-            if raw and files:
-                forget_files(self.state, raw)  # its files must not show up as playable library copies
-            record(self.state.db, username, "ready-ahead-removed", info_hash, info_hash)
+            async with deleting_files(self.state, raw, files=bool(raw and files)) as gone:
+                await self.state.qbit.delete([info_hash], delete_files=files)
+                unplaced(self.state, info_hash)  # day 37 round 4: gone, its name free at once
+                if raw and files:
+                    # Its files must not show up as playable library copies.
+                    await asyncio.to_thread(forget_files, self.state, raw, gone)
+            await asyncio.to_thread(record, self.state.db, username, "ready-ahead-removed", info_hash, info_hash)
+
+    def _playback_active(self) -> bool:
+        """True while any growing-file Gate read or active Get & play wait/race is running on the VPN tunnel."""
+        now = time.monotonic()
+        gate = getattr(self.state, "_partial_gate", None)
+        if gate is not None and any(v > 0 for v in dict(getattr(gate, "_reading", {})).values()):
+            return True
+        waits: dict[str, dict[str, float]] = getattr(self.state, "_play_waits", None) or {}
+        if any(until > now for entries in list(waits.values()) for until in entries.values()):
+            return True
+        races = getattr(self.state, "_races", None) or {}
+        return any(not getattr(r, "ended", True) for r in list(races.values()))
+
+    def _greedy_warming(self, username: str, kind: str, title_id: str,
+                        season: int | None, episode: int | None) -> bool:
+        """True when this account's greedy layer is already warming or starting this exact title/episode."""
+        layer = getattr(self.state, "_greedy", None)
+        if layer is None:
+            return False
+        target = (kind, title_id, season, episode)
+        warm = getattr(layer, "_warms", {}).get(username)
+        if warm is not None and getattr(warm, "key", None) == target:
+            return True
+        token = getattr(layer, "_starting", {}).get(username)
+        return token is not None and getattr(token, "key", None) == target
 
     # ------------------------------------------------------------------ worker
     async def run_forever(self, interval: float = INTERVAL) -> None:
+        self._loop = asyncio.get_running_loop()
         started = time.monotonic()
         # An opening left fetching by a restart is checked at once: qBittorrent kept downloading meanwhile.
-        await asyncio.sleep(MIN_TEND if self._fetching() else STARTUP)
+        await asyncio.sleep(MIN_TEND if await asyncio.to_thread(self._fetching) else STARTUP)
         last_fill = started + STARTUP - interval
         failing = False
         while True:
             # New openings are looked for every ``interval`` (or when poked); a fetching one is checked every
             # TEND_INTERVAL, or sooner on a fast swarm (``_soon``), so it is paused close to PRIME_BYTES.
-            fill = self._poke.is_set() or time.monotonic() - last_fill >= interval
+            fill = self._poke.is_set() or self._fill_deferred or time.monotonic() - last_fill >= interval
             self._poke.clear()
             try:
                 await self.run_once(fill=fill)
@@ -267,19 +356,30 @@ class ReadyAhead:
                     log.exception("ready-ahead run failed")
                 failing = True
                 self._soon = TEND_INTERVAL
-            if fill:
+            if fill and not self._fill_deferred:
                 last_fill = time.monotonic()
-            wait = self._soon if self._fetching() else interval - (time.monotonic() - last_fill)
+            if await asyncio.to_thread(self._fetching):
+                wait = self._soon
+            elif self._fill_deferred:
+                wait = min(interval, PLAYBACK_YIELD_RETRY)
+            else:
+                wait = interval - (time.monotonic() - last_fill)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._poke.wait(), max(1.0, wait))
 
+    def _load_run_state(self) -> tuple[list[str], list[dict[str, Any]]]:
+        with self.state.db.connect() as conn:
+            users = [r["username"] for r in conn.execute(
+                "SELECT username FROM user_ready_ahead WHERE enabled=1").fetchall()]
+            entries = [dict(r) for r in conn.execute("SELECT * FROM ready_ahead").fetchall()]
+        return users, entries
+
     async def run_once(self, fill: bool = True) -> None:
+        self._loop = asyncio.get_running_loop()
         async with self._lock:
-            with self.state.db.connect() as conn:
-                users = [r["username"] for r in conn.execute(
-                    "SELECT username FROM user_ready_ahead WHERE enabled=1").fetchall()]
-                entries = [dict(r) for r in conn.execute("SELECT * FROM ready_ahead").fetchall()]
+            users, entries = await asyncio.to_thread(self._load_run_state)
             if not users and not entries:
+                self._fill_deferred = False
                 return
             torrents = {str(t.get("hash", "")).lower(): t for t in await self.state.qbit.torrents()}
             self._soon = TEND_INTERVAL
@@ -288,18 +388,20 @@ class ReadyAhead:
             for entry in entries:
                 await self._tend(entry, torrents)
             if fill:
+                if self._playback_active():
+                    self._fill_deferred = True
+                    return
+                self._fill_deferred = False
                 for username in users:
                     await self._fill(username, torrents)
 
     async def _tend(self, entry: dict[str, Any], torrents: dict[str, dict[str, Any]]) -> None:
-        from app import partial
-
         key = (entry["username"], entry["kind"], entry["title_id"])
         now = time.time()
         t = torrents.get(entry["info_hash"] or "")
         if entry["state"] in ("failed", "done"):
             if now - entry["created_at"] > RETRY_AFTER:
-                self._delete(*key)
+                await asyncio.to_thread(self._delete, *key)
             return
         if t is None and entry["state"] == "fetching" and now - entry["created_at"] < ADD_GRACE:
             return  # just added; qBittorrent may not list it yet
@@ -309,32 +411,38 @@ class ReadyAhead:
             missing = self._missing.setdefault(entry["info_hash"] or "", time.monotonic())
             if time.monotonic() - missing >= ADD_GRACE:
                 self._missing.pop(entry["info_hash"] or "", None)
-                self._delete(*key)  # removed in Downloads
+                await asyncio.to_thread(self._delete, *key)  # removed in Downloads
             return
         self._missing.pop(entry["info_hash"], None)
         if float(t.get("progress", 0) or 0) >= 1:
             # Finished (a fast swarm can outrun the index): an ordinary library film now. Keep the row a day so
             # the title still finds its download by hash when the release name doesn't match the catalog.
             if entry["state"] in ("fetching", "primed"):
-                self._set_state(*key, "done", created_at=now)
+                await asyncio.to_thread(self._set_state, *key, "done", now)
             return
         if entry["state"] == "primed" and not str(t.get("state", "")).startswith(("paused", "stopped")):
-            self._delete(*key)  # resumed from Downloads
+            await asyncio.to_thread(self._delete, *key)  # resumed from Downloads
             return
-        if not self._enabled(entry["username"]):
-            # Switched off while a run was adding it: remove it like the switch-off did the others.
-            self._delete(*key)
+        who = entry["username"]
+        if not await asyncio.to_thread(self._enabled, who) or not ratings.allowed(self.state, who, entry["title_id"]):
+            # Switched off while a run was adding it: remove it like the switch-off did the others. Day 36 review M4:
+            # so is an opening above the person's ratings level (set or lowered since it was opened).
+            await asyncio.to_thread(self._delete, *key)
             await self._drop(entry)
             return
         if entry["state"] == "primed":
             return
         stream = None
         with contextlib.suppress(QbitError):
-            stream = await partial.stream_option(self.state, t, entry["username"], film=entry["kind"] == "movie")
-        if stream and self._watched(int(stream["media"]["id"]), entry["created_at"]):
-            self._delete(*key)  # someone started watching it while it was fetching: never pause or delete it
+            stream = await self._entry_stream(entry, t)
+        if stream and await asyncio.to_thread(self._watched, int(stream["media"]["id"]), entry["created_at"]):
+            # Someone started watching it while it was fetching: never pause or delete it.
+            await asyncio.to_thread(self._delete, *key)
             return
         if stream:
+            if float(stream.get("fraction", 0) or 0) >= 1.0:
+                await asyncio.to_thread(self._set_state, *key, "done", now)
+                return
             head = stream["fraction"] * stream["media"]["size"]  # downloaded without a gap from the file's start
             if stream["ready"] and head >= min(PRIME_BYTES, stream["media"]["size"]):
                 if await self._prime(key, entry["info_hash"]):
@@ -365,16 +473,24 @@ class ReadyAhead:
             self._soon = min(self._soon, max(MIN_TEND, left / speed))
         if now - entry["created_at"] > FETCH_TIMEOUT:
             await self._drop(entry)
-            self._set_state(*key, "failed", created_at=now)
+            await asyncio.to_thread(self._set_state, *key, "failed", now)
 
     async def _prime(self, key: tuple[str, str, str], info_hash: str) -> bool:
-        """Pause a fetching opening. Play may claim it meanwhile (``played`` deletes the row): then it is resumed
-        again, never left paused under the viewer."""
-        await self.state.qbit.pause([info_hash])
-        primed = await asyncio.to_thread(self._mark_primed, key)  # off the event loop (CI's event-loop guard)
+        """Atomically claim ``primed`` in SQLite BEFORE calling ``qbit.pause()`` so a torrent Play already claimed
+        is never paused (which would drop all peers for ~60 s). If Play claims it while pause is in flight, resume."""
+        primed = await asyncio.to_thread(self._mark_primed, key)
         if not primed:
+            return False
+        try:
+            await self.state.qbit.pause([info_hash])
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._unmark_primed, key)
+            raise
+        if not await asyncio.to_thread(self._is_primed, key):
             await self.state.qbit.resume([info_hash])
-        return bool(primed)
+            return False
+        return True
 
     def _mark_primed(self, key: tuple[str, str, str]) -> int:
         """Primed only if still fetching: 0 when Play claimed it meanwhile."""
@@ -383,6 +499,20 @@ class ReadyAhead:
                 "UPDATE ready_ahead SET state='primed' WHERE username=? AND kind=? AND title_id=? AND state='fetching'",
                 key,
             ).rowcount
+
+    def _unmark_primed(self, key: tuple[str, str, str]) -> None:
+        with self.state.db.connect() as conn:
+            conn.execute(
+                "UPDATE ready_ahead SET state='fetching' WHERE username=? AND kind=? AND title_id=? AND state='primed'",
+                key,
+            )
+
+    def _is_primed(self, key: tuple[str, str, str]) -> bool:
+        with self.state.db.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM ready_ahead WHERE username=? AND kind=? AND title_id=? AND state='primed' LIMIT 1",
+                key,
+            ).fetchone() is not None
 
     async def _warm_probe(self, media_id: int) -> None:
         """Run the format probe now (both codec answers a browser can give) so Play skips it (~2.4 s)."""
@@ -396,20 +526,30 @@ class ReadyAhead:
                 await transcode.probe(path, str(row["mime"]), hevc=hevc, source=source, key=key,
                                       stamp=(int(row["size"]), float(row["mtime"])), db=self.state.db)
 
-    async def _fill(self, username: str, torrents: dict[str, dict[str, Any]]) -> None:
-        from app.routers.torrents import record_submission, select_files
-
+    def _load_fill_state(self, username: str) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
         with self.state.db.connect() as conn:
             rows = {(r["kind"], r["title_id"]): dict(r) for r in conn.execute(
                 "SELECT * FROM ready_ahead WHERE username=?", (username,)).fetchall()}
+            fetching = int(conn.execute("SELECT COUNT(*) FROM ready_ahead WHERE state='fetching'").fetchone()[0])
+        return rows, fetching
+
+    async def _fill(self, username: str, torrents: dict[str, dict[str, Any]]) -> None:
+        from app.routers.torrents import record_submission, select_files
+
+        if self._playback_active():
+            self._fill_deferred = True
+            return
+        rows, fetching = await asyncio.to_thread(self._load_fill_state, username)
         active = sum(1 for r in rows.values() if r["state"] in ("fetching", "primed"))
-        with self.state.db.connect() as conn:
-            fetching = conn.execute("SELECT COUNT(*) FROM ready_ahead WHERE state='fetching'").fetchone()[0]
         # One opening at a time across accounts, so fetch-ahead never fills qBittorrent's active slots.
         budget = min(NEW_PER_RUN, PER_ACCOUNT - active, FETCHING_MAX - fetching)
         s = self.state.settings
         for title, season, episode in await self.candidates(username):
-            if budget <= 0 or not has_free_space(s.downloads_dir, s.min_free_bytes + RESERVE_BYTES):
+            if self._playback_active():
+                self._fill_deferred = True
+                return
+            if budget <= 0 or not await asyncio.to_thread(
+                    has_free_space, s.downloads_dir, s.min_free_bytes + RESERVE_BYTES):
                 return
             existing = rows.get((title.kind, title.id))
             if existing:
@@ -418,14 +558,22 @@ class ReadyAhead:
                     continue
                 # The series moved on: its old opening was never played.
                 await self.forget(username, title.kind, title.id)
+            if self._greedy_warming(username, title.kind, title.id, season, episode):
+                continue
             if await self._have(username, title, season, episode, torrents):
                 continue
             try:
                 found = await asyncio.wait_for(self.state.releases.find(title, season, episode), SEARCH_TIMEOUT)
+                # Re-check after the potentially 120 s release search before adding to qBittorrent.
+                if self._playback_active():
+                    self._fill_deferred = True
+                    return
+                if self._greedy_warming(username, title.kind, title.id, season, episode):
+                    continue
                 added = await _add_free(self.state, well_shared(found))
             except Exception as exc:  # noqa: BLE001 - a failed candidate must not stop the others
                 log.info("ready-ahead skipped", extra={"title": title.id, "reason": str(exc)[:200]})
-                self._upsert(username, title.kind, title.id, season, episode, None, "failed")
+                await asyncio.to_thread(self._upsert, username, title.kind, title.id, season, episode, None, "failed")
                 continue
             # A join is recorded as "joined" (never this account's to pause or delete), with request_id
             # "ready-ahead" so it is told apart from the account's own Play (watch.pack_pick): the episode it
@@ -437,11 +585,13 @@ class ReadyAhead:
             select_files(self.state, added)
             if added.joined:
                 # Someone's existing download (or a library file's torrent): not ours to pause or delete.
-                self._upsert(username, title.kind, title.id, season, episode, added.info_hash.lower(), "done")
+                await asyncio.to_thread(self._upsert, username, title.kind, title.id, season, episode,
+                                        added.info_hash.lower(), "done")
                 continue
-            self._upsert(username, title.kind, title.id, season, episode, added.info_hash.lower(), "fetching")
+            await asyncio.to_thread(self._upsert, username, title.kind, title.id, season, episode,
+                                    added.info_hash.lower(), "fetching")
             self._soon = MIN_TEND  # its speed is not known yet
-            if not self._still_wanted(username, title):
+            if not await asyncio.to_thread(self._still_wanted, username, title):
                 # Switched off or removed from My List during the search: undo it now.
                 await self.forget(username, title.kind, title.id)
                 continue
@@ -452,6 +602,8 @@ class ReadyAhead:
     def _still_wanted(self, username: str, title: Any) -> bool:
         if not self._enabled(username):
             return False
+        if not ratings.allowed(self.state, username, title.id):
+            return False  # day 36 review M4: nothing opened ahead above the person's ratings level
         if title.kind == "series":
             return True  # a next episode does not depend on My List
         with self.state.db.connect() as conn:
@@ -460,19 +612,70 @@ class ReadyAhead:
 
     async def _have(self, username: str, title: Any, season: int | None, episode: int | None,
                     torrents: dict[str, dict[str, Any]]) -> bool:
-        """Already in the library or downloading."""
-        from app.watch import availability
+        """Already in the library, downloading (with the target episode actually selected in cut-down season packs),
+        or already warming in this account's greedy layer."""
+        from app.routers.torrents import opaque_id
+        from app.watch import availability, episode_file, parked
 
+        if self._greedy_warming(username, title.kind, title.id, season, episode):
+            return True
         avail = await availability(self.state, title, set(), username)
         if season is None:
             return bool(avail["local"] or avail["downloads"])
 
-        def covers(item: dict[str, Any]) -> bool:
+        def covers_local(item: dict[str, Any]) -> bool:
             if item.get("episodes"):
                 return item.get("season") == season and episode in item["episodes"]
             return season in (item.get("seasons") or [])
 
-        return any(covers(m) for m in avail["local"]) or any(covers(d) for d in avail["downloads"])
+        if any(covers_local(m) for m in avail["local"]):
+            return True
+        opaque_map: dict[str, str] | None = None
+        for d in avail["downloads"]:
+            if d.get("episodes"):
+                if d.get("season") == season and episode in d["episodes"]:
+                    return True
+                continue
+            if season not in (d.get("seasons") or []):
+                continue
+            raw_hash = str(d.get("hash") or "").lower()
+            digest = raw_hash
+            if digest and digest not in torrents and raw_hash.startswith("r"):
+                if opaque_map is None:
+                    opaque_map = {opaque_id(h): h for h in torrents}
+                digest = opaque_map.get(raw_hash, "")
+            if digest and digest in torrents:
+                try:
+                    files = await self.state.qbit.files(digest)
+                except QbitError:
+                    files = []
+                if files:
+                    ep_file = episode_file(files, season, int(episode)) if episode is not None else None
+                    if ep_file is None:
+                        continue  # pack doesn't contain this episode
+                    if int(ep_file.get("priority", 1) or 0) > 0 or float(ep_file.get("progress", 0) or 0) >= 1:
+                        return True
+                    continue  # cut-down pack: target episode is deselected (priority 0)
+                if not parked(torrents[digest]):
+                    return True
+                continue
+            stream_eps = (d.get("stream") or {}).get("episodes") or []
+            if any(e.get("season") == season and e.get("episode") == episode for e in stream_eps):
+                return True
+        return False
+
+    def _load_candidates_rows(self, username: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        with self.state.db.connect() as conn:
+            recent = [dict(r) for r in conn.execute(
+                "SELECT media.*, p.position, p.duration FROM user_playback p JOIN media ON media.id=p.media_id "
+                "WHERE p.username=? AND p.position > 5 ORDER BY p.updated_at DESC LIMIT 20",
+                (username,),
+            ).fetchall()]
+            saved = [dict(r) for r in conn.execute(
+                "SELECT kind, title_id FROM user_watchlist WHERE username=? ORDER BY added_at DESC LIMIT 20",
+                (username,),
+            ).fetchall()]
+        return recent, saved
 
     async def candidates(self, username: str) -> list[tuple[Any, int | None, int | None]]:
         """(title, season, episode) in the order they are likely to be played."""
@@ -483,18 +686,11 @@ class ReadyAhead:
         catalog = self.state.entertainment
         out: list[tuple[Any, int | None, int | None]] = []
         seen: set[tuple[str, str]] = set()
-        with self.state.db.connect() as conn:
-            recent = conn.execute(
-                "SELECT media.*, p.position, p.duration FROM user_playback p JOIN media ON media.id=p.media_id "
-                "WHERE p.username=? AND p.position > 5 ORDER BY p.updated_at DESC LIMIT 20",
-                (username,),
-            ).fetchall()
-            saved = conn.execute(
-                "SELECT kind, title_id FROM user_watchlist WHERE username=? ORDER BY added_at DESC LIMIT 20",
-                (username,),
-            ).fetchall()
+        recent, saved = await asyncio.to_thread(self._load_candidates_rows, username)
         cached = await asyncio.to_thread(cached_titles, self.state)
         for row in recent:
+            if not _past_halfway(float(row.get("position") or 0), float(row.get("duration") or 0)):
+                continue
             with contextlib.suppress(Exception):
                 named = await display.describe(self.state, row, cached)
                 if named.get("kind") != "series" or ("series", named["title_id"]) in seen:
@@ -518,7 +714,8 @@ class ReadyAhead:
                     out.append((title, None, None))
                 elif aired := _aired(title):
                     out.append((title, *aired[0]))
-        return out[: PER_ACCOUNT * 2]
+        # Day 36 review M4 (docs/PARENTAL.md): nothing above the person's ratings level is opened ahead
+        return ratings.only(self.state, username, out, lambda c: c[0].id)[: PER_ACCOUNT * 2]
 
     # ------------------------------------------------------------------ rows
     def _upsert(self, username: str, kind: str, title_id: str, season: int | None, episode: int | None,

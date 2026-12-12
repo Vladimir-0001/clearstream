@@ -1,0 +1,27 @@
+name: A question
+description: Not sure whether it's a bug, or how something works? Ask here
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions are welcome. Answers that help other people may move to Discussions → Q&A, where they're easier to
+        find. Please don't post addresses, account names, tokens or titles from your own library.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What you're trying to do, and what you've tried.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: How you run it
+      description: Operating system, Docker version, and which screen or app. Optional.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: On newer versions, Settings → About → **Report a problem** fills this in (no titles, names or addresses). Otherwise paste your version and platform. Optional.
+      render: text

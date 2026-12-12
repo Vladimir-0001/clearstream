@@ -373,7 +373,7 @@ const captionOf = (root) => {
   for (const kid of root.children ?? []) { const found = captionOf(kid); if (found !== null) return found; }
   return null;
 };
-const AWAY = 'Can’t reach your NAS right now. Asking again…';
+const AWAY = 'Can’t reach your library right now. Asking again…';
 
 test('S3. a 60 s NAS drop during a slow wait gives up on no copy: the away words, then copy 1 plays (before: "No working copy found")', async () => {
   const said = [];

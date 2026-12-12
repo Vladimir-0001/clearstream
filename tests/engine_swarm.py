@@ -225,6 +225,8 @@ class Seeder:
                                "enable_upnp": False, "enable_natpmp": False, "user_agent": "loopback-seeder",
                                "unchoke_slots_limit": -1, "min_announce_interval": 1, "alert_mask": 0,
                                "allow_multiple_connections_per_ip": True})
+        until(lambda: self.ses.is_listening() and self.ses.listen_port() > 0, 15,
+              what="seeder listening on 127.0.0.1")
         self.handles = []
         for m in made:
             atp = lt.add_torrent_params()
@@ -257,8 +259,40 @@ class Running:
     lo's ``ifindex`` the test can remove: the kill switch then sees the "tunnel" gone (no capability needed)."""
 
     def __init__(self, base: Path, tracker: Tracker | None, *, qbit: Any = None, state: Path | None = None) -> None:
+        import libtorrent as lt
+
         from opening_engine import api
         from opening_engine.engine import Config, Engine
+
+        class LoopbackEngine(Engine):
+            """``Engine`` bound strictly to IPv4 ``127.0.0.1`` for loopback tests.
+
+            - Binds ``listen_interfaces="127.0.0.1:<port>"`` and ``outgoing_interfaces="127.0.0.1"`` instead of
+              dual-stack ``"lo:0"``, which also creates an IPv6 ``[::1]`` socket that fails against the IPv4-only
+              ``Tracker`` with ``skipping tracker announce (unreachable)`` and triggers libtorrent's 31 s backoff.
+            - Sets ``allow_multiple_connections_per_ip=True`` in ``_settings()`` from session creation (no racy
+              main-thread ``ses.apply_settings()`` against ``_tick()``'s kill-switch rebind).
+            - Defers binding while ``kill.up`` is still False so ``_listen_ready`` flips on ``listen_succeeded_alert``
+              only after the kill switch's initial rebind + resume has completed.
+            """
+
+            def __init__(self, config: Config) -> None:
+                self._listen_ready = False
+                super().__init__(config)
+
+            def _settings(self) -> dict[str, Any]:
+                base_settings = super()._settings()
+                if not self.kill.up:
+                    return {**base_settings, "listen_interfaces": "", "outgoing_interfaces": "",
+                            "allow_multiple_connections_per_ip": True}
+                return {**base_settings, "listen_interfaces": f"127.0.0.1:{self.cfg.torrent_port}",
+                        "outgoing_interfaces": "127.0.0.1",
+                        "allow_multiple_connections_per_ip": True}
+
+            def _alert(self, alert: Any) -> None:
+                super()._alert(alert)
+                if isinstance(alert, lt.listen_succeeded_alert) and self.kill.up:
+                    self._listen_ready = True
 
         self.base = base
         self.downloads = base / "downloads"
@@ -270,17 +304,12 @@ class Running:
         self.socket = str(base / f"api-{secrets.token_hex(3)}.sock")
         cfg = Config(downloads=str(self.downloads), state=self.state, torrent_interface="lo", torrent_port=0,
                      dht=False, qbit=qbit, sysfs=self.sysfs, trackers=[tracker.url] if tracker else [])
-        self.engine = Engine(cfg)
-        # Day 30 Riptide r6: every loopback seeder is 127.0.0.1, and libtorrent's session takes one connection per IP
-        # by default, so a swarm of several ``Seeder``s connected only the first that dialled (a "slow peer holds the
-        # opening" probe measured a swarm of the slow seed alone). Tests only, kept by every later settings apply (the
-        # kill switch's rebind applies ``_settings`` again); ``connected`` checks each seeder is in.
-        engine_settings = self.engine._settings
-        self.engine._settings = lambda: {**engine_settings(), "allow_multiple_connections_per_ip": True}
-        self.engine.ses.apply_settings(self.engine._settings())
+        self.engine = LoopbackEngine(cfg)
         self.server = api.UnixServer(self.socket, self.engine, TOKEN)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        until(lambda: self.engine.kill.up, 15, what="the kill switch sees lo up")
+        until(lambda: (self.engine.kill.up and self.engine._listen_ready and not self.engine.ses.is_paused()
+                       and self.engine.ses.is_listening() and self.engine.ses.listen_port() > 0),
+              15, what="the kill switch sees lo up and libtorrent is listening on 127.0.0.1")
 
     def connected(self, key: str, *seeders: Seeder, timeout: float = 20.0) -> None:
         """Every one of ``seeders`` is a peer of ``key``'s copy (by its listen port), dialled now if it isn't yet:

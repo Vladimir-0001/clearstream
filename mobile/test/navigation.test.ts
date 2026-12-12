@@ -5,13 +5,29 @@ import { JSDOM } from "jsdom";
 import {
   backScript,
   canReload,
+  canWatchdogPing,
+  decideAppStateChange,
+  isPingId,
+  nextLastTrustedUrl,
+  nextLastTrustedUrlFromNav,
+  normalizeAppState,
   Origin,
+  PING_WATCHDOG_MS,
+  pingScript,
+  RECOVERY_MAX_ATTEMPTS,
+  RECOVERY_WINDOW_MS,
+  recordRecoveryAttempt,
+  recoveryUrl,
+  resumeScript,
   ROUTES,
   navigationPolicy,
+  parsePong,
   parseServersAsk,
   parseState,
   routeScript,
+  suspendScript,
   trailerFrame,
+  trustedHashUrl,
   trustedPage,
   unreachable,
 } from "../src/navigation";
@@ -338,6 +354,28 @@ test("the account menu keeps every item the web has (Downloads, status, Settings
   dom.window.close();
 });
 
+test("the glass top bar's inset is set only when the shell asks for it (default off), and bad values clear it", () => {
+  const off = page();
+  assert.equal(
+    off.w.document.documentElement.style.getPropertyValue("--app-safe-top"),
+    "",
+  );
+  off.dom.window.close();
+  const on = page(ORIGIN + "/#/home", bridgeScript(ORIGIN, 0, null, 47));
+  const root = on.w.document.documentElement;
+  assert.equal(root.style.getPropertyValue("--app-safe-top"), "47px");
+  (on.w as any).__clearView.top(59);
+  assert.equal(root.style.getPropertyValue("--app-safe-top"), "59px");
+  for (const bad of [NaN, -5, 500, "47px", 0]) {
+    (on.w as any).__clearView.top(bad);
+    assert.equal(
+      root.style.getPropertyValue("--app-safe-top"),
+      "",
+      String(bad),
+    );
+  }
+  on.dom.window.close();
+});
 test("the page is told the phone's bottom inset and adds only what its own env() lacks to the dock's room", () => {
   const { dom, w } = page();
   const root = w.document.documentElement;
@@ -512,4 +550,426 @@ test("a server that doesn't answer is named, with Try again, and the other saved
     switchTo: main,
   });
   assert.equal(unreachable(main, null).switchTo, null);
+});
+
+test("crash-loop recovery guard allows up to 3 recoveries within 30 s, then stops to prevent loops", () => {
+  assert.equal(RECOVERY_MAX_ATTEMPTS, 3);
+  assert.equal(RECOVERY_WINDOW_MS, 30_000);
+  assert.equal(PING_WATCHDOG_MS, 2_000);
+
+  let attempts: number[] = [];
+  for (const t of [1_000, 6_000, 12_000]) {
+    const res = recordRecoveryAttempt(attempts, t);
+    assert.equal(res.allow, true, `attempt at ${t}`);
+    attempts = res.next;
+  }
+  assert.deepEqual(attempts, [1_000, 6_000, 12_000]);
+
+  // 4th crash within 30 s falls back cleanly to the error screen.
+  const blocked = recordRecoveryAttempt(attempts, 20_000);
+  assert.equal(blocked.allow, false);
+  assert.deepEqual(blocked.next, [1_000, 6_000, 12_000]);
+
+  // Once the oldest crash ages past 30 s, silent recovery is allowed again.
+  const recovered = recordRecoveryAttempt(blocked.next, 31_000);
+  assert.equal(recovered.allow, true);
+  assert.deepEqual(recovered.next, [6_000, 12_000, 31_000]);
+
+  // Non-finite or future clock-skew timestamps never permanently lock out recovery.
+  const skew = recordRecoveryAttempt([NaN, 999_999, 10_000], 15_000);
+  assert.equal(skew.allow, true);
+  assert.deepEqual(skew.next, [10_000, 15_000]);
+});
+
+test("recovery URL restoration preserves trusted in-origin routes and rejects untrusted or malformed URLs", () => {
+  assert.equal(
+    recoveryUrl(ORIGIN + "/#/movies?q=dune", ORIGIN),
+    ORIGIN + "/#/movies?q=dune",
+  );
+  assert.equal(
+    recoveryUrl(ORIGIN + "/#/movies?title=movie/603&watch=4512", ORIGIN),
+    ORIGIN + "/#/movies?title=movie/603&watch=4512",
+  );
+  assert.equal(recoveryUrl(ORIGIN + "/", ORIGIN), ORIGIN + "/#/home");
+  assert.equal(recoveryUrl(ORIGIN + "/#", ORIGIN), ORIGIN + "/#/home");
+  assert.equal(recoveryUrl(ORIGIN + "/#/", ORIGIN), ORIGIN + "/#/home");
+  for (const bad of [
+    null,
+    undefined,
+    "",
+    "about:blank",
+    "javascript:alert(1)",
+    "https://evil.example/#/movies",
+    OTHER + "/#/movies",
+    ORIGIN + "/api/media/1",
+    "https://user:pw@clearstream.example:8451/#/movies",
+  ])
+    assert.equal(recoveryUrl(bad, ORIGIN), ORIGIN + "/#/home", String(bad));
+  assert.throws(() => recoveryUrl(ORIGIN + "/#/home", "bad" as never));
+
+  assert.equal(trustedHashUrl("#/library", ORIGIN), ORIGIN + "/#/library");
+  assert.equal(
+    trustedHashUrl("#/movies?q=space", ORIGIN),
+    ORIGIN + "/#/movies?q=space",
+  );
+  for (const badHash of [
+    null,
+    undefined,
+    "",
+    "library",
+    "#home",
+    "#/ok\nLocation: evil",
+    "#/" + "a".repeat(260),
+  ])
+    assert.equal(trustedHashUrl(badHash, ORIGIN), null, String(badHash));
+});
+
+test("bridge state reports bounded hash and parseState validates optional hash safely", async () => {
+  const { dom, w, messages } = page(ORIGIN + "/#/movies?q=dune");
+  const parsed = parseState(messages.at(-1)!, ORIGIN + "/", ORIGIN)!;
+  assert.equal(parsed.route, "movies");
+  assert.equal(parsed.hash, "#/movies?q=dune");
+
+  // Very long hash falls back to #/<route> so JSON never exceeds parseState's 512-byte cap.
+  w.location.hash = "#/movies?q=" + "x".repeat(300);
+  await tick();
+  const raw = messages.at(-1)!;
+  assert.ok(raw.length <= 512, `state message length ${raw.length}`);
+  const longParsed = parseState(raw, ORIGIN + "/", ORIGIN)!;
+  assert.equal(longParsed.route, "movies");
+  assert.equal(longParsed.hash, "#/movies");
+
+  const base = JSON.parse(raw);
+  for (const badHash of [123, "movies", "#/bad\r\n", "#/" + "x".repeat(260)])
+    assert.equal(
+      parseState(
+        JSON.stringify({ ...base, hash: badHash }),
+        ORIGIN + "/",
+        ORIGIN,
+      ),
+      null,
+      String(badHash),
+    );
+  dom.window.close();
+});
+
+test("lifecycle scripts dispatch suspend/resume events and answer heartbeat pings only on the chosen server", () => {
+  const { dom, w, messages } = page(ORIGIN + "/#/library");
+  const events: string[] = [];
+  w.addEventListener("clearstream:app-suspend", () => events.push("suspend"));
+  w.addEventListener("clearstream:app-resume", () => events.push("resume"));
+
+  // Scripts for another server do nothing on this origin.
+  w.eval(suspendScript(OTHER));
+  w.eval(resumeScript(OTHER));
+  w.eval(pingScript(OTHER, "p1"));
+  assert.deepEqual(events, []);
+  assert.equal(
+    messages.some((m) => parsePong(m, ORIGIN + "/", ORIGIN) !== null),
+    false,
+  );
+
+  // Scripts for this server dispatch suspend/resume events and return pong with matching id.
+  w.eval(suspendScript(ORIGIN));
+  w.eval(resumeScript(ORIGIN));
+  assert.deepEqual(events, ["suspend", "resume"]);
+
+  w.eval(pingScript(ORIGIN, "p42"));
+  assert.equal(parsePong(messages.at(-1)!, ORIGIN + "/", ORIGIN), "p42");
+
+  // parsePong enforces trustedPage origin/path, size cap, type and ping id format.
+  for (const url of [
+    "https://evil.example/",
+    OTHER + "/",
+    ORIGIN + "/api/media/1",
+  ])
+    assert.equal(parsePong(messages.at(-1)!, url, ORIGIN), null, url);
+  for (const bad of [
+    "{",
+    "null",
+    JSON.stringify({ type: "state", id: "p42" }),
+    JSON.stringify({ type: "pong", id: "" }),
+    JSON.stringify({ type: "pong", id: "bad id!" }),
+    JSON.stringify({ type: "pong", id: "x".repeat(65) }),
+    "x".repeat(129),
+  ])
+    assert.equal(parsePong(bad, ORIGIN + "/", ORIGIN), null, bad);
+
+  // Script builders reject invalid origins and ping ids.
+  assert.throws(() => resumeScript('x";alert(1)' as never));
+  assert.throws(() => suspendScript('x";alert(1)' as never));
+  assert.throws(() => pingScript('x";alert(1)' as never, "p1"));
+  for (const badId of ["", "p 1", 'p";alert(1)', "x".repeat(65)]) {
+    assert.equal(isPingId(badId), false, badId);
+    assert.throws(() => pingScript(ORIGIN, badId), badId);
+  }
+  dom.window.close();
+});
+
+test("AppState lifecycle transition table handles suspend, deferred Jetsam recovery, error retry, and live watchdog", () => {
+  assert.equal(normalizeAppState("active"), "active");
+  assert.equal(normalizeAppState("background"), "background");
+  assert.equal(normalizeAppState("inactive"), "inactive");
+  assert.equal(normalizeAppState(null), "active");
+  assert.equal(normalizeAppState(undefined), "active");
+
+  const clean = {
+    pendingRecover: false,
+    error: false,
+    errorAutoRetried: false,
+    loading: false,
+    wasBackgrounded: false,
+  };
+
+  // active -> inactive sends suspend immediately before iOS freezes JS.
+  assert.deepEqual(decideAppStateChange("active", "inactive", clean), {
+    action: "suspend",
+    resetErrorRetry: false,
+  });
+  // inactive -> background avoids duplicate suspend, but resets error auto-retry for next return.
+  assert.deepEqual(decideAppStateChange("inactive", "background", clean), {
+    action: "none",
+    resetErrorRetry: true,
+  });
+  // active -> background sends suspend and resets error auto-retry.
+  assert.deepEqual(decideAppStateChange("active", "background", clean), {
+    action: "suspend",
+    resetErrorRetry: true,
+  });
+
+  // Returning to active with a deferred background Jetsam crash triggers immediate recovery.
+  assert.deepEqual(
+    decideAppStateChange("background", "active", {
+      ...clean,
+      pendingRecover: true,
+      wasBackgrounded: true,
+    }),
+    {
+      action: "resume",
+      recoverPending: true,
+      retryError: false,
+      notifyWeb: false,
+      startWatchdog: false,
+    },
+  );
+
+  // Returning to active from a transient error screen auto-retries once cleanly.
+  assert.deepEqual(
+    decideAppStateChange("background", "active", {
+      ...clean,
+      error: true,
+      wasBackgrounded: true,
+    }),
+    {
+      action: "resume",
+      recoverPending: false,
+      retryError: true,
+      notifyWeb: false,
+      startWatchdog: false,
+    },
+  );
+  // If already auto-retried for this error episode (e.g. Control Center flicker), don't retry again.
+  assert.deepEqual(
+    decideAppStateChange("inactive", "active", {
+      ...clean,
+      error: true,
+      errorAutoRetried: true,
+    }),
+    {
+      action: "resume",
+      recoverPending: false,
+      retryError: false,
+      notifyWeb: false,
+      startWatchdog: false,
+    },
+  );
+
+  // Transient overlay (active -> inactive -> active, e.g. Control Center / Face ID / AirPlay)
+  // notifies web and re-applies audio, but does NOT arm the 2 s blank-WebView watchdog.
+  assert.deepEqual(decideAppStateChange("inactive", "active", clean), {
+    action: "resume",
+    recoverPending: false,
+    retryError: false,
+    notifyWeb: true,
+    startWatchdog: false,
+  });
+
+  // Real iOS background return goes background -> inactive -> active (wasBackgrounded: true):
+  // arms the blank-WebView ping watchdog.
+  assert.deepEqual(
+    decideAppStateChange("inactive", "active", {
+      ...clean,
+      wasBackgrounded: true,
+    }),
+    {
+      action: "resume",
+      recoverPending: false,
+      retryError: false,
+      notifyWeb: true,
+      startWatchdog: true,
+    },
+  );
+
+  // Direct background -> active also arms the blank-WebView ping watchdog.
+  assert.deepEqual(decideAppStateChange("background", "active", clean), {
+    action: "resume",
+    recoverPending: false,
+    retryError: false,
+    notifyWeb: true,
+    startWatchdog: true,
+  });
+  // Returning to active while already loading skips redundant notify/watchdog.
+  assert.deepEqual(
+    decideAppStateChange("inactive", "active", {
+      ...clean,
+      loading: true,
+      wasBackgrounded: true,
+    }),
+    {
+      action: "resume",
+      recoverPending: false,
+      retryError: false,
+      notifyWeb: false,
+      startWatchdog: false,
+    },
+  );
+});
+
+test("lastTrustedUrl clears on sign-out, account switch, empty hash, and setup tokens (Blocker 1)", () => {
+  const home = ORIGIN + "/#/home";
+  const privateRoute = ORIGIN + "/#/accounts";
+  const searchRoute = ORIGIN + "/#/movies?q=secret";
+
+  // Authenticated route updates lastTrustedUrl.
+  assert.equal(
+    nextLastTrustedUrl(
+      home,
+      { authenticated: true, signIn: false, hash: "#/movies?q=secret" },
+      ORIGIN,
+    ),
+    searchRoute,
+  );
+  // Sign-out (!authenticated) immediately clears previous user's route to Home.
+  assert.equal(
+    nextLastTrustedUrl(
+      searchRoute,
+      { authenticated: false, signIn: false, hash: "#/movies?q=secret" },
+      ORIGIN,
+    ),
+    home,
+  );
+  // Sign-in / setup view (signIn: true) immediately clears to Home even if hash has a token.
+  assert.equal(
+    nextLastTrustedUrl(
+      privateRoute,
+      { authenticated: false, signIn: true, hash: "#/setup?token=supersecret" },
+      ORIGIN,
+    ),
+    home,
+  );
+  // Authenticated account switch / signOut / showAuth clearing location.hash to "" resets to Home.
+  for (const emptyHash of ["", "#", "#/"]) {
+    assert.equal(
+      nextLastTrustedUrl(
+        privateRoute,
+        { authenticated: true, signIn: false, hash: emptyHash },
+        ORIGIN,
+      ),
+      home,
+      emptyHash,
+    );
+  }
+  // Setup route and token query params are refused by trustedHashUrl & recoveryUrl even if authenticated.
+  for (const sensitive of [
+    "#/setup",
+    "#/setup?token=abc123",
+    "#/home?token=abc123",
+    "#/movies?foo=1&token=abc123",
+  ]) {
+    assert.equal(trustedHashUrl(sensitive, ORIGIN), null, sensitive);
+    assert.equal(
+      recoveryUrl(ORIGIN + "/" + sensitive, ORIGIN),
+      home,
+      sensitive,
+    );
+    assert.equal(
+      nextLastTrustedUrl(
+        searchRoute,
+        { authenticated: true, signIn: false, hash: sensitive },
+        ORIGIN,
+      ),
+      home,
+      sensitive,
+    );
+  }
+  // Top-level query params like /?token=secret are never preserved by recoveryUrl.
+  assert.equal(
+    recoveryUrl(ORIGIN + "/?token=secret#/movies", ORIGIN),
+    ORIGIN + "/#/movies",
+  );
+
+  // onNavigationStateChange only caches trusted hashes while authenticated and not on sign-in/setup.
+  assert.equal(
+    nextLastTrustedUrlFromNav(
+      home,
+      ORIGIN + "/#/library",
+      { authenticated: true, signIn: false },
+      ORIGIN,
+    ),
+    ORIGIN + "/#/library",
+  );
+  assert.equal(
+    nextLastTrustedUrlFromNav(
+      home,
+      ORIGIN + "/#/setup?token=secret",
+      { authenticated: false, signIn: true },
+      ORIGIN,
+    ),
+    home,
+  );
+  assert.equal(
+    nextLastTrustedUrlFromNav(
+      home,
+      ORIGIN + "/#/movies?q=private",
+      { authenticated: false, signIn: false },
+      ORIGIN,
+    ),
+    home,
+  );
+  assert.equal(
+    nextLastTrustedUrlFromNav(
+      searchRoute,
+      ORIGIN + "/#/setup?token=secret",
+      { authenticated: true, signIn: false },
+      ORIGIN,
+    ),
+    home,
+  );
+  assert.equal(
+    nextLastTrustedUrlFromNav(
+      searchRoute,
+      "https://evil.example/#/library",
+      { authenticated: true, signIn: false },
+      ORIGIN,
+    ),
+    searchRoute,
+  );
+});
+
+test("blank-WebView ping watchdog arms only for root app pages or blank documents, never non-root internal pages (Blocker 2)", () => {
+  assert.equal(canWatchdogPing(ORIGIN + "/", ORIGIN), true);
+  assert.equal(canWatchdogPing(ORIGIN + "/#/movies?q=dune", ORIGIN), true);
+  assert.equal(canWatchdogPing("about:blank", ORIGIN), true);
+  assert.equal(canWatchdogPing("", ORIGIN), true);
+  assert.equal(canWatchdogPing(null, ORIGIN), true);
+
+  // Non-root same-origin pages and other origins do NOT run bridge.ts, so watchdog must skip them.
+  for (const skip of [
+    ORIGIN + "/api/media/1",
+    ORIGIN + "/static/help.html",
+    OTHER + "/#/home",
+    "https://example.com/",
+  ])
+    assert.equal(canWatchdogPing(skip, ORIGIN), false, skip);
+  assert.throws(() => canWatchdogPing(ORIGIN + "/", "bad" as never));
 });

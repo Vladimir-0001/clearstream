@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Collection
@@ -13,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app import language, titleindex
+from app import language, ratings, titleindex
 from app.deps import (
     ADMIN_ON_A_TV,
     CsrfDep,
@@ -36,12 +38,27 @@ from app.middleware import (
     session_cookies,
 )
 from app.routers import firstrun
-from app.security import MIN_PASSWORD_LENGTH, Session, SessionWriteBusy, client_name
+from app.security import (
+    MAX_REMEMBERED,
+    MIN_PASSWORD_LENGTH,
+    DevicePlan,
+    Remembered,
+    Session,
+    SessionWriteBusy,
+    client_name,
+)
 from app.security import _busy as busy_error
 from app.security import _token_digest as token_digest
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 log = logging.getLogger(__name__)
+
+
+class AccountTile(BaseModel):
+    username: str
+    avatar: str | None = None
+    asks: bool = False  # switching to it asks for its password (the administrator's account, by default)
+    pin: bool = False  # day 36: the household PIN can answer that ask (a member's tile locked by a ratings level)
 
 
 class SessionInfo(BaseModel):
@@ -57,15 +74,17 @@ class SessionInfo(BaseModel):
     languages: list[str] | None = None
     # Day 30: the account's subtitle look (app/language.py LOOK), None for the player's own.
     subtitle_look: str | None = None
-    # Day 30 P0: the picture this account chose ("face:hue", one of index.html's 4 faces); None: from its name.
+    # Day 30 P0: the picture this account chose ("face:hue", one of index.html's 12 icons (0-11)); None: from its name.
     avatar: str | None = None
     # Day 31 (docs/SETUP.md "The first-run setup"): the administrator of a new install hasn't finished the first-run
     # guide (app/routers/firstrun.py), so the web app opens it. Never for an install that had its administrator before.
     firstrun: bool = False
-    # Day 32 (the merge desk's review of #418, N2): the iPhone app may play films in its own player
-    # (CLEARSTREAM_APP_PLAYER, off by default since day 31, so the signed-out answer says false too); false: the
-    # website's player plays them.
-    app_player: bool = False
+    # Day 32 (docs/SECURITY.md "Day 32: remembered accounts"): the OTHER accounts this device keeps signed in, newest
+    # first. Names and pictures only; the tokens ride in an HttpOnly cookie and are never in an answer.
+    accounts: list[AccountTile] = Field(default_factory=list)
+    # Day 36 (docs/PARENTAL.md): this account's "Ratings allowed" ("kids", "older", "teens" or "all"); the app says so
+    # in Settings and when a list has nothing a person with a level may see. "all" too where there is no read.
+    ratings: str = "all"
 
 
 class LanguageChoice(BaseModel):
@@ -75,8 +94,8 @@ class LanguageChoice(BaseModel):
 
 
 class AvatarChoice(BaseModel):
-    # Exactly the picker's 32: a face 0-3 in one of app.js HUES (the desk's review: nothing the picker can't show).
-    avatar: str = Field(pattern=r"^[0-3]:(?:0|28|50|130|175|215|270|320)$")
+    # Exactly the picker's 12 icons (0-11) x 8 hues in settings.js HUES (nothing the picker can't show).
+    avatar: str = Field(pattern=r"^(?:[0-9]|1[01]):(?:0|28|50|130|175|215|270|320)$")
     username: str | None = Field(default=None, max_length=128)  # only ever this account's own (else 403)
 
 
@@ -134,6 +153,223 @@ def _set_cookie(response: Response, state: StateDep, request: Request, token: st
     )
 
 
+# ----- Day 32: remembered accounts (docs/SECURITY.md "Day 32: remembered accounts")
+#
+# The owner: "account switcher need to save account cookies or else it's just a glorified sign out button". A device
+# keeps each account it signed in as its own server-issued session. The ACTIVE one is the usual session cookie, so
+# every route, the rate limiter and the PT-20/PT-24 cookie rules read it exactly as before. The others' tokens ride in
+# ONE more cookie, ``cs_accounts`` (``__Host-`` over https: no other tailnet host can set it, PT-20), HttpOnly
+# and with the session cookie's SameSite: the tokens are dot-joined (a token is URL-safe base64, never a dot). Nothing
+# is signed or encrypted on top: a token is a 256-bit secret the database must still know, so a made-up or stale one
+# is dropped, and one an attacker already holds opens only what it already opens. No password is stored anywhere.
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
+OTHERS_PATH = "/api/auth"
+
+
+def _others_name(request: Request, state: StateDep) -> str:
+    """Named from ``cookie_name`` as the TV's jar is (``_jar_name``: "cs_session" -> "cs_accounts"), so a sandbox with
+    its own cookie name never reads or deletes production's: cookies ignore ports."""
+    name = state.settings.cookie_name.removesuffix("_session") + "_accounts"
+    return HOST_PREFIX + name if _secure_cookie(request, state) else name
+
+
+def _others_path(request: Request, state: StateDep) -> str:
+    """``__Host-`` needs Path=/. Over plain http (the LAN port) the tokens go only to the routes that read them."""
+    return "/" if _secure_cookie(request, state) else OTHERS_PATH
+
+
+def _held_tokens(request: Request, state: StateDep) -> list[str]:
+    """The tokens of the container cookie, in order. Exactly one cookie of the name counts (two are a toss: none)."""
+    values = session_cookies(request.headers, _others_name(request, state))
+    if len(values) != 1:
+        return []
+    found = [t for t in values[0].split(".") if _TOKEN.fullmatch(t)]
+    return list(dict.fromkeys(found))[:MAX_REMEMBERED]  # nobody active: all six
+
+
+def _held(request: Request, state: StateDep, conn: sqlite3.Connection | None = None) -> list[Remembered]:
+    """The remembered accounts that are still live sessions (one read; none when the cookie is absent). ``conn``: read
+    inside a write transaction (day 32 follow-up), where another tab may just have moved one of them: either place."""
+    tokens = _held_tokens(request, state)
+    if not tokens:
+        return []
+    return state.auth.remembered(tokens, parked=None if conn is not None else True, conn=conn,
+                                 lan_http=lan_http(request, state.settings))
+
+
+def _set_others(response: Response, state: StateDep, request: Request, keep: list[Remembered]) -> None:
+    """Write the container: these accounts, newest first; the cookie is deleted when none is left."""
+    name, secure, path = _others_name(request, state), _secure_cookie(request, state), _others_path(request, state)
+    if not keep:
+        # Only a browser that sent the container gets its deletion: a sign-in that never had one adds no Set-Cookie
+        # line (a Roku's or an Android jar's parser reads the answer's lines one by one: PT-24, test_security_d9b).
+        if session_cookies(request.headers, name):
+            response.delete_cookie(name, path=path, secure=secure, httponly=True)
+        return
+    response.set_cookie(
+        name, ".".join(r.token for r in keep[:MAX_REMEMBERED]),
+        max_age=max(0, round(max(r.expires_at for r in keep) - time.time())),
+        httponly=True, secure=secure, samesite=state.settings.cookie_samesite,  # type: ignore[arg-type]
+        path=path)
+
+
+def _tiles(state: StateDep, held: list[Remembered], active: str | None,
+           active_token: str | None = None) -> list[AccountTile]:
+    """The other remembered accounts as the account sheet and the sign-in page show them: name, picture, and whether a
+    tap asks for the password. Never a token. ``active_token``: the signed-in session's, so the tiles weigh the same
+    sessions as a switch does (round 4: a tile said "no PIN" and the switch then asked)."""
+    names = [r.username for r in held if r.username != active]
+    if not names:
+        return []
+    pictures: dict[str, str] = {}
+    try:
+        with state.db.connect() as conn:
+            marks = ",".join("?" * len(names))
+            query = f"SELECT username, avatar FROM user_avatar WHERE username IN ({marks})"  # noqa: S608 - "?" only
+            pictures = {r["username"]: r["avatar"] for r in conn.execute(query, names)}
+    except sqlite3.Error:  # never fails an answer: the picture from the name until the next ask
+        pass
+    asks = state.settings.switch_admin_asks_password
+    device = {r.username for r in held} | ({active} if active else set())
+    pool = _stick(state, [r.token for r in held] + ([active_token] if active_token else []), device)
+    tiles = []
+    for n in names:
+        admin = state.auth.is_admin(n)
+        locked = _locked(state, n, pool)
+        tiles.append(AccountTile(username=n, avatar=pictures.get(n), asks=(asks and admin) or locked,
+                                 pin=locked and not admin and _pin_set(state)))
+    return tiles
+
+
+def _pin_set(state: StateDep) -> bool:
+    try:
+        return ratings.pin_set(state)
+    except sqlite3.Error:
+        return False
+
+
+SEEN_MAX = 32  # names a session remembers having been on its device with (``sessions.seen``)
+
+
+def _stick(state: StateDep, tokens: list[str], device: Collection[str], *, seen: bool = True) -> set[str]:
+    """Review H1 (docs/PARENTAL.md "The lock"): while a person with a level is on this device, each session it holds
+    remembers that person (``sessions.ratings_lock``), so the lock no longer depends on the child's own session lasting:
+    signing the child out, revoking it or its expiry leaves the grown-ups' tiles asking. A less limited person never
+    replaces a more limited one's mark.
+
+    Round 3: the lock is the device's, not one session's. Round 4: the key given for a switch passes that one switch
+    and never clears a mark, so a grown-up handing the screen back ("Someone else…") leaves their tile asking. The
+    people these sessions already remember count as if they were here, so a session added later (another grown-up
+    signing in after the child signed out) is marked too, and the key given for one switch doesn't open the others.
+    Each session also remembers who was on the device with it (``sessions.seen``), so a level set later locks the
+    devices that person was on (``ratings.lock_seen``). Returns the people the lock is decided over: the device's own
+    and every one its sessions remember. ``seen=False`` (a sign-in, which stays one write when no lock changes:
+    docs/SECURITY.md "slow sign-in") writes only a changed mark."""
+    pool = {n for n in device if n}
+    digests = list(dict.fromkeys(token_digest(t) for t in tokens if t))
+    if not digests:
+        return pool
+    try:
+        with state.db.connect() as conn:
+            marks = ",".join("?" * len(digests))
+            rows = conn.execute(f"SELECT token_hash, username, ratings_lock, seen FROM sessions "  # noqa: S608 - "?"
+                                f"WHERE token_hash IN ({marks})", digests).fetchall()
+            pool |= {r["ratings_lock"] for r in rows if r["ratings_lock"]}
+            child = ratings.most_limited(state, pool)
+            floor = ratings.RANK[ratings.level_of(state, child)] if child else None
+            for r in rows:
+                lock = r["ratings_lock"]
+                if floor is not None and ratings.RANK[ratings.level_of(state, r["username"])] > floor and not (
+                        lock and ratings.RANK[ratings.level_of(state, lock)] <= floor):
+                    lock = child
+                try:
+                    known = [n for n in json.loads(r["seen"] or "[]") if isinstance(n, str)]
+                except ValueError:
+                    known = []
+                fresh = (known + sorted(set(device) - set(known)))[-SEEN_MAX:] if seen else known
+                if lock != r["ratings_lock"] or fresh != known:
+                    conn.execute("UPDATE sessions SET ratings_lock = ?, seen = ? WHERE token_hash = ?",
+                                 (lock, json.dumps(fresh), r["token_hash"]))
+    except sqlite3.Error:
+        log.warning("ratings lock not recorded (busy database)")
+        pool |= {n for names in _locks(state, tokens).values() for n in names}
+    return pool
+
+
+def _locks(state: StateDep, tokens: list[str]) -> dict[str, set[str]]:
+    """Review H1: the person each of these sessions remembers (``_stick``), by the session's account. A read that
+    can't be made returns nothing, and the device's own people still decide."""
+    digests = list(dict.fromkeys(token_digest(t) for t in tokens if t))
+    if not digests:
+        return {}
+    try:
+        with state.db.connect() as conn:
+            marks = ",".join("?" * len(digests))
+            rows = conn.execute(f"SELECT username, ratings_lock FROM sessions WHERE token_hash IN ({marks}) "  # noqa: S608
+                                "AND ratings_lock IS NOT NULL", digests).fetchall()
+    except sqlite3.Error:
+        return {}
+    found: dict[str, set[str]] = {}
+    for r in rows:
+        found.setdefault(r["username"], set()).add(r["ratings_lock"])
+    return found
+
+
+def _locked(state: StateDep, target: str, device: Collection[str]) -> bool:
+    """Day 36 (docs/PARENTAL.md "The lock"): does a switch to ``target`` ask for the password or PIN, because someone
+    with a level is on this device and ``target`` has fewer limits? A read that can't be made asks (fail closed)."""
+    try:
+        return ratings.switch_locked(state, target, device)
+    except sqlite3.Error:
+        return True
+
+
+def _active_token(request: Request, state: StateDep) -> str | None:
+    """The session cookie's token if a device may keep that session as a remembered account when another becomes
+    active: exactly one session cookie (no Bearer, no tossed second one), not a lone pre-switch plain cookie over
+    https. No read."""
+    token, bearer, legacy = session_credential(request, state.settings)
+    if not token or bearer or legacy:
+        return None
+    name = state.settings.cookie_name
+    if len(session_cookies(request.headers, HOST_PREFIX + name) + session_cookies(request.headers, name)) != 1:
+        return None
+    return token
+
+
+def _active(request: Request, state: StateDep, conn: sqlite3.Connection | None = None, *,
+            parked: bool | None = False) -> Remembered | None:
+    """The account this request is signed in as, if a device may keep it (_active_token) and it is a browser or app
+    session, never a TV's. One read; it slides nothing. ``conn``, ``parked``: as _held, in a write transaction."""
+    token = _active_token(request, state)
+    if token is None:
+        return None
+    found = state.auth.remembered([token], parked=parked, conn=conn, lan_http=lan_http(request, state.settings))
+    return found[0] if found else None
+
+
+def _one_each(accounts: list[Remembered]) -> list[Remembered]:
+    """One session per account, the first of each in the order given: with the active account first, a duplicate of it
+    (a second remembered session of the same name) is the one that goes, never the active one."""
+    seen: dict[str, Remembered] = {}
+    for r in accounts:
+        seen.setdefault(r.username, r)
+    return list(seen.values())
+
+
+def _accounts_for(request: Request, response: Response | None, state: StateDep, active: str | None
+                  ) -> list[AccountTile]:
+    """The tiles the other remembered accounts make for this answer. Dead tokens (signed out elsewhere, password
+    reset, disabled, expired) leave the cookie in the same answer when ``response`` is given."""
+    tokens = _held_tokens(request, state)
+    if not tokens:
+        return []
+    held = state.auth.remembered(tokens, parked=True, lan_http=lan_http(request, state.settings))
+    if response is not None and len(held) != len(tokens):
+        _set_others(response, state, request, held)
+    return _tiles(state, held, active, _active_token(request, state) if active else None)
+
+
 # Pentest PT-18 (day 7, docs/SECURITY.md "Day 7: PT-16 to PT-19"): sign-in took a body with no Content-Type, which
 # any web page can send without asking (a no-cors fetch of an untyped Blob), and nothing looked at Origin. ts.net is
 # a public suffix, so every page on the tailnet is "same-site" and SameSite=Strict cookies don't tell them apart: a
@@ -188,7 +424,9 @@ def session_info(request: Request, response: Response, state: StateDep) -> Sessi
                                      host=presented_as_host(request, state.settings, bearer=bearer, legacy=legacy),
                                      lan_http=lan_http(request, state.settings))  # day 20, PT-65: the TV's session
     if session is None:
-        return SessionInfo(authenticated=False, setup_required=not state.auth.is_configured())
+        # Day 32: the sign-in page offers the accounts this device remembers (names and pictures, never a token).
+        return SessionInfo(authenticated=False, setup_required=not state.auth.is_configured(),
+                           accounts=_accounts_for(request, response, state, None))
     renew = session.kind == "app" and token and not bearer
     if legacy and token and not bearer:
         # Day 9: a session from before the switch, still in a plain cs_session over https, moves to __Host-cs_session
@@ -206,22 +444,24 @@ def session_info(request: Request, response: Response, state: StateDep) -> Sessi
     return SessionInfo(
         authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
         admin=administers(request, session, state),  # day 21: not on the LAN port, nor a TV's session (PT-70, PT-72)
-        **_choices_of(state, session.username, administers(request, session, state)),
+        **_choices_of(state, session.username, administers(request, session, state),
+                      _accounts_for(request, response, state, session.username)),
     )
 
 
-def _choices_of(state: StateDep, username: str, admin: bool = False) -> dict[str, Any]:
+def _choices_of(state: StateDep, username: str, admin: bool = False,
+                accounts: list[AccountTile] | None = None) -> dict[str, Any]:
     """The account's language, Settings' list, and (day 30) its subtitle look and picture, for every identity answer;
     day 31: ``firstrun`` when this answer administers (``administers``: not a TV, not the LAN port; the review of #394)
     and the first-run guide is pending."""
-    player = {"app_player": state.settings.app_player}  # day 32: the iPhone app's own player (N2)
     try:
         return {"language": language.account(state.db, username, state.settings.household_language),
                 "languages": list(language.CHOICES), "subtitle_look": language.look(state.db, username),
-                "avatar": _avatar_of(state, username), "firstrun": admin and firstrun.pending(state.db)} | player
+                "avatar": _avatar_of(state, username), "firstrun": admin and firstrun.pending(state.db),
+                "accounts": accounts or [], "ratings": ratings.level_of(state, username)}
     except sqlite3.Error:  # a start never fails on it: the household's language until the next ask
         return {"language": state.settings.household_language, "languages": list(language.CHOICES),
-                "avatar": _avatar_of(state, username)} | player
+                "avatar": _avatar_of(state, username), "accounts": accounts or []}
 
 
 @router.put("/language", response_model=SessionInfo)
@@ -235,7 +475,8 @@ def choose_language(body: LanguageChoice, request: Request, state: StateDep, ses
     language.choose(state.db, session.username, body.language, body.subtitle_look)
     return SessionInfo(authenticated=True, setup_required=False, username=session.username,
                        csrf_token=session.csrf_token, admin=administers(request, session, state),
-                       **_choices_of(state, session.username, administers(request, session, state)))
+                       **_choices_of(state, session.username, administers(request, session, state),
+                                     _accounts_for(request, None, state, session.username)))
 
 
 def _avatar_of(state: StateDep, username: str) -> str | None:
@@ -258,7 +499,8 @@ def choose_avatar(body: AvatarChoice, request: Request, state: StateDep, session
                      "DO UPDATE SET avatar = excluded.avatar", (session.username, body.avatar))
     return SessionInfo(authenticated=True, setup_required=False, username=session.username,
                        csrf_token=session.csrf_token, admin=administers(request, session, state),
-                       **_choices_of(state, session.username, administers(request, session, state)))
+                       **_choices_of(state, session.username, administers(request, session, state),
+                                     _accounts_for(request, None, state, session.username)))
 
 
 def _record_admin(state: StateDep, tasks: BackgroundTasks, username: str, action: str, target: str = "",
@@ -330,11 +572,11 @@ _REFUSED = {
 }
 # A sign-in whose session couldn't be written within security.SESSION_WRITE_WAIT_MS (a stalled disk, day 7). By then
 # the disk has stalled for 27 s or more, and the longest stall seen was 29 s: a retry a few seconds on gets through.
-DISK_BUSY = "Your NAS is busy writing to its disk. Try again in a moment."
+DISK_BUSY = "Your library is busy writing to its disk. Try again in a moment."
 DISK_BUSY_RETRY_SECONDS = 5
 
 
-SETUP_SAVED_DISK_BUSY = "Your password is set, but your NAS is busy writing to its disk. Sign in in a moment."
+SETUP_SAVED_DISK_BUSY = "Your password is set, but your library is busy writing to its disk. Sign in in a moment."
 
 
 def _disk_busy(request: Request, exc: SessionWriteBusy | PollBusy, kind: str, *,
@@ -372,6 +614,20 @@ def check_password(state: StateDep, request: Request, username: str, password: s
     return None
 
 
+def _record_pin_slowed(state: StateDep, addresses: int) -> None:
+    """Review M2: many wrong household PINs in the window: one activity-log line for the administrator (no PIN, no
+    person: which tile was tried is not said)."""
+    from app.attribution import record
+
+    window = state.settings.login_failure_window_minutes
+    try:
+        record(state.db, "security", "ratings-pin-slowed", "",
+               f"many wrong PINs within {window} min from {addresses} addresses; switching slowed")
+    except Exception:  # the alert must never break a switch
+        log.exception("could not record the PIN alert")
+    log.warning("household PIN under guessing", extra={"addresses": addresses})
+
+
 def _record_slowed(state: StateDep, username: str, addresses: int) -> None:
     from app.attribution import record  # the administrator's activity log (downloads' module)
 
@@ -404,20 +660,182 @@ def login(body: LoginRequest, request: Request, response: Response, state: State
     # Day-8 review: every session cookie sent (session_cookies, as PT-20 reads them), not Starlette's last one: with a
     # tossed second cookie, the browser's own old session was left standing. Day 9: of both names.
     name = state.settings.cookie_name
+    # Day 32: the account this device was signed in as (and the ones it remembers) stay signed in: they move to the
+    # container cookie, newest first, at most MAX_REMEMBERED - 1 of them beside the new active one. What falls off the
+    # end, and any session of the account signing in again, ends in the same transaction as the new one starts.
+    cookies = session_cookies(request.headers, HOST_PREFIX + name) + session_cookies(request.headers, name)
+    # Only a browser page's sign-in (it sends an Origin; JsonThisSite) keeps accounts. A Roku's or the Android app's
+    # (no Origin: its jar keeps one cookie per host and name) ends its old session as before and gets exactly one
+    # Set-Cookie line (PT-24, tests/test_security_d8.py, test_security_d9b.py).
+    page = "origin" in request.headers
+    kept: list[Remembered] = []
+
+    def settle(conn: sqlite3.Connection) -> DevicePlan:
+        # Read once the write lock is held (day 32 follow-up): another tab's switch or sign-in that landed since this
+        # request began is seen, so every session this request names that is not ending is parked, never left active.
+        nonlocal kept
+        held, active = _held(request, state, conn), _active(request, state, conn, parked=None)
+        keep: list[Remembered] = []
+        for r in ([active] if active else []) + held:
+            if r.username != body.username and r.username not in {k.username for k in keep}:
+                keep.append(r)
+        kept, overflow = keep[:MAX_REMEMBERED - 1], keep[MAX_REMEMBERED - 1:]
+        stays = {r.token for r in kept}
+        ended = [t for t in cookies if t not in stays] + [r.token for r in held if r.username == body.username
+                                                           or r in overflow]
+        return DevicePlan(park=[r.token for r in kept], end=list(dict.fromkeys(ended)))
+
     try:
-        token, session = state.auth.create_session(body.username, kind=kind, client=client,
-                                                   replaces=session_cookies(request.headers, HOST_PREFIX + name)
-                                                   + session_cookies(request.headers, name), lan_http=lan)
+        token, session = state.auth.create_session(body.username, kind=kind, client=client, lan_http=lan,
+                                                   replaces=None if page else cookies, plan=settle if page else None)
     except SessionWriteBusy as exc:
         return _disk_busy(request, exc, kind)
     state.auth.mark_password_checked(token)  # counts as a fresh password for step-up (app/stepup.py)
     _set_cookie(response, state, request, token, session.expires_at)
+    if page:
+        _set_others(response, state, request, kept)
+    # Round 3 (docs/PARENTAL.md "The lock"): the new session is marked at once, from the people this device keeps
+    # and the locks their sessions carry, not at the next listing.
+    _stick(state, [r.token for r in kept] + [token], {r.username for r in kept} | {session.username}, seen=False)
     log.info("login ok", extra={"kind": kind})
     _record_admin(state, tasks, session.username, "signed-in-on", client, kind)  # "admin signed in on Firefox on Linux"
     return SessionInfo(
         authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
         admin=state.auth.is_admin(session.username),
-        **_choices_of(state, session.username, administers(request, session, state)),
+        **_choices_of(state, session.username, administers(request, session, state),
+                      _tiles(state, kept, session.username, token)),
+    )
+
+
+def _unlock(state: StateDep, request: Request, key: str | None) -> JSONResponse | None:
+    """The grown-up key for a member's locked tile (day 36): the household PIN (six to eight digits, which no password
+    can be: the shortest is 12 characters), else the administrator's password, each through the sign-in guard, so
+    wrong ones are counted and limited as at sign-in. None when it is right, else the refusal to send."""
+    if key is None:
+        return _guard_error(request, status.HTTP_403_FORBIDDEN, ratings.LOCKED, reason="password")
+    if ratings.PIN_SHAPE.fullmatch(key) and ratings.pin_set(state):
+        guard = state.login_guard
+        assert guard is not None
+        address = request.client.host if request.client else "unknown"
+        verdict = guard.check(ratings.PIN_GUARD, address)
+        if verdict.wait:
+            return _guard_error(request, status.HTTP_429_TOO_MANY_REQUESTS,
+                                "Too many wrong PINs. Try again later, or use the password.",
+                                retry_after=verdict.wait, reason=verdict.reason)
+        if not ratings.pin_right(state, key):
+            tries_left, alert = guard.failed(ratings.PIN_GUARD, address)
+            log.warning("ratings PIN wrong", extra={"client": address})
+            if alert:  # review M2: the administrator hears of PIN guessing as of password guessing (no PIN in it)
+                _record_pin_slowed(state, guard.addresses(ratings.PIN_GUARD))
+            return _guard_error(request, status.HTTP_401_UNAUTHORIZED, "That PIN isn't right", tries_left=tries_left)
+        guard.forgive(ratings.PIN_GUARD, address)  # review M2: never "familiar", so the account ceiling holds
+        return None
+    if _no_admin_password(request, state):
+        return _guard_error(request, status.HTTP_403_FORBIDDEN, "Ask a grown-up to enter the PIN here.")
+    return check_password(state, request, state.settings.admin_username, key)
+
+
+def _admin_key(state: StateDep, request: Request, key: str | None) -> JSONResponse | None:
+    """Review M1: the administrator's person, locked: the password only (never over plain HTTP), never the PIN."""
+    if key is None:
+        return _guard_error(request, status.HTTP_403_FORBIDDEN, ratings.LOCKED, reason="password")
+    if _no_admin_password(request, state):
+        return _guard_error(request, status.HTTP_403_FORBIDDEN, ADMIN_SIGNIN_OVER_LAN)
+    return check_password(state, request, state.settings.admin_username, key)
+
+
+class SwitchRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    # Only the administrator's account asks (settings.switch_admin_asks_password), and (day 36) a tile that asks for the
+    # PIN or the administrator's password while someone with a ratings level is on the device (``AccountTile.asks``).
+    password: str | None = Field(None, min_length=1, max_length=1024)
+
+
+@router.post("/switch", response_model=SessionInfo, dependencies=[JsonThisSite])  # PT-18, as sign-in
+def switch(body: SwitchRequest, request: Request, response: Response, state: StateDep) -> SessionInfo | JSONResponse:
+    """Day 32 (docs/SECURITY.md "Day 32: remembered accounts"): make another account this device remembers the active
+    one, with no password: its session already exists, in this browser's own cookie. The active account stays
+    remembered, so the next tap goes back. No session is created or ended. An account this device never signed in is
+    404 (nothing says whether it exists). The administrator's account asks for its password through the sign-in guard
+    (wrong ones count, and are limited, as at sign-in), because it is the one account whose session opens everything
+    and a shared screen is one tap from it."""
+    held, active = _held(request, state), _active(request, state)
+    target = next((r for r in held if r.username == body.username), None)
+    if target is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This device doesn't remember that account")
+    # Day 36 (docs/PARENTAL.md "The lock"): everyone this device holds, signed in or parked, counts: signing a child
+    # out parks the child's session, it doesn't take the grown-ups' tiles out of reach.
+    device = {r.username for r in held} | ({active.username} if active else set())
+    # review H1, round 3: what this device holds remembers who is on it, and the lock is decided over all of it
+    pool = _stick(state, [r.token for r in held] + ([active.token] if active else []), device)
+    locked = _locked(state, target.username, pool)
+    if state.auth.is_admin(target.username):
+        if _no_admin_password(request, state):
+            return _guard_error(request, status.HTTP_403_FORBIDDEN, ADMIN_SIGNIN_OVER_LAN)
+        if state.settings.switch_admin_asks_password or locked:
+            if body.password is None:
+                return _guard_error(request, status.HTTP_403_FORBIDDEN, "Enter this account's password",
+                                    reason="password")
+            refused = check_password(state, request, target.username, body.password)
+            if refused is not None:
+                return refused
+    elif locked:
+        refused = _unlock(state, request, body.password)
+        if refused is not None:
+            return refused
+    # The others stay remembered (the active one first, one session per account, at most MAX_REMEMBERED - 1 beside the
+    # new active one). Every other session this request names (a duplicate of an account, what falls off the end, a
+    # session cookie nothing may keep) ends in the same transaction as the swap: no session is left usable anywhere.
+    # Day 32 follow-up: all of it is decided once the write lock is held, from what the sessions are THEN: a second
+    # tab's switch or sign-in that landed since the reads above is seen, so no two sessions of this device are left
+    # usable: every session this request names but the new one is parked or ended, and a tab whose active account has
+    # since been moved on by another asks the person again (409), not switching from a picture that no longer holds.
+    name = state.settings.cookie_name
+    cookies = session_cookies(request.headers, HOST_PREFIX + name) + session_cookies(request.headers, name)
+    held_tokens = _held_tokens(request, state)
+    stale = False
+    kept: list[Remembered] = []
+
+    def settle(conn: sqlite3.Connection) -> DevicePlan | None:
+        nonlocal stale, kept
+        if active is not None and _active(request, state, conn) is None:
+            stale = True  # the account this tab was signed in as was parked or ended by another tab since
+            return None
+        now_active, now_held = _active(request, state, conn, parked=None), _held(request, state, conn)
+        now_target = next((r for r in now_held if r.username == body.username), None)
+        if now_target is None:
+            return None
+        rest = _one_each([r for r in ([now_active] if now_active else []) + now_held
+                          if r.token != now_target.token and r.username != now_target.username])
+        kept = rest[:MAX_REMEMBERED - 1]
+        stays = {r.token for r in kept}
+        ending = [t for t in dict.fromkeys(cookies + held_tokens) if t != now_target.token and t not in stays]
+        return DevicePlan(park=[r.token for r in kept], end=ending, target=now_target.token)
+
+    try:
+        switched = state.auth.switch_sessions(settle)
+    except SessionWriteBusy as exc:
+        return _disk_busy(request, exc, "browser")
+    if stale:
+        return _guard_error(request, status.HTTP_409_CONFLICT, "This device changed account in another tab; try again",
+                            reason="stale")
+    if switched is None:  # ended (or already switched to) in the moment since the read
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This device doesn't remember that account")
+    target = Remembered(switched, target.username, target.kind, target.expires_at)
+    session = state.auth.get_session(target.token, host=_secure_cookie(request, state),
+                                     lan_http=lan_http(request, state.settings))
+    if session is None:  # disabled in the moment since: it must not be left as a usable, unparked session
+        state.auth.destroy_session(target.token)
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This device doesn't remember that account")
+    if body.password is not None and state.auth.is_admin(target.username):
+        state.auth.mark_password_checked(target.token)  # a fresh password counts for step-up (app/stepup.py)
+    _set_cookie(response, state, request, target.token, session.expires_at)
+    _set_others(response, state, request, kept)
+    return SessionInfo(
+        authenticated=True, setup_required=False, username=session.username, csrf_token=session.csrf_token,
+        admin=administers(request, session, state),
+        **_choices_of(state, session.username, administers(request, session, state),
+                      _tiles(state, kept, session.username, target.token)),
     )
 
 
@@ -450,6 +868,10 @@ def reauth(body: ReauthRequest, request: Request, state: StateDep, session: Csrf
 # header already needs a preflight no other origin gets.
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, dependencies=[ThisSite])
 def logout(request: Request, response: Response, state: StateDep, session: CsrfDep) -> Response:
+    # Review H1: the accounts this device keeps remember who signs out here first, so a child signing out leaves the
+    # grown-ups' tiles locked.
+    held = _held(request, state)
+    _stick(state, [r.token for r in held], {r.username for r in held} | {session.username})
     # Day 11, PT-33: the row this request signed in to (Session.digest: a moved session's, asked with its old cookie),
     # and the token's own (destroy_session: also a move of it that landed after this request was let in).
     state.auth.end_session(session.digest)
@@ -459,6 +881,63 @@ def logout(request: Request, response: Response, state: StateDep, session: CsrfD
     response.delete_cookie(state.settings.cookie_name, path="/")
     if _secure_cookie(request, state):  # day 9: a browser refuses a __Host- cookie (its deletion too) without Secure
         response.delete_cookie(session_cookie_name(state.settings, True), path="/", secure=True, httponly=True)
+    # Day 32: only THIS account signs out; the others this device remembers stay one tap away (the container is kept).
+    return response
+
+
+@router.post("/add", response_model=SessionInfo, dependencies=[ThisSite])
+def add_account(request: Request, response: Response, state: StateDep, session: CsrfDep) -> SessionInfo:
+    """Day 32: "Someone else…": the sign-in page, with this account kept signed in. The active session moves into the
+    container cookie (nothing ends) and the session cookie is cleared; the page then shows every remembered account,
+    this one too, and a sign-in adds another. At most MAX_REMEMBERED accounts: with six already, the sign-in page
+    still opens, and a sign-in there ends the oldest (login)."""
+    held_tokens = _held_tokens(request, state)
+    keep: list[Remembered] = []
+
+    def settle(conn: sqlite3.Connection) -> DevicePlan:
+        # One transaction (day 32 follow-up): the active session parks and the duplicates and overflow end together,
+        # decided once the write lock is held, so no step lands without the others and another tab's move is seen.
+        nonlocal keep
+        active, held = _active(request, state, conn, parked=None), _held(request, state, conn)
+        keep = _one_each(([active] if active else []) + held)[:MAX_REMEMBERED]
+        stays = {r.token for r in keep}
+        return DevicePlan(
+            park=[r.token for r in keep],
+            # a session cookie nothing may keep (a lone pre-switch cookie) signs out, as "Sign out" does
+            end=[t for t in held_tokens if t not in stays],
+            end_digests=[] if active is not None else [session.digest] if session.digest else [])
+
+    try:
+        state.auth.settle_device(settle)
+    except SessionWriteBusy as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Try again in a moment") from exc
+    name = state.settings.cookie_name
+    response.delete_cookie(name, path="/")
+    if _secure_cookie(request, state):
+        response.delete_cookie(session_cookie_name(state.settings, True), path="/", secure=True, httponly=True)
+    _set_others(response, state, request, keep)
+    return SessionInfo(authenticated=False, setup_required=False, accounts=_tiles(state, keep, None))
+
+
+@router.post("/logout/all", status_code=status.HTTP_204_NO_CONTENT, dependencies=[ThisSite])
+def logout_all(request: Request, response: Response, state: StateDep) -> Response:
+    """Day 32: sign out of every account this device remembers, the active one included: their sessions end on the
+    server (not just forgotten by this browser), and both cookies are cleared. Works with nobody active (the sign-in
+    page offers it too); other devices' sessions of the same accounts stand. No CSRF header (it must work signed out);
+    ``ThisSite`` refuses another site's request, and the worst a forged one does is sign a device out."""
+    name = state.settings.cookie_name
+    cookies = session_cookies(request.headers, HOST_PREFIX + name) + session_cookies(request.headers, name)
+    held = _held(request, state)
+    active = _active(request, state)
+    for token in dict.fromkeys(cookies + _held_tokens(request, state)):
+        state.auth.destroy_session(token)
+    for username in dict.fromkeys(r.username for r in ([active] if active else []) + held):
+        titleindex.forget(state, username)  # day 24: its own searched titles leave the search box
+    response.status_code = status.HTTP_204_NO_CONTENT
+    response.delete_cookie(name, path="/")
+    if _secure_cookie(request, state):
+        response.delete_cookie(session_cookie_name(state.settings, True), path="/", secure=True, httponly=True)
+    _set_others(response, state, request, [])
     return response
 
 
@@ -630,8 +1109,11 @@ def devices(request: Request, state: StateDep, session: SessionDep) -> list[dict
 
 
 @router.delete("/devices/{session_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
-def revoke_device(session_id: int, state: StateDep, session: CsrfDep) -> Response:
+def revoke_device(session_id: int, request: Request, state: StateDep, session: CsrfDep) -> Response:
     """Sign one of this account's browsers or TVs out."""
+    held = _held(request, state)  # review H1: as Sign out, the accounts kept here remember who signs out
+    _stick(state, [r.token for r in held] + _jar_tokens(request, state, _secure_cookie(request, state)),
+           {r.username for r in held} | {session.username})
     if not state.auth.revoke_session(session.username, session_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That device is not signed in")
     log.info("device signed out from the devices list")
@@ -675,6 +1157,8 @@ class TvPerson(BaseModel):
     id: int  # the session's row id, as Settings → Devices lists it (not a secret)
     name: str
     current: bool
+    asks: bool = False  # day 36: switching to this person asks for the PIN or the administrator's password
+    pin: bool = False  # day 36: the household PIN can answer (never for the administrator, whose password only)
 
 
 class TvPeople(BaseModel):
@@ -683,6 +1167,7 @@ class TvPeople(BaseModel):
 
 class TvSwitchRequest(BaseModel):
     id: int
+    password: str | None = Field(None, min_length=1, max_length=1024)  # day 36: the PIN or the password, when asked
 
 
 def _jar_tokens(request: Request, state: StateDep, secure: bool) -> list[str]:
@@ -727,7 +1212,7 @@ def _jar_people(request: Request, state: StateDep, tokens: list[str]) -> list[di
 
 
 def _tv_busy() -> HTTPException:
-    return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Your NAS is busy. Try again in a moment.",
+    return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Your library is busy. Try again in a moment.",
                          headers={"Retry-After": "2"})
 
 
@@ -763,6 +1248,8 @@ def _tv_jar(request: Request, response: Response,
                 log.warning("TV link past the jar's limit not ended (busy database); it ends unused")
         people = people[-TV_PEOPLE_MAX:]
         people = _jar_people(request, state, [str(p["token"]) for p in people])  # the new one's row id
+        # Round 3: a person linked to the TV is marked as they join (the phone's link can't see the TV's jar).
+        _stick(state, [str(p["token"]) for p in people], {str(p["username"]) for p in people})
         log.info("TV person added", extra={"people": len(people)})
     kept = [str(p["token"]) for p in people]
     if kept != sent:
@@ -774,9 +1261,18 @@ def _tv_jar(request: Request, response: Response,
 def tv_people(request: Request, response: Response, state: StateDep) -> TvPeople:
     """Who's watching? The people who linked this TV, oldest link first (``_tv_jar``). No session needed: a TV whose
     person was signed out still lists the others."""
-    people, token, _ = _tv_jar(request, response, state)
-    return TvPeople(people=[TvPerson(id=int(str(p["id"])), name=str(p["username"]), current=p["token"] == token)
-                            for p in people])
+    people, token, own = _tv_jar(request, response, state)
+    device = {str(p["username"]) for p in people} | ({own.username} if own else set())
+    tokens = [str(p["token"]) for p in people]
+    pool = _stick(state, tokens, device)  # review H1: the TV's people remember who was on it
+    pin = _pin_set(state)
+    listed = []
+    for p in people:
+        name = str(p["username"])
+        locked = _locked(state, name, pool)
+        listed.append(TvPerson(id=int(str(p["id"])), name=name, current=p["token"] == token, asks=locked,
+                               pin=locked and pin and not state.auth.is_admin(name)))
+    return TvPeople(people=listed)
 
 
 @router.post("/tv/switch", response_model=SessionInfo, dependencies=[JsonThisSite])
@@ -795,6 +1291,18 @@ def tv_switch(body: TvSwitchRequest, request: Request, response: Response, state
         raise
     if person is None or session is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That person isn't on this TV any more.")
+    # Day 36 (docs/PARENTAL.md "The lock"): the same rule as a browser's tile, over the people this TV holds. The
+    # administrator's password is never taken over plain HTTP (``_unlock``); the PIN is.
+    device = {str(p["username"]) for p in people} | ({own.username} if own else set())
+    locked = _locked(state, session.username, _stick(state, [str(p["token"]) for p in people], device))
+    if locked:
+        # Review M1: the household PIN never opens the administrator, on a TV either: only the password.
+        refused = (_admin_key(state, request, body.password) if state.auth.is_admin(session.username)
+                   else _unlock(state, request, body.password))
+        if refused is not None:
+            wait = refused.headers.get("retry-after")
+            raise HTTPException(refused.status_code, json.loads(bytes(refused.body))["detail"],
+                                headers={"Retry-After": wait} if wait else None)
     if own is not None and own.kind != "device" and token != person["token"]:
         state.auth.end_session(own.digest)
     _set_cookie(response, state, request, str(person["token"]), session.expires_at)

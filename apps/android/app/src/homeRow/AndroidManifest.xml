@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Day 34: merged into the debug and release manifests only when built with -PhomeRow=true (app/build.gradle.kts), so a
+     build without the row carries no clearstream://tv link. The TV's home "Continue watching" row (shell/HomeRow.kt)
+     opens clearstream://tv/play/<media id>. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name=".shell.TvShellActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="clearstream" android:host="tv" android:pathPrefix="/play/" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

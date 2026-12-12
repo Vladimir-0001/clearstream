@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from app import gpu, jobs
+from app.formats import MPEG_TS_SUFFIXES
 
 log = logging.getLogger(__name__)
 
@@ -57,37 +58,60 @@ MAX_HLS_ENCODES = 2  # re-encoding sessions on the CPU; with working NVENC see m
 HLS_ACTIVE_SECONDS = 60.0  # touched this recently = someone is watching it
 
 HLS_SEGMENT_SECONDS = 2
+# Riptide Neon v2 Slice 3: opening segment length for Event-HLS transcodes (``-hls_init_time 1`` with matching
+# opening keyframe at t=1 s, then normal ``HLS_SEGMENT_SECONDS`` thereafter). Cuts first-segment transcode frames in
+# half (24 vs 48 frames at 24 fps) while preserving identical segment grids between ``auto`` and ``low``.
+HLS_INIT_SECONDS = 1
 HLS_LEAD_SEGMENTS = 20  # pause ffmpeg this many segments ahead (copied GOP lengths may vary)
 HLS_KEEP_BEHIND = 90  # segments kept behind the player (3 min) before they are deleted
 # Tear a session down when the player has not touched it for this long. hls.js reloads an event playlist every
 # couple of seconds, and a paused player probes it every 30 s, so only a gone player stays silent this long
 # (a closed tab used to hold its encoder, often an NVENC slot, for over three minutes).
 HLS_IDLE_SECONDS = 75.0
+# Day 34 P0 (docs/STREAMING.md "Day 34 P0: a reopened app"): a page that leaves with its film paused (an iPhone's app
+# switch or lock: iOS freezes its scripts, so nothing asks for 75 s) says so (POST .../park); an event session of such
+# a page is kept this long from that word instead. It still goes sooner when another screen needs its place
+# (``_make_room`` takes idle sessions first). No request ends the hold, not even the page's own (a hidden page's hls.js
+# still reloads the playlist, its 30 s keepalive asks, requests are in flight when it closes): only the page's word that
+# it is visible again does (POST .../back, ``unpark_hls``), and a page that never returns keeps it the whole time. The
+# session ends at the later of that and 75 s after its last request. Native VOD has its own parking (vod.park).
+HLS_PARKED_SECONDS = 600.0
+# Day 37 audit: the hold above is the session's life, not its treatment. A parked session is paused (SIGSTOP), first in
+# line for reclaim and left out of health.busy() only while its player is not fetching fragments: one asked for after
+# the park (its POST .../back was lost, a phone waking before its Wi-Fi; or a page playing out of sight) makes it a
+# playing session again for this long, and the hold still stands for a return. Playlist reloads don't count.
+HLS_PARK_LIVE_SECONDS = 20.0
+# #508 review m1: fragments asked for in the first seconds after a park are a paused page's buffer-ahead finishing (the
+# player fills its buffer goal), not a player playing: they don't count.
+HLS_PARK_SETTLE_SECONDS = 2.0
 HLS_START_TIMEOUT = 8.0  # how long one playlist request waits for the first segments before answering 503
 # (the player retries the same encoder). Holding it longer met a proxy timeout live and sent the player into
 # a needless re-encode.
 HLS_SEGMENT_TIMEOUT = 5.0
-# The first playlist is held until it lists the segment the player starts in plus this much media after the starting
-# point (docs/PLAYBACK-LATENCY.md). It used to wait for three segments or 6 s past a resume (two or 4 s from the
-# start): on the GPU that held a converted start for 0.9 s and a resume for longer, although hls.js starts on one
-# segment and the encoder runs many times faster than playback, so the next segments are there before they are due.
+# Minimum seconds of decoded audio needed before ``sound_unreadable`` (day 5) judges a soundtrack mostly rejected.
 HLS_STARTUP_SECONDS = float(HLS_SEGMENT_SECONDS)
-HLS_STARTUP_SEGMENTS = 2  # ... or this many whole segments, whichever comes first (copied GOPs can be 10 s long)
-# Day 13 (owner P0, U13-1/U13-2; docs/STREAMING.md "Day 13: smooth fragment joins"): the player now waits for two
-# fragments (4 s) before it plays a start, and hls.js reloads a live playlist only a target duration (2 s) after it got
-# one. A first playlist with one 2 s segment cost a frozen first frame of 2-10 s although the encoder had the second
-# one a moment later. So the first playlist is held until it lists HLS_STARTUP_AHEAD past the starting point (or one
-# more whole segment), but at most HLS_STARTUP_HOLD longer than the rule above took: a slow encoder still starts.
+# Riptide Neon v2 Slice 3: release the first Event-HLS playlist as soon as ``init.mp4`` and segment 0 are atomically
+# listed on disk with at least ``HLS_STARTUP_MIN_SECONDS`` past ``target`` (paired with the web player's early startup
+# playlist refresh while ``fragments.length < 3``, which eliminates the targetDuration wait that previously required
+# holding up to 1.5 s for 2 segments / 4 s). If a copy resume lands near the end of segment 0 (< 0.5 s left), wait up
+# to ``HLS_STARTUP_HOLD`` for segment 1 so the player never opens on a sub-half-second sliver.
+HLS_STARTUP_MIN_SECONDS = 0.5
+HLS_STARTUP_SEGMENTS = 2
 HLS_STARTUP_AHEAD = 2.0 * HLS_SEGMENT_SECONDS
 HLS_STARTUP_HOLD = 1.5
-# Day 24 (docs/STREAMING.md "Day 24: the stall at an episode's start"): HLS_STARTUP_AHEAD counts only with this many
-# segments listed. One long copied GOP (Kestrelyn's 10 s) met it alone, and hls.js played it out long before its first
-# reload: a 10 s stall 10 s in. The next segment is held for, as the day-13 hold above, at most HLS_STARTUP_HOLD.
 HLS_STARTUP_LISTED = 2
-# Day-13 review: the hold never runs into the playlist request's own HLS_START_TIMEOUT. It is skipped (the day-12 amount
-# answers at once) when it would end less than this before the request's deadline: hls_file polls every 0.1 s, and a
-# poll that finds the hold over must still come before the deadline.
+# Day-13 review: the hold never runs into the playlist request's own HLS_START_TIMEOUT. It is skipped when it would
+# end less than this before the request's deadline.
 HLS_STARTUP_MARGIN = 0.5
+# Fast startup probe flags for FFmpeg when ``probe()`` already verified stream codecs/dimensions on a headered
+# container (Riptide Neon v2 Slice 3). Opt-in via ``FAST_PROBE`` only from ``start_hls()`` (which wires
+# ``on_full_probe`` retry); Native VOD and progressive streams never receive unretried probe caps.
+FAST_PROBE_SUFFIXES = (".mkv", ".webm", ".mp4", ".m4v", ".mov")
+FAST_PROBESIZE = "1000000"
+FAST_ANALYZEDURATION = "1000000"
+FAST_PROBE = "_fast_probe"
+FULL_PROBE = "_full_probe"
+FAST_START = "_fast_start"
 _EXTINF_RE = re.compile(rb"^#EXTINF:([0-9.]+)", re.M)
 _HLS_FILE_RE = re.compile(r"^(?:index\.m3u8|init\.mp4|seg(\d{5})\.m4s)$")
 
@@ -157,7 +181,7 @@ LOW_VIDEO_BPS, MOBILE_VIDEO_BPS = 1_000_000, 8_000_000  # LOW_VIDEO_CAP's and th
 LOW_AUDIO_BPS, AUTO_AUDIO_BPS, BOX_SHARE = 128_000, 192_000, 1.04
 # Day 12 follow-up (U12-3, docs/STREAMING.md "Day 12 follow-up: server"): the words said "wouldn't load any faster",
 # untrue on a link that carries 270 kbit/s of a 1.1 Mbit/s film. What is true: ``low`` wouldn't be much smaller.
-LOW_NOT_LOWER = ("This film is already small: the lower quality your NAS makes wouldn't be much smaller. This one "
+LOW_NOT_LOWER = ("This film is already small: the lower quality your library makes wouldn't be much smaller. This one "
                  "keeps the original quality.")
 LOW_BUSY = ("A lower quality needs a converter, and every one is in use on another screen. This one keeps the "
             "original quality.")
@@ -170,8 +194,8 @@ LOW_GPU_BUSY = ("A lower quality of this film needs the graphics card, and it's 
                 "This one keeps the original quality.")
 LOW_GPU_OFF = ("A lower quality of this film needs the graphics card, which isn't available right now. This one keeps "
                "the original quality.")
-LOW_NO_GPU = ("A lower quality of this film needs a graphics card, and this NAS has none it can use. This one keeps "
-              "the original quality.")
+LOW_NO_GPU = ("A lower quality of this film needs a graphics card, and your library has none it can use. This one "
+              "keeps the original quality.")
 # Day 18 (U17-4, docs/STREAMING.md "Day 18: server", item 1): on a NAS without a GPU (``gpu_absent``), event /hls's
 # ``low`` of a copied film runs on the CPU (``cpu_low``) when its picture is small enough (CPU_LOW_PIXEL_RATE: up to
 # 1080p at 30 frames/s) and the processor has a core free (CPU_LOW_FREE_CORES, ``cpu_free``). Measured in the release
@@ -184,8 +208,8 @@ CPU_LOW = "cpu_low"
 CPU_LOW_PIXEL_RATE = 1920 * 1080 * 30
 CPU_LOW_FREE_CORES = 1.0
 CPU_MAX_FILE = Path("/sys/fs/cgroup/cpu.max")  # cgroup v2's CPU quota ("max 100000": none), ``cpu_cores``
-LOW_CPU_BUSY = ("A lower quality of this film needs the NAS's processor, and it's too busy right now. This one keeps "
-                "the original quality.")
+LOW_CPU_BUSY = ("A lower quality of this film needs your library's processor, and it's too busy right now. This one "
+                "keeps the original quality.")
 # Day 19 (docs/STREAMING.md "Day 19: server", items 1 and 2): the CPU ``low`` is judged by what the conversion costs
 # and how fast it really runs, not by one free core. It is offered while the processor has the cores it needs
 # (``cpu_low_need``: CPU_LOW_COST core-seconds per film second, decode threads included, times what the runs here
@@ -340,11 +364,26 @@ def skips_cuda(path: Path | str | None) -> bool:
     return at is not None and time.monotonic() - at < CUDA_LOST_SECONDS
 
 
-def encodes_in_use() -> int:
+def encodes_in_use(gone: Collection[str] = ()) -> int:
     """Re-encodes counted against ``max_hls_encodes``: event sessions running and starting, and native VOD sessions
-    holding a GPU session (day 9)."""
-    return (sum(s.encoding for s in _hls.values()) + sum(_starting.values())
-            + sum(1 for held in _gpu_holds.values() if held.live))
+    holding a GPU session (day 9). ``gone``: sessions excluded as already superseded or reclaimable."""
+    return (sum(s.encoding for s in _hls.values() if s.id not in gone) + sum(_starting.values())
+            + sum(1 for sid, held in _gpu_holds.items() if held.live and sid not in gone))
+
+
+def _parked_event_encodes(now: float | None = None) -> list[HlsSession]:
+    """Parked event-HLS re-encodes that can be reclaimed immediately when encode/GPU slots are full."""
+    t = time.monotonic() if now is None else now
+    return [s for s in _hls.values() if s.encoding and s.parked(t)]
+
+
+def _parked_gpu_encodes(now: float | None = None) -> list[HlsSession]:
+    """Parked event-HLS re-encodes currently holding a GPU session."""
+    return [
+        s for s in _parked_event_encodes(now)
+        if s.process is not None and s.process.returncode is None
+        and getattr(s.process, "encoder", gpu.CPU) in gpu.GPU_ENCODERS
+    ]
 
 
 def hold_encode(session_id: str) -> gpu.Hold | None:
@@ -383,12 +422,20 @@ def leaves_encode_slot(gone: Collection[str] = ()) -> bool:
     if cap <= 1:
         return False
     now = time.monotonic()
-    taken = sum(1 for s in _hls.values()
-                if s.encoding and s.id not in gone and s.last_access >= now - HLS_ACTIVE_SECONDS)
+    taken = sum(
+        1 for s in _hls.values()
+        if s.encoding and s.id not in gone and not s.parked(now) and s.last_access >= now - HLS_ACTIVE_SECONDS
+    )
     taken += sum(_starting.values())
     for sid, held in _gpu_holds.items():
         movie = vod._sessions.get(sid)  # None: a session taking its hold right now (vod._start), so watched
         if held.live and sid not in gone and (movie is None or movie.last_fragment >= now - vod.PLAYING_SECONDS):
+            taken += 1
+    for movie in list(vod._sessions.values()):
+        if movie.id not in gone and movie.id not in _gpu_holds and _vod_gpu_run(movie):
+            taken += 1
+    for seat in list(_seats):
+        if seat.encoder in gpu.GPU_ENCODERS and seat.proc is not None and seat.proc.returncode is None:
             taken += 1
     return taken + 1 < cap
 
@@ -1418,27 +1465,34 @@ async def probe(path: Path, container_mime: str, *, hevc: bool = False, source: 
             st = await asyncio.to_thread(path.stat)
             stamp = (st.st_size, st.st_mtime)
         cache_key = (str(path), int(stamp[0]), float(stamp[1]), container_mime, hevc)
-    cached = _probe_cache.get(cache_key)
-    if cached is None and db is not None:
-        cached = await asyncio.to_thread(_load_plan_marked, db, cache_key)
-    if cached is None:
+    cached: dict[str, Any] | None = None
+    for _ in range(3):
+        cached = _probe_cache.get(cache_key)
+        if cached is not None:
+            break
         if source is not None:  # a downloading file: one ffprobe answers both codec variants (and the gate's warm-up)
-            raw = await probe_partial(source, key or source)
-        else:
-            raw = await jobs.probe(_run_ffprobe, path)  # its own pool: never queued behind quick DB calls
+            if db is not None:
+                cached = await asyncio.to_thread(_load_plan_marked, db, cache_key)
+            if cached is None:
+                raw = await probe_partial(source, key or source)
+                cached = plan(raw, container_mime, hevc=hevc)
+                if db is not None:
+                    cached = await asyncio.to_thread(_store_new_plan, db, cache_key, cached)
+            if cache_key not in _probe_cache:
+                cached = _with_sibling_marks(cached, _probe_cache.get(_sibling_key(cache_key)))
+                _probe_cache[cache_key] = cached
+            break
+        results = await _probe_finished_file(path, stamp, container_mime, hevc, cache_key, db)
+        if hevc in results:
+            cached = results[hevc]
+            break
+    if cached is None:
+        raw = await jobs.probe(_run_ffprobe, path)
         cached = plan(raw, container_mime, hevc=hevc)
-        if db is not None:
-            cached = await asyncio.to_thread(_store_new_plan, db, cache_key, cached)
-    elif source is None and cache_key not in _probe_cache:
-        cached = _with_file_rate(cached, stamp[0])
-    if cache_key not in _probe_cache:
-        # Day 7: the other variant's marks in memory too (a mark SQLite couldn't keep, REFUSE_NOT_STORED), read on the
-        # loop in the same step that adds this plan, so forget_refused can't run in between.
-        cached = _with_sibling_marks(cached, _probe_cache.get(_sibling_key(cache_key)))
-        _probe_cache[cache_key] = cached
-        while len(_probe_cache) > PROBE_CACHE_ENTRIES:
-            _probe_cache.popitem(last=False)
-    _probe_cache.move_to_end(cache_key)
+    if cache_key in _probe_cache:
+        _probe_cache.move_to_end(cache_key)
+    while len(_probe_cache) > PROBE_CACHE_ENTRIES:
+        _probe_cache.popitem(last=False)
     return for_client(cached, path, apple=apple, account=account)
 
 
@@ -1459,6 +1513,56 @@ def _with_file_rate(info: dict[str, Any], size: int) -> dict[str, Any]:
 PARTIAL_RAW_ENTRIES = 64
 _partial_raw: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _partial_running: dict[str, asyncio.Task[dict[str, Any]]] = {}
+# In-flight finished-file probe dedup: parallel Play + subtitles + credits (and hevc=False + hevc=True) share one
+# ffprobe + DB-store pass and stay coalesced until _probe_cache is populated.
+_probe_running: dict[tuple[str, int, float, str], asyncio.Task[dict[bool, dict[str, Any]]]] = {}
+
+
+async def _probe_finished_file(path: Path, stamp: tuple[int, float], container_mime: str, hevc: bool,
+                               cache_key: tuple[Any, ...], db: Any) -> dict[bool, dict[str, Any]]:
+    """Load or probe a finished file once per (path, size, mtime, mime); returns ``{hevc: plan}``."""
+    file_key = (str(path), int(stamp[0]), float(stamp[1]), container_mime)
+    task = _probe_running.get(file_key)
+    if task is None or task.get_loop() is not asyncio.get_running_loop():
+        async def run() -> dict[bool, dict[str, Any]]:
+            other_key = _sibling_key(cache_key)
+            cached: dict[str, Any] | None = None
+            other: dict[str, Any] | None = None
+            if db is not None:
+                cached, other = await asyncio.to_thread(_load_plans_marked, db, cache_key)
+            if cached is None:
+                raw = await jobs.probe(_run_ffprobe, path)  # its own pool: never queued behind quick DB calls
+                cached = plan(raw, container_mime, hevc=hevc)
+                other = plan(raw, container_mime, hevc=not hevc)
+                if db is not None:
+                    cached, other = await asyncio.to_thread(_store_new_plans, db, cache_key, cached, other_key, other)
+                other = _with_file_rate(other, stamp[0])
+            else:
+                cached = _with_file_rate(cached, stamp[0])
+                if other is not None:
+                    other = _with_file_rate(other, stamp[0])
+            results: dict[bool, dict[str, Any]] = {}
+            if other is not None:
+                if other_key not in _probe_cache and PROBE_CACHE_ENTRIES >= 2:
+                    _probe_cache[other_key] = _with_sibling_marks(other, cached)
+                results[not hevc] = _probe_cache.get(other_key, _with_sibling_marks(other, cached))
+            if cache_key not in _probe_cache:
+                cached = _with_sibling_marks(cached, _probe_cache.get(other_key))
+                _probe_cache[cache_key] = cached
+            results[hevc] = _probe_cache[cache_key]
+            return results
+
+        task = asyncio.ensure_future(run())
+        _probe_running[file_key] = task
+
+        def done(finished: asyncio.Task[dict[bool, dict[str, Any]]]) -> None:
+            if _probe_running.get(file_key) is finished:
+                _probe_running.pop(file_key, None)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(done)
+    return await asyncio.shield(task)
 
 
 def partial_raw(key: str) -> dict[str, Any] | None:
@@ -1506,13 +1610,24 @@ def _fetch_plan(db: Any, cache_key: tuple[Any, ...]) -> dict[str, Any] | None:
     return None if row is None else dict(json.loads(row["plan"]))
 
 
+_PLAN_ROW_FILTER = (
+    "cache_key NOT LIKE '[\"vod-index\",%' "
+    "AND cache_key NOT LIKE '[\"cuda-lost\",%' "
+    "AND cache_key NOT LIKE '[\"low-failed\",%' "
+    "AND cache_key NOT LIKE '[\"credits\",%'"
+)
+
+
 def _put_plan(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any]) -> None:
-    """Store a plan (the newest PROBE_STORE_ENTRIES are kept). Raises what SQLite raises."""
+    """Store a plan (the newest PROBE_STORE_ENTRIES plan rows are kept; vod-index/marks/credits stay separate)."""
     with db.connect() as conn:
         conn.execute("INSERT OR REPLACE INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
                      (_plan_key(cache_key), json.dumps(result), time.time()))
-        conn.execute("DELETE FROM probe_cache WHERE cache_key NOT IN "
-                     "(SELECT cache_key FROM probe_cache ORDER BY created_at DESC LIMIT ?)", (PROBE_STORE_ENTRIES,))
+        conn.execute(
+            f"DELETE FROM probe_cache WHERE {_PLAN_ROW_FILTER} AND cache_key NOT IN "  # noqa: S608 - constant filter
+            f"(SELECT cache_key FROM probe_cache WHERE {_PLAN_ROW_FILTER} ORDER BY created_at DESC LIMIT ?)",
+            (PROBE_STORE_ENTRIES,),
+        )
 
 
 def _load_plan(db: Any, cache_key: tuple[Any, ...]) -> dict[str, Any] | None:
@@ -1563,6 +1678,22 @@ def _load_plan_marked(db: Any, cache_key: tuple[Any, ...]) -> dict[str, Any] | N
     return _with_sibling_marks(found, _load_plan(db, _sibling_key(cache_key)))
 
 
+_REAL_LOAD_PLAN_MARKED = _load_plan_marked
+
+
+def _load_plans_marked(db: Any, cache_key: tuple[Any, ...]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Load ``cache_key`` and its ``hevc`` sibling together with cross-variant marks in the same two indexed reads."""
+    if _load_plan_marked is not _REAL_LOAD_PLAN_MARKED:
+        return _load_plan_marked(db, cache_key), None
+    found = _load_plan(db, cache_key)
+    if found is None:
+        return None, None
+    sibling = _load_plan(db, _sibling_key(cache_key))
+    marked = _with_sibling_marks(found, sibling)
+    marked_sibling = _with_sibling_marks(sibling, found) if sibling is not None else None
+    return marked, marked_sibling
+
+
 def _store_new_plan(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any]) -> dict[str, Any]:
     """Store a plan just made, with the other variant's stored marks, under the plans lock (so a clear can't come
     between the read and the write); returns the plan as stored. A cache: a failure stores nothing, and a held lock
@@ -1581,6 +1712,32 @@ def _store_new_plan(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any])
     finally:
         _plans_lock.release()
     return result
+
+
+def _store_new_plans(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any],
+                     sibling_key: tuple[Any, ...],
+                     sibling_result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Store both ``hevc`` plan variants from a single ``ffprobe`` pass while preserving any existing sibling marks."""
+    if not _plans_lock.acquire(blocking=False):
+        with contextlib.suppress(Exception):
+            existing = _fetch_plan(db, sibling_key)
+            result = _with_sibling_marks(result, existing)
+            sibling_result = existing if existing is not None else _with_sibling_marks(sibling_result, result)
+        return result, sibling_result
+    try:
+        existing = None
+        with contextlib.suppress(Exception):
+            existing = _fetch_plan(db, sibling_key)
+        result = _with_sibling_marks(result, existing)
+        _store_plan(db, cache_key, result)
+        if existing is None:
+            sibling_result = _with_sibling_marks(sibling_result, result)
+            _store_plan(db, sibling_key, sibling_result)
+        else:
+            sibling_result = _with_sibling_marks(existing, result)
+    finally:
+        _plans_lock.release()
+    return result, sibling_result
 
 
 # Day-6 review: refuse_copy read both stored plans, merged and wrote them back with no lock, so two accounts reporting
@@ -1623,7 +1780,16 @@ def _rewrite_plans(db: Any, keys: Collection[tuple[Any, ...]],
         _plans_lock.release()
 
 
-def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool) -> list[str]:
+def keyframe_expr(keyframes: int, init_seconds: int | None = None) -> str:
+    """FFmpeg ``-force_key_frames`` expression: uniform ``keyframes`` grid, or a shorter opening segment of
+    ``init_seconds`` followed by ``keyframes`` intervals (``0, init, init+k, init+2k, ...``)."""
+    if init_seconds is not None and 0 < init_seconds < keyframes:
+        return f"expr:if(eq(n_forced,0),1,gte(t,{init_seconds}+(n_forced-1)*{keyframes}))"
+    return f"expr:gte(t,n_forced*{keyframes})"
+
+
+def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool,
+                init_seconds: int | None = None) -> list[str]:
     """Codec options for re-encoded video. ``keyframes``: forced keyframe interval in seconds (segment cuts);
     ``mobile``: the full-timeline VOD profile (faster encode, 8 Mbit/s ceiling). A ``LOW`` plan (day 8) fits 854x480
     at 1 Mbit/s on every encoder, with these same keyframes."""
@@ -1634,7 +1800,7 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
     box = f"w={width}:h={height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
     # Keyframes every few seconds keep fragments small so playback starts quickly, at the same times
     # whichever encoder runs.
-    keys = ["-force_key_frames", f"expr:gte(t,n_forced*{keyframes})"]
+    keys = ["-force_key_frames", keyframe_expr(keyframes, init_seconds)]
     # Day 16 (U16-2): the rung's ceiling, or less when the source needs less (``video_cap``). Day-16 review: a VBV of
     # VBV_SECONDS, so a busy scene may spend what the calm ones saved; ``low`` keeps its two seconds.
     rate = video_cap(info, mobile)
@@ -1720,6 +1886,12 @@ def audio_note(process: Any) -> str | None:
 # its forced re-encodes, reads fine there), the track is unreadable: the conversion starts again on ``other`` (the
 # file's next soundtrack), or ``silent``, and the playlist's X-Clearstream-Audio says so.
 SOUND_UNREADABLE_SHARE = 0.8  # of the packets the decoder rejected
+# r3 review m1: rejected packets of the track that hold a library file's fast_start segment 0 for the sound check
+# (``Conversion.sound_may_restart``). A TS rip cut mid-frame rejects one or two leading packets and plays fine; a
+# mostly-rejected track logs ~20 a second. Not a share of the second: segment 0 may be released at 0.9 s, and ffmpeg
+# prints a run of identical lines' "Last message repeated N times" only once a different line comes, so the count
+# at the release reads low. A false hold costs at most HLS_STARTUP_SECONDS - 1 s.
+SOUND_HOLD_ERRORS = 3
 SOUND_PROBE_SECONDS = 4.0
 SOUND_EARLY_SECONDS = 6.0  # rejected packets for this much sound with no output yet: checked then (``_early``)
 SOUND_PROBE_TIMEOUT = 5.0  # seconds; a probe that takes longer (a busy disk) decides nothing
@@ -1798,6 +1970,11 @@ class SoundCheck:
         errors = _count_errors(err).get(self.stream(stage), 0)
         return sound_unreadable(errors, SOUND_PROBE_SECONDS, self.codec(stage))
 
+    def can_switch(self) -> bool:
+        """Can ``elsewhere`` ever say yes (a whole file long enough to probe)? A downloading file's run (Get & play) is
+        never started again on its sound."""
+        return not self.partial and (_float(self.info.get("duration")) or 0.0) >= 2 * SOUND_PROBE_SECONDS
+
     def clear(self) -> None:
         """Remove a stopped run's output (blocking), so the next run's playlist starts from nothing."""
         for f in self.directory.iterdir():
@@ -1845,6 +2022,7 @@ async def check_sound(session: HlsSession) -> bool:
         restarted = await proc.check(seconds)
     if restarted:
         session.startup_since = None
+        session.requested = -1  # sound.clear() removed the old run's output; wait for the new run's first playlist
     return restarted
 
 
@@ -1869,26 +2047,62 @@ def every_audio(info: dict[str, Any], asked: bool) -> bool:
 
 def _audio_copies(audio: dict[str, Any] | None, info: dict[str, Any]) -> bool:
     """Is this soundtrack copied as it is (AAC-LC or MP3, at most stereo) rather than converted to AAC?"""
-    return bool(audio and info.get("copy_audio", True) and audio["codec"] in COPY_AUDIO
-                and (audio["channels"] or 2) <= 2 and (audio["codec"] != "aac" or audio.get("profile") in {None, "LC"}))
+    codec = audio.get("codec") if audio else None
+    return bool(audio and info.get("copy_audio", True) and codec in COPY_AUDIO
+                and (audio.get("channels") or 2) <= 2 and (codec != "aac" or audio.get("profile") in {None, "LC"}))
 
 
-def _every_audio_args(info: dict[str, Any], *, hls: bool) -> list[str]:
+def _adts(path: Path | str) -> bool:
+    """Day 38: an MPEG-TS source (a library path or the gate's URL, which keeps the suffix) carries AAC as ADTS. A
+    copy into MP4 (HLS fMP4 or the progressive copy) needs ``aac_adtstoasc``: without it the init had no
+    AudioSpecificConfig (hls.js: codec ``mp4a.40``, Chrome refused the SourceBuffer) and FFmpeg 5.1 stopped at the
+    first audio packet, so every TS remux fell back to a full re-encode (docs/STREAMING.md "Day 38")."""
+    name = str(path).lower()
+    return any(name.endswith(suffix) for suffix in MPEG_TS_SUFFIXES)
+
+
+def _every_audio_args(info: dict[str, Any], *, hls: bool, adts: bool = False) -> list[str]:
     """Day 25: each soundtrack's codec by its own output index, in the file's order (the player picks by that order;
     the HLS muxer passes no default mark on to its fMP4). HLS fMP4 carries AAC, not MP3 (``hls_args``)."""
     args: list[str] = []
     for i, audio in enumerate(info["audio"]):
         if _audio_copies(audio, info) and not (hls and audio["codec"] == "mp3"):
             args += [f"-c:a:{i}", "copy"]
+            if adts and audio["codec"] == "aac":
+                args += [f"-bsf:a:{i}", "aac_adtstoasc"]
         else:
             args += [f"-c:a:{i}", "aac", f"-profile:a:{i}", "aac_low", f"-b:a:{i}", "192k", f"-ac:a:{i}", "2",
                      f"-ar:a:{i}", "48000"]
     return args
 
 
+def can_fast_probe(path: Path | str, info: dict[str, Any], audio_index: int, *,
+                   audio_stage: str = AUDIO_STAGES[0], all_audio: bool = False) -> bool:
+    """True when ``info`` explicitly opts into ``FAST_PROBE`` (from ``start_hls()``, which wires ``on_full_probe``
+    retry) and carries complete probed stream/codec metadata for a headered container."""
+    if not info.get(FAST_PROBE) or info.get(FULL_PROBE) or audio_stage != AUDIO_STAGES[0] or all_audio:
+        return False
+    if not str(path).lower().endswith(FAST_PROBE_SUFFIXES):
+        return False
+    video = info.get("video")
+    if not isinstance(video, dict) or not video.get("codec") or not video.get("width") or not video.get("height"):
+        return False
+    audios = info.get("audio")
+    if not isinstance(audios, list):
+        return False
+    if audios:
+        if not (0 <= audio_index < len(audios)):
+            return False
+        track = audios[audio_index]
+        if not isinstance(track, dict) or not track.get("codec"):
+            return False
+    return True
+
+
 def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio_index: int, *,
                      encoder: str = gpu.CPU, keyframes: int = 2, mobile: bool = False,
-                     audio_stage: str = AUDIO_STAGES[0], all_audio: bool = False, hls: bool = False) -> list[str]:
+                     audio_stage: str = AUDIO_STAGES[0], all_audio: bool = False, hls: bool = False,
+                     init_seconds: int | None = None) -> list[str]:
     """Input, stream selection and codec arguments shared by the progressive and HLS outputs. ``all_audio`` (day 25):
     every soundtrack, when ``every_audio`` allows it."""
     exe = shutil.which("ffmpeg") or "ffmpeg"
@@ -1905,6 +2119,8 @@ def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio
             args += ["-reinit_filter:a", "0"]
     if encoder == gpu.CUDA and not info["copy_video"]:
         args += gpu.cuda_input()
+    if can_fast_probe(path, info, audio_index, audio_stage=audio_stage, all_audio=every):
+        args += ["-probesize", FAST_PROBESIZE, "-analyzeduration", FAST_ANALYZEDURATION]
     if start > 0:
         args += ["-ss", f"{start:.3f}"]  # input seeking: fast, lands on the nearest keyframe
         if info["copy_video"]:
@@ -1931,7 +2147,7 @@ def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio
                 # already carry them in band and stay as they were (complete_hvcc still checks their flag).
                 args += ["-bsf:v", "hevc_mp4toannexb"]
     else:
-        args += _video_args(info, encoder, keyframes, mobile)
+        args += _video_args(info, encoder, keyframes, mobile, init_seconds=init_seconds)
     audio = info["audio"][audio_index] if audio_index < len(info["audio"]) else None
     if robust:
         sound = LOW_AAC_OUTPUT if quality(info) == "low" else AAC_OUTPUT
@@ -1941,9 +2157,11 @@ def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio
         args += [*sound, *([] if silent else ["-af", chain]),
                  "-max_interleave_delta", TOLERANT_INTERLEAVE]
     elif every:
-        args += _every_audio_args(info, hls=hls)
+        args += _every_audio_args(info, hls=hls, adts=_adts(path))
     elif _audio_copies(audio, info):
         args += ["-c:a", "copy"]
+        if audio is not None and audio.get("codec") == "aac" and _adts(path):
+            args += ["-bsf:a", "aac_adtstoasc"]
     else:
         args += [*AAC_OUTPUT]
     return [*args, "-avoid_negative_ts", "make_zero"]
@@ -1995,22 +2213,38 @@ def segment_options_flag() -> str:
     return _segment_options_flag
 
 
+async def ensure_segment_options_flag() -> str:
+    """Warm :func:`segment_options_flag` off the asyncio event loop before building HLS ffmpeg args."""
+    if _segment_options_flag is None:
+        return await asyncio.to_thread(segment_options_flag)
+    return _segment_options_flag
+
+
 def hls_args(path: Path | str, info: dict[str, Any], start: float, audio_index: int, directory: Path, *,
              encoder: str = gpu.CPU, keyframes: int = HLS_SEGMENT_SECONDS, mobile: bool = False,
              audio_stage: str = AUDIO_STAGES[0], all_audio: bool = False) -> list[str]:
     """Same conversion as ``ffmpeg_args`` written as an HLS event playlist of fMP4 segments."""
+    # Riptide Neon v2 Slice 3: Event-HLS transcodes with explicit ``FAST_START`` opt-in (hls.js clients running
+    # early startup playlist refresh) emit a short 1 s opening segment (``-hls_init_time 1`` + matching opening
+    # keyframe at t=1 s) while classic RFC 8216 clients and Native VOD (``mobile=True``) keep their standard grid.
+    init_seconds = (
+        HLS_INIT_SECONDS
+        if info.get(FAST_START) and not mobile and not info["copy_video"] and keyframes > HLS_INIT_SECONDS
+        else None
+    )
     args = _conversion_args(path, info, start, audio_index, encoder=encoder, keyframes=keyframes, mobile=mobile,
-                            audio_stage=audio_stage, all_audio=all_audio, hls=True)
+                            audio_stage=audio_stage, all_audio=all_audio, hls=True, init_seconds=init_seconds)
     audio = info["audio"][audio_index] if audio_index < len(info["audio"]) else None
-    if (audio and audio["codec"] == "mp3" and "-c:a" in args
+    if (audio and audio.get("codec") == "mp3" and "-c:a" in args
             and "copy" in args[args.index("-c:a") + 1:args.index("-c:a") + 2]):
         # HLS fMP4 carries AAC, not MP3: hls.js and Chrome refused copied MP3 (old AVI rips).
         at = args.index("-c:a")
         args[at:at + 2] = [*AAC_OUTPUT]
+    init_args = ["-hls_init_time", str(init_seconds)] if init_seconds is not None else []
     return [
         *args,
         segment_options_flag(), HLS_SEGMENT_OPTIONS,
-        "-f", "hls", "-hls_time", str(HLS_SEGMENT_SECONDS), "-hls_playlist_type", "event",
+        "-f", "hls", *init_args, "-hls_time", str(HLS_SEGMENT_SECONDS), "-hls_playlist_type", "event",
         "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
         # Segments and the playlist are renamed into place only once complete, so a file that
         # exists is safe to serve.
@@ -2060,10 +2294,12 @@ class Conversion(gpu.Encoder):
     def __init__(self, encoders: list[str], build: Callable[[str, str], list[str]], produced: Callable[[], bool],
                  label: str = "", stages: tuple[str, ...] = AUDIO_STAGES[:1], sound: SoundCheck | None = None,
                  gpu_out: Callable[[], None] | None = None, held: gpu.Hold | None = None,
-                 picture_out: Callable[[], None] | None = None) -> None:
+                 picture_out: Callable[[], None] | None = None,
+                 on_full_probe: Callable[[], bool] | None = None) -> None:
         self.gpu_only = gpu.CPU not in encoders
         self._gpu_out = gpu_out
         self._picture_out = picture_out
+        self._on_full_probe = on_full_probe
         # Day 9: a GPU-only conversion that ended for want of the GPU (every GPU encoder failed before output, or no
         # session for its next run): ``low_ended``, and its answers say X-Clearstream-Quality: auto.
         self.gpu_ended = False
@@ -2153,14 +2389,37 @@ class Conversion(gpu.Encoder):
     def sound_checked(self) -> bool:
         return self.sound is None or self._check_task is not None
 
+    @property
+    def sound_may_restart(self) -> bool:
+        """Riptide Neon audit item 3 (docs/GET-AND-PLAY.md "Riptide Neon v2 audit fixes"): can this run's sound check,
+        not run yet, still start it again (``switch``) under the same names? Then ``fast_start`` must not serve its
+        init.mp4 and segment 0 first: hls.js keeps an init whose map URI didn't change, and the segments it holds.
+        Round 2 (review M2): only once the decoder has rejected a packet of this track. A restart needs
+        SOUND_UNREADABLE_SHARE (80 %) of the packets rejected by the check at HLS_STARTUP_SECONDS, which a first
+        second without one error can't reach; a healthy transcoded film keeps Slice 3's 1 s release.
+        r3 (r2 review follow-up 2): one rejected leading packet (TS rips cut mid-frame) is no such problem either.
+        r3 review m1: the hold starts at SOUND_HOLD_ERRORS rejected packets, not at 80 % of a second's packets (a
+        0.9 s segment 0, and repeat lines ffmpeg has not printed yet, read under that)."""
+        return (self.sound is not None and self._check_task is None and self.returncode is None and not self._killed
+                and self.stage in ("decode", "coerce", "other")
+                and self._errors_now() >= SOUND_HOLD_ERRORS
+                and self.sound.can_switch()
+                and any(s in ("other", "silent") for s in self.stages[self._stage_at + 1:]))
+
     async def check(self, seconds: float | None) -> bool:
         """Is this run's soundtrack unreadable (``SoundCheck``)? Then it starts again on the next of ``other`` and
         ``silent`` (True once the new run has started). ``seconds``: the film written so far, before the first
         playlist; None before any output (``_early``). Once per run: a second caller (the first playlist while the
-        early check probes) waits for the first one's answer."""
+        early check probes) waits for the first one's answer.
+
+        Riptide Neon v2 Slice 3 (B1): when ``fast_start`` releases the first playlist at 1 s
+        (< ``HLS_STARTUP_SECONDS``), do not latch ``_check_task`` yet so the next playlist reload (once >= 2 s are
+        listed) runs and latches the sound check instead of silently bypassing unreadable-audio detection."""
         if self.sound is None or self.returncode is not None or self._killed:
             return False
         if self._check_task is None:
+            if seconds is not None and seconds < HLS_STARTUP_SECONDS:
+                return False
             self._check_task = asyncio.ensure_future(self._check(seconds))
         return await asyncio.shield(self._check_task)
 
@@ -2251,7 +2510,13 @@ class Conversion(gpu.Encoder):
                 continue
             if code == 0 or produced or self._killed:
                 break
-            if not gpu_fault(self.encoder, tail) and self._stage_at + 1 < len(self.stages):
+            retried_full_probe = False
+            if not gpu_fault(self.encoder, tail) and self._on_full_probe is not None:
+                retry_full, self._on_full_probe = self._on_full_probe, None
+                retried_full_probe = bool(retry_full())
+            if retried_full_probe:
+                self._pending = [self.encoder, *self._rest]
+            elif not gpu_fault(self.encoder, tail) and self._stage_at + 1 < len(self.stages):
                 self._stage_at += 1
                 self._pending = [self.encoder, *self._rest]
             elif self._rest:
@@ -2432,14 +2697,16 @@ async def _stream(path: Path, info: dict[str, Any], start: float, audio_index: i
                 except BaseException:
                     gpu.release(encoder)
                     raise
-                if seat is not None:
-                    seat.proc, seat.encoder = proc, encoder
-                    if seat.replaced:
-                        proc.kill()
-                assert proc.stdout is not None and proc.stderr is not None
-                stderr_task = asyncio.create_task(_stderr_tail(proc.stderr))
-                output = False
+                stderr_task: asyncio.Task[bytes] | None = None
                 try:
+                    if seat is not None:
+                        seat.proc, seat.encoder = proc, encoder
+                        if seat.replaced:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                    assert proc.stdout is not None and proc.stderr is not None
+                    stderr_task = asyncio.create_task(_stderr_tail(proc.stderr))
+                    output = False
                     while chunk := await proc.stdout.read(CHUNK_SIZE):
                         sent += len(chunk)
                         if not output and encoder != gpu.CPU:
@@ -2475,14 +2742,17 @@ async def _stream(path: Path, info: dict[str, Any], start: float, audio_index: i
                         gpu.succeeded(encoder)  # exit 0 with no output: counted as before
                     break
                 finally:
-                    if proc.returncode is None:
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.kill()
-                        await proc.wait()
-                    gpu.release(encoder)
-                    stderr_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await stderr_task
+                    try:
+                        if proc.returncode is None:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            await proc.wait()
+                    finally:
+                        gpu.release(encoder)
+                        if stderr_task is not None:
+                            stderr_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await stderr_task
         finally:
             log.info("transcode session ended", extra={"path": path.name, "start": start, "bytes": sent})
 
@@ -2499,6 +2769,7 @@ class HlsSession:
     start: float = 0.0
     last_access: float = field(default_factory=time.monotonic)
     requested: int = -1  # highest segment index the player has fetched
+    frontier: int = -1  # highest unwritten frontier edge segment a paused encoder was woken for
     encoding: bool = False  # re-encoding video (CPU heavy) rather than copying it
     paused: bool = False
     monitor: asyncio.Task[None] | None = None
@@ -2510,6 +2781,10 @@ class HlsSession:
     # hls.js reloads it while paused too). A session to replace is chosen by these (``account_room``).
     created: float = field(default_factory=time.monotonic)
     last_fragment: float = field(default_factory=time.monotonic)
+    hold_until: float = 0.0  # day 34 P0: its page left with the film paused (``park_hls``): not reaped before this
+    parked_at: float = 0.0  # day 37 audit: its page's last leave (``park_hls``)
+    live_ask: float = -math.inf  # day 37 audit: its player's last fragment request (``parked``)
+    client_id: str = field(default="", repr=False)  # optional X-Clearstream-Client-Id (transient, never logged)
     # (pool, sign-in) of other screens of its account stopped to make room for it: its screen is told (day 3, U3).
     replaced: list[tuple[str, str]] = field(default_factory=list, repr=False)
     quality: str = "auto"  # "low": the slow-link rendition (day 8, ``LOW``)
@@ -2520,20 +2795,55 @@ class HlsSession:
     startup_poller: asyncio.Task[str] | None = field(default=None, repr=False)
     pace: CpuPace | None = field(default=None, repr=False)  # day 19: a CPU ``low``'s real speed (``_monitor_hls``)
     optional: bool = False  # day 19 (PT-64): an optional ``low`` (``optional_low``), stepped down for a required start
+    fast_start: bool = False  # Slice 3: client opted into early startup refresh; release on segment 0 + init.mp4
 
     @property
     def playlist(self) -> str:
         return f"/api/media/hls/{self.id}/index.m3u8"
 
     def startup_ready(self, deadline: float | None = None) -> bool:
-        """Enough to start on (blocking): HLS_STARTUP_AHEAD listed past the starting point in at least
-        HLS_STARTUP_LISTED segments (day 24), or HLS_STARTUP_SEGMENTS + 1
-        whole segments; or, HLS_STARTUP_HOLD after it first had them, the segment holding the starting point plus
-        HLS_STARTUP_SECONDS after it, or HLS_STARTUP_SEGMENTS whole segments (day 13).
+        """Enough to start on (blocking).
 
-        Day-13 review: with the request's ``deadline`` (``time.monotonic``), the day-12 amount is enough at once when
-        the hold would not end HLS_STARTUP_MARGIN before it. A slow encoder that met the day-12 rule 6.6-8 s into the
-        8 s wait (HLS_START_TIMEOUT) got a 503 and Retry-After from the hold, where day 12 answered 200."""
+        With ``fast_start=True`` (Riptide Neon v2 Slice 3, hls.js clients running early startup playlist refresh):
+        release as soon as ``init.mp4`` and at least one complete segment are atomically listed covering
+        ``HLS_STARTUP_MIN_SECONDS`` past ``target`` (or an ended playlist), while holding copy-resume slivers
+        (``0 < after < HLS_STARTUP_MIN_SECONDS``) up to ``HLS_STARTUP_HOLD`` (bounded by
+        ``deadline - HLS_STARTUP_MARGIN``).
+
+        With ``fast_start=False`` (native RFC 8216 clients without early startup refresh): keep the classic Day 13 /
+        Day 24 gate (``HLS_STARTUP_AHEAD`` in at least ``HLS_STARTUP_LISTED`` segments, or ``HLS_STARTUP_SEGMENTS + 1``
+        whole segments, or ``HLS_STARTUP_HOLD`` after ``HLS_STARTUP_SECONDS`` / ``HLS_STARTUP_SEGMENTS``)."""
+        if self.fast_start:
+            if not (self.directory / "init.mp4").is_file():
+                return False
+            try:  # temp_file: the playlist is renamed into place, so a read never sees half of it
+                body = (self.directory / "index.m3u8").read_bytes()
+                durations = [float(m) for m in _EXTINF_RE.findall(body)]
+            except (OSError, ValueError):
+                return False
+            if not durations or self.produced() < 1:
+                return False
+            if b"#EXT-X-ENDLIST" in body:
+                return True
+            if sum(durations) < HLS_STARTUP_SECONDS and getattr(self.process, "sound_may_restart", False):
+                # Audit item 3: a library file's sound check needs HLS_STARTUP_SECONDS listed and may then start the
+                # run again under the same names; it runs before this playlist is served (``check_sound``), so nothing
+                # of a run about to be killed reaches the player. A downloading file's run is never restarted.
+                return False
+            after = sum(durations) - max(0.0, self.target - self.start)
+            if after >= HLS_STARTUP_MIN_SECONDS:
+                return True
+            if after <= 0.0:
+                return False
+            if len(durations) >= HLS_STARTUP_SEGMENTS:
+                return True
+            now = time.monotonic()
+            if self.startup_since is None:
+                self.startup_since = now
+            if deadline is not None and self.startup_since + HLS_STARTUP_HOLD > deadline - HLS_STARTUP_MARGIN:
+                return True
+            return now - self.startup_since >= HLS_STARTUP_HOLD
+
         produced = self.produced()
         if produced > HLS_STARTUP_SEGMENTS:
             return True
@@ -2577,7 +2887,20 @@ class HlsSession:
         return removed
 
     def touch(self) -> None:
-        self.last_access = time.monotonic()
+        self.last_access = time.monotonic()  # a request never ends a park (``unpark_hls`` does)
+
+    def parked(self, now: float | None = None) -> bool:
+        """Whether this event session is currently parked (its page left paused via ``park_hls``) and its player has
+        not fetched a fragment since, within ``HLS_PARK_LIVE_SECONDS`` (day 37 audit: a lost POST .../back)."""
+        now = time.monotonic() if now is None else now
+        if self.hold_until <= now:
+            return False
+        return not (self.live_ask >= self.parked_at and self.live_ask > now - HLS_PARK_LIVE_SECONDS)
+
+    def ends_at(self) -> float:
+        """When the reaper ends this session if nobody asks for it again: 75 s after its last request, or the end of
+        its page's park (``park_hls``), whichever is later."""
+        return max(self.last_access + HLS_IDLE_SECONDS, self.hold_until)
 
 
 _hls: dict[str, HlsSession] = {}
@@ -3129,7 +3452,7 @@ def _share_text(kept: int) -> str:
     total = max_hls_encodes()
     others, which = ("the one on its other screen", "that") if kept == 1 else (f"the {kept} on its other screens",
                                                                               "one of them")
-    return (f"The NAS converts {total} films at once, and another account needed one, so the film converting here "
+    return (f"Your library converts {total} films at once, and another account needed one, so the film converting here "
             f"was stopped. Your account keeps {others}. Stop {which} to watch here, or try again when another film "
             f"stops converting.")
 
@@ -3161,10 +3484,50 @@ def _seek_start(path: Path | str, start: float) -> float:
     return start
 
 
+def is_ghost(
+    *,
+    account: str,
+    signin: str,
+    media_id: int | None,
+    client_id: str,
+    session_account: str,
+    session_signin: str,
+    session_media_id: int | None,
+    session_client_id: str,
+) -> bool:
+    """Whether an existing session belongs to this same caller and should be superseded on a non-warm start.
+
+    - Same ``(account, signin)`` is always required so another account or sign-in is never touched.
+    - With ``client_id`` (sanitized ``X-Clearstream-Client-Id``): matches any session of this
+      ``(account, signin, client_id)``, even for a different film (force-quit + reopen on another movie).
+      Distinct ``client_id`` values under one sign-in stay isolated for multi-device/multi-tab playback.
+    - Without ``client_id`` (older clients/tests): matches the same ``(account, signin, media_id)`` when
+      ``media_id`` is known and the existing session also carries no ``client_id``.
+    """
+    if not (account and signin) or session_account != account or session_signin != signin:
+        return False
+    if client_id:
+        return session_client_id == client_id
+    return media_id is not None and session_media_id == media_id and not session_client_id
+
+
+def _ghost_hls(account: str, signin: str, media_id: int | None, client_id: str,
+               keep: Collection[str] = ()) -> set[str]:
+    """Running event-HLS sessions owned by this same caller to supersede on a non-warm start."""
+    return {
+        s.id for s in _hls.values()
+        if s.id not in keep and is_ghost(
+            account=account, signin=signin, media_id=media_id, client_id=client_id,
+            session_account=s.account, session_signin=s.signin,
+            session_media_id=s.media_id, session_client_id=s.client_id,
+        )
+    }
+
+
 async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index: int, root: Path,
                     media_id: int, source: str | None = None,
                     keyframe: tuple[float, float] | None = None, account: str = "", signin: str = "",
-                    warm: bool = False) -> HlsSession:
+                    warm: bool = False, client_id: str = "", fast_start: bool = False) -> HlsSession:
     """``source``: read a still-downloading file through the partial-file gate URL instead of ``path``.
 
     ``account``/``signin``: who asks (the username, the sha256 of the sign-in token), for the per-account shares
@@ -3178,22 +3541,32 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
     ``keyframe``: copied video only, ``(seek, at)`` from the film's stored keyframe index (``vod.keyframe_before``):
     reading from ``seek`` starts the copy at the keyframe ``at``, so no ffprobe lookup runs before Play. Without
     it the lookup runs alongside the encoder's start instead of before it (it took 1.4-9.6 s on the library disk)."""
+    from app import vod  # vod imports this module
+
     copy = bool(info["copy_video"])
     seek_from = keyframe[0] if copy and keyframe else start
     lookup = (asyncio.create_task(jobs.probe(_seek_start, source or path, start))
-              if copy and not keyframe else None)
+              if copy and not keyframe and start > 0 else None)
     session_id = secrets.token_hex(12)
     others: list[tuple[str, str]] = []  # other screens of this account stopped for this one (day 3, U3)
     keep = warm_keep(account, signin, media_id) if warm else set()  # day 14: the session a warm switch plays on
+    directory: Path | None = None
+    proc: gpu.Encoder | None = None
+    deferred_hls_ghosts: set[str] = set()
+    deferred_vod_ghosts: set[str] = set()
     try:
         await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
         # Check and reserve in one step (no await between them): two Plays at once both passed the check before
         # either registered and together went over the encode cap. The account's own share first (PT-3).
         while True:
+            hls_ghosts = set() if warm else _ghost_hls(account, signin, media_id, client_id, keep)
+            vod_ghosts = set() if warm or not client_id else vod._ghost_sessions(account, signin, media_id, client_id)
+            pre_gone = hls_ghosts | vod_ghosts
             try:
                 # A dry run first (review, day 3): a third screen's start stopped one of the account's own and then
                 # found the server full anyway (503), so the film stopped for nothing. Refused here, nobody is stopped.
-                gone = _room_check(account, signin, encode=not copy, keep=keep, optional=optional_low(info))
+                gone = _room_check(account, signin, encode=not copy, keep=keep, optional=optional_low(info),
+                                   pre_gone=pre_gone)
                 if keep and _others_in(gone, account):
                     # Day-14 review P3: a warm start on a full server stopped another account's session so this screen
                     # could keep its own old one for WARM_KEEP_SECONDS. Without warm its own goes and the other plays.
@@ -3212,6 +3585,37 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
                     raise
                 keep = set()  # day 14: the server can't hold both: this screen's own session goes, as without warm
                 continue
+            # Only stop ghosts up front when their slots/GPU are actually needed to make room; otherwise defer until
+            # Conversion.start() succeeds so a failed start (e.g. only_low NoFreeGpu) leaves the live session untouched.
+            need_ghost_room = False
+            if pre_gone:
+                try:
+                    plain_gone = _room_check(account, signin, encode=not copy, keep=keep, optional=optional_low(info))
+                    need_ghost_room = bool(plain_gone) or (
+                        optional_low(info) and not leaves_encode_slot(plain_gone)
+                    )
+                except (TranscodeBusy, AccountLimit):
+                    need_ghost_room = True
+                if not need_ghost_room and not copy:
+                    gstat = gpu.status()
+                    if gstat["encode"] and gstat["active"] >= gstat["max_sessions"]:
+                        need_ghost_room = any(
+                            (s := _hls.get(sid)) is not None and s.encoding for sid in hls_ghosts
+                        ) or any(
+                            (h := _gpu_holds.get(sid)) is not None and h.live for sid in vod_ghosts
+                        )
+            if need_ghost_room:
+                deferred_hls_ghosts, deferred_vod_ghosts = set(), set()
+                for gid in list(hls_ghosts):
+                    if gid in _hls:
+                        log.info("hls ghost session superseded by same caller", extra={"session": gid})
+                        await stop_hls(gid)
+                for gid in list(vod_ghosts):
+                    if gid in vod._sessions:
+                        log.info("native ghost session superseded by same caller", extra={"session": gid})
+                        await vod.stop(gid)
+            else:
+                deferred_hls_ghosts, deferred_vod_ghosts = hls_ghosts, vod_ghosts
             others += await _make_account_room(account, signin, encode=not copy, keep=keep)
             if keep:
                 # Day 17 (PT-58): a warm start stops one of its account's per pass; while the account is still over,
@@ -3236,11 +3640,25 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
             _warm_starting[session_id] = (signin, frozenset(keep))  # day 16: one place of this screen meanwhile
         directory = root / session_id
         await asyncio.to_thread(directory.mkdir)
+        await ensure_segment_options_flag()
+
+        probe_state = {"full": False, "used_fast": False}
+        start_marks = {FAST_START: True} if fast_start else {}
 
         def build(encoder: str, stage: str = AUDIO_STAGES[0]) -> list[str]:
             # The first stage is the plain call (the conversion as it runs on a healthy file).
-            return hls_args(source or path, info, seek_from, audio_index, directory, encoder=encoder,
-                            **({"audio_stage": stage} if stage != AUDIO_STAGES[0] else {}))
+            probe_mark = {FULL_PROBE: True} if probe_state["full"] else {FAST_PROBE: True}
+            plan_info = info | start_marks | probe_mark
+            built = hls_args(source or path, plan_info, seek_from, audio_index, directory, encoder=encoder,
+                             **({"audio_stage": stage} if stage != AUDIO_STAGES[0] else {}))
+            probe_state["used_fast"] = "-probesize" in built
+            return built
+
+        def retry_full_probe() -> bool:
+            if probe_state["full"] or not probe_state["used_fast"]:
+                return False
+            probe_state["full"] = True
+            return True
 
         def produced() -> bool:
             return any(directory.glob("seg*.m4s"))
@@ -3253,23 +3671,42 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
         try:
             proc = await Conversion(chain, build, produced, label=path.name, stages=stages, sound=sound,
                                     gpu_out=(lambda: low_failed(path)) if info.get(GPU_ONLY) else None,
-                                    picture_out=lambda: mark_cuda_lost(path)).start()
+                                    picture_out=lambda: mark_cuda_lost(path),
+                                    on_full_probe=retry_full_probe).start()
         except NoFreeGpu:
             log.info("low start found no GPU session free; refused", extra={"session": session_id, "path": path.name})
-            await asyncio.to_thread(shutil.rmtree, directory, True)
             raise
-        actual_start = keyframe[1] if copy and keyframe else (await lookup if lookup else start)
+        actual_start = keyframe[1] if copy and keyframe else (await lookup if lookup else max(0.0, start))
+        for gid in list(deferred_hls_ghosts):
+            if gid in _hls:
+                log.info("hls ghost session superseded by same caller", extra={"session": gid})
+                await stop_hls(gid)
+        for gid in list(deferred_vod_ghosts):
+            if gid in vod._sessions:
+                log.info("native ghost session superseded by same caller", extra={"session": gid})
+                await vod.stop(gid)
+    except BaseException:
+        if proc is not None:
+            proc.kill()
+            with contextlib.suppress(BaseException):
+                await _wait_process(proc)
+        if directory is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(asyncio.to_thread(shutil.rmtree, directory, True))
+        raise
     finally:
         _starting.pop(session_id, None)
         _starting_by.pop(session_id, None)
         _warm_starting.pop(session_id, None)
-        if lookup is not None and not lookup.done():
-            lookup.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+        if lookup is not None:
+            if not lookup.done():
+                lookup.cancel()
+            with contextlib.suppress(BaseException):
                 await lookup
     session = HlsSession(session_id, media_id, directory, proc, start=actual_start, encoding=not copy,
-                         target=start, account=account, signin=signin, replaced=others, quality=quality(info),
-                         optional=optional_low(info))
+                         target=start, account=account, signin=signin, client_id=client_id,
+                         replaced=others, quality=quality(info), optional=optional_low(info),
+                         fast_start=fast_start)
     if info.get(CPU_LOW):
         # Day 19: timed while it runs (``_monitor_hls``). Day-19 review: a still-downloading file (``source``, the
         # partial gate) waits for its pieces, which is no sign of a slow processor: it never steps down.
@@ -3345,6 +3782,8 @@ def low_refused(info: dict[str, Any], *, account: str = "", signin: str = "", ev
     if failed_at is not None and time.monotonic() - failed_at < LOW_FAILED_SECONDS:
         return LOW_GPU_FAILED
     found = gpu.status()
+    now = time.monotonic()
+    reclaimable_gpu = len(_parked_gpu_encodes(now))
     if not found["encode"] and gpu_absent():
         # Day 18: event /hls of a picture the CPU can take runs it there (``low_plan``'s CPU_LOW) while a core is free;
         # the slot rules below still hold. Bigger pictures: no GPU, as before. Day 19: native VOD too (its session
@@ -3357,15 +3796,17 @@ def low_refused(info: dict[str, Any], *, account: str = "", signin: str = "", ev
         return LOW_GPU_SIZE
     elif not found["encode"]:  # day 12: switched off / being checked for now
         return LOW_GPU_OFF
-    elif found["active"] >= found["max_sessions"]:
+    elif found["active"] - reclaimable_gpu >= found["max_sessions"]:
         return LOW_GPU_BUSY  # day 12: every GPU session in use (was LOW_NO_GPU too)
     # Day 10: never the last encode slot (``leaves_encode_slot``). On event HLS this screen's own sessions don't
     # count, as in ``encode_fits``: its new start replaces them. Day 19 (server 2): nor, on native VOD, this screen's
     # own held ``low``: its next ``low`` takes that slot over (``vod._start``). It heard ``kept`` on a 2-slot NAS.
-    mine = _own_sessions(account, signin) if event else _own_holds(account, signin)
-    if not (encode_fits(account, signin) if event else encodes_in_use() - len(mine) < max_hls_encodes()):
+    parked_ids = {s.id for s in _parked_event_encodes(now)}
+    mine = _own_sessions(account, signin) if event else (_own_holds(account, signin) | _own_sessions(account, signin))
+    freeable = mine | parked_ids
+    if not (encode_fits(account, signin) if event else encodes_in_use(freeable) < max_hls_encodes()):
         return LOW_BUSY
-    if not leaves_encode_slot(mine):
+    if not leaves_encode_slot(freeable):
         return LOW_KEPT
     return None
 
@@ -3567,13 +4008,35 @@ def _room_victim(*, encode: bool, account: str, signin: str, gone: Collection[st
     full = len(live) >= MAX_HLS_SESSIONS
     # Day 11 review: which limit is hit. Only the encode limit: a native ``low`` (no place in ``_hls``) frees it.
     places = len(live) + len(_starting) >= MAX_HLS_SESSIONS
+    now = time.monotonic()
     if not (places or (encode and encodes >= max_hls_encodes())):
+        # Even below max_hls_encodes(), reclaim a parked Event-HLS GPU encode when NVENC sessions are full.
+        if encode:
+            gstat = gpu.status()
+            gone_gpu = sum(
+                1 for sid in gone
+                if (
+                    ((s := _hls.get(sid)) is not None and s.encoding
+                     and s.process is not None and s.process.returncode is None
+                     and getattr(s.process, "encoder", gpu.CPU) in gpu.GPU_ENCODERS)
+                    or ((h := _gpu_holds.get(sid)) is not None and h.live and not isinstance(h, CpuHold))
+                )
+            )
+            if gstat["encode"] and (gstat["active"] - gone_gpu) >= gstat["max_sessions"]:
+                parked_gpu = [
+                    s for s in live
+                    if s.encoding and s.parked(now) and s.process is not None and s.process.returncode is None
+                    and getattr(s.process, "encoder", gpu.CPU) in gpu.GPU_ENCODERS
+                ]
+                if parked_gpu:
+                    return min(parked_gpu, key=lambda s: s.last_access), False
         return None
-    cutoff = time.monotonic() - HLS_ACTIVE_SECONDS
-    # Idle sessions only; when only the encode limit is hit, only an idle encode frees what is needed.
-    idle = [s for s in live if s.last_access < cutoff and (full or s.encoding)]
-    if idle:
-        return min(idle, key=lambda s: s.last_access), False
+    cutoff = now - HLS_ACTIVE_SECONDS
+    # Parked event-HLS sessions are immediately reclaimable under pressure (never shielded for HLS_ACTIVE_SECONDS),
+    # ahead of unparked idle sessions. When only the encode limit is hit, only an encode frees what is needed.
+    reclaimable = [s for s in live if (s.parked(now) or s.last_access < cutoff) and (places or s.encoding)]
+    if reclaimable:
+        return min(reclaimable, key=lambda s: (not s.parked(now), s.last_access)), False
     if encode and encodes >= max_hls_encodes() and not places:
         # Day 9 review: a native VOD ``low`` is optional (its film plays as the copy), and its GPU session was never
         # given back while its player was heard (a paused phone's /stats every 30 s), so four paused phones on
@@ -3633,12 +4096,12 @@ def _others_in(gone: Collection[str], account: str) -> bool:
 
 
 def _room_check(account: str, signin: str, *, encode: bool, keep: Collection[str] = (),
-                optional: bool = False) -> set[str]:
+                optional: bool = False, pre_gone: Collection[str] = ()) -> set[str]:
     """``start_hls``'s dry run: raises as ``_make_account_room`` and then ``_make_room`` would, stopping nothing.
     Returns the sessions they would stop (day-10 review: for ``leaves_encode_slot`` before anyone is stopped).
     ``keep``: as for ``_account_victim`` (they still count for the server's own limits). ``optional``: as for
-    ``_room_victim`` (day 19)."""
-    gone: set[str] = set()
+    ``_room_victim`` (day 19). ``pre_gone``: caller's own ghost sessions that will be superseded first."""
+    gone: set[str] = set(pre_gone)
     while (mine := _account_victim(account, signin, encode=encode, gone=gone, keep=keep)) is not None:
         gone.add(mine[1].id)
     while (other := _room_victim(encode=encode, account=account, signin=signin, gone=gone,
@@ -3732,6 +4195,11 @@ def trim_account(account: str, share: int) -> int:
     return removed
 
 
+def _trim_account_to_share(account: str, root: Path) -> int:
+    """Blocking worker: compute ``account_share(root)`` (statvfs) and trim off the event loop."""
+    return trim_account(account, account_share(root))
+
+
 async def _monitor_hls(session: HlsSession, name: str) -> None:
     """Throttle ffmpeg so a session never runs far ahead of the player (bounded disk and CPU). Day 19: a CPU ``low``
     that can't keep real time (``session.pace``) is stepped down (``cpu_step_down``)."""
@@ -3741,21 +4209,21 @@ async def _monitor_hls(session: HlsSession, name: str) -> None:
         with contextlib.suppress(ProcessLookupError):
             while proc.returncode is None:
                 produced = await asyncio.to_thread(session.produced)
-                lead = produced - session.requested - 1
+                lead = produced - max(session.requested, session.frontier) - 1
                 if gpu_absent():
                     _cpu_sample()  # day 19: the container's use is known when a CPU low is asked for
-                if session.pace is not None and session.pace.tick(produced * HLS_SEGMENT_SECONDS, session.paused):
+                paused = session.paused or bool(getattr(proc, "_paused", False))
+                if session.pace is not None and session.pace.tick(produced * HLS_SEGMENT_SECONDS, paused):
                     cpu_step_down(session, name)
                 ticks += 1
                 if ticks % 20 == 0:  # every ~10 s
                     await asyncio.to_thread(session.prune)
-                    await asyncio.to_thread(trim_account, session.account, account_share(session.directory.parent))
-                if not session.paused and lead > HLS_LEAD_SEGMENTS:
-                    proc.send_signal(signal.SIGSTOP)
-                    session.paused = True
-                elif session.paused and lead <= HLS_LEAD_SEGMENTS // 2:
-                    proc.send_signal(signal.SIGCONT)
-                    session.paused = False
+                    await asyncio.to_thread(_trim_account_to_share, session.account, session.directory.parent)
+                parked = session.parked()
+                if not session.paused and (lead > HLS_LEAD_SEGMENTS or (parked and produced > session.frontier)):
+                    _pause_process(session)
+                elif paused and not parked and lead <= HLS_LEAD_SEGMENTS // 2:
+                    _resume_process(session)
                 await asyncio.sleep(0.5)  # the encoder's supervisor sets returncode once no fallback remains
             if not await asyncio.to_thread(ended_well, proc, session.directory):
                 err = proc.stderr_tail.strip()[-500:]
@@ -3816,6 +4284,7 @@ def hls_stats(session_id: str) -> dict[str, Any] | None:
         "segment_seconds": HLS_SEGMENT_SECONDS,
         "produced": produced,
         "requested": session.requested,
+        "floor": session.floor,
         "ahead": max(0, produced - session.requested - 1),
         "start": session.start,
         "audio": audio_note(session.process),  # "other"/"silent": the sound it plays (day 5, U5-2), else None
@@ -3831,7 +4300,7 @@ def hls_stats(session_id: str) -> dict[str, Any] | None:
 # TranscodePending at once (503, Retry-After 1, as at the end of the wait). A player asks for its first playlist once,
 # and again after a 503; Apple's player, hls.js, the page's probe and a quick retry together stay well under 8.
 HLS_STARTUP_WAITERS = 8
-HLS_STARTUP_POLL = 0.1
+HLS_STARTUP_POLL = 0.03
 STARTUP_CROWDED = "Playback is still buffering for this screen's other requests; retry this session shortly"
 
 
@@ -3898,11 +4367,11 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
     # (X-Clearstream-Ended); the segments it wrote are still served below, one it never wrote answers 404 too.
     if name == "index.m3u8" and session.process.returncode is not None and await encoder_ended(session):
         raise HlsSessionNotFound(session_id)
-    if match.group(1) is not None:
-        if int(match.group(1)) < session.floor:
-            raise HlsSegmentGone(name)
-        session.requested = max(session.requested, int(match.group(1)))
-        session.last_fragment = session.last_access
+    seg_index = int(match.group(1)) if match.group(1) is not None else None
+    if seg_index is not None and (now := time.monotonic()) > session.parked_at + HLS_PARK_SETTLE_SECONDS:
+        session.live_ask = now  # day 37 audit: a player fetching is not parked (``parked``)
+    if seg_index is not None and seg_index < session.floor:
+        raise HlsSegmentGone(name)
     path = session.directory / name
     timeout = HLS_START_TIMEOUT if name == "index.m3u8" else HLS_SEGMENT_TIMEOUT
     deadline = time.monotonic() + timeout
@@ -3910,13 +4379,16 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
     # starting point that variable GOP lengths cannot exhaust the buffer before the next reload (startup_ready).
     # Day 14 (PT-45): one poller per session for those, and at most HLS_STARTUP_WAITERS of them (``_startup_wait``).
     if name == "index.m3u8" and session.requested < 0 and session.process.returncode is None:
+        if session.paused or getattr(session.process, "_paused", False):
+            _resume_process(session)
         await _startup_wait(session, path, deadline)
+    woke = False
     while not await asyncio.to_thread(path.is_file):
         if _hls.get(session_id) is not session:
             # Stopped (seek, close, idle) while this request waited: the session ended, the file is not broken
             # (a DELETE racing a held playlist used to answer 422 "couldn't be converted").
             raise HlsSessionNotFound(session_id)
-        if match.group(1) is not None and int(match.group(1)) < session.floor:
+        if seg_index is not None and seg_index < session.floor:
             raise HlsSegmentGone(name)
         if session.process.returncode is not None:
             if await encoder_ended(session):
@@ -3924,12 +4396,26 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
             if _io_failure(session.process.stderr_tail.encode(errors="replace")):
                 # The encoder stopped on the disk, not the data (the merge desk's review of the Play P0): a 503 to
                 # try again, never the 422 the player takes as proof the copy is bad.
-                raise TranscodePending("Your NAS couldn't read this file just now; retry shortly")
+                raise TranscodePending("Your library couldn’t read this file just now; retry shortly")
             raise TranscodeUnavailable("This file couldn't be converted for playback")
+        if not woke:
+            if name == "index.m3u8":
+                woke = True
+                _resume_process(session)
+            elif seg_index is not None:
+                produced = await asyncio.to_thread(session.produced)
+                if produced <= seg_index <= produced + 1:
+                    woke = True
+                    session.frontier = max(session.frontier, seg_index)
+                    _resume_process(session)
         if time.monotonic() > deadline:
             raise TranscodePending("Playback is still buffering; retry this session shortly")
-        await asyncio.sleep(0.1)
-    if name == "index.m3u8" and session.requested < 0 and await check_sound(session):
+        await asyncio.sleep(HLS_STARTUP_POLL)
+    if seg_index is not None:
+        session.requested = max(session.requested, seg_index)
+        session.last_fragment = session.last_access
+    sound_pending = isinstance(session.process, Conversion) and not session.process.sound_checked
+    if name == "index.m3u8" and (session.requested < 0 or sound_pending) and await check_sound(session):
         return await hls_file(session_id, name)  # started again on another soundtrack or silence (day 5, U5-2)
     if name == "init.mp4" and not session.encoding:
         await asyncio.to_thread(_complete_init_file, path)
@@ -4005,6 +4491,74 @@ def ended_account(session_id: str) -> str | None:
     return _ended_accounts.get(session_id)
 
 
+def _pause_process(session: HlsSession) -> bool:
+    """Pause an event-HLS encoder via SIGSTOP when running (safe for None/stub processes in unit tests)."""
+    proc = session.process
+    if session.paused or proc is None or proc.returncode is not None:
+        return session.paused
+    send = getattr(proc, "send_signal", None)
+    if not callable(send):
+        return False
+    try:
+        delivered = send(signal.SIGSTOP)
+    except ProcessLookupError:
+        return False
+    # gpu.Encoder.send_signal() returns bool (False when no child is alive mid-fallback); stubs return None.
+    if delivered is False:
+        return False
+    session.paused = True
+    return True
+
+
+def _resume_process(session: HlsSession) -> None:
+    """Resume a paused event-HLS encoder via SIGCONT when running."""
+    proc = session.process
+    was_paused = session.paused
+    session.paused = False
+    if (
+        (was_paused or getattr(proc, "_paused", False))
+        and proc is not None
+        and proc.returncode is None
+        and callable(getattr(proc, "send_signal", None))
+    ):
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGCONT)
+
+
+def park_hls(session_id: str, *, playing: bool = False) -> bool:
+    """Day 34 P0: this event session's page left with its film paused: keep it ``HLS_PARKED_SECONDS`` from now (see
+    there), so the player coming back finds it and plays on, instead of a 404 and a new session that throws its buffer
+    away. Immediately pauses ffmpeg via SIGSTOP while parked so backgrounded ghosts don't burn CPU/disk. False when
+    there is no such session (ended already). Day 37 audit: ``playing``, a page leaving with its film still playing
+    (iOS may freeze it before its ``pause``): the hold is taken, but it counts as parked only once its player has
+    stopped fetching for ``HLS_PARK_LIVE_SECONDS`` (``parked``; ``_monitor_hls`` pauses it then)."""
+    session = _hls.get(session_id)
+    if session is None:
+        return False
+    now = time.monotonic()
+    if session.hold_until <= now:  # a holding park is not extended: only a return (unpark_hls) and a new leave do
+        session.hold_until = now + HLS_PARKED_SECONDS
+    session.parked_at = now
+    if playing:
+        session.live_ask = now
+    if session.parked(now):
+        _pause_process(session)
+    return True
+
+
+def unpark_hls(session_id: str) -> bool:
+    """Day 34 P0 (round 3): this event session's page is visible again (its own word, POST .../back): the 75 s rule
+    applies again, so an app killed after the return goes at 75 s, not after the park's 10 min. Resumes a SIGSTOPped
+    encoder via SIGCONT. A request does not do this (a hidden page still asks). False when there is no such session."""
+    session = _hls.get(session_id)
+    if session is None:
+        return False
+    session.last_access = time.monotonic()  # the word is a request too: the page asks next, not 75 s from its last
+    session.hold_until = 0.0
+    _resume_process(session)
+    return True
+
+
 async def stop_hls(session_id: str) -> None:
     session = _hls.pop(session_id, None)
     if session is None:
@@ -4036,7 +4590,7 @@ REAP_MAX_SLEEP = 5.0
 def _reap_delay(now: float) -> float:
     """Seconds until the next session goes idle (at most REAP_MAX_SLEEP), so a gone player's encoder is freed
     HLS_IDLE_SECONDS after its last request rather than up to 15 s later (a crashed tab held one for 88 s)."""
-    due = min((s.last_access + HLS_IDLE_SECONDS for s in _hls.values()), default=now + REAP_MAX_SLEEP)
+    due = min((s.ends_at() for s in _hls.values()), default=now + REAP_MAX_SLEEP)
     return min(REAP_MAX_SLEEP, max(0.05, due - now + 0.01))
 
 
@@ -4045,5 +4599,5 @@ async def _reap_hls() -> None:
         await asyncio.sleep(_reap_delay(time.monotonic()))
         now = time.monotonic()
         for session in list(_hls.values()):
-            if now - session.last_access > HLS_IDLE_SECONDS:
+            if now > session.ends_at():
                 await stop_hls(session.id)

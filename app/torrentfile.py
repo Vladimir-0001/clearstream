@@ -10,7 +10,7 @@ import base64
 import hashlib
 import re
 from dataclasses import dataclass
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 MAX_DEPTH = 64
 
@@ -139,45 +139,127 @@ def magnet_params(uri: str) -> list[tuple[str, str]]:
     return pairs
 
 
+# Day 32 (the user team's badmagnet findings): a refused magnet is told in plain words, never the server's own ("magnet
+# URI has no valid BitTorrent info-hash (xt=urn:btih:...)"); the routes show ``str(exc)`` to the person as it is.
+NOT_A_MAGNET = "That isn't a magnet link."
+NO_DOWNLOAD_CODE = "That magnet link is missing its download code."
+MORE_THAN_ONE_MAGNET = "That magnet link names more than one download. Paste one link for each download."
+V2_ONLY_MAGNET = ("That magnet link only has the newer kind of download code (BitTorrent v2), which this server can't "
+                  "use. Try a link with the standard one.")
+
+
 @dataclass(frozen=True)
 class MagnetMeta:
     info_hash: str
     name: str | None
 
 
-def validate_magnet(uri: str) -> MagnetMeta:
+MAGNET_MAX = 8192  # what a person may paste, and what ``canonical_magnet`` may send
+_MAGNET_READ_MAX = 65536  # what ``canonical_magnet`` reads: ``with_trackers`` adds ~420 characters to a pasted link
+
+
+def validate_magnet(uri: str, *, max_length: int = MAGNET_MAX) -> MagnetMeta:
     uri = uri.strip()
-    if len(uri) > 8192:
-        raise InvalidTorrentError("magnet URI too long")
+    if len(uri) > max_length:
+        raise InvalidTorrentError("That magnet link is too long.")
     try:
         parts = urlsplit(uri)
     except ValueError as exc:  # day 26, PT-87: "magnet://[" was a 500 with two tracebacks; now the route's 422
-        raise InvalidTorrentError("not a magnet URI") from exc
+        raise InvalidTorrentError(NOT_A_MAGNET) from exc
     if parts.scheme.lower() != "magnet":
-        raise InvalidTorrentError("not a magnet URI")
+        raise InvalidTorrentError(NOT_A_MAGNET)
     params = magnet_params(uri)
     v1, v2 = set(), set()
     for key, value in params:
+        # Cycle 32, PT-96: libtorrent (qBittorrent 5.1.0's 1.2.20, the engine's 2.0.11) also reads numbered ``xt.1``,
+        # ``xt.2``..., which this never did, so ``xt=urn:btih:A&xt.1=urn:btih:B`` was checked, recorded and guarded as A
+        # while B was the download. No numbered xt is ever accepted.
+        if key.startswith("xt."):
+            raise InvalidTorrentError(MORE_THAN_ONE_MAGNET)
         xt = unquote(value)
         if key == "xt" and _BTIH_RE.match(xt):
             digest = xt.split(":")[-1]
             try:
                 v1.add(digest.lower() if len(digest) == 40 else base64.b32decode(digest.upper()).hex())
             except ValueError as exc:  # binascii.Error: never past this function, whatever the regex lets through
-                raise InvalidTorrentError("magnet URI has no valid BitTorrent info-hash (xt=urn:btih:...)") from exc
+                raise InvalidTorrentError(NO_DOWNLOAD_CODE) from exc
         elif key == "xt" and _BTMH_RE.match(xt):
             v2.add(xt.split(":")[-1].lower())
     if not v1 and not v2:
-        raise InvalidTorrentError("magnet URI has no valid BitTorrent info-hash (xt=urn:btih:...)")
+        # no ``xt`` at all ("magnet:?dn=nohash") is not a magnet link; one with a bad code ("xt=urn:btih:zzzz") is
+        # missing its download code
+        raise InvalidTorrentError(NO_DOWNLOAD_CODE if any(k == "xt" for k, _ in params) else NOT_A_MAGNET)
     # libtorrent keeps the last of each kind, this reads the first: two different ones would make what is checked
     # and recorded (who added it, ``guard_metadata``'s watch) a different download from the one qBittorrent adds.
-    if len(v1) > 1 or len(v2) > 1:
-        raise InvalidTorrentError("magnet URI names more than one info-hash")
+    if len(v1) > 1 or len(v2) > 1:  # the same hash spelt twice is one download, and ``canonical_magnet`` sends it once
+        raise InvalidTorrentError(MORE_THAN_ONE_MAGNET)
     # Pentest PT-61 (day 19, docs/SECURITY.md "Day 19: security"): the hash is qBittorrent's own id for the download,
     # the v1 one in hex (a base32 btih decoded; the btih, never a btmh before it), since every check and record keyed
     # by it (``guard_metadata``'s watch, joins, who added it, topPrio) looks it up in qBittorrent's list. A v2-only
     # magnet is refused: production's qBittorrent 5.1.0 (libtorrent 1.2.20) answers "Fails." to every one anyway.
     if not v1:
-        raise InvalidTorrentError("magnet URI has only a v2 info-hash (xt=urn:btmh:...); a v1 one (urn:btih) is needed")
+        raise InvalidTorrentError(V2_ONLY_MAGNET)
     name = next((unquote_plus(v) for k, v in params if k == "dn" and v), None)
     return MagnetMeta(v1.pop(), name)
+
+
+_TRACKER_KEY = re.compile(r"^tr(\.\d+)?$")
+_TRACKER_SCHEMES = {"http", "https", "udp"}
+MAX_CANONICAL_TRACKERS = 50  # index magnets list 30-50; the old code sent them all
+MAX_CANONICAL_NAME = 200  # day 32: a 3000-character name ran off the phone's Downloads row and its toast
+_EPISODE_MARK = re.compile(r"^[Ss](\d{1,3})[Ee](\d{1,4})\Z")  # Get & play's marker, ``x.ep=S02E03``; clients ignore it
+
+
+def _plain(text: str) -> bool:
+    """No control character (an embedded newline would split qBittorrent's ``urls`` field into a second link) and no
+    surrogate or other character a strict UTF-8 encode refuses."""
+    return not any(ord(c) < 0x20 or ord(c) == 0x7F or 0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def vetted_trackers(uri: str) -> list[str]:
+    """The trackers of a magnet (``tr``, ``tr.N``) that ``canonical_magnet`` would send: an http, https or udp URL with
+    a host and a valid port, no control character or space, at most 1024 characters, no repeat, at most
+    MAX_CANONICAL_TRACKERS. A ``wss``/``ws`` one (WebTorrent) is not one: qBittorrent can't announce to it."""
+    seen: list[str] = []
+    for key, value in magnet_params(uri):
+        if not _TRACKER_KEY.match(key):
+            continue
+        tracker = unquote_plus(value)
+        try:
+            parts = urlsplit(tracker)
+            parts.port  # noqa: B018 - a bad port is a ValueError here, not later in libtorrent
+        except ValueError:
+            continue
+        if (parts.scheme.lower() in _TRACKER_SCHEMES and parts.hostname and len(tracker) <= 1024
+                and _plain(tracker) and " " not in tracker and tracker not in seen):
+            seen.append(tracker)
+        if len(seen) >= MAX_CANONICAL_TRACKERS:
+            break
+    return seen
+
+
+def canonical_magnet(uri: str) -> str:
+    """The magnet this app sends to qBittorrent and the engine, rebuilt from what ``validate_magnet`` checked, never the
+    caller's own text (pentest PT-96, cycle 32, docs/SECURITY.md "Day 32 cycle 32"): ``magnet:?xt=urn:btih:<40 hex>``
+    with the first ``dn`` (cut to MAX_CANONICAL_NAME characters), Get & play's episode marker when it is exactly
+    ``S<n>E<n>`` (a client ignores it; the sandbox's fake qBittorrent reads it) and the vetted trackers
+    (``vetted_trackers``), each percent-encoded again. Every other key goes: ``xt.N`` (refused by ``validate_magnet``),
+    a second ``xt``, and the rest, so what libtorrent adds is exactly the hash that was checked, recorded and guarded,
+    whatever else its parser reads. A ``dn`` with a control character is dropped (a line break would split ``urls``
+    into a second add; ``routers/torrents._magnet_names`` then sees no name and the metadata guard watches it).
+
+    The length cap (MAGNET_MAX) applies to the result, not to the text read: ``with_trackers`` adds about 420 characters
+    to a link a person could paste at the cap. Trackers past it are left off, last first.
+
+    Raises ``InvalidTorrentError`` for what ``validate_magnet`` refuses."""
+    meta = validate_magnet(uri, max_length=_MAGNET_READ_MAX)
+    out = f"magnet:?xt=urn:btih:{meta.info_hash}"
+    if meta.name and _plain(meta.name):
+        out += "&dn=" + quote(meta.name[:MAX_CANONICAL_NAME].rstrip(), safe="")
+    mark = next((v for k, v in magnet_params(uri) if k == "x.ep" and _EPISODE_MARK.match(v)), None)
+    if mark:
+        out += f"&x.ep={mark}"
+    parts = ["&tr=" + quote(t, safe="") for t in vetted_trackers(uri)]
+    while parts and len(out) + sum(map(len, parts)) > MAGNET_MAX:
+        parts.pop()
+    return out + "".join(parts)

@@ -31,11 +31,11 @@ object EncoderStop {
         else -> Act.RESTART
     }
 
-    fun words(stop: Double) = "Your NAS stopped preparing the film at ${clock(stop)}. Starting it again…"
+    fun words(stop: Double) = "Your library stopped preparing the film at ${clock(stop)}. Starting it again…"
 
     fun damaged(spot: Double) = "This copy is damaged around ${clock(spot)}."
 
-    fun damagedDetail(spot: Double) = "${damaged(spot)} Your NAS stopped preparing the film there twice."
+    fun damagedDetail(spot: Double) = "${damaged(spot)} Your library stopped preparing the film there twice."
 
     /**
      * Day-6 review 3 (docs/PLAY-NOW.md "Day 6 review fixes (client)"): the start again after a stop at [last] was
@@ -47,7 +47,7 @@ object EncoderStop {
     fun refused(status: Int, last: Double?): Boolean = last != null && status == 422
 
     /** The card's words for [refused]: one stop, and a restart the NAS can't convert (never "twice"). */
-    fun refusedDetail(spot: Double) = "${damaged(spot)} Your NAS stopped preparing the film there, and can't convert it from that point."
+    fun refusedDetail(spot: Double) = "${damaged(spot)} Your library stopped preparing the film there, and can't convert it from that point."
 
     /** What a failed renewal of the greedy feed's session (`rebaseSession`) does next. */
     enum class Rebase { RETRY, DAMAGED, CARD, STOPPED }
@@ -73,7 +73,7 @@ object EncoderStop {
     }
 
     /** The card's words for a 422 with no stop being restarted: the NAS can't play this copy from [at]. */
-    fun cantPlayFrom(at: Double) = "Your NAS can't play this copy from ${clock(at)}."
+    fun cantPlayFrom(at: Double) = "Your library can't play this copy from ${clock(at)}."
 
     /**
      * Day 7: the damage card's report to library health, as the web player's and the TV app's: the card's [spot] in

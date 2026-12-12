@@ -24,10 +24,10 @@ class EncoderStopTest {
     }
 
     @Test fun theWords() {
-        assertEquals("Your NAS stopped preparing the film at 0:39. Starting it again…", EncoderStop.words(39.94))
-        assertEquals("Your NAS stopped preparing the film at 1:02:03. Starting it again…", EncoderStop.words(3723.0))
+        assertEquals("Your library stopped preparing the film at 0:39. Starting it again…", EncoderStop.words(39.94))
+        assertEquals("Your library stopped preparing the film at 1:02:03. Starting it again…", EncoderStop.words(3723.0))
         assertEquals("This copy is damaged around 0:53.", EncoderStop.damaged(53.2))
-        assertEquals("This copy is damaged around 0:53. Your NAS stopped preparing the film there twice.", EncoderStop.damagedDetail(53.2))
+        assertEquals("This copy is damaged around 0:53. Your library stopped preparing the film there twice.", EncoderStop.damagedDetail(53.2))
     }
 
     @Test fun aRestartTheNasCantConvertIsTheCopyInItsOwnWords() {
@@ -37,7 +37,7 @@ class EncoderStopTest {
         assertEquals(false, EncoderStop.refused(0, last = 51.0)) // unreachable: reconnecting is right
         assertEquals(false, EncoderStop.refused(503, last = 51.0))
         assertEquals(
-            "This copy is damaged around 0:51. Your NAS stopped preparing the film there, and can't convert it from that point.",
+            "This copy is damaged around 0:51. Your library stopped preparing the film there, and can't convert it from that point.",
             EncoderStop.refusedDetail(51.0),
         )
     }
@@ -53,7 +53,7 @@ class EncoderStopTest {
             assertEquals("status $status", EncoderStop.Rebase.RETRY, EncoderStop.rebase(status, last = null))
             assertEquals("status $status with a stop", EncoderStop.Rebase.RETRY, EncoderStop.rebase(status, last = 51.0))
         }
-        assertEquals("Your NAS can't play this copy from 1:02:03.", EncoderStop.cantPlayFrom(3723.4))
+        assertEquals("Your library can't play this copy from 1:02:03.", EncoderStop.cantPlayFrom(3723.4))
     }
 
     @Test fun aRenewedSessionsPlaylist404IsThatSessionEndingNotTheFileGone() {

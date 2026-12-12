@@ -55,7 +55,7 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 function cards() {
   const ctx = vm.createContext({ h, icon: (name) => h('svg', { class: `icon-${name}` }), openTitle() {}, warmOnIntent() {},
     artAttrs: (src) => ({ src }) });
-  vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('const TYPE_ICON = {', '};\n')}
+  vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('const TYPE_ICON = {', '};\n')}${between('const TINT = ', '\n')}
     ${between('function posterEl(', '\n}\n')}${between('function rating(', '\n}\n')}${between('function titleCard(', '\n}\n')}
     this.titleCard = titleCard;`, ctx);
   return ctx;
@@ -99,6 +99,8 @@ test('H. Home\'s hero has no "Featured series" line over the title; its watch ac
 });
 
 // Round 4 (the lead's decision; docs/SECURITY.md "Day 28: Switch account"): one browser, two accounts, in turn.
+// Day 32: the accounts a device keeps are the NAS's (each its own session), not names in the browser's storage:
+// setIdentity draws the tiles the session answer carries. Switching itself runs in real Chrome (d32_remembered_accounts.cjs).
 function device(storage = {}) {
   const el = {}, calls = [], focused = [];
   const $ = (sel) => (el[sel] ??= Object.assign(h('div', { id: sel }), { value: '', focus: () => focused.push(sel) }));
@@ -106,32 +108,29 @@ function device(storage = {}) {
   // day 30: setIdentity puts the account's subtitle look on <html data-sub>
   const ctx = vm.createContext({ h, $, $$: () => [], icon: (n) => h('svg', { class: `icon-${n}` }), state: {}, JSON, document: { documentElement: { dataset: {} } },
     api: (url) => { calls.push(url); return Promise.resolve({}); }, closeMenu: () => calls.push('close menu'),
-    signOut: async () => { calls.push('sign out'); return true; }, localStorage: storage === null ? off : storage });
-  vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('function picks(', '\n}\n')}${between('function avatar(', '\n}\n')}
-    ${between('function setIdentity(', '\n}\n')}${between('function deviceAccounts(', '\n}\n')}
-    ${between('async function switchAccount(', '\n}\n')}this.setIdentity = setIdentity;`, ctx);
+    switchAccount: (name) => calls.push(`switch ${name}`), addAccount: () => calls.push('add'), localStorage: storage === null ? off : storage });
+  vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('function avatar(', '\n}\n')}
+    ${between('function setIdentity(', '\n}\n')}${between('function accountTiles(', '\n}\n')}this.setIdentity = setIdentity;`, ctx);
   return { ctx, el, calls, focused };
 }
 
-test('R4. Switch account: B sees A\'s name and nothing else of A; switching signs B out before A\'s password', async () => {
+test('R4. Switch account: B sees A\'s name and nothing else of A; a tap switches (the NAS keeps A signed in)', async () => {
   assert.match(html, /<div id="menu-switch"><\/div>\s*<a href="#\/downloads"/, 'the sheet has its place, above Downloads');
-  const shared = {};
-  const a = device(shared);
-  a.ctx.setIdentity({ username: 'ana', csrf_token: 'x', admin: false });
+  const a = device();
+  a.ctx.setIdentity({ username: 'ana', csrf_token: 'x', admin: false, accounts: [] });
   assert.deepEqual(a.el['#menu-switch'].all((e) => e.tag === 'button').map((r) => r.textContent), ['Someone else…'],
     'only herself on this device: Someone else (round 10 area 8), no name');
-  const b = device(shared); // the same browser, later: Ben signs in
-  b.ctx.setIdentity({ username: 'ben', csrf_token: 'y', admin: false });
+  assert.equal(a.el['#logout-all'].hidden, true, 'day 32: nothing else to sign out of');
+  const b = device(); // the same browser, later: Ben signed in; the NAS says Ana is still signed in here
+  b.ctx.setIdentity({ username: 'ben', csrf_token: 'y', admin: false, accounts: [{ username: 'ana', avatar: null, asks: false }] });
   const rows = b.el['#menu-switch'].all((e) => e.tag === 'button');
-  assert.equal(rows[0].getAttribute('aria-label'), 'Switch to ana', 'before: no way to switch but Sign out');
+  assert.equal(rows[0].getAttribute('aria-label'), 'Switch to ana');
   assert.deepEqual(rows.map((r) => r.textContent), ['ana', 'Someone else…'], 'her name only: no counts, no titles');
-  assert.deepEqual(JSON.parse(shared['clearstream.accounts']), ['ben', 'ana'], 'the device keeps names only');
+  assert.equal(b.el['#logout-all'].hidden, false);
   assert.deepEqual(b.calls, [], 'drawing the switcher asks the server nothing');
-  await rows[0].listeners.click[0]();
-  assert.deepEqual(b.calls, ['close menu', 'sign out'], 'Ben is signed out first; nothing of Ana is loaded');
-  assert.equal(b.el['#login-user'].value, 'ana');
-  assert.deepEqual(b.focused, ['#login-pass'], 'her password is asked');
-  // Guard: storage off (a private window): no name, no error; only Someone else (round 10 area 8).
+  rows[0].listeners.click[0]();
+  assert.deepEqual(b.calls, ['switch ana'], 'before: signed Ben out, then asked for her password');
+  // Guard: storage off (a private window): no error, nothing in it was ever needed.
   const none = device(null);
   none.ctx.setIdentity({ username: 'cy', csrf_token: 'z', admin: false });
   assert.deepEqual(none.el['#menu-switch'].all((e) => e.tag === 'button').map((r) => r.textContent), ['Someone else…']);

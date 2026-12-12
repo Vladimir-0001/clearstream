@@ -40,7 +40,7 @@ def downloading(mkv_client, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     pf = partial.PartialFile("a" * 40, 0, Path("/x.mkv"), 1 << 30, 0, 1 << 20)
     holder: dict[str, QbitClient] = {}
 
-    async def source(_state: Any, _path: Path, _row: Any) -> tuple[str, str, partial.PartialFile]:
+    async def source(_state: Any, _path: Path, _row: Any, *, playing: bool = True) -> tuple[str, str, partial.PartialFile]:
         return "http://127.0.0.1:1/gate", "gate-key", pf
 
     class Pieces:

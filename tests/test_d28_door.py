@@ -93,11 +93,11 @@ def test_the_proxy_port_keeps_an_idle_connection_longer_than_cloudflared(product
 
 
 def test_the_lan_port_keeps_uvicorns_short_idle_limit(production_listeners) -> None:
-    """A guard (it passes before): the LAN port's clients connect directly; an idle socket there stays uvicorn's 5 s."""
+    """The LAN port keeps idle connections long enough for 6 s VOD fragments and 5 s saves, well below proxy's 120 s."""
     server, _, direct = production_listeners
     conn, protocol = _idle_after_one_request(server, direct)
     with conn:
-        assert protocol.timeout_keep_alive == 5
+        assert protocol.timeout_keep_alive == serve.DIRECT_KEEP_ALIVE == 30
 
 
 # ----- the door on the access line

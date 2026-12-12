@@ -36,7 +36,8 @@ object ShellAddress {
     /** What the prompt shows: the address in use or tried last, else the family's. */
     fun suggestion(saved: String): String = saved.ifBlank { SUGGESTION }
 
-    fun appUrl(server: String): String = "$server/tv/?launcher=android"
+    fun appUrl(server: String, playId: Long? = null): String =
+        "$server/tv/?launcher=android" + (playId?.let { "&play=$it" } ?: "")
 
     /** Is [url] a page of [server]? Only those load in the shell and may call its bridge. */
     fun onServer(url: String?, server: String): Boolean =

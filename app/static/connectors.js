@@ -200,12 +200,12 @@ function accessPanel({ h, api, toast }) {
       form,
       cand ? h("div", {}, h("p", { class: "small" }, `Saved: ${cand.label}.${c.can_switch ? " Nothing changes until you switch." : ""}`),
         c.same_key ? h("p", { class: "muted small" }, "This is the key your VPN uses now. Use another device key from your provider to test.")
-          : c.key_unchecked ? h("p", { class: "muted small" }, TESTED.key_unchecked) : null,
+          : c.key_unchecked && !(c.off && !c.outside) ? h("p", { class: "muted small" }, TESTED.key_unchecked) : null,
         h("p", { class: "muted small", role: "status" }, result),
         c.can_switch ? h("p", { class: ask ? "small" : "muted small" }, ask || c.restarts) : null, // what Switch restarts, before the press
         // Test and Switch only where the server says they're safe: with the helper, never the live key, never an outside VPN.
-        c.can_test || c.can_switch ? null : h("p", { class: "muted small" }, c.outside ? "Clearstream won’t switch a VPN set up outside it."
-          : "Testing and switching need the host helper on this server (docs/CONNECTORS.md)."),
+        (c.can_test || c.can_switch) && !(c.off && !c.outside) ? null : h("p", { class: "muted small" }, c.outside ? "Clearstream won’t switch a VPN set up outside it."
+          : c.off || "Testing and switching need the host helper on this server (docs/CONNECTORS.md)."), // c.off: the helper's VPN switch is off
         h("div", { class: "cx-actions" }, c.can_test ? btn("Test connection", () => send("vpn", "/vpn/test", undefined, "Testing…"), false, t?.running) : null,
           !c.can_switch ? null : ask ? [btn("Switch anyway", () => { ask = ""; send("vpn", "/vpn/apply", { confirm: true }, "Switching the VPN…"); }, true), btn("Cancel", () => { ask = ""; draw(data); })]
             : btn(`Switch to ${cand.label}`, () => send("vpn", "/vpn/apply", {}, "Switching the VPN…"), true, !c.switch_ready))) : null];

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import logging
 import logging.handlers
@@ -15,6 +16,8 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from app import legalhold
 
 request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 
@@ -76,6 +79,17 @@ _file_note: str | None = None  # why the log file is off ("PermissionError"), No
 
 LOG_FILE_NAME = "app.log"
 FILE_KEEP_DAYS = 7
+# Cycle 32, PT-98: signed-out access lines the file takes in a UTC minute, in total (see ``_FileHandler``). The
+# arithmetic is in docs/OPERATIONS.md "Persisted logs: the signed-out cap": 40 a minute is 2.9x production's busiest
+# minute (14) and 25x its average (1.6), and at ~250 B a line at most 14 MB a day, so 7 days of nothing but a flood
+# is ~100 MB of the file set's 200 MB and the signed-in lines, warnings and errors keep the rest.
+SIGNED_OUT_LINES_PER_MINUTE = 40
+# Round 2: an access line whose sign-in is *unknown* (``signed_in`` None: a bearer or cookie the server hasn't seen
+# lately and didn't refuse, which a junk ``Authorization: Bearer x`` on a 404, a static file or /healthz also
+# produces) can't be told from a family member's, so it is not part of the 40 (a flooder would pick it to dodge the
+# cap) but has a small budget of its own: 10 a minute, so the file's worst case is 50 such access lines a minute.
+# Production's last 3000 lines held 1 unknown line (and 1,244 signed-in, 221 signed-out): 10 is ample.
+UNVERIFIED_LINES_PER_MINUTE = 10
 
 # Day 32 round 2 (the desk's privacy review of #434): the persisted file is a longer-lived copy than ``docker logs``
 # (which ends at a deploy), and an access line carries the client's address, so a path in it would make the file a
@@ -143,9 +157,18 @@ class _FileHandler(logging.handlers.RotatingFileHandler):
     failed = 0
     keep_days = FILE_KEEP_DAYS
 
-    def __init__(self, *args: Any, keep_days: int = FILE_KEEP_DAYS, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, keep_days: int = FILE_KEEP_DAYS,
+                 signed_out_per_minute: int = SIGNED_OUT_LINES_PER_MINUTE,
+                 unverified_per_minute: int = UNVERIFIED_LINES_PER_MINUTE, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.keep_days = keep_days
+        self.signed_out_per_minute = signed_out_per_minute
+        self.unverified_per_minute = unverified_per_minute
+        self._minute = -1  # the UTC minute the counts below are for (``record.created`` // 60)
+        self._signed_out = 0  # signed-out access lines written in it
+        self._dropped = 0  # signed-out access lines it did not write
+        self._unverified = 0  # unknown-sign-in access lines written in it
+        self._dropped_unverified = 0  # and not written
         self._next_day = None
         try:  # a file left by an earlier day starts a new one at its first line
             st = os.stat(self.baseFilename)
@@ -167,13 +190,36 @@ class _FileHandler(logging.handlers.RotatingFileHandler):
         return super().shouldRollover(record)
 
     def doRollover(self) -> None:
-        super().doRollover()
+        if legalhold.active():  # docs/SECURITY.md "Legal hold mode": rename only, no backups-count deletion
+            self._rollover_keeping_all()
+        else:
+            super().doRollover()
         self._day = self._next_day or datetime.now(timezone.utc).date()
         self._next_day = None
         self.prune()
 
+    def _rollover_keeping_all(self) -> None:
+        """``RotatingFileHandler.doRollover`` without its limit: every ``.N`` moves up one (highest first), then the
+        live file becomes ``.1``. Nothing is removed or overwritten, however many files there are."""
+        if self.stream:
+            self.stream.close()
+            self.stream = None  # type: ignore[assignment]
+        base = Path(self.baseFilename)
+        numbers = sorted((int(p.suffix[1:]) for p in base.parent.glob(base.name + ".*") if p.suffix[1:].isdigit()),
+                         reverse=True)
+        for n in numbers:
+            with contextlib.suppress(OSError):
+                os.rename(f"{base}.{n}", f"{base}.{n + 1}")  # highest first: the target is always free
+        if base.exists():
+            with contextlib.suppress(OSError):
+                os.rename(base, f"{base}.1")
+        if not self.delay:
+            self.stream = self._open()
+
     def prune(self, now: float | None = None) -> None:
-        """Delete rotated files whose last line is more than ``keep_days`` days old."""
+        """Delete rotated files whose last line is more than ``keep_days`` days old (never under the legal hold)."""
+        if legalhold.active():
+            return
         cutoff = (time.time() if now is None else now) - self.keep_days * 86400
         base = Path(self.baseFilename)
         for old in base.parent.glob(base.name + ".*"):
@@ -186,6 +232,64 @@ class _FileHandler(logging.handlers.RotatingFileHandler):
 
     def handleError(self, record: logging.LogRecord) -> None:
         _FileHandler.failed += 1
+
+    # Cycle 32, PT-98 (docs/SECURITY.md "Day 32 cycle 32"): one signed-out address wrote ~74 KB a minute (the
+    # per-address fold's 300 lines), so a few addresses (an IPv6 /64 each) rolled the 7 days' files away. Signed-out
+    # access lines are now capped for the whole file, not per address: SIGNED_OUT_LINES_PER_MINUTE a UTC minute in
+    # total, the rest replaced by one "signed-out lines dropped: K" line when the minute ends. This runs on the file's
+    # writer thread alone (``handle``), so it needs no lock; stdout never passes through here.
+    @staticmethod
+    def _capped(record: logging.LogRecord) -> str | None:
+        """Which cap an access line (INFO, ``clearstream.access``) counts against: ``"out"`` for a client with no known
+        sign-in (a "request" line whose ``signed_in`` is False, or a "requests repeated" line of a key with no sign-in
+        (``signin`` empty) whose overflow split, when it has one, counts no signed-in request), ``"unverified"`` for a
+        "request" line whose ``signed_in`` is None (a credential not seen lately: it could be the family's), else
+        None: warnings and errors, every other logger and every signed-in line are never capped."""
+        if record.name != "clearstream.access" or record.levelno >= logging.WARNING:
+            return None
+        signed_in = getattr(record, "signed_in", None)
+        if hasattr(record, "repeats"):  # a fold line; the overflow line's ``signed_in`` is a count, not a flag
+            counted = isinstance(signed_in, int) and not isinstance(signed_in, bool) and signed_in > 0
+            return "out" if not getattr(record, "signin", "") and not counted else None
+        if signed_in is False:
+            return "out"
+        return "unverified" if signed_in is None and hasattr(record, "status") else None
+
+    def _minute_summary(self, end: float) -> None:
+        if self._dropped or self._dropped_unverified:
+            total = self._dropped + self._dropped_unverified
+            summary = logging.makeLogRecord({
+                "name": "clearstream.logging", "levelno": logging.INFO, "levelname": "INFO", "created": end,
+                "msg": json.dumps({"ts": datetime.fromtimestamp(end, tz=timezone.utc).isoformat(), "level": "INFO",
+                                   "logger": "clearstream.logging", "msg": f"signed-out lines dropped: {total}",
+                                   "request_id": "-", "dropped": total, "dropped_unverified": self._dropped_unverified,
+                                   "window_s": 60, "cap": self.signed_out_per_minute,
+                                   "cap_unverified": self.unverified_per_minute})})
+            super().handle(summary)
+        self._dropped = self._dropped_unverified = 0
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        minute = int(record.created // 60)
+        if minute > self._minute:  # a later minute (a record out of order never moves it back)
+            self._minute_summary((self._minute + 1) * 60 - 0.001)
+            self._minute, self._signed_out, self._unverified = minute, 0, 0
+        kind = self._capped(record)
+        if kind == "out":
+            if self._signed_out >= self.signed_out_per_minute:
+                self._dropped += 1
+                return False
+            self._signed_out += 1
+        elif kind == "unverified":
+            if self._unverified >= self.unverified_per_minute:
+                self._dropped_unverified += 1
+                return False
+            self._unverified += 1
+        return super().handle(record)
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):  # the count of a minute that never ended is still said
+            self._minute_summary(max(time.time(), (self._minute + 1) * 60 - 0.001))
+        super().close()
 
 
 def _open_log_file(path: Path, max_bytes: int, backups: int, keep_days: int) -> _FileHandler | None:

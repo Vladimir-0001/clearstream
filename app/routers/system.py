@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app import __version__, connectors, diskguard, grab, healthnotes, qr
+from app import __version__, connectors, diskguard, grab, healthnotes, qr, sourcehealth
 from app.deps import SessionDep, StateDep
 from app.logging_setup import log_file_note
 from app.qbit import QbitError
@@ -377,7 +377,8 @@ async def system_status(request: Request, state: StateDep, session: SessionDep) 
         # day 31: the database's disk nearly full and (the administrator's) a dead key join the downloads disk's note
         # (app/healthnotes.py), so Settings shows all of them on its one storage line (app.js reads storage_note only)
         storage_note=healthnotes.joined(diskguard.service(state).note(admin=admin),
-                                        healthnotes.data_note(volumes, s, admin=admin), keys),
+                                        healthnotes.data_note(volumes, s, admin=admin), keys,
+                                        sourcehealth.note(state) if admin else None),
         keys_note=keys,
         # day 32, round 2: the header said "Downloads are offline" on an install with no VPN (vpn_off: app.js shows
         # these words in place of the download client's own)

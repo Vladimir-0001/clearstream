@@ -40,19 +40,6 @@ DB_METHODS = {"connect", "get_setting", "set_setting", "ping", "initialize"}
 ALLOWED: dict[tuple[str, str, str], str] = {
     ("app/main.py", "create_app.lifespan", "<path>.mkdir"): "lead: startup, before the app serves",
     ("app/main.py", "create_app.lifespan", "app_state.db.initialize"): "lead: startup, before the app serves",
-    ("app/readyahead.py", "ReadyAhead.forget", "self.state.db.connect"): "downloads",
-    ("app/readyahead.py", "ReadyAhead.run_once", "self.state.db.connect"): "downloads",
-    ("app/readyahead.py", "ReadyAhead._fill", "self.state.db.connect"): "downloads",
-    ("app/readyahead.py", "ReadyAhead.candidates", "self.state.db.connect"): "downloads",
-    ("app/trickplay.py", "Renderer._chunk", "<path>.unlink"): "streaming",
-    ("app/trickplay.py", "Renderer._chunk", "<path>.is_file"): "streaming",
-    ("app/trickplay.py", "Renderer._chunk", "shutil.copyfile"): "streaming",
-    ("app/trickplay.py", "Renderer._chunk", "<path>.write_text"): "streaming",
-    ("app/trickplay.py", "Renderer.render", "<path>.mkdir"): "streaming",
-    ("app/trickplay.py", "Renderer.render", "<path>.exists"): "streaming",
-    ("app/trickplay.py", "Renderer.render", "shutil.rmtree"): "streaming",
-    ("app/trickplay.py", "Renderer.render", "<path>.is_file"): "streaming",
-    ("app/trickplay.py", "Renderer.render", "<path>.write_text"): "streaming",
 }
 
 

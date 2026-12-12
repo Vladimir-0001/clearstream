@@ -18,7 +18,7 @@ const PLAIN_404 = { status: 404, getResponseHeader: () => null };
 const STOPPED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-stopped' ? 'account' : null) };
 const encoderStopped = (networkDetails = ENDED) =>
   ({ type: 'networkError', details: 'levelLoadError', fatal: true, response: { code: 404 }, networkDetails });
-const RESTART = /^Your NAS stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
+const RESTART = /^Your library stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
 
 // Diagnostics posted are kept in `t.reports` (as tests/d4_player_frozen.cjs does).
 function encoderPlayer(options = {}) {

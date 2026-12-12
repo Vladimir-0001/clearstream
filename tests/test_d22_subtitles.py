@@ -110,7 +110,7 @@ def test_the_routes_reach_is_playback_infos_playable_seconds_from_what_was_last_
 
 
 def test_the_route_gives_the_reach_only_with_the_gate(authed, monkeypatch):
-    """The route hands ``vtt`` a reach together with the gate's URL (a playhead ask of a download), never otherwise."""
+    """The route hands ``vtt`` a reach together with the gate's URL (any embedded ask of a download), never otherwise."""
     authed.app.state.cs.indexer.scan()  # type: ignore[attr-defined]
     item = next(m for m in authed.get("/api/media").json()["items"] if m["rel_path"].endswith(".mp4"))
     asked: list[tuple[object, object]] = []
@@ -127,6 +127,8 @@ def test_the_route_gives_the_reach_only_with_the_gate(authed, monkeypatch):
     monkeypatch.setattr(media.subtitles, "vtt", vtt)
     assert authed.get(f"/api/media/{item['id']}/subtitles/e0.vtt", params={"at": 60}).status_code == 200
     assert authed.get(f"/api/media/{item['id']}/subtitles/e0.vtt").status_code == 200
-    (source, reach), (none, no_reach) = asked
+    assert authed.get(f"/api/media/{item['id']}/subtitles/s0.vtt").status_code == 200
+    (source, reach), (no_at_source, no_at_reach), (none, no_reach) = asked
     assert source and callable(reach)
+    assert no_at_source and callable(no_at_reach)
     assert none is None and no_reach is None

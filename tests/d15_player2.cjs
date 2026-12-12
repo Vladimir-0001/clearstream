@@ -18,8 +18,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
 
-const QUIET = 'Nothing is arriving from your NAS. Waiting for the connection…';
-const SLOW_ANSWER = 'Your NAS is taking a while to answer. Still loading…';
+const QUIET = 'Nothing is arriving. Waiting for the connection…';
+const SLOW_ANSWER = 'Your library is slow to answer. Still loading…';
 const LOADING = 'Loading…';
 const STILL_LOADING = 'Still loading this part…';
 

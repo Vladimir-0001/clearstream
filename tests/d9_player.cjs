@@ -18,9 +18,9 @@ const SLOW = /^Your connection is slower than this film needs/;
 const STEPPING = 'Your connection is slow. Switching to a lower quality…';
 const STEPPED = 'Playing a lower quality because your connection is slow';
 const STEP_UP = 'Your connection is better. Going back to full quality…';
-const LOW_FAILED = 'Your NAS couldn’t start the lower quality. Going on at the film’s own quality…';
-const LOW_STOPPED = /^Your NAS stopped preparing the lower quality at (\d+:\d\d)\. Going on at the film’s own quality…$/;
-const RESTART = /^Your NAS stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
+const LOW_FAILED = 'Your library couldn’t start the lower quality. Going on at the film’s own quality…';
+const LOW_STOPPED = /^Your library stopped preparing the lower quality at (\d+:\d\d)\. Going on at the film’s own quality…$/;
+const RESTART = /^Your library stopped preparing the film at (\d+:\d\d)\. Starting it again…/;
 const low = (r) => /[?&]quality=low(&|$)/.test(r.path);
 const forced = (r) => /[?&]force=true(&|$)/.test(r.path);
 const answering = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`,

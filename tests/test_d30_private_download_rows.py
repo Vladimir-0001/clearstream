@@ -61,7 +61,12 @@ def test_a_finished_row_says_ready_to_play_once_its_library_file_is_found(
     # read could come before the file's row; it could also index the file before the first read answered. The test makes
     # its one scan itself; that list_torrents asks for one is checked.
     asked: list[bool] = []
-    monkeypatch.setattr(indexer, "scan_soon", lambda: asked.append(True) and False)
+
+    def _ask_scan() -> bool:
+        asked.append(True)
+        return False
+
+    monkeypatch.setattr(indexer, "scan_soon", _ask_scan)
     _finished(fake_qbit)
     assert [r["label"] for r in _rows(authed)] == [ADDING_LABEL]  # not scanned yet: no file to play
     assert asked, "a download finished since the last scan asks for one"

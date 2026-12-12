@@ -9,7 +9,7 @@ package com.clearstream.android.player
  * so two screens never take turns by themselves.
  */
 object ScreensCard {
-    private val SHARE = Regex("^The NAS converts \\d+ films at once")
+    private val SHARE = Regex("^(?:The NAS|Your library) converts \\d+ films at once")
 
     // Day 12 (docs/PLAY-NOW.md "Day 12: apps"; the web player's takenWords, docs/IOS-PLAYBACK.md "Day 11: player 3"
     // items 2 and 3): the card showed the server's "took this screen's place 3 minutes ago" and "Your NAS hasn't heard
@@ -76,7 +76,7 @@ object ScreensCard {
      */
     fun failed(status: Int, message: String?): String? = when {
         status == 409 -> null
-        status == 0 -> "Can't reach your NAS. Check your connection, then try again."
+        status == 0 -> "Can't reach your library. Check your connection, then try again."
         // Day-8 review: the ask keeps the card's sign-in (ApiClient.takeBack), so an ended one is said, not replaced
         // by a new sign-in that the server has no place for. Back and a new start sign in again.
         status == 401 -> "This screen's sign-in has ended, so it can't take its place back. Press Back, then play the film again."

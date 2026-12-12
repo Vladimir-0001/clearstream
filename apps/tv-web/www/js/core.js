@@ -540,6 +540,68 @@
       return true;
     });
   }
+  // Day 39 (docs/TV-FINDING-AND-PLAYER.md): finding on the TV. A name as search compares it: lower case, accents off,
+  // anything not a letter or digit a space ("Mr. Robot" is "mr robot", so typing "mr robot" finds it).
+  function nameWords(text) {
+    let s = String(text == null ? "" : text).toLowerCase();
+    if (s.normalize) s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    return s.replace(/[^a-z0-9]+/g, " ").trim();
+  }
+  // How well `name` answers what was typed: 0 it starts so (also after a leading "the", "a" or "an"), 1 a word in it
+  // starts so, 2 it holds it somewhere, 3 it does with the spaces left out ("spiderman" for "Spider-Man"), -1 no match.
+  // A name or a typed text of no letters or digits (another script) is matched as typed, as before day 39.
+  function nameRank(name, typed) {
+    const q = nameWords(typed), n = nameWords(name);
+    if (!q || !n) return String(name || "").toLowerCase().indexOf(String(typed || "").trim().toLowerCase()) >= 0 ? 2 : -1;
+    if (n.indexOf(q) === 0 || n.replace(/^(the|a|an) /, "").indexOf(q) === 0) return 0;
+    if ((" " + n).indexOf(" " + q) >= 0) return 1;
+    if (n.indexOf(q) >= 0) return 2;
+    if (n.replace(/ /g, "").indexOf(q.replace(/ /g, "")) >= 0) return 3;
+    return String(name || "").toLowerCase().indexOf(String(typed).trim().toLowerCase()) >= 0 ? 2 : -1;
+  }
+  // The matches of `list` for `typed`, best first: by nameRank, then the ones in `watching` (what the person has been
+  // watching, newest first) before the rest, then `list`'s own order (a stable sort on every TV browser).
+  function rankByName(list, typed, nameOf, watching) {
+    const w = Array.isArray(watching) ? watching : [];
+    const at = (x) => { const i = w.indexOf(x); return i < 0 ? w.length : i; };
+    return (list || []).map((x, i) => ({ x, i, r: nameRank(nameOf(x), typed), w: at(x) })).filter((o) => o.r >= 0)
+      .sort((a, b) => a.r - b.r || a.w - b.w || a.i - b.i).map((o) => o.x);
+  }
+  // The library titles behind Continue watching (`rows`: continueRows' list, newest first), each once, in that order.
+  // `libOf(row)`: the row's library item or null (a next-up row's show, a resume row's file's title).
+  function watchingItems(rows, libOf) {
+    const out = [];
+    (rows || []).forEach((r) => {
+      const it = r ? libOf(r) : null;
+      if (it && out.indexOf(it) < 0) out.push(it);
+    });
+    return out;
+  }
+  // Day 34 (docs/TV-HOME-SCREENS.md): what the Android TV shell puts on the TV's own home screen ("Continue watching").
+  // `rows`: continueRows' list. Only a film or episode with a saved point (5 s in, not 95 % through: the shell's own
+  // rule) goes; a next-episode entry has no point to resume and stays off. Art only as a public http(s) address: the
+  // launcher fetches it without our cookie, so a server-relative or cookie-gated picture is left out (the shell shows
+  // none, never a broken one). Newest first, at most WATCH_NEXT_MAX. {v:1, items:[...]} as one JSON string.
+  const WATCH_NEXT_MAX = 10;
+  function watchNextJson(rows) {
+    const items = [];
+    (Array.isArray(rows) ? rows : []).forEach((r) => {
+      if (items.length >= WATCH_NEXT_MAX || !r || r.next_up || !r.media || !(r.media.id > 0)) return;
+      const position = Number(r.position), duration = Number(r.duration);
+      if (!(duration > 0) || !(position >= 5) || position >= duration * 0.95) return;
+      const d = r.display || {};
+      const title = String(d.title || r.media.title || "").trim();
+      if (!title) return;
+      const art = [d.backdrop, d.poster].filter((u) => typeof u === "string" && /^https?:\/\/[^\s]+$/.test(u))[0] || null;
+      const sub = d.subtitle ? String(episodeText(d.subtitle)) : "";
+      items.push({ id: r.media.id, title: title, subtitle: sub || null, poster: art, position: position, duration: duration, episode: d.kind === "series" });
+    });
+    return JSON.stringify({ v: 1, items: items });
+  }
+  // The media id on the shell's deep link (/tv/?launcher=android&play=ID), or null.
+  function playParam(value) {
+    return /^[1-9][0-9]{0,15}$/.test(String(value == null ? "" : value)) ? Number(value) : null;
+  }
   // Day 17: what a next-up card says under "Next: S2 E4 · Title" on the TV: where the episode is (the server's words) and
   // how it gets here, when there is a way: a missing episode says where Get & play is (day 27: its page, on this TV),
   // another account's download that it plays here once finished, an episode not aired yet only its date.
@@ -684,7 +746,12 @@
   // in now when the server doesn't list it (a password sign-in, which never joins). `focus`: the last person chosen
   // here, else the one signed in now, else the first. {tiles: [{id, name, current}], focus}
   function whoTiles(people, signedIn, last) {
-    const tiles = (people || []).filter((p) => p && p.name).map((p) => ({ id: p.id, name: String(p.name), current: !!p.current }));
+    const tiles = (people || []).filter((p) => p && p.name).map((p) => {
+      const tile = { id: p.id, name: String(p.name), current: !!p.current };
+      if (p.asks) tile.asks = true; // day 36: switching to them asks for the PIN or the administrator's password
+      if (p.asks && p.pin) tile.pin = true; // the PIN can answer (never the administrator's tile)
+      return tile;
+    });
     const named = (n) => tiles.map((t) => t.name).indexOf(n);
     if (signedIn && !tiles.some((t) => t.current) && named(signedIn) < 0) tiles.push({ id: null, name: signedIn, current: true });
     let focus = last ? named(last) : -1;
@@ -1840,6 +1907,8 @@
     upNextStatus, // day 17 apps 2
     openingSeason, // day 16 (D15-6)
     continueRows, nextUpNote, // day 17
+    nameWords, nameRank, rankByName, watchingItems, // day 39: finding on the TV
+    watchNextJson, playParam, WATCH_NEXT_MAX, // day 34: the TV's own home screen
     pickupOf, pickupWords, PICKUP_MAX_MS, // day 20
     WHO_IDLE_MS, whoIdle, whoStillHere, whoTiles, faceOf, // day 20: Who's watching? (day 30: faceOf)
     personName, qrCode, // day 21

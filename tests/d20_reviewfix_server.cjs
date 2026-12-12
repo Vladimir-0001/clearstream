@@ -106,7 +106,13 @@ test('P (family path): past the cap, the next copy (a .torrent link, no cap) pla
 // ---------- S: openCompletionPlan's adds
 
 // addRelease moved next to Play's own add (day 27b: Play's add carries `play`), so it is taken from there.
-const sheetBlock = slice('async function openCompletionPlan(', '\nlet activeCardPreview') + slice('function addRelease(', '\nfunction playCandidates(')
+// Day 37 lean (docs/FRONTEND-PERFORMANCE.md "Day 37: #550 payback"): the dialog is completion.js's, and app.js's helpers
+// come with its call; here they are the context's globals, as they were when it was app.js's.
+const COMPLETION = fs.readFileSync('app/static/completion.js', 'utf8');
+const dialogBlock = COMPLETION.slice(COMPLETION.indexOf('export default async function openCompletionPlan('))
+  .replace(/^export default async function openCompletionPlan\(\{[^}]*\}, /, 'async function openCompletionPlan(');
+assert.ok(dialogBlock.startsWith('async function openCompletionPlan(title, '), 'completion.js keeps its call shape');
+const sheetBlock = dialogBlock + slice('function addRelease(', '\nfunction playCandidates(')
   + slice('function plural(', '// A season pack'); // day 29 lean: the page's count helper
 
 function sheetSetup({ rows: count, cap }) {

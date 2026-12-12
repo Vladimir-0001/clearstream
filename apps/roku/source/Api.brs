@@ -179,7 +179,7 @@ end function
 
 ' Day 17 (clearstream-nas/docs/PLAY-NOW.md "Day 17: apps"): GET /api/playback/next-up (docs/EPISODES.md "Day 16: the next
 ' episode in Continue watching"): a show's next episode after one watched to the end that isn't on the NAS for this
-' account. Each entry becomes a "title" card: "Next: S2 E4 · Title · Not on your NAS yet", which opens the show's title
+' account. Each entry becomes a "title" card: "Next: S2 E4 · Title · Not in your library yet", which opens the show's title
 ' page and plays nothing. Its description (the hero's text) says how it gets here (csNextUpNote). An entry with no catalog
 ' title or no finished episode is left out: there is no page to open.
 function csNextUpItems(entries as dynamic) as object
@@ -971,10 +971,11 @@ end function
 ' ("Your account is already playing on 2 other screens..." for 10 minutes). The server names the screen that took this
 ' one's place (/api/media/screens/taken), and "Play here instead" takes it back (/api/media/screens/take-back). Only the
 ' viewer's press asks for it. A refused start worth asking about: the screen limit, not another account's conversion
-' ("The NAS converts 2 films at once, ..."), which has no screen of this account to take back from.
+' ("Your library converts 2 films at once, ...", before round 4 "The NAS converts"), which has no screen of this account to take back from.
 function csAsksTaken(status as integer, detail as string) as boolean
     if status <> 409 then return false
-    return not (Left(detail, 17) = "The NAS converts " and Instr(1, detail, " films at once") > 0)
+    share = Left(detail, 17) = "The NAS converts " or Left(detail, 22) = "Your library converts "
+    return not (share and Instr(1, detail, " films at once") > 0)
 end function
 
 ' The card's words from the /screens/taken answer, or "" (none recorded, an older server, a failed ask).

@@ -26,15 +26,18 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
+import sqlite3
 import stat
 import subprocess
+import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Any
 
-from app import jobs
+from app import jobs, legalhold
 
 log = logging.getLogger("clearstream.health")
 
@@ -234,6 +237,45 @@ def subtitle_facts(path: Path, streams: list[dict[str, Any]], media_root: Path |
             "unknown": sum(1 for lang, _forced in found if not lang), "pictures": len(pictures)}
 
 
+_PICTURE_ID = re.compile(r"i\d+")
+
+
+def facts_from_tracks(tracks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Same shape as ``subtitle_facts``, derived directly from the player's track list (``subtitles.tracks``)
+    so the title sheet and player never disagree on which subtitle languages exist."""
+    playable = [t for t in tracks if not t.get("unavailable") and not t.get("action")]
+    full = sorted({str(t["language"]) for t in playable if t.get("language") and not t.get("forced")})
+    forced = sorted({str(t["language"]) for t in playable if t.get("language") and t.get("forced")} - set(full))
+    unknown = sum(1 for t in playable if not t.get("language"))
+    pictures = sum(1 for t in tracks if t.get("unavailable") and _PICTURE_ID.fullmatch(str(t.get("id", ""))))
+    return {"languages": full, "forced": forced, "unknown": unknown, "pictures": pictures}
+
+
+def update_subtitles(db: Any, media_id: int, facts: dict[str, Any],
+                     stamp: tuple[str, int, float] | None = None) -> bool:
+    """Persist reconciled live subtitle facts back to the current ``media_health`` row.
+    Guarded by ``(rel_path, size, mtime)`` so a replaced file's newer row is never overwritten, and bounded by
+    ``REPORT_WRITE_WAIT_MS`` so a busy DB never stalls or 500s a GET request."""
+    try:
+        with db.connect() as conn:
+            conn.execute(f"PRAGMA busy_timeout={REPORT_WRITE_WAIT_MS}")
+            if stamp is not None:
+                cur = conn.execute(
+                    "UPDATE media_health SET result = json_set(result, '$.subtitles', json(?)) "
+                    "WHERE media_id = ? AND rel_path = ? AND size = ? AND mtime = ? "
+                    "AND json_extract(result, '$.subtitles') IS NOT NULL",
+                    (json.dumps(facts), media_id, stamp[0], stamp[1], stamp[2]))
+            else:
+                cur = conn.execute(
+                    "UPDATE media_health SET result = json_set(result, '$.subtitles', json(?)) "
+                    "WHERE media_id = ? AND json_extract(result, '$.subtitles') IS NOT NULL",
+                    (json.dumps(facts), media_id))
+            return cur.rowcount > 0
+    except sqlite3.OperationalError:
+        log.debug("subtitle health reconciliation skipped (db busy)", exc_info=True)
+        return False
+
+
 def check(path: Path, kind: str | None = None, media_root: Path | None = None) -> dict[str, Any]:
     """Check one file. ``kind`` is the library's "video"/"audio" (inferred from the streams when None).
     Raises CheckFailed when no verdict could be reached. Day 28: a video's result carries ``subtitles``
@@ -375,11 +417,9 @@ def _check(path: Path, kind: str | None, media_root: Path | None) -> dict[str, A
 # ----- persistence
 
 
-def stored(db: Any, media_id: int, viewer: str | None = None) -> dict[str, Any]:
-    """The last result for a media row, ``{"status": "unchecked"}`` when there is none or the file has
-    changed since; ``stale`` marks a result from an older ``VERSION``. Spots a player couldn't play through
-    (``report_played``) are added as a ``played_damage`` warning, an unchecked file's too: those ``viewer`` may see
-    (``_played_spots``; None: all, the administrator)."""
+def stored_with_stamp(db: Any, media_id: int,
+                      viewer: str | None = None) -> tuple[dict[str, Any], tuple[str, int, float] | None]:
+    """Like ``stored``, also returning ``(rel_path, size, mtime)`` when a current ``media_health`` row exists."""
     with db.connect() as conn:
         row = conn.execute(
             "SELECT h.*, m.rel_path AS m_rel, m.size AS m_size, m.mtime AS m_mtime FROM media m "
@@ -388,12 +428,21 @@ def stored(db: Any, media_id: int, viewer: str | None = None) -> dict[str, Any]:
     if row is None:
         raise LookupError(media_id)
     if row["result"] is None:
-        return with_played({"status": "unchecked"}, spots)
+        return with_played({"status": "unchecked"}, spots), None
     if (row["rel_path"], row["size"], row["mtime"]) != (row["m_rel"], row["m_size"], row["m_mtime"]):
-        return with_played({"status": "unchecked", "changed": True}, spots)
+        return with_played({"status": "unchecked", "changed": True}, spots), None
     result: dict[str, Any] = json.loads(row["result"])
     result["stale"] = row["version"] != VERSION
-    return with_played(result, spots)
+    return with_played(result, spots), (str(row["rel_path"]), int(row["size"]), float(row["mtime"]))
+
+
+def stored(db: Any, media_id: int, viewer: str | None = None) -> dict[str, Any]:
+    """The last result for a media row, ``{"status": "unchecked"}`` when there is none or the file has
+    changed since; ``stale`` marks a result from an older ``VERSION``. Spots a player couldn't play through
+    (``report_played``) are added as a ``played_damage`` warning, an unchecked file's too: those ``viewer`` may see
+    (``_played_spots``; None: all, the administrator)."""
+    result, _stamp = stored_with_stamp(db, media_id, viewer)
+    return result
 
 
 def store(db: Any, media_id: int, rel_path: str, size: int, mtime: float, result: dict[str, Any]) -> None:
@@ -410,17 +459,22 @@ def store(db: Any, media_id: int, rel_path: str, size: int, mtime: float, result
 _CURRENT = "h.media_id IS NOT NULL AND h.rel_path = m.rel_path AND h.size = m.size AND h.mtime = m.mtime"
 
 
-def summary_rows(db: Any, viewer: str | None = None, hidden: Collection[str] = (),
-                 roots: Collection[Path] = ()) -> tuple[dict[str, int], list[dict[str, Any]], int]:
+def summary_rows(db: Any, viewer: str | None = None, hidden: Collection[str] = (), roots: Collection[Path] = (),
+                 visible: Collection[int] | None = None) -> tuple[dict[str, int], list[dict[str, Any]], int]:
     """Counts by status (files never checked or changed since count as unchecked), the problem rows, each with
     its ``health`` result, and how many files have a current check. A file a player couldn't play through counts as
     a warning when its check found nothing worse, checked or not, as its row says (day 6, U5-6: an unchecked one
     stayed counted as unchecked, so the summary said "none damaged" with no warning above a warning row), and is
     listed whatever its check said. Counted over every file, not only the listed ones. Spots: those ``viewer`` may
     see (``_played_spots``; None: all). ``hidden`` (day 7, PT-16): library paths (root 0) of downloads the viewer
-    can't reach (``routers/media.media_access``), left out of the rows and every count."""
+    can't reach (``routers/media.media_access``), left out of the rows and every count. ``visible`` (day 37 audit,
+    docs/PARENTAL.md): when given, the only media ids listed or counted (a person with a ratings level)."""
     since, skip = time.time() - PLAYED_KEEP_SECONDS, json.dumps(sorted(hidden))
     reachable = "NOT (m.root_index = 0 AND m.rel_path IN (SELECT value FROM json_each(?)))"
+    only: tuple[str, ...] = ()
+    if visible is not None:
+        reachable += " AND m.id IN (SELECT value FROM json_each(?))"
+        only = (json.dumps(sorted(int(i) for i in visible)),)
     with db.connect() as conn:
         counts, checked = {}, 0
         for r in conn.execute(
@@ -429,7 +483,7 @@ def summary_rows(db: Any, viewer: str | None = None, hidden: Collection[str] = (
                 f"WHEN {_CURRENT} THEN h.status ELSE 'unchecked' END AS status, COUNT(*) AS n, "
                 f"SUM(CASE WHEN {_CURRENT} THEN 1 ELSE 0 END) AS checked "
                 f"FROM media m LEFT JOIN media_health h ON h.media_id = m.id WHERE {reachable} GROUP BY 1",
-                (since, viewer, viewer, skip)):
+                (since, viewer, viewer, skip, *only)):
             counts[r["status"]], checked = r["n"], checked + int(r["checked"] or 0)
         spots = _played_spots(conn, viewer=viewer)
         problems = conn.execute(
@@ -438,7 +492,7 @@ def summary_rows(db: Any, viewer: str | None = None, hidden: Collection[str] = (
             f"LEFT JOIN media_health h ON h.media_id = m.id WHERE (({_CURRENT} AND h.status != 'ok') "
             f"OR EXISTS (SELECT 1 FROM media_damage d WHERE {_PLAYED_CURRENT} AND {_PLAYED_VISIBLE})) AND {reachable} "
             "ORDER BY CASE health_status WHEN 'unreadable' THEN 0 WHEN 'bad' THEN 1 ELSE 2 END, m.title LIMIT ?",
-            (since, viewer, viewer, skip, PROBLEMS_MAX)).fetchall()
+            (since, viewer, viewer, skip, *only, PROBLEMS_MAX)).fetchall()
     rows, roots, away = [], list(roots), 0
     for row in problems:
         result = json.loads(row["health_result"]) if row["health_result"] else {"status": "unchecked"}
@@ -493,13 +547,15 @@ def _unconfirmed_of(conn: Any, username: str, since: float, media_id: int | None
 
 
 def report_played(db: Any, media_id: int, at: float, username: str = "", admin: bool = False, *,
-                  sound: bool = False, start: bool = False) -> bool:
+                  sound: bool = False, start: bool = False, server: bool = False) -> bool:
     """Record that ``username``'s player couldn't play through ``at`` seconds of this file (``admin``: the
     administrator's, which confirms the spot at once). A report within PLAYED_MERGE_SECONDS of a known spot counts
     towards it (the earlier time is kept). False when the spot is not kept: the file already has PLAYED_SPOTS_MAX
     spots, or the account is past its own caps (PLAYED_ACCOUNT_FILE_MAX, PLAYED_ACCOUNT_MAX). Raises LookupError for
     an unknown media id. ``sound`` (day 7): the player lost the sound there (the diagnostic's ``trigger: "sound"``);
-    a spot stays the sound's only while every report of it says so (one about the picture makes it a glitch)."""
+    a spot stays the sound's only while every report of it says so (one about the picture makes it a glitch).
+    ``server`` (day 32): the "couldn't start" came from the server's own check (playback-info's press on a finished,
+    unreadable file), not a player's word: the caretaker's fix pass trusts one account's report only then."""
     spot, now = max(0, round(at)), time.time()
     with db.connect() as conn:
         media = conn.execute("SELECT rel_path, size, mtime FROM media WHERE id = ?", (media_id,)).fetchone()
@@ -514,14 +570,16 @@ def report_played(db: Any, media_id: int, at: float, username: str = "", admin: 
         flooding = capped and _unconfirmed_of(conn, username, now - PLAYED_ACCOUNT_WINDOW) >= PLAYED_ACCOUNT_MAX
         near = min(known, key=lambda s: abs(s - spot), default=None)
         if near is not None and abs(near - spot) <= PLAYED_MERGE_SECONDS:
-            was = conn.execute("SELECT reporters, confirmed, sound, start FROM media_damage WHERE media_id = ? "
-                               "AND at_seconds = ?", (media_id, near)).fetchone()
+            was = conn.execute("SELECT reporters, confirmed, sound, start, server_start FROM media_damage "
+                               "WHERE media_id = ? AND at_seconds = ?", (media_id, near)).fetchone()
             reporters = sorted({*_reporters(was["reporters"]), *([username] if username else [])})
             confirmed = bool(was["confirmed"]) or admin or (len(reporters) >= 2 and not flooding)
             conn.execute("UPDATE media_damage SET at_seconds = ?, reports = reports + 1, reported_at = ?, "
-                         "reporters = ?, confirmed = ?, sound = ?, start = ? WHERE media_id = ? AND at_seconds = ?",
+                         "reporters = ?, confirmed = ?, sound = ?, start = ?, server_start = ? WHERE media_id = ? "
+                         "AND at_seconds = ?",
                          (min(near, spot), now, json.dumps(reporters[:PLAYED_REPORTERS_MAX]), int(confirmed),
-                          int(bool(was["sound"]) and sound), int(bool(was["start"]) or start), media_id, near))
+                          int(bool(was["sound"]) and sound), int(bool(was["start"]) or start),
+                          int(bool(was["server_start"]) or server), media_id, near))
             return True
         if len(known) >= PLAYED_SPOTS_MAX:
             return False
@@ -529,9 +587,9 @@ def report_played(db: Any, media_id: int, at: float, username: str = "", admin: 
                        >= PLAYED_ACCOUNT_FILE_MAX):
             return False  # not kept: nobody, not even the reporter, is warned on this account's word past its caps
         conn.execute("INSERT INTO media_damage(media_id, at_seconds, rel_path, size, mtime, reported_at, reporters, "
-                     "confirmed, sound, start) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     "confirmed, sound, start, server_start) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                      (media_id, spot, *identity, now, json.dumps([username] if username else []), int(admin),
-                      int(sound), int(start)))
+                      int(sound), int(start), int(server)))
     return True
 
 
@@ -748,23 +806,100 @@ def subtitle_gaps(db: Any, languages: Collection[str], hidden: Collection[str] =
 
 # ----- scheduling
 
+_direct_streams: dict[int, int] = {}
+_direct_lock = threading.Lock()
+_play_waiters: dict[asyncio.AbstractEventLoop, set[asyncio.Event]] = {}
+_play_waiters_lock = threading.Lock()
 
-def busy(state: Any) -> str | None:
-    """Why the library disk should be left alone right now, or None."""
+
+def direct_stream_start(media_id: int) -> None:
+    """Record an active direct-play /stream reader and wake background jobs so they yield promptly."""
+    with _direct_lock:
+        _direct_streams[media_id] = _direct_streams.get(media_id, 0) + 1
+    notify_play()
+
+
+def direct_stream_end(media_id: int) -> None:
+    """Release an active direct-play /stream reader."""
+    with _direct_lock:
+        left = _direct_streams.get(media_id, 0) - 1
+        if left <= 0:
+            _direct_streams.pop(media_id, None)
+        else:
+            _direct_streams[media_id] = left
+
+
+def direct_stream_active(media_id: int | None = None) -> bool:
+    """True while a direct-play /stream reader is open (for ``media_id`` or any video when None)."""
+    with _direct_lock:
+        if media_id is not None:
+            return _direct_streams.get(media_id, 0) > 0
+        return bool(_direct_streams)
+
+
+@contextlib.contextmanager
+def watch_play() -> Iterator[asyncio.Event]:
+    """Register an asyncio.Event woken immediately whenever Play starts on any playback path."""
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    with _play_waiters_lock:
+        _play_waiters.setdefault(loop, set()).add(event)
+    try:
+        yield event
+    finally:
+        with _play_waiters_lock:
+            waiters = _play_waiters.get(loop)
+            if waiters is not None:
+                waiters.discard(event)
+                if not waiters:
+                    _play_waiters.pop(loop, None)
+
+
+def notify_play() -> None:
+    """Wake every registered background job immediately when playback begins. Safe from any thread."""
+    with _play_waiters_lock:
+        targets = [(loop, tuple(events)) for loop, events in _play_waiters.items() if not loop.is_closed()]
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    for loop, events in targets:
+        if loop is running:
+            for event in events:
+                event.set()
+        else:
+            for event in events:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(event.set)
+
+
+def busy(state: Any = None) -> str | None:
+    """Why the library disk should be left alone right now, or None.
+
+    When ``state`` is None, checks in-process active streams only (no database or filesystem I/O).
+    """
     from app import transcode, vod
 
-    if state.indexer.running:
+    if state is not None and state.indexer.running:
         return "library scan"
-    cutoff = time.monotonic() - transcode.HLS_ACTIVE_SECONDS
-    sessions = list(transcode._hls.values()) + list(vod._sessions.values())
-    if any(s.last_access > cutoff for s in sessions):
+    now = time.monotonic()
+    cutoff = now - transcode.HLS_ACTIVE_SECONDS
+    hls_active = any(
+        s.last_access > cutoff and not (callable(getattr(s, "parked", None)) and s.parked(now))
+        for s in list(transcode._hls.values())
+    )
+    vod_active = any(s.last_access > cutoff for s in list(vod._sessions.values()))
+    if hls_active or vod_active:
+        return "someone is watching"
+    if direct_stream_active():
         return "someone is watching"
     if getattr(transcode._sessions, "_value", transcode.MAX_SESSIONS) < transcode.MAX_SESSIONS:
         return "a conversion is running"
-    with state.db.connect() as conn:
-        if conn.execute("SELECT 1 FROM user_playback WHERE updated_at > ? LIMIT 1",
-                        (time.time() - WATCHING_SECONDS,)).fetchone():
-            return "someone is watching"
+    if state is not None:
+        with state.db.connect() as conn:
+            if conn.execute("SELECT 1 FROM user_playback WHERE updated_at > ? LIMIT 1",
+                            (time.time() - WATCHING_SECONDS,)).fetchone():
+                return "someone is watching"
     return None
 
 
@@ -925,9 +1060,10 @@ def record_start(db: Any, username: str, device: str, timings: dict[str, int | N
             conn.execute(f"INSERT INTO player_starts(username, device, at, media_id, {', '.join(START_TIMINGS)}) "
                          f"VALUES(?,?,?,?,{','.join('?' * len(START_TIMINGS))})",
                          (username, (device or "Unknown device")[:DEVICE_MAX], now, media_id, *values))
-            conn.execute("DELETE FROM player_starts WHERE at < ? OR rowid IN (SELECT rowid FROM player_starts "
-                         "WHERE username = ? ORDER BY at DESC LIMIT -1 OFFSET ?)",
-                         (now - START_DAYS * 86400, username, START_ROWS_PER_ACCOUNT))
+            if not legalhold.active():  # docs/SECURITY.md "Legal hold mode": readers bound by ``at`` already
+                conn.execute("DELETE FROM player_starts WHERE at < ? OR rowid IN (SELECT rowid FROM player_starts "
+                             "WHERE username = ? ORDER BY at DESC LIMIT -1 OFFSET ?)",
+                             (now - START_DAYS * 86400, username, START_ROWS_PER_ACCOUNT))
     except sqlite3.OperationalError as exc:
         if "locked" not in str(exc) and "busy" not in str(exc):
             raise

@@ -79,9 +79,12 @@ test('signing in or out drops boot prefetches', () => {
   assert.match(slice('function clearResponses()', 'function cachedApi('), /globalThis\.__boot\?\.responses\.clear\(\)/);
 });
 
-test('the toast host stays in the top layer between toasts instead of hiding and re-showing for each', () => {
+// Day 35 P0 (docs/UI.md "Day 35: the dock survives toasts"): on a page the host is never an open popover (the iPhone
+// app hid its dock for one), so a toast there changes no top layer at all; in a modal it stays shown between toasts.
+test('the toast host stays in the top layer between toasts in a dialog, and never enters it on a page', () => {
   const calls = [];
   const body = { name: 'body', isConnected: true, open: true, append(child) { child.parentElement = this; calls.push('move'); } };
+  const sheet = { name: 'sheet', isConnected: true, open: true, append(child) { child.parentElement = this; calls.push('move'); } };
   const host = {
     parentElement: body, childElementCount: 1, shown: false,
     showPopover() { this.shown = true; calls.push('show'); },
@@ -95,7 +98,18 @@ test('the toast host stays in the top layer between toasts instead of hiding and
   ctx.placeToasts();
   host.childElementCount = 1; // the next toast
   ctx.placeToasts();
-  assert.deepEqual(calls, ['show'], 'one show; no top-layer toggling per toast');
+  assert.deepEqual(calls, [], 'on a page: no top-layer change, no open popover');
+  vm.runInContext('openModals.push(globalThis.sheet)', Object.assign(ctx, { sheet }));
+  ctx.placeToasts();
+  host.childElementCount = 0;
+  ctx.placeToasts();
+  host.childElementCount = 1;
+  ctx.placeToasts();
+  assert.deepEqual(calls, ['move', 'show'], 'in a dialog: one show; no top-layer toggling per toast');
+  sheet.open = false; // the sheet closed with the toast up
+  ctx.placeToasts();
+  assert.deepEqual(calls, ['move', 'show', 'hide', 'move'], 'back on the page: closed, in <body>, still showing as a plain layer');
+  assert.equal(host.shown, false);
 });
 
 test('toast Dismiss and Undo have 44 px hit areas on touch', () => {
@@ -122,7 +136,7 @@ test('Home reads are cached for a minute, tied to the page signal, and forgotten
   const home = slice('async function loadHome(', '// "Ready to watch"');
   assert.match(home, /cachedApi\("\/api\/entertainment\/recommendations", HOME_TTL, \{ signal: routeSignal\(\) \}\)/);
   assert.match(home, /const sameHero = data === state\.homeShown/);
-  for (const [fn, path] of [['loadContinue', '/api/playback'], ['loadNewEpisodes', '/api/follows/new']]) {
+  for (const [fn, path] of [['loadContinue', '/api/playback'], ['loadNewEpisodes', '/api/follows/new?group=show']]) {
     const start = source.indexOf(`async function ${fn}(`), body = source.slice(start, source.indexOf('\n}\n', start));
     assert.ok(body.includes(`cachedApi("${path}", HOME_TTL, { signal: routeSignal() })`), fn);
     assert.ok(body.includes('if (isAbort(ex)) return;'), fn);
@@ -133,6 +147,7 @@ test('Continue watching keeps its row when the answer is unchanged', async () =>
   let answer = [{ media: { id: 1 } }];
   const root = { isConnected: true, renders: 0, replaceChildren() { this.renders++; }, classList: { remove() {} } };
   const ctx = vm.createContext({ $: () => root, cachedApi: async () => answer, routeSignal: () => null, HOME_TTL: 60000,
+    hintContinue: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
     keepHomeSnapshot: () => {}, SNAPSHOT_CARDS: 12, // day 17 (tests/d17_relaunch.cjs)
     state: { csrf: 'signed-in' }, // day 18 (PT-59): loadContinue keeps only its own sign-in's answer
     isAbort: () => false, shelf: () => ({}), continueCard: () => ({}),
@@ -169,8 +184,10 @@ test('the app bar and tab bar scroll without backdrop-filter; the hero placehold
     for (const body of found) assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body) || selector === '.tabbar', selector);
   }
   assert.ok(rules('.hero-art').some((body) => /transition:\s*opacity 200ms/.test(body)));
+  // Day 34 (the glass top bar, UI.md "Day 34: the glass top bar"): the one exception is the `.appbar::before` layer, which is
+  // hidden until the page scrolls (tests/d29_ui_r8.cjs D pins that it is the only one and where it lives).
   for (const [, selector, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g))
-    if (/\.appbar\b/.test(selector)) assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body), selector);
+    if (/\.appbar\b/.test(selector) && selector.replace(/\/\*[\s\S]*?\*\//g, '').trim() !== '.appbar::before') assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body), selector);
   const blurred = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, s, b]) => /\.tabbar\b/.test(s) && /backdrop-filter:/.test(b));
   assert.equal(blurred.length, 1, 'one blurred dock rule');
   assert.match(css, /@supports \(backdrop-filter: blur\(1px\)\) \{\n\s+\.tabbar \{/, 'only where blur is supported');

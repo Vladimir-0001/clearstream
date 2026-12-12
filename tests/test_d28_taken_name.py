@@ -181,7 +181,9 @@ def test_guard_an_administrators_press_with_no_clash_is_unchanged(home, fake_qbi
     admin, answer = home["admin"], home["answer"]
     before, added = set(torrents._guarding), len(fake_qbit.added)
     assert _magnet_press(admin, f"magnet:?xt=urn:btih:{'9' * 40}&dn={OTHER}").status_code == 201
-    content = make_torrent(OTHER)
+    # (another name: day 37 round 4, the magnet above was just placed as OTHER; qBittorrent lists it so, this fake
+    # never lists an add)
+    content = make_torrent("Free.Film.2022.1080p.WEB-DL-GRP")
     r = _torrent_press(admin, answer, httpx.Response(200, content=content))
     assert (r.status_code, r.json()["info_hash"]) == (201, info_hash_of(content))
     assert len(fake_qbit.added) == added + 2
@@ -224,9 +226,12 @@ def _pack(name: str, *paths: tuple[str, ...]) -> bytes:
         "files": [{"length": 1024, "path": list(p)} for p in paths]}})
 
 
-def _removed_keeping_files(fake_qbit, digest: str) -> None:
-    """Downloads' Remove (``delete_files=False``, the default): qBittorrent lists it no more, its files stay."""
+def _removed_keeping_files(fake_qbit, digest: str, state=None) -> None:
+    """Downloads' Remove (``delete_files=False``, the default): qBittorrent lists it no more, its files stay (and, day
+    37 round 4, its placement record goes: ``torrents.unplaced``; this fake never lists an add, so it never would)."""
     fake_qbit.torrents.pop(digest, None)
+    if state is not None:
+        torrents.unplaced(state, digest)
 
 
 @pytest.mark.parametrize("who", ["admin", "member"])
@@ -563,7 +568,7 @@ def test_round3_a_re_pressed_episode_whose_show_folder_another_episode_recorded_
     for n in (1, 2):
         r = _torrent_press(member_, answer, httpx.Response(200, content=_pack(SHOW, ("Season 01", f"{SHOW}.S01E0{n}.mkv"))))
         assert r.status_code == 201
-        _removed_keeping_files(fake_qbit, r.json()["info_hash"])
+        _removed_keeping_files(fake_qbit, r.json()["info_hash"], home["state"])
         (media_root / f"{SHOW}/Season 01").mkdir(parents=True, exist_ok=True)
         (media_root / f"{SHOW}/Season 01/{SHOW}.S01E0{n}.mkv").write_bytes(b"\0" * 1024)
     again = _torrent_press(member_, answer, httpx.Response(200, content=_pack(SHOW, ("Season 01", f"{SHOW}.S01E02.mkv"))))

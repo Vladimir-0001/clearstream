@@ -130,8 +130,8 @@ test('R2. guard: the viewer\'s Pause during that hold is a pause: hls.js stops l
 
 // ---------- R3: the probe
 
-const SLOW_ANSWER = 'Your NAS is taking a while to answer. Still loading…';
-const UNSURE = /^Nothing has arrived for (\d+) s\. Checking your connection and your NAS…$/;
+const SLOW_ANSWER = 'Your library is slow to answer. Still loading…';
+const UNSURE = /^Nothing has arrived for (\d+) s\. Checking your connection and your library…$/;
 function probing(t, mode = 'ok') {
   const route = t.ctx.fetch;
   t.probe = mode;

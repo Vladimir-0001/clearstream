@@ -60,7 +60,9 @@ def test_the_availability_poll_judges_the_opening_by_the_steady_speed(tmp_path, 
     pf = _film(tmp_path, "c" * 40)
     asked: list[float | None] = []
 
-    def readiness(pf_: PartialFile, pieces: list[int], speed: float | None = None) -> dict:
+    def readiness(pf_: PartialFile, pieces: list[int], speed: float | None = None, *, engine: bool = False,
+                  peers: int | None = None, seeds: int | None = None, warm_grace: bool = False,
+                  fast_speed: float | None = partial.SAME_SPEED) -> dict:
         asked.append(speed)
         need = start_bytes(pf_, speed)
         return {"ready": False, "head_bytes": 0, "head_fraction": 0.0, "index_ready": False, "need_bytes": need,

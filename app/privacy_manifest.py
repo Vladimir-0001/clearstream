@@ -43,6 +43,13 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "member", "test": [D26 + "test_b_first_open_costs_the_same_work_whether_or_not_a_opened_it",
                                     D26 + "test_b_opens_never_evict_a_s_copies"],
         "reason": "account -> its parsed titles, each with its own recency and budget (PT-88)"},
+    "app/routers/library.py:state.<LIBRARY_BUILDS in collection>": {
+        "scope": "member",
+        "test": ["tests/test_d37_library_typing_build.py::test_b_first_typed_search_costs_a_build_whether_or_not_a_typed",
+                 "tests/test_d37_library_typing_build.py::test_a_level_change_builds_again"],
+        "reason": "#507 review m4: account -> its own library build (with its played marks and level filter) for "
+                  "LIBRARY_Q_SECONDS, read back only by its own ?typing=1 search; keyed by account, level and admin, no "
+                  "cap, so no account's build evicts another's"},
     "state._title_bodies": {
         "scope": "member", "test": [D26 + "test_b_first_open_costs_the_same_work_whether_or_not_a_opened_it",
                                     D26 + "test_b_opens_never_evict_a_s_copies"],
@@ -96,6 +103,10 @@ STORES: dict[str, dict[str, object]] = {
     "app/titleindex.py:TitleIndex.entries": {
         "scope": "household", "reason": "the search box's shared titles: Browse pages and the library only (day 24)",
         "test": "tests/test_d24_suggest.py::test_d24_the_seed_reads_browse_pages_only_never_search_answers_or_title_sheets"},
+    "app/titleindex.py:TitleIndex.unmatched": {
+        "scope": "household", "reason": "library titles the catalog has no id for (day 34): the Library listing every "
+        "account sees, as the library flag on entries is; no account's own search or watch",
+        "test": "tests/test_d34_find_owned.py::test_d34_an_owned_title_is_one_to_every_account_that_may_see_the_library"},
     "app/titleindex.py:TitleIndex.accounts": {
         "scope": "member", "reason": "account -> its own searched titles, suggested to it only",
         "test": ["tests/test_d24_suggest.py::test_d24_one_accounts_search_is_suggested_to_it_never_to_another",
@@ -134,11 +145,43 @@ STORES: dict[str, dict[str, object]] = {
     "app/artsource.py:ArtSources.calls": {
         "scope": "server", "reason": "counts of the sweep's upstream calls per service; no title, no account"},
     "state._artsources": {"scope": "household", "reason": "the ArtSources itself (its picks are classified above)"},
+    # Day 34: the card glow (docs/UI.md "Day 34: the card glow"). A poster's four glow colours, read once by the server's
+    # own worker; a colour says nothing a member is not shown anyway (the picture), so it is household state.
+    "app/arttint.py:Tints._by": {
+        "scope": "household",
+        "reason": "poster url -> its four glow colours (27 characters) or a TTL-bounded missing marker (none:<epoch>) "
+                  "after an upstream 404/410, filled only by the worker"},
+    "app/arttint.py:Tints._want": {"scope": "household", "reason": "poster urls waiting for the worker; no account"},
+    "app/arttint.py:calm()": {"scope": "household", "reason": "tint string -> calmed tint, a pure function of a poster colour; no account"},
+    "app/arttint.py:Tints._retry": {"scope": "household", "reason": "poster url -> when to try it again; no account"},
+    "state._tints": {"scope": "household", "reason": "the Tints itself (its table is classified above)"},
+    # Day 36: age ratings and "Ratings allowed" (docs/PARENTAL.md). A title's certification is what its own page says
+    # to everyone; a person's level is household data the administrator sets and only that person's requests read.
+    "app/ratings.py:Ratings.entries": {
+        "scope": "household", "reason": "imdb id -> its certification and descriptors from TMDB, filled only by the "
+                                        "server's own sweep and artwork lookups; no account in key or value"},
+    "app/ratings.py:Ratings.levels": {
+        "scope": "member", "reason": "account -> its level; a request reads only its own account's (and the "
+                                     "administrator's list sees all), so one person's level never changes another's list",
+        "test": "tests/test_ratings.py::test_a_levels_filtering_is_per_person"},
+    "app/ratings.py:Ratings.grants": {
+        "scope": "member", "reason": "account -> digests of the copies its own release lookups offered it (a restricted "
+                                     "person's Get & play and Download may add only these); never read for another account",
+        "test": "tests/test_ratings.py::test_the_download_ways_in_are_closed_unless_an_allowed_title_offered_the_copy"},
+    "state._ratings": {"scope": "household", "reason": "the Ratings itself (its tables are classified above)"},
     "app/connectors.py:Store._data": {
         "scope": "server", "reason": "the administrator's connector switches and keys (0600 file); no member data"},
     "app/connectors.py:Store.tested": {
         "scope": "server", "reason": "each connector's last Test result (ok or an error kind) for the administrator"},
     "state._connectors": {"scope": "server", "reason": "the connectors Store itself (classified above)"},
+    # Day 35: the idle screen's regional chart (docs/IDLE.md "The chart"). Apple's public Top Movies for one country,
+    # keyed by the country code alone; nothing of the asking member is in a key, a request or a value.
+    "app/charts.py:Charts._by": {
+        "scope": "household", "reason": "country code -> (expiry, the chart's matched catalog titles with their ranks): "
+                                        "public chart data, the same for every viewer; no account in key or value"},
+    "app/charts.py:Charts._jobs": {
+        "scope": "household", "reason": "country code -> the one read of that chart in flight (joined, never per account)"},
+    "state._charts": {"scope": "household", "reason": "the Charts itself (its tables are classified above)"},
     # Day 31: the ways in and the VPN (docs/SECURITY.md "Day 31: access and VPN connectors").
     "app/access.py:_seen": {
         "scope": "server",
@@ -166,6 +209,18 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "member", "test": [D26 + "test_b_release_lookup_costs_the_same_with_or_without_a_s"],
         "reason": "the route's and plans' running release searches: keys of _inflight, per member (PT-88b); their "
                   "count feeds a server-wide cap of 8, which shows how much others search, not what"},
+    "app/sourcehealth.py:SourceHealth.readings": {
+        "scope": "server",
+        "reason": "Rackett's per-source health readings polled by the server every 5 min (day 34); administrator-only, "
+                  "no member data"},
+    "state._sourcehealth": {
+        "scope": "server",
+        "reason": "the app's Rackett source-health poller (app/sourcehealth.py, day 34); no member data"},
+    "app/providers/catalog.py:CatalogProvider._typed": {
+        "scope": "member", "test": ["tests/test_d34_fast_search.py::test_b_identical_search_never_takes_a_s_late_answer"],
+        "reason": "typed searches' member queries and their late answers by (ASKING, indexer, query), each member in "
+                  "its own LATE_MEMBER (day 34); None: the server's. Its server-wide count of late answers per indexer "
+                  "(LATE_PER_INDEXER) says how busy an indexer is, never what anyone searched"},
     "app/providers/catalog.py:LocalIndexProvider._answers": {
         "scope": "member", "test": [D26 + "test_b_typed_search_asks_the_local_index_whether_or_not_a_searched_the_same"],
         "reason": "the local index's recent answers, per member through the ASKING context (PT-88b); None: the server's"},
@@ -297,6 +352,19 @@ STORES: dict[str, dict[str, object]] = {
     "state._pack_paused": {"scope": "server", "reason": "day 30: packs this process paused for lacking the asked "
                                                         "episode, resumed by an ask that finds its file there; no "
                                                         "answer reads it, and the resume is the asking press's own"},
+    "state._person_paused": {"scope": "server", "reason": "day 38: hashes a person paused in Downloads (also in "
+                                                          "table:settings), which the resting sweep leaves stopped; "
+                                                          "names no account or title, and no answer reads it"},
+    "state._resting_said": {"scope": "server", "reason": "day 38: hashes whose restart was logged once; no answer reads it"},
+    "state._kept_asked": {"scope": "server", "reason": "day 38 r2: per hash, when a resume asked again for a copy Back "
+                                                       "kept (also in table:settings); names no account or title, and "
+                                                       "no answer reads it"},
+    "state._pause_misses": {"scope": "server", "reason": "day 38 r2: per hash, listings in a row that lacked a person's "
+                                                         "paused download; no answer reads it"},
+    "state._sweep_tries": {"scope": "server", "reason": "day 38 r2: per hash, when the resting sweep started it (at most "
+                                                        "3 an hour); no answer reads it"},
+    "state._play_woken": {"scope": "server", "reason": "day 38: per hash, when Play last started its stopped copy (a "
+                                                       "10 s gap); the wake is the asking account's own"},
     "state._front_limiter": {"scope": "server", "reason": "front:<account> buckets: a per-account cap"},
     "state._ready_ahead": {"scope": "server", "reason": "the ready-ahead service itself (its rows: table:ready_ahead)"},
     "state._diskguard": {"scope": "server", "reason": "day 31: the downloads disk guard; it pauses every account's "
@@ -322,8 +390,23 @@ STORES: dict[str, dict[str, object]] = {
                                                                               "every account's alike (also in "
                                                                               "table:settings); no answer reads it"},
     "state._follow": {"scope": "server", "reason": "the follow service itself (its rows: table:user_follows)"},
+    "state._smartget": {"scope": "server", "reason": "day 32: the smart Auto-get service (its rows: table:user_smart)"},
+    "app/smartget.py:SmartGet._seen": {"scope": "member", "reason": "day 32: account -> when its watching was last "
+                                                                   "looked at (the service's own bookkeeping)",
+                                       "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "app/smartget.py:SmartGet._more": {"scope": "member", "reason": "day 32: accounts with fetches left for the next "
+                                                                   "pass (bookkeeping)",
+                                       "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "app/smartget.py:SmartGet._quiet": {"scope": "member", "reason": "day 32: accounts with fetches left for the "
+                                                                    "quiet hours (bookkeeping)",
+                                        "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "app/smartget.py:SmartGet._capped": {"scope": "member", "reason": "day 32: account -> when its night's cap frees "
+                                                                     "a grab again (bookkeeping, skips its pass)",
+                                         "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
     "app/readyahead.py:ReadyAhead._missing": {
         "scope": "server", "reason": "hash -> when qBittorrent's list first left it out (the service's own bookkeeping)"},
+    "app/readyahead.py:ReadyAhead._progress_poked": {
+        "scope": "server", "reason": "account -> (media_id, when) throttle for playback-progress pokes; never read by any response or another account"},
     "app/routers/library.py:_lookups": {
         "scope": "household", "test": "tests/test_d28_catalog_wait.py::test_a_s_library_search_starts_the_lookups_any_read_starts",
         "reason": "day 28: the library's catalog lookups in flight by file name (every member's library), the same whoever "
@@ -333,6 +416,11 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "household",
         "reason": "round 2: the library's file names (kind:name:year) whose lookup the catalog didn't answer -> next try; "
                   "the same files for every member, filled by every read alike, never keyed by who read"},
+    "state._owned_names": {
+        "scope": "household",
+        "reason": "day 34 (review of #473): the library's file names for 30 s, which the respell guard reads (never "
+                  "respell a title you own); the same files for every member, never keyed by who searched",
+        "test": "tests/test_d34_find_owned.py::test_d34_a_query_that_names_a_library_title_is_never_respelled"},
     "app/routers/torrents.py:_view": {
         "scope": "server", "reason": "the Downloads page's database read, filtered per viewer when answered (PT-71)"},
     "app/routers/torrents.py:_files": {
@@ -344,6 +432,12 @@ STORES: dict[str, dict[str, object]] = {
     "app/routers/torrents.py:_guarding": {"scope": "server", "reason": "running metadata guard tasks; no keys"},
     "app/routers/torrents.py:_selecting": {"scope": "server", "reason": "running select-when-listed tasks; no keys"},
     "app/routers/torrents.py:_guard_lists": {"scope": "server", "reason": "per loop and client: the guards' lists"},
+    # Day 37 round 4 (docs/GET-AND-PLAY.md "Day 37", round 4): one placement at a time.
+    "app/routers/torrents.py:_Placement.placed": {
+        "scope": "server",
+        "reason": "hash -> the top names a copy was just placed under, until a list shows it (PLACED_HOLD at most): the "
+                  "taken-name check's stand-in for qBittorrent's list, read as that list is; no account, never an answer"},
+    "state._placement": {"scope": "server", "reason": "the placement lock (one per event loop) and its record above"},
     "app/watch.py:_fetchings": {
         "scope": "server", "reason": "the latest downloads lists' indexes (PT-71), the same lists for every caller"},
     "app/watch.py:_lowering": {"scope": "server", "reason": "running priority lowerings; no keys"},
@@ -367,6 +461,8 @@ STORES: dict[str, dict[str, object]] = {
     "app/partial.py:Gate._handlers": {"scope": "server", "reason": "the gate's running handlers; no keys"},
     "app/partial.py:Gate._reading": {
         "scope": "household", "reason": "open reads per file of a download both may play (access checked first)"},
+    "app/partial.py:Gate._token_reads": {
+        "scope": "server", "reason": "unguessable token -> active open-read count; pins active tokens against eviction"},
     "app/partial.py:Gate._probing": {
         "scope": "household", "reason": "warm-up probes per file of a download both may play (access checked first)"},
     "app/partial.py:Gate._probe_failed": {
@@ -379,6 +475,9 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "household", "reason": "per file: the one focus call in flight to the opening engine"},
     "app/partial.py:Gate._focused": {
         "scope": "household", "reason": "per file: when the window was last asked for and its read offset (FOCUS_EVERY)"},
+    "app/partial.py:Gate._readers": {
+        "scope": "household",
+        "reason": "per file: active playing readers' ranges and cursors for the opening engine's window"},
     "app/partial.py:Gate._windows": {
         "scope": "household",
         "reason": "per download: which file holds a per-torrent engine's one window (item 9); never an answer"},
@@ -396,6 +495,13 @@ STORES: dict[str, dict[str, object]] = {
         "the speed every reader of that download is shown; pruned by time, no account"},
     "app/partial.py:_segments": {
         "scope": "household", "reason": "[library file] (path, size) -> its first copied segment's bytes (day 27b)"},
+    "app/partial.py:_container_rates": {
+        "scope": "household",
+        "reason": "[library file] (path, size) -> bytes/s parsed from MP4 mvhd or MKV Info header; no account"},
+    "app/partial.py:_fast_keys": {
+        "scope": "household",
+        "reason": "per file of a download: timestamp of last Tier-1 fast-engine qualification so playback-info "
+                  "(speed=None) agrees with availability; pruned by time alone, no shared cap or account"},
     # ------------------------------------------------------------------ playback, streaming and screens
     "app/transcode.py:_hls": {
         "scope": "member", "reason": "event-HLS sessions by unguessable id; every route checks the session's account",
@@ -420,6 +526,10 @@ STORES: dict[str, dict[str, object]] = {
     "app/vod.py:_runs": {"scope": "server", "reason": "running encoders' bytes on /hls, for the disk budget"},
     "app/vod.py:_starting": {"scope": "server", "reason": "how many native VOD starts are under way"},
     "app/vod.py:_reaper": {"scope": "server", "reason": "the native VOD reaper task"},
+    "app/vod.py:_retiring": {
+        "scope": "server",
+        "reason": "in-flight _end() teardown tasks from synchronous vod.revive() and shielded vod._start() cleanup",
+    },
     "app/vod.py:_db": {"scope": "server", "reason": "the database handle, set at startup"},
     "app/vod.py:_indexes": {"scope": "household", "reason": "[library file] keyframe indexes by file and version"},
     "app/vod.py:_cache": {"scope": "household", "reason": "[library file] native fragments by file and number"},
@@ -467,6 +577,8 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "household", "reason": "[library file] probes of a download still coming in, by file (access checked)"},
     "app/transcode.py:_partial_running": {
         "scope": "household", "reason": "[library file] those probes in flight, joined (access checked first)"},
+    "app/transcode.py:_probe_running": {
+        "scope": "household", "reason": "[library file] finished-file ffprobe runs in flight, joined (access checked first)"},
     "app/transcode.py:_lost_pids": {"scope": "server", "reason": "encoder pids whose status was lost"},
     "app/transcode.py:_segment_options_flag": {"scope": "server", "reason": "which FFmpeg option names this build has"},
     "app/transcode.py:_cpu_scale": {"scope": "server", "reason": "learned CPU cost of a low"},
@@ -481,20 +593,34 @@ STORES: dict[str, dict[str, object]] = {
     "app/gpu.py:_active": {"scope": "server", "reason": "GPU sessions running"},
     "app/gpu.py:_failures": {"scope": "server", "reason": "GPU failures in a row"},
     "app/gpu.py:_recheck_at": {"scope": "server", "reason": "when the GPU is checked again"},
+    "app/gpu.py:_data_dir": {"scope": "server", "reason": "configured persistent data_dir for CUDA_CACHE_PATH; no member data"},
     "state._hls_start_limiter": {"scope": "server", "reason": "HLS starts per sign-in: a cap (PT-41)"},
     "state._hls_account_limiter": {"scope": "server", "reason": "HLS starts per account: a cap (PT-41, PT-43)"},
     "state._diagnostics_limiter": {"scope": "server", "reason": "diagnostics reports per account: a cap"},
     "state._health_check_limiter": {"scope": "server", "reason": "member file checks per account: a cap"},
     "state._health_fix_limiter": {"scope": "server", "reason": "day 30: Settings → Health's fixes per administrator: a cap"},
     "state._health_recheck_limiter": {"scope": "server", "reason": "day 30: Health's Check again per administrator: a cap"},
+    "state._health_status_at": {"scope": "server", "reason": "day 37: when the helper last answered Health (a time only)"},
     "app/routers/media.py:_resolved": {
         "scope": "household", "reason": "[library file] media id -> its resolved path on disk, 60 s"},
     "app/routers/media.py:_subtitle_tracks": {
         "scope": "household", "reason": "[library file] a file's subtitle tracks, by file, size and mtime"},
     "app/routers/media.py:_background": {"scope": "server", "reason": "background index tasks; no keys"},
+    "app/routers/media.py:_member_presses": {
+        "scope": "member", "reason": "day 38: account -> its Get subtitles press times today (the cap); no titles, "
+                                     "read only for that account's own press",
+        "test": "tests/test_d38_get_subtitles.py::test_a_member_s_press_finds_and_plays_them_unlogged_and_capped"},
+    "app/routers/media.py:_ahead_asked": {
+        "scope": "household", "reason": "[library file] day 38: episode ids whose next episode's subtitles were "
+                                        "found ahead; no account"},
+    "app/routers/media.py:_ahead_tasks": {"scope": "server", "reason": "day 38: running find-ahead tasks; no keys"},
     "state._finished_media": {"scope": "household", "reason": "[library file] media id -> its finished sighting"},
     "state._finished_written": {"scope": "household", "reason": "[library file] finished sightings written lately"},
     "state._finished_pending": {"scope": "household", "reason": "[library file] finished sightings not written yet"},
+    "state._deleting_files": {
+        "scope": "household",
+        "reason": "[library file] root-0 download paths being deleted with their files, guarded until forget_files commits",
+    },
     "state._finished_writer": {"scope": "server", "reason": "the finished-sighting writer task"},
     "state._watching_gen": {
         "scope": "member", "reason": "account -> its Continue watching generation",
@@ -524,11 +650,17 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "household", "reason": "[library file] media ids someone opened, rendered for everyone"},
     "app/trickplay.py:TrickplayService._retry": {"scope": "household", "reason": "[library file] renders to retry later"},
     "app/trickplay.py:TrickplayService.current": {"scope": "household", "reason": "[library file] the render under way"},
+    "app/trickplay.py:_bif_locks": {"scope": "server", "reason": "per-directory locks deduplicating concurrent build_bif() calls; no account"},
     "state._health": {"scope": "household", "reason": "the file health monitor itself (its parts are below)"},
     "app/health.py:HealthMonitor._retry": {"scope": "household", "reason": "[library file] files whose check is skipped"},
+    "app/health.py:_direct_streams": {"scope": "server", "reason": "active /stream direct-play reader counts by media id so health.busy() yields to direct play; no account"},
+    "app/health.py:_play_waiters": {"scope": "server", "reason": "per-loop wakeup events notified when playback starts so background renders cancel immediately; no account"},
     "app/credits.py:_memory": {"scope": "household", "reason": "[library file] where a film's credits start"},
     "app/display.py:_cache": {
         "scope": "household", "reason": "a library row's display title and art (named from _index, see its entry)"},
+    "app/routers/media.py:_level_titles": {
+        "scope": "household", "reason": "[library file] a library file's matched title id, the one display._cache names "
+                                        "for every member (day 36 round 3: a ratings level's Library check)"},
     "app/display.py:_catalog": {
         "scope": "member", "test": [D26 + "test_what_b_opened_never_reaches_a_s_library_matches_or_download_names"],
         "reason": "the Downloads page's names index, one per viewer, from cached_titles(viewer) (PT-88b)"},
@@ -582,6 +714,7 @@ STORES: dict[str, dict[str, object]] = {
         "test": "tests/test_security_r5_subtitles.py::"
                 "test_an_account_may_have_two_new_whole_reads_unfinished_then_gets_a_busy_answer"},
     "app/subtitles.py:_track_memo": {"scope": "household", "reason": "[library file] a file's text tracks"},
+    "app/subtitles.py:_embedded_inflight": {"scope": "household", "reason": "[library file] in-flight embedded-track probes by file version"},
     "app/subtitles.py:_windows": {"scope": "household", "reason": "[library file] subtitle windows read lately, by track"},
     "app/subtitles.py:_window_tasks": {"scope": "server", "reason": "running window reads; no keys"},
     "app/subtitles.py:_window_slots": {"scope": "server", "reason": "the window read limit, per loop"},
@@ -599,6 +732,7 @@ STORES: dict[str, dict[str, object]] = {
     "app/security.py:AuthService._followed": {"scope": "server", "reason": "old token digest -> its new one (day 11)"},
     "app/security.py:AuthService._legacy_open_until": {"scope": "server", "reason": "the plain-cookie window (PT-35)"},
     "app/security.py:AuthService.revoke_listeners": {"scope": "server", "reason": "callbacks on a sign-out"},
+    "app/security.py:AuthService.park_listeners": {"scope": "server", "reason": "callbacks on a session being parked"},
     "app/ratelimit.py:RateLimiter._hits": {
         "scope": "server", "reason": "buckets by the caller's key; each limiter's keys are classified where it lives"},
     "app/ratelimit.py:LoginGuard._pairs": {"scope": "server", "reason": "wrong passwords by (username, address)"},
@@ -636,6 +770,9 @@ STORES: dict[str, dict[str, object]] = {
     "app/indexer.py:MediaIndexer.walk_failed": {"scope": "server", "reason": "#401 review: root indexes the last scan "
                                                                             "couldn't fully read (never offered to "
                                                                             "Forget)"},
+    "app/indexer.py:MediaIndexer._ts_verdicts": {"scope": "household", "reason": "[library file] day 38 follow-up "
+                                                 "to #543: whether each media-root .ts/.m2ts file is MPEG-TS, by "
+                                                 "its size and mtime; the scan's own, no account in it"},
     "app/indexer.py:MediaIndexer.held": {"scope": "household", "reason": "[library file] day 31 P0: library files a "
                                                                          "scan missed in bulk, kept 6 h or until the "
                                                                          "administrator's Forget (also in "
@@ -651,6 +788,9 @@ STORES: dict[str, dict[str, object]] = {
     "table:sessions": {"scope": "server", "reason": "sign-ins by token digest, looked up by the presented token only"},
     "table:settings": {"scope": "server", "reason": "server settings"},
     "table:device_codes": {"scope": "server", "reason": "TV sign-in codes, stored as digests"},
+    "table:user_ratings": {"scope": "member", "reason": "day 36: each account's level (Kids ... Everything), set by the "
+                                                       "administrator, read by that account's own requests",
+                           "test": "tests/test_ratings.py::test_a_levels_filtering_is_per_person"},
     "table:user_watchlist": {"scope": "member", "reason": "My List rows by account",
                              "test": "tests/test_accounts.py::test_watchlist_and_progress_are_per_account"},
     "table:user_playback": {"scope": "member", "reason": "resume points by account",
@@ -682,6 +822,16 @@ STORES: dict[str, dict[str, object]] = {
     "table:user_follows": {"scope": "member", "reason": "shows each account follows, read by its account",
                            "test": D27 + "test_b_never_sees_or_changes_a_s_follows_or_ready_ahead"},
     "table:follow_grabs": {"scope": "household", "reason": "followed episodes the service fetched (shared library)"},
+    "table:user_smart": {"scope": "member", "reason": "day 32: what smart Auto-get keeps per account and show (its "
+                                                    "switch, furthest episode), read by its account",
+                         "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "table:smart_accounts": {"scope": "member", "reason": "day 32: an account's one yes or \"Not now\" to smart "
+                                                         "Auto-get (its rights acknowledgement), read by its account",
+                             "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "table:smart_grabs": {"scope": "member", "reason": "day 32: what smart Auto-get fetched for an account, for its "
+                                                      "nightly caps and the sheet's line (kept 30 days); never read "
+                                                      "by another account",
+                          "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
     "table:recommendation_feedback": {
         "scope": "member", "reason": "dismissed and shown titles by account",
         "test": "tests/test_recommend.py::test_real_accounts_do_not_share_feedback_and_delete_cleans_it"},
@@ -700,8 +850,14 @@ STORES: dict[str, dict[str, object]] = {
     # Day 31, the Library caretaker (docs/LIBRARY-CARETAKER.md; SECURITY.md "Day 31: the Library caretaker"). Its
     # settings and its quiet-hour counters (24 hours with anyone present, never who: caretaker:config, caretaker:quiet)
     # are rows of table:settings; tests/test_d31_caretaker.py::test_quiet_hours_are_the_same_whoever_was_present.
-    "table:caretaker_actions": {"scope": "household", "reason": "[library file] copies the caretaker remuxed, set aside or "
-                                "asked again for, for the administrator's Settings card (members get 403)"},
+    "table:caretaker_actions": {
+        "scope": "member", "reason": "[library file] copies the caretaker remuxed, set aside or asked again for, for the "
+                                     "administrator's Settings card (members get 403). Day 32: an action's stamp also holds "
+                                     "each account's resume point on a copy set aside (``resume``: username, position), "
+                                     "only so Undo can give it back; security.delete_user scrubs the account's entries "
+                                     "(security._forget_resume_points) and Undo gives back only to accounts that exist",
+        "test": ["tests/test_d32_caretaker_router.py::test_an_account_deleted_before_undo_gets_no_resume_point_back_nor_does_a_name_made_again",
+                 "tests/test_d32_caretaker_router.py::test_undo_gives_a_point_only_to_accounts_that_exist_even_if_the_stamp_still_names_a_deleted_one"]},
     "app/caretaker.py:Caretaker._skip": {"scope": "server", "reason": "media id -> when the caretaker looks at a file it "
                                          "couldn't read again; never answers a request"},
     "state._caretaker": {"scope": "server", "reason": "the caretaker's background task"},
@@ -711,11 +867,20 @@ STORES: dict[str, dict[str, object]] = {
                                             "a copy changes (ids, sizes, mtimes); never answers a request"},
     "app/releases.py:preferences": {"scope": "server", "reason": "the administrator's Get & play preference for the "
                                     "household (configuration, the same for every account)"},
+    "app/releases.py:_piece_sizes": {
+        "scope": "household",
+        "reason": "bounded in-memory LRU (info_hash -> observed piece_length bytes) learned from household torrent "
+                  "metadata (never browsing warms); used by estimated_piece_bytes to avoid mis-ranking giant packs"},
     "table:probe_cache": {"scope": "household", "reason": "[library file] ffprobe plans across restarts"},
     # Day 32, family-safe sources (docs/FAMILY-SAFE.md): "Show adult results" is a row of table:settings
     # (family.show_adult), the administrator's own configuration: it changes what only an administrator's Sources
     # search shows, never a member's answer (tests/test_family_safe.py::test_members_never_see_adult_results_even_on).
     # No cache: each search reads it, and only counts of what was left out are logged.
+    # Day 32, free films (docs/FREE-FILMS.md): the fetches in flight, by film (the public-domain list in
+    # app/freefilms.py). They hold a film's progress and a failure's words, never who pressed Play: one fetch serves
+    # whoever asks, and every member sees the same list.
+    "app/freefilms.py:state.<RUNS in runs>": {"scope": "server", "reason": "free-film fetches by film id: progress and "
+                                              "failure words, no account in them (two presses are one fetch)"},
 }
 
 # The member-unproven stores: follow-up work, each for its own PR (card rule 9), ranked by family harm (what one

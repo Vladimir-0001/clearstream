@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', plan = {}, progress = {}, kept = {} } = {}) {
+function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', plan = {}, progress = {}, kept = {}, series = null } = {}) {
   const asked = [], vttUrls = [], toasts = [], elements = [], nodes = new Map(), requests = [], timers = [];
   class Element {
     constructor(tag, attrs = {}) {
@@ -52,7 +52,7 @@ function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', p
   const api = (path, options = {}) => {
     asked.push(path);
     if (options.method === 'PUT') puts.push([path, options.json]);
-    if (path.endsWith('/subtitles')) return Promise.resolve(subtitles);
+    if (path.endsWith('/subtitles')) return Promise.resolve(typeof subtitles === 'function' ? subtitles() : subtitles);
     if (path.split('?')[0].endsWith('/playback-info'))
       return Promise.resolve({ mode: 'transcode', duration: 3000, convertible: true,
         audio: [{ codec: 'aac', channels: 2, language: audio, default: true }], ...plan });
@@ -73,11 +73,14 @@ function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', p
         const next = vtts.shift() ?? 'WEBVTT\n';
         const body = await next;
         if (body && body.status) return { ok: false, status: body.status, json: async () => body.json, text: async () => '' };
-        return { ok: true, text: async () => body };
+        // day 38: { body, headers } answers too (a Get subtitles press names the track it found)
+        const headers = { get: name => (body && body.headers && body.headers[name]) ?? null };
+        return { ok: true, headers, text: async () => (body && body.body !== undefined ? body.body : body) };
       }
       return { ok: true, arrayBuffer: async () => new ArrayBuffer(0), text: async () => '' };
     } });
   ctx.showOverlay = () => {};
+  ctx.nextEpisodeAfter = () => null; // day 38: an episode's player asks the catalog for Next
   const source = fs.readFileSync('app/static/app.js', 'utf8');
   vm.runInContext(source.slice(source.indexOf('const languageNames = '), source.indexOf('// ---------- home ----------')), ctx);
   vm.runInContext(source.slice(source.indexOf('function trickplayTile('), source.indexOf('function presentPlayer(')), ctx);
@@ -87,7 +90,7 @@ function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', p
   const t = { asked, vttUrls, toasts, timers, elements, flush, media, requests, puts,
     // Open, start, and play from `time` (the first frame loads the track list).
     async playFrom(time) {
-      ctx.openPlayer({ id: 1, title: 'Test film', kind: 'video', has_poster: true });
+      ctx.openPlayer({ id: 1, title: 'Test film', kind: 'video', has_poster: true }, undefined, series);
       await flush();
       requests[0].resolve({ session: 's0', playlist: '/api/media/hls/s0/index.m3u8', start: 0 });
       await flush();
@@ -101,6 +104,7 @@ function setup({ subtitles = [], vtts = [], language = 'en-US', audio = 'eng', p
     shown: () => (elements.filter(el => el.attrs.class === 'player-subs').at(-1)?.shown || []).map(el => el.kids.join('')),
     menu: () => elements.filter(el => el.attrs.class === 'player-menu' && el.shown?.[0]?.kids?.[0] === 'Off').at(-1)?.shown || [] };
   t.openPlayer = (...args) => ctx.openPlayer(...args);
+  t.storage = storage;
   return t;
 }
 
@@ -187,9 +191,9 @@ test('the nudge kept for this file comes back on the next open', async () => {
   assert.deepEqual(t.shown(), ['A line'], 'the kept pick comes on by itself, a second early');
 });
 
-// Round 4 (the desk's BLOCKER): the administrator's "Find English subtitles" is an action. Nothing but a press may
+// Round 4 (the desk's BLOCKER): "Get English subtitles" (day 38: every account's; it was the administrator's "Find") is an action. Nothing but a press may
 // ask for it: not the warm-ahead of the language this device chose last, not a remembered pick, not a hand-off.
-const findEntry = { id: 'find', language: '', forced: false, default: false, action: 'find', label: 'Find English subtitles' };
+const findEntry = { id: 'find', language: '', forced: false, default: false, action: 'find', label: 'Get English subtitles' };
 
 test('Find is never asked by itself: not warmed for a remembered "en", not picked from a kept "find" or "en"', async () => {
   for (const progress of [{}, { tracks: { subtitle: { id: 'find', language: 'en', forced: false } } },
@@ -201,7 +205,7 @@ test('Find is never asked by itself: not warmed for a remembered "en", not picke
     for (const timer of t.timers.splice(0)) if (timer.ms <= 5000) timer.fn();
     await t.flush(8);
     assert.deepEqual(t.vttUrls.filter((url) => url.includes('/find.vtt')), [], JSON.stringify(progress));
-    assert.deepEqual(t.menu().map((el) => el.kids.join('')), ['Off', 'Find English subtitles'], 'no nudge for an action');
+    assert.deepEqual(t.menu().map((el) => el.kids.join('')), ['Off', 'Get English subtitles'], 'no nudge for an action');
   }
 });
 
@@ -232,4 +236,60 @@ test('the nudge stays with its track, is saved with the pick and stops at 30 s',
   const saved = t.puts.filter(([path]) => path.endsWith('/tracks')).at(-1)[1].subtitle;
   assert.equal(saved.id, 'e1');
   assert.equal(saved.shift, undefined, 'another track starts on its own time (no nudge kept)');
+});
+
+// Day 38 (owner P0: "put back get subtitles", "that shows nothing"): a file with no text tracks, only pictures,
+// rendered from the list the server gives every account (tests/test_d38_get_subtitles.py checks the list itself
+// for an administrator and a member): the press is an enabled entry, not a greyed line.
+const pictureOnly = { id: 'i2', language: 'en', forced: false, default: false, label: 'English – shown as pictures',
+  unavailable: 'Picture subtitles can’t be shown' };
+
+test('day 38: a picture-only file’s menu has an enabled Get English subtitles press', async () => {
+  const t = setup({ subtitles: [pictureOnly, findEntry], plan: { subtitle_streams: [] } });
+  await t.playFrom(30);
+  await t.flush(8);
+  const entries = t.menu().map((el) => [el.kids.join(''), !!el.disabled]);
+  assert.deepEqual(entries.slice(0, 3), [['Off', false], ['Get English subtitles', false],
+    ['English – shown as pictures', true]]);
+  const press = t.menu().find((el) => el.kids.join('') === 'Get English subtitles');
+  assert.equal(press.attrs.role, 'menuitemradio', 'pressable like a track');
+});
+
+test('day 38: a press says Getting…, then becomes English: marked, remembered for the show and the next episode', async () => {
+  let found = false;
+  const fen = { id: 'fen', language: 'en', forced: false, default: false, label: 'English' };
+  const t = setup({ subtitles: () => (found ? [pictureOnly, fen] : [pictureOnly, findEntry]),
+    vtts: [new Promise((resolve) => setImmediate(() => {
+      found = true;
+      resolve({ body: 'WEBVTT\n\n00:00:31.000 --> 00:00:33.000\nFound\n', headers: { 'X-Subtitle-Track': 'fen' } });
+    }))],
+    series: { title: { title: 'Show', kind: 'series' }, season: 1, episode: 1 }, plan: { subtitle_streams: [] } });
+  await t.playFrom(30);
+  await t.flush(4);
+  t.press('find');
+  assert.deepEqual(t.shown(), ['Getting English subtitles…'], 'said while it is found');
+  await t.flush(12);
+  t.media().currentTime = 31.5;
+  t.media().emit('timeupdate');
+  await t.flush(4);
+  assert.deepEqual(t.shown(), ['Found']);
+  assert.equal(t.vttUrls.filter((url) => url.includes('/find.vtt?at=')).length, 1, 'asked once');
+  assert.ok(!t.vttUrls.some((url) => url.includes('/fen.vtt')), 'what the press brought is kept, not asked again');
+  const marked = t.menu().find((el) => el._value?.id === 'fen');
+  assert.ok(marked, 'the menu lists the found track');
+  const showKey = [...t.storage.keys()].find((key) => key.includes('subtitles') && key.endsWith(':show'));
+  assert.ok(showKey, `the show's pick is kept (${[...t.storage.keys()]})`);
+  assert.deepEqual(JSON.parse(t.storage.get(showKey)), { language: 'en', forced: false });
+  assert.equal(t.storage.get('clearstream.player.subtitles.last'), 'en');
+  assert.deepEqual(t.puts.filter(([path, body]) => path.endsWith('/tracks') && body.subtitle?.id === 'find'), []);
+});
+
+test('day 38: a press the server refuses says its words and turns subtitles off', async () => {
+  const t = setup({ subtitles: [pictureOnly, findEntry], plan: { subtitle_streams: [] },
+    vtts: [{ status: 422, json: { detail: 'No English subtitles found for this file.' } }] });
+  await t.playFrom(30);
+  t.press('find');
+  await t.flush(8);
+  assert.equal(t.toasts.at(-1), 'No English subtitles found for this file.');
+  assert.deepEqual(t.shown(), []);
 });

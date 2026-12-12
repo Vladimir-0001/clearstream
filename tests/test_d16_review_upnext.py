@@ -100,69 +100,74 @@ def _on_a_loop() -> bool:
     return True
 
 
-def _loop_while_grouped(client: TestClient) -> tuple[list[dict[str, Any]], int, int, int]:
-    """One Continue watching read with a heartbeat on the app's own event loop, all in whole ms: (cards, the read,
-    the grouping (timed around ``display.series_groups``), the loop's longest stall while the grouping ran: the
-    part of a gap between two beats that falls inside the grouping)."""
-    beats: list[tuple[float, float]] = []
-    grouped: list[tuple[float, float]] = []
-    stop = threading.Event()
-    real = display.series_groups
+def _loop_while_grouped(client: TestClient) -> tuple[list[dict[str, Any]], bool, int]:
+    """One Continue watching read while a concurrent coroutine waits to serve on the app's own event loop.
 
-    def series_groups(db: Any) -> display.SeriesGroups:  # the real signature
-        began = time.monotonic()
-        try:
-            return real(db)
-        finally:
-            grouped.append((began, time.monotonic()))
+    Returns ``(cards, ran_on_loop, served)``: when ``display._series_rows`` runs off the loop (worker thread via
+    ``asyncio.to_thread``), it signals the loop and waits on a barrier until the concurrent coroutine executes 5 event
+    loop turns (proving the loop keeps serving while grouping is held, with zero wall-clock dependency). When grouping
+    runs on the event loop itself (the bug), ``ran_on_loop`` is True and ``served`` is 0."""
+    app_loop = client.portal.call(asyncio.get_running_loop)
+    entered = asyncio.Event()
+    release = threading.Event()
+    done = threading.Event()
+    ran_on_loop: list[bool] = []
+    served = 0
+    real_rows = display._series_rows
 
-    async def beat() -> None:
-        last = time.monotonic()
-        while not stop.is_set():
-            await asyncio.sleep(0.01)
-            now = time.monotonic()
-            beats.append((last, now))
-            last = now
+    def probed_rows(db: Any) -> list[dict[str, Any]]:  # _series_rows's real signature
+        on_loop = _on_a_loop()
+        ran_on_loop.append(on_loop)
+        rows = real_rows(db)
+        if not on_loop:
+            app_loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10.0), "the event loop never served concurrent pings while grouping waited"
+        return rows
 
-    display.series_groups = series_groups
-    running = client.portal.start_task_soon(beat)
+    async def serve_while_grouped() -> None:
+        nonlocal served
+        await entered.wait()
+        if done.is_set():
+            return
+        for _ in range(5):
+            await asyncio.sleep(0)
+            served += 1
+        release.set()
+
+    display._series_rows = probed_rows
+    running = client.portal.start_task_soon(serve_while_grouped)
     try:
-        started = time.monotonic()
         cards = _cards(client)
-        took = time.monotonic() - started
     finally:
-        stop.set()
-        display.series_groups = real
+        done.set()
+        display._series_rows = real_rows
+        release.set()
+        app_loop.call_soon_threadsafe(entered.set)
         running.result(timeout=10)
-    assert len(grouped) == 1, "one grouping a read"
-    (g0, g1), = grouped
-    stalled = max(min(b, g1) - max(a, g0) for a, b in beats)
-    return cards, round(took * 1000), round((g1 - g0) * 1000), round(max(stalled, 0) * 1000)
+    assert len(ran_on_loop) == 1, "one grouping a read"
+    return cards, ran_on_loop[0], served
 
 
 def test_the_event_loop_keeps_serving_while_a_large_library_is_grouped(authed: TestClient, media_root,
-                                                                       named_afresh) -> None:  # noqa: F811
-    """A heartbeat on the app's own event loop (where the HLS segments are served) while Continue watching lists
-    three next episodes in a library of 40,000 more episode rows. Before the review the three lookups grouped the
-    library on the loop, ~0.5 s each here (CPU, so neither the semaphore nor the 2.5 s wait could interrupt it)."""
+                                                                       named_afresh,  # noqa: F811
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """While Continue watching lists three next episodes in a library of 40,000 more episode rows, grouping runs off
+    the event loop (``asyncio.to_thread``) and the loop serves concurrent turns while grouping is held on a barrier.
+    Before the review the three lookups grouped the library on the loop, stalling HLS segments."""
+    monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", 10.0)
     ids = _shows(authed, media_root)
     _filler(authed, 40_000)
-    cards, took_ms, grouped_ms, stalled_ms = _loop_while_grouped(authed)
-    print(f"day-16 review: 40,000 extra rows: read {took_ms} ms, grouping {grouped_ms} ms, longest event-loop stall "
-          f"meanwhile {stalled_ms} ms")
-    # Relative, in whole ms (day 27; docs/CI.md "Writing tests that run in parallel"): day 26's fixed 0.4 s failed at
-    # 401 ms under CI's load (run 3437). Grouping on the loop (the bug) stalls it for the whole grouping, on any host at
-    # any load; in a thread the loop gets the GIL back every 5 ms (stalls of 10-20 ms). A pause of the whole worker
-    # stretches the grouping as much as the stall, so only a pause longer than an unloaded grouping fails this.
-    assert stalled_ms * 2 < grouped_ms, f"the event loop stalled {stalled_ms} ms of the grouping's {grouped_ms} ms"
-    if took_ms < playback.NEXT_WAIT_SECONDS * 1000:  # a very slow host may run past the lookups' wait: no next cards
-        assert [c["media"]["id"] for c in cards if c.get("up_next")] == [ids[s][2] for s in reversed(SHOWS)]
+    cards, on_loop, served = _loop_while_grouped(authed)
+    assert not on_loop, "grouping ran on the event loop instead of a worker thread"
+    assert served == 5, f"the event loop served {served} concurrent turns while grouping was held (expected 5)"
+    assert [c["media"]["id"] for c in cards if c.get("up_next")] == [ids[s][2] for s in reversed(SHOWS)]
 
 
 def test_the_loop_check_fails_when_the_grouping_runs_on_the_loop(authed: TestClient, media_root, named_afresh,  # noqa: F811
                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     """The check above still catches the bug (day 27): the read's worker thread hands the grouping to the event loop
     (the portal's ``call`` runs it in the loop's thread and waits), as the lookups did before the review."""
+    monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", 10.0)
     _shows(authed, media_root)
     _filler(authed, 40_000)
     real = display.series_groups
@@ -171,10 +176,8 @@ def test_the_loop_check_fails_when_the_grouping_runs_on_the_loop(authed: TestCli
         return authed.portal.call(real, db)
 
     monkeypatch.setattr(display, "series_groups", on_the_loop)
-    _, _took_ms, grouped_ms, stalled_ms = _loop_while_grouped(authed)
-    print(f"day-16 review, the grouping on the loop: grouping {grouped_ms} ms, loop stalled {stalled_ms} ms of it")
-    assert grouped_ms >= 100, f"the grouping was measured at all ({grouped_ms} ms; review: else this passes vacuously)"
-    assert not stalled_ms * 2 < grouped_ms, "the check would have passed with the grouping on the event loop"
+    _, on_loop, served = _loop_while_grouped(authed)
+    assert on_loop and served == 0, "the check would have passed with the grouping on the event loop"
 
 
 # ----- 2. one show's failure is that show's, never the list's

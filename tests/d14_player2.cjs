@@ -15,10 +15,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
 
-const WAITING = 'Nothing is arriving from your NAS. Waiting for the connection…';
-const SLOW_ANSWER = 'Your NAS is taking a while to answer. Still loading…';
+const WAITING = 'Nothing is arriving. Waiting for the connection…';
+const SLOW_ANSWER = 'Your library is slow to answer. Still loading…';
 // Day 16, player 2 (U16-6): a held link holds the player's /healthz probe too, so neither side can be told apart.
-const UNSURE = /^Nothing has arrived for \d+ s\. Checking your connection and your NAS…$/;
+const UNSURE = /^Nothing has arrived for \d+ s\. Checking your connection and your library…$/;
 const SWITCHING = 'Switching to a lower quality…';
 
 // The link between the page and the NAS (the kit's `net hold`): while `t.link.held`, every fetch of the page waits,

@@ -57,21 +57,21 @@ test('W1. U8-2: the chooser and the Download dialog both say the pack comes in o
     assert.doesNotMatch(words, /as soon as its opening has arrived|Watch appears here once the file is ready/);
   }
   assert.match(line, /^One larger download with every episode of seasons 1–3\. /);
-  assert.equal(note, 'Downloads to your NAS. This is a multi-season pack (29 GB), not just one episode. '
+  assert.equal(note, 'Downloads to your library. This is a multi-season pack (29 GB), not just one episode. '
     + 'It downloads in order, from its first episode: S3 E2 plays once the download has reached it.');
 });
 
 test('W1. a season pack names its season and size; a single copy says Play comes with its opening', () => {
   const dialog = downloadDialog();
   const season = { ...MR_HALFWAY, kind: 'season', seasons: [3], size_bytes: 6e9 };
-  assert.equal(dialog(season, { season: 3, episode: 2 }), 'Downloads to your NAS. This is the whole of season 3 (6 GB), not just one episode. '
+  assert.equal(dialog(season, { season: 3, episode: 2 }), 'Downloads to your library. This is the whole of season 3 (6 GB), not just one episode. '
     + 'It downloads in order, from its first episode: S3 E2 plays once the download has reached it.');
   assert.match(chooserLine([{ release: season }], { season: 3, episode: 2 }), /^One larger download with every episode of all of season 3\. It downloads in order/);
   // One episode's own file (or a film): progressStrip offers Play once its opening is on the NAS, not when it finishes.
   const single = { ...MR_HALFWAY, kind: 'episode', seasons: [3], episodes: [2], size_bytes: 1e9 };
-  assert.equal(dialog(single, { season: 3, episode: 2 }), 'Downloads to your NAS. Play appears here as soon as its opening has arrived.');
+  assert.equal(dialog(single, { season: 3, episode: 2 }), 'Downloads to your library. Play appears here as soon as its opening has arrived.');
   assert.equal(dialog({ ...single, kind: 'movie', compat: { level: 'external', reason: 'Needs converting.' } }, null),
-    'Downloads to your NAS. Play appears here as soon as its opening has arrived. Needs converting.');
+    'Downloads to your library. Play appears here as soon as its opening has arrived. Needs converting.');
   // A pack without an episode asked for (none is named).
   assert.match(dialog(MR_HALFWAY, null), /each episode plays once the download has reached it\.$/);
 });

@@ -103,8 +103,10 @@ body[data-auth="out"] #main {
   pointer-events:none;
 }
 
-.primary-nav a:hover {
-  color:var(--text);
+@media (hover: hover) {
+  .primary-nav a:hover {
+    color:var(--text);
+  }
 }
 
 .primary-nav a[aria-current="page"] {
@@ -131,7 +133,7 @@ body[data-auth="out"] #main {
   margin-left:auto;
 }
 
-.search .icon {
+.search > .icon {
   position:absolute;
   left:13px;
   width:18px;
@@ -143,14 +145,45 @@ body[data-auth="out"] #main {
 .search input:not([type="checkbox"]) {
   min-height:40px;
   padding-left:40px;
+  padding-right:34px;
   border-color:transparent;
   border-radius:999px;
   background:rgb(255 255 255 / 0.08);
   font-size:var(--fs-sm);
 }
 
-.search input:not([type="checkbox"]):hover {
-  background:rgb(255 255 255 / 0.11);
+.search-kbd {
+  position:absolute;
+  right:10px;
+  display:inline-grid;
+  place-items:center;
+  min-width:22px;
+  height:22px;
+  padding:0 6px;
+  border:1px solid var(--line-strong);
+  border-radius:6px;
+  background:rgb(255 255 255 / 0.06);
+  color:var(--text-3);
+  font-size:11px;
+  font-weight:600;
+  line-height:1;
+}
+
+.search-kbd:hover {
+  border-color:var(--accent);
+  color:var(--text);
+}
+
+@media (max-width: 920px) {
+  .search-kbd { display:none; }
+}
+
+/* Day 32 (user team P2-7): only where hover exists; a finger's tap leaves :hover on the box (the collapsed search icon kept
+   a grey circle on the Search page after the tap). */
+@media (hover: hover) {
+  .search input:not([type="checkbox"]):hover {
+    background:rgb(255 255 255 / 0.11);
+  }
 }
 
 /* Typeahead suggestions under either search box. */
@@ -159,10 +192,11 @@ body[data-auth="out"] #main {
   top:calc(100% + 6px);
   right:0;
   z-index:45;
-  width:max(100%, min(380px, calc(100vw - 2 * var(--gutter))));
+  width:max(100%, min(396px, calc(100vw - 2 * var(--gutter))));
   max-height:min(70vh, 520px);
   overflow-y:auto;
-  padding:6px;
+  scroll-padding-bottom:52px;
+  padding:6px 6px 0;
   border:1px solid var(--line-strong);
   border-radius:var(--radius-lg);
   background:var(--surface);
@@ -205,12 +239,40 @@ body[data-auth="out"] #main {
 .suggest-thumb {
   display:grid;
   place-items:center;
+  overflow:hidden;
+  padding:0;
   color:var(--text-3);
 }
 
 .suggest-thumb .icon {
+  display:block;
   width:16px;
   height:16px;
+  margin:auto;
+}
+
+.suggest-all {
+  position:sticky;
+  bottom:0;
+  z-index:2;
+  margin:4px -6px 0;
+  padding:8px 16px;
+  border-top:1px solid var(--line);
+  border-radius:0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px);
+  background:var(--surface);
+  box-shadow:0 -12px 20px -6px rgb(10 10 12 / 0.85);
+}
+
+.suggest-all[aria-selected="true"] {
+  background:var(--surface-3);
+}
+
+.search-suggest.is-scrollable .suggest-all::before {
+  content:"";
+  position:absolute;
+  inset:-20px 0 100%;
+  background:linear-gradient(to bottom, transparent, var(--surface));
+  pointer-events:none;
 }
 
 .suggest-all .suggest-thumb {
@@ -218,8 +280,34 @@ body[data-auth="out"] #main {
   background:none;
 }
 
+.suggest-ready {
+  order:2;
+  margin-left:auto;
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  flex:none;
+  padding:2px 8px;
+  border-radius:999px;
+  background:var(--accent-soft);
+  color:var(--accent);
+  font-size:11px;
+  font-weight:650;
+}
+
+.suggest-ready::after {
+  content:attr(data-badge);
+}
+
+.suggest-ready .icon {
+  width:11px;
+  height:11px;
+  stroke-width:3;
+}
+
 .suggest-text {
   display:grid;
+  flex:1;
   min-width:0;
   font-size:var(--fs-sm);
 }
@@ -262,6 +350,63 @@ body[data-auth="out"] #main {
 .search-page-form .search-suggest {
   left:0;
   width:auto;
+}
+
+/* Day 37 (the owner, on the iPhone app: Home's genre pills drew over the suggestions; "nothing in the background is important
+   but we still want title colorsplash"; docs/UI.md "Day 37: search owns the screen"). On a phone, from the moment the box
+   has the focus, Home recedes: one fixed layer over the page, under the top bar (raised over Home's sticky pills, z 41, and
+   the dock, z 40), blurs it and lays the page's grain over a light dim, so the title's colour glow still tints the ground.
+   The side bands deepen to solid: Chrome's blur thins out in the screen's outer ~25 px and left a sharp pill ("Ho…") there. */
+.search-scrim {
+  display:none;
+  inset:-48px; /* past the screen's edges, so the blur has no sharp rim there (an edge samples itself) */
+  z-index:42;
+  background:var(--grain) 0 0 / var(--grain-size), var(--grain) 61px 37px / var(--grain-size-2), linear-gradient(90deg,#0a0a0c 48px,#0000 96px calc(100% - 96px),#0a0a0c calc(100% - 48px)), rgb(10 10 12 / 0.5);
+  -webkit-backdrop-filter:blur(18px) saturate(1.25);
+  backdrop-filter:blur(18px) saturate(1.25);
+  animation:scrim-in var(--fast) var(--ease) both; /* base.css's reduced motion stops it */
+  touch-action:none; /* a drag doesn't scroll Home under the blur (a full-screen repaint a frame) */
+}
+
+@media (max-width: 767px) {
+  .appbar:has(#global-search:focus-within) {
+    z-index:43;
+  }
+
+  /* Fixed only here, while search is open on a phone: closed (and on a wider screen) it is no layer at all (d33_grain:
+     "no fixed layer"; its base rule's `position:fixed` turned that test red with #550, though display:none hid it). */
+  .appbar:has(#global-search:focus-within) + .search-scrim {
+    display:block;
+    position:fixed;
+  }
+
+  /* #550 r4: on a phone See all comes first (app.js's render), so a late answer, which only adds rows under the shown
+     ones (Day 24), moves nothing under a finger. */
+  #search-suggest .suggest-all {
+    top:0;
+    bottom:auto;
+    margin:-6px -6px 4px;
+    border-top:0;
+    border-bottom:1px solid var(--line);
+    border-radius:calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
+  }
+
+  #search-suggest .suggest-all::before {
+    content:none;
+  }
+}
+
+/* Without backdrop-filter (an old engine) it is the dim and the grain alone; asked for less transparency, a deeper dim. */
+@media (prefers-reduced-transparency: reduce) {
+  .search-scrim {
+    background-color:rgb(10 10 12 / 0.7);
+    -webkit-backdrop-filter:none;
+    backdrop-filter:none;
+  }
+}
+
+@keyframes scrim-in {
+  from { opacity:0; }
 }
 
 .search-results {
@@ -315,6 +460,9 @@ body[data-auth="out"] #main {
 }
 
 #account-close { margin-left: auto; flex: none; }
+@media (min-width: 768px) {
+  #account-close { display: none; }
+}
 
 .menu-identity > div {
   display:grid;
@@ -348,22 +496,25 @@ body[data-auth="out"] #main {
   background:none;
 }
 
-/* Day 29 round 6 (docs/UI.md): an account's picture (app.js avatar): its face on a glossy tile of its name's colour. */
+/* Clearstream-native satin frosted geometric badge (calm, brand-harmonious — no glossy red smiley). */
 .av {
   display:grid;
   place-items:center;
   width:100%;
   height:100%;
-  border-radius:24%;
-  background:radial-gradient(circle at 30% 18%, hsl(var(--hue) 95% 80%), hsl(var(--hue) 85% 58%) 50%, hsl(calc(var(--hue) + 35) 80% 40%));
-  box-shadow:inset 0 -2px 6px rgb(0 0 0 / 0.25);
-  color:#16161a;
+  border:1px solid hsl(var(--hue) 70% 68% / 0.36);
+  border-radius:26%;
+  background:
+    radial-gradient(circle at 26% 18%, hsl(var(--hue) 76% 64% / 0.34), transparent 62%),
+    linear-gradient(155deg, hsl(var(--hue) 44% 24%), hsl(var(--hue) 34% 14%));
+  box-shadow:inset 0 1px 0 rgb(255 255 255 / 0.14), 0 2px 8px rgb(0 0 0 / 0.32);
+  color:hsl(var(--hue) 86% 78%);
 }
 
 .av svg.icon {
-  width:78%;
-  height:78%;
-  stroke-width:2.4;
+  width:64%;
+  height:64%;
+  stroke-width:2.1;
 }
 
 /* Round 12: "Someone else…", an outline "+", like no account's picture. */
@@ -384,7 +535,8 @@ body[data-auth="out"] #main {
 }
 
 /* Round 10 area 8: "Who's watching?", this device's accounts and someone else, as tiles. */
-#menu-switch:not(:empty) {
+#menu-switch:not(:empty),
+#login-accounts:not([hidden]) {
   display:flex;
   flex-wrap:wrap;
   justify-content:center;
@@ -392,7 +544,8 @@ body[data-auth="out"] #main {
   padding:4px 0 12px;
 }
 
-#menu-switch:not(:empty)::before {
+#menu-switch:not(:empty)::before,
+#login-accounts:not([hidden])::before {
   content:"Who's watching?";
   flex-basis:100%;
   text-align:center;
@@ -401,17 +554,21 @@ body[data-auth="out"] #main {
 }
 
 
-#menu-switch .menu-item {
+#menu-switch .menu-item,
+#login-accounts .menu-item {
   flex-direction:column;
+  align-items:center;
+  text-align:center;
   gap:6px;
-  width:76px;
-  padding:6px 0;
+  width:108px;
+  padding:6px 4px;
   background:none;
   font-size:var(--fs-xs);
   overflow-wrap:anywhere;
 }
 
-#menu-switch .av {
+#menu-switch .av,
+#login-accounts .av {
   width:52px;
   height:52px;
 }
@@ -520,7 +677,7 @@ body[data-auth="out"] #main {
   /* Round 12: past --content-max its words start where the rows do (x=56 against 176 at 1920). */
   padding:calc(var(--appbar-h) + 32px) max(var(--gutter), 50% - var(--content-max) / 2 + var(--gutter)) 32px;
   overflow:hidden;
-  background:radial-gradient(ellipse at 70% 20%, #10202a 0%, var(--bg) 70%);
+  background:var(--grain) 0 0 / var(--grain-size), var(--grain) 61px 37px / var(--grain-size-2), radial-gradient(ellipse at 70% 20%, #10202a 0%, var(--bg) 70%);
 }
 
 .hero-art {
@@ -545,8 +702,25 @@ body[data-auth="out"] #main {
   position:absolute;
   inset:0;
   background:
-    linear-gradient(90deg, rgb(10 10 12 / 0.88), rgb(10 10 12 / 0.6) 34%, #0000 64%),
-    linear-gradient(0deg, var(--bg), #0000 36%);
+    linear-gradient(90deg, rgb(10 10 12 / 0.92) 0%, rgb(10 10 12 / 0.72) 38%, rgb(10 10 12 / 0.28) 58%, #0000 76%),
+    linear-gradient(180deg, rgb(10 10 12 / 0.62) 0%, rgb(10 10 12 / 0.2) 15%, #0000 30%),
+    linear-gradient(0deg, var(--bg) 0%, #0000 38%);
+}
+
+.hero-info {
+  width:44px;
+  height:44px;
+  border:1px solid rgb(255 255 255 / 0.16);
+  border-radius:999px;
+  background:rgb(255 255 255 / 0.12);
+  color:var(--text);
+  backdrop-filter:blur(8px);
+  -webkit-backdrop-filter:blur(8px);
+}
+
+.hero-info:hover,
+.hero-info:focus-visible {
+  background:rgb(255 255 255 / 0.2);
 }
 
 .hero-content {
@@ -567,23 +741,39 @@ body[data-auth="out"] #main {
   .hero .meta-row { font-size:1.125rem; }
 }
 
-/* Day 29 round 6: a title's logo (artwork connectors) in place of its name, on Home's hero and the title page. */
+/* Day 29 round 6, day 33: a title's logo in place of its name. The box holds the name from the first frame (a long one
+   grows it, never later) and the logo lies over it, hidden until it has loaded, then the name fades out: nothing moves. */
 .hero-logo,
 .title-logo {
+  position:relative;
   display:flex;
   align-items:flex-end;
-  max-width:min(70%, 420px);
-  height:120px; /* round 10 area 9: its own box from the first frame, its name in it if it fails */
   min-height:120px;
-  object-fit:contain;
-  object-position:left bottom;
+  transition:color 0.25s;
 }
 
-/* The desk's review: a long name in place of a failed logo grows down from the box, never up behind the app bar. */
-span.hero-logo,
-span.title-logo {
-  height:auto;
-  max-width:none;
+.hero-logo img,
+.title-logo img {
+  position:absolute;
+  bottom:0;
+  left:0;
+  max-width:min(70%, 420px);
+  height:100%;
+  object-fit:contain;
+  object-position:left bottom;
+  opacity:0;
+  transition:opacity 0.25s;
+}
+
+.hero-logo.is-loaded,
+.title-logo.is-loaded {
+  color:transparent; /* still the heading's text, for a reader */
+  text-shadow:none; /* the hero's shadow of that text would show as a ghost behind the logo */
+}
+
+.hero-logo.is-loaded img,
+.title-logo.is-loaded img {
+  opacity:1;
 }
 
 .home-chips.chips {
@@ -689,6 +879,8 @@ span.title-logo {
   justify-content:space-between;
   gap:16px;
   margin-bottom:12px;
+  position:relative;
+  z-index:1;
 }
 
 .shelf-head h2 {
@@ -752,8 +944,8 @@ span.title-logo {
 
 .rail-nav {
   position:absolute;
-  top:6px;
-  bottom:56px;
+  top:56px;
+  bottom:130px;
   z-index:2;
   display:grid;
   place-items:center;
@@ -888,22 +1080,53 @@ span.title-logo {
 .poster-fallback .icon {
   width:26px;
   height:26px;
-  opacity:0.6;
+  opacity:0.7;
+}
+
+.poster-name {
+  display:-webkit-box;
+  -webkit-line-clamp:4;
+  -webkit-box-orient:vertical;
+  overflow:hidden;
 }
 
 .poster-badge {
   position:absolute;
   top:8px;
   left:8px;
-  padding:3px 7px;
-  border-radius:4px;
-  /* Solid, not a backdrop blur: blurring under every badge was most of the compositor's work while scrolling. */
-  background:rgb(10 10 12 / 0.84);
+  max-width:calc(100% - 16px);
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:4px 9px;
+  border:1px solid rgb(255 255 255 / 0.16);
+  border-radius:999px;
+  background:rgb(14 16 22 / 0.78);
   color:var(--text);
   font-size:10px;
   font-weight:700;
   letter-spacing:0.06em;
   text-transform:uppercase;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  .poster-badge.is-ribbon {
+    background:rgb(14 16 22 / 0.64);
+    backdrop-filter:blur(8px);
+    -webkit-backdrop-filter:blur(8px);
+  }
+}
+
+.ribbon-dot {
+  width:6px;
+  height:6px;
+  flex:none;
+  border-radius:50%;
+  background:var(--brand-aqua);
+  box-shadow:0 0 6px rgb(94 234 212 / 0.65);
 }
 
 .play-overlay {
@@ -951,6 +1174,8 @@ span.title-logo {
   gap:3px;
   min-width:0;
   padding:0 2px;
+  position:relative;
+  z-index:3;
 }
 
 .card-title {
@@ -1189,7 +1414,7 @@ span.title-logo {
 }
 
 .grid > .empty {
-  grid-column:1 / -1;
+  grid-column:1/-1;
 }
 
 /* A load that outlives its skeleton says so (see escalateWhenSlow in app.js). */
@@ -1198,7 +1423,7 @@ span.title-logo {
   flex-wrap:wrap;
   align-items:center;
   gap:8px 14px;
-  grid-column:1 / -1;
+  grid-column:1/-1;
   flex:0 0 auto;
   align-self:center;
   padding:14px 16px;
@@ -1228,17 +1453,18 @@ span.title-logo {
   text-align:center;
 }
 
-/* Day 29 round 10: an empty page's sign is a glowing brand tile (the avatars' gloss), not a grey dot. */
+/* Calm dark-glass editorial empty-state emblem with subtle sky stroke. */
 .empty-icon {
   display:grid;
   place-items:center;
   width:72px;
   height:72px;
   margin-bottom:8px;
-  border-radius:24%;
-  background:radial-gradient(circle at 30% 18%, #8ff5e4, #38bdf8 55%, #1d6fa5);
-  box-shadow:0 12px 40px rgb(56 189 248 / 0.3);
-  color:#06121a;
+  border:1px solid rgb(56 189 248 / 0.28);
+  border-radius:20px;
+  background:linear-gradient(160deg, rgb(24 28 36 / 0.92), rgb(14 16 22 / 0.96));
+  box-shadow:0 10px 30px rgb(0 0 0 / 0.38), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  color:var(--accent);
 }
 
 .empty-icon .icon {
@@ -1402,27 +1628,6 @@ span.title-logo {
   }
 }
 
-.kv {
-  display:grid;
-  grid-template-columns:max-content minmax(0, 1fr);
-  gap:12px 24px;
-  margin:0;
-  font-size:var(--fs-sm);
-}
-
-.kv dt {
-  color:var(--text-3);
-}
-
-.kv dd {
-  display:flex;
-  align-items:center;
-  gap:8px;
-  margin:0;
-  font-weight:500;
-  overflow-wrap:anywhere;
-}
-
 /* Day 21 (U21-8, layout shift 0.052): the footer waits, unseen, while Settings' panels are placeholders, so it doesn't
    jump down when they come in (app.js loadSystem sets aria-busy). */
 #system-cards[aria-busy="true"] + .system-foot {
@@ -1441,7 +1646,9 @@ span.title-logo {
 }
 
 .system-foot a,
-.player-note a {
+.player-note a,
+#catalog-rackett a,
+.firstrun-form p a {
   color:var(--text);
   text-decoration:underline;
   text-decoration-color:var(--line-strong);
@@ -1550,6 +1757,8 @@ dialog::backdrop {
 
 .title-sheet {
   --sheet-bar-h:72px;
+  --sheet-pad-l:clamp(20px, 4vw, 40px);
+  --sheet-pad-r:clamp(20px, 4vw, 40px);
   scroll-padding-top:calc(var(--sheet-bar-h) + 120px);
   width:min(1000px, calc(100vw - 32px));
   max-width:none;
@@ -1606,9 +1815,7 @@ dialog::backdrop {
 
 .title-sheet.is-scrolled > .sheet-bar {
   border-bottom-color:var(--line);
-  background:rgb(18 18 22 / 0.95);
-  backdrop-filter:blur(12px);
-  -webkit-backdrop-filter:blur(12px);
+  background:rgb(18 18 22);
   pointer-events:auto;
 }
 
@@ -1620,16 +1827,11 @@ dialog::backdrop {
   margin-top:-72px;
 }
 
-/* The synopsis's first sentence under the name: one line on desktop, two on a phone. */
+/* The synopsis's first sentence under the name, whole (a sentence that needed cutting is left to the body, once). */
 .title-tagline {
-  display:-webkit-box;
   max-width:72ch;
   margin:0;
-  overflow:hidden;
   color:var(--text-2);
-  -webkit-box-orient:vertical;
-  -webkit-line-clamp:3; /* the sentence is at most 220 characters: whole on desktop */
-  line-clamp:3;
 }
 
 /* A film whose one-sentence synopsis is in the header has an empty main column: on one-column (phone) layouts it
@@ -1640,13 +1842,11 @@ dialog::backdrop {
   }
 }
 
-.title-tagline.is-whole {
-  display:block;
-  -webkit-line-clamp:unset;
-  line-clamp:none;
+/* Under "Get & play": it downloads first, and about how long that takes. */
+.smart-row {
+  min-height:4.5rem;
 }
 
-/* Under "Get & play": it downloads first, and about how long that takes. */
 .play-hint {
   margin:-4px 0 0;
   color:var(--text-2);
@@ -1706,7 +1906,8 @@ dialog::backdrop {
   visibility:hidden;
 }
 
-.btn-spinner {
+.btn-spinner,
+.auth-card .btn .spinner {
   flex:none;
   width:16px;
   height:16px;
@@ -1772,7 +1973,7 @@ dialog::backdrop {
 }
 
 .title-art-fallback {
-  background:radial-gradient(ellipse at 70% 0%, #182c38 0%, var(--bg-elevated) 70%);
+  background:var(--grain) 0 0 / var(--grain-size), var(--grain) 61px 37px / var(--grain-size-2), radial-gradient(ellipse at 70% 0%, #182c38 0%, var(--bg-elevated) 70%);
 }
 
 /* Day 29 round 6: the title's art glows down the sheet behind its rows (app.js glow; never another title's). */
@@ -1789,9 +1990,43 @@ dialog::backdrop {
   height:min(1300px, 190vw);
   background:var(--glow) center top / cover;
   filter:blur(64px) saturate(1.6) brightness(0.6); /* round 11 area 13: a pale poster's glow stays a glow, not a grey */
-  opacity:0.35;
+  opacity:calc(0.35 * var(--gk, 1));
   mask-image:linear-gradient(#000 25%, #0000);
   pointer-events:none;
+}
+
+/* Day 34 (the owner: "the glowy analog look", each page taking its atmosphere from its own art; docs/UI.md "Day 34: the title
+   page's atmosphere"): the poster's four corner colours (--a0..--a3 = tl tr bl br; the server read them, app/arttint.py) as a soft
+   mesh wash behind the page, dissolving into the sheet's own ground, the grain showing through it. app.js `wash` sets each colour's
+   strength from its brightness (--a0..--a3 are rgb() with their alpha), so the words keep AA on the brightest tint the server can
+   send; the dim labels (--text-3) are one step lighter while a wash is on. No tint: no layer, the page as it was. */
+#title-content::after {
+  content:"";
+  position:absolute;
+  inset:0 0 auto;
+  z-index:-1;
+  height:min(1100px, 170vw);
+  opacity:0;
+  background:
+    radial-gradient(75% 60% at 0 0, var(--a0), #0000),
+    radial-gradient(75% 60% at 100% 0, var(--a1), #0000),
+    radial-gradient(85% 65% at 0 62%, var(--a2), #0000),
+    radial-gradient(85% 65% at 100% 62%, var(--a3), #0000);
+  mask-image:linear-gradient(#000 40%, #0000);
+  pointer-events:none;
+}
+
+#title-content.has-atmos {
+  --text-3:#aeaeb8;
+  --gk:var(--g); /* app.js: a pale poster's glow dims under its wash */
+}
+
+#title-content.has-atmos::after {
+  opacity:1;
+}
+
+#title-content.has-atmos::before, #title-content.has-atmos::after {
+  transition:opacity 700ms var(--ease); /* the glow dims as the wash fades in: no step */
 }
 
 .title-scrim {
@@ -1828,11 +2063,40 @@ dialog::backdrop {
   letter-spacing:-0.03em;
 }
 
+.media-caps {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px;
+  min-height:24px;
+  margin-top:-2px;
+}
+
+#title-dialog .media-caps[hidden] {
+  display:flex !important;
+  visibility:hidden;
+}
+
+.cap-chip {
+  display:inline-flex;
+  align-items:center;
+  padding:2px 8px;
+  border:1px solid rgb(255 255 255 / 0.14);
+  border-radius:6px;
+  background:rgb(255 255 255 / 0.06);
+  color:var(--text-2);
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:0.03em;
+  font-variant-numeric:tabular-nums;
+}
+
 .title-body {
+  --sheet-pad:clamp(20px, 4vw, 40px);
   display:grid;
   grid-template-columns:minmax(0, 1fr) 260px;
   gap:40px;
-  padding:12px clamp(20px, 4vw, 40px) 40px;
+  padding:12px var(--sheet-pad-r) 40px var(--sheet-pad-l);
 }
 
 .title-main {
@@ -1884,16 +2148,22 @@ dialog::backdrop {
   grid-template-columns:minmax(0, 1fr);
 }
 
-/* Day 30 P0 (the owner: "really gross"): no opaque box on the spill. The bar is see-through; its blur only shows once
-   rows scroll under it while it sticks (over the smooth spill, a blur looks like nothing). */
+/* Seamless at rest (transparent over the poster atmosphere wash); full-bleed frosted bar when stuck. */
 .collection-episodes .episode-toolbar {
   position:sticky;
-  top:var(--sheet-bar-h, 72px);
+  top:calc(var(--sheet-bar-h, 72px) - 1px);
   z-index:4;
   padding:8px 0;
-  background:rgb(10 10 12 / 0.35); /* desk review (#341): a faint tint, so the count line stays readable over stills */
-  backdrop-filter:blur(16px);
-  -webkit-backdrop-filter:blur(16px); /* Safari before 18: without it the stuck bar was fully see-through */
+  background:transparent;
+  transition:background-color var(--base) var(--ease);
+}
+/* Day 33 (real-person user team, P1): stuck under the sheet bar it is solid, full-bleed across the sheet, flush
+   under the bar above it with no side bleed gaps and no seam. */
+.collection-episodes .episode-toolbar.is-stuck {
+  margin-inline:calc(var(--sheet-pad-l) * -1) calc(var(--sheet-pad-r) * -1);
+  padding-inline:var(--sheet-pad-l) var(--sheet-pad-r);
+  background:rgb(18 18 22);
+  box-shadow:inset 0 -1px 0 var(--line); /* a border here pushed every row under it down 1 px as the bar stuck */
 }
 
 .credits {
@@ -1933,6 +2203,20 @@ dialog::backdrop {
 .aside-block > .btn-quiet {
   justify-self:start;
   padding-inline:0;
+}
+
+/* A lone "Choose a version" / "Other versions (N)": one row the width of the column, with its chevron (day 33; it was a
+   heading with a bare link under it). */
+.aside-block > h3:has(+ .btn-quiet:last-child) {
+  display:none;
+}
+
+.aside-block > h3 + .btn-quiet:last-child {
+  justify-self:stretch;
+  justify-content:space-between;
+  padding:14px;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
 }
 
 .local-match {
@@ -1992,6 +2276,17 @@ dialog::backdrop {
   height:18px;
 }
 
+.local-play-sub {
+  border:1px solid var(--line-strong);
+  background:rgb(255 255 255 / 0.08);
+  color:var(--text);
+}
+
+.local-play-sub:hover,
+.local-play-sub:focus-visible {
+  background:rgb(255 255 255 / 0.16);
+}
+
 .episode-list {
   display:grid;
   margin:0;
@@ -2027,17 +2322,61 @@ dialog::backdrop {
 
 
 .episode-thumb {
+  position:relative;
   grid-row:1 / 3;
   aspect-ratio:16 / 9;
   overflow:hidden;
-  border-radius:6px;
-  background:var(--surface-2);
+  border-radius:8px;
+  border:1px solid rgb(255 255 255 / 0.08);
+  background:linear-gradient(145deg, #161820, #0f1116);
 }
 
-.episode-thumb img {
+.episode-thumb.is-loading::after {
+  content:"";
+  position:absolute;
+  inset:0;
+  background:linear-gradient(110deg, transparent 25%, rgb(255 255 255 / 0.06) 50%, transparent 75%);
+  background-size:200% 100%;
+  animation:shimmer 1.6s linear infinite;
+  pointer-events:none;
+}
+
+.episode-thumb-bg {
+  position:absolute;
+  inset:0;
   width:100%;
   height:100%;
   object-fit:cover;
+  opacity:0.26;
+  filter:blur(6px) saturate(1.1);
+  transform:scale(1.08);
+}
+
+.episode-thumb-mark {
+  position:absolute;
+  inset:0;
+  display:grid;
+  place-items:center;
+  color:rgb(255 255 255 / 0.38);
+}
+
+.episode-thumb-mark .icon {
+  width:20px;
+  height:20px;
+}
+
+.episode-thumb img.episode-thumb-img {
+  position:relative;
+  z-index:1;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  opacity:0;
+  transition:opacity 220ms var(--ease);
+}
+
+.episode-thumb img.episode-thumb-img.is-loaded {
+  opacity:1;
 }
 
 .episode-overview {
@@ -2189,7 +2528,7 @@ dialog::backdrop {
 }
 
 .choice.is-unavailable .choice-main {
-  opacity:0.6;
+  opacity:0.7;
 }
 
 .choice-row {
@@ -2537,6 +2876,13 @@ dialog::backdrop {
   font-size:var(--fs-sm);
 }
 
+#view-downloads .page-header,
+#view-downloads .disclosure,
+#view-downloads .downloads-removed,
+#view-downloads > .torrent-list {
+  max-width:920px;
+}
+
 .torrent-list {
   display:grid;
   gap:12px;
@@ -2548,7 +2894,7 @@ dialog::backdrop {
 .torrent {
   display:grid;
   gap:12px;
-  padding:16px 18px;
+  padding:14px 16px;
   border:1px solid var(--line);
   border-radius:var(--radius-lg);
   background:var(--bg-elevated);
@@ -2556,6 +2902,33 @@ dialog::backdrop {
 
 .torrent.is-skeleton {
   gap:12px;
+}
+
+.torrent-thumb {
+  flex:none;
+  width:40px;
+  aspect-ratio:2 / 3;
+  border-radius:6px;
+  overflow:hidden;
+  background:var(--surface-2);
+  display:grid;
+  place-items:center;
+  color:var(--text-3);
+}
+
+.torrent-thumb img {
+  width:100%;
+  height:100%;
+  object-fit:cover;
+}
+
+.torrent-thumb .icon {
+  width:16px;
+  height:16px;
+}
+
+@media (max-width: 600px) {
+  .torrent-thumb:not(:has(img)) { display:none; }
 }
 
 /* Round 13 (docs/DOWNLOADS.md "Round 13: one row per title"): copies of one title, one row that opens onto them. */
@@ -2568,10 +2941,33 @@ dialog::backdrop {
 .torrent-group summary {
   display:flex;
   align-items:center;
-  gap:10px;
-  min-height:44px;
-  padding:12px 18px;
+  gap:12px;
+  min-height:52px;
+  padding:10px 16px;
+  list-style:none;
   cursor:pointer;
+}
+
+.torrent-group summary::-webkit-details-marker {
+  display:none;
+}
+
+.torrent-group-chevron {
+  margin-left:auto;
+  display:grid;
+  place-items:center;
+  color:var(--text-3);
+  transition:transform var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+
+.torrent-group-chevron .icon {
+  width:18px;
+  height:18px;
+}
+
+.torrent-group details[open] > summary .torrent-group-chevron {
+  transform:rotate(90deg);
+  color:var(--text);
 }
 
 .torrent-group-count {
@@ -2589,8 +2985,7 @@ dialog::backdrop {
 
 .torrent-head {
   display:flex;
-  align-items:flex-start;
-  justify-content:space-between;
+  align-items:center;
   gap:12px;
 }
 
@@ -2604,6 +2999,7 @@ dialog::backdrop {
 }
 
 .torrent-title {
+  flex:1;
   min-width:0;
 }
 
@@ -2754,7 +3150,7 @@ dialog::backdrop {
 
   .torrent[data-icon-actions="false"] > :not(.torrent-head):not(.torrent-meta),
   .torrent[data-icon-actions="false"] .torrent-title {
-    grid-column:1 / -1;
+    grid-column:1/-1;
   }
 
   .torrent[data-icon-actions="false"] .torrent-meta {
@@ -2981,12 +3377,12 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   transition:opacity var(--base) var(--ease);
 }
 
-.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady)) {
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady)) {
   opacity:0;
 }
 
 /* Hidden chrome must not take taps: the first tap wakes it instead. */
-.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady), .player-head *, .player-controls *, .player-center *, .player-note:not(.is-steady) *) {
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady), .player-head *, .player-controls *, .player-center *, .player-note:not(.is-steady) *) {
   pointer-events:none;
 }
 
@@ -3172,7 +3568,8 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   z-index:2;
   display:grid;
   gap:2px;
-  padding:64px max(20px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  --pad-top:64px; /* the fade above the scrubber; the Options popover sits above the scrubber, whatever this is (day 32) */
+  padding:var(--pad-top) max(20px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   background:linear-gradient(transparent, rgb(0 0 0 / 0.55) 45%, rgb(0 0 0 / 0.85));
 }
 
@@ -3407,11 +3804,12 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .player-menu {
   position:absolute;
   right:max(20px, env(safe-area-inset-right));
-  bottom:calc(100% - 40px);
+  --lift:min(40px,var(--pad-top) - 8px); /* day 34: max-height follows the lift (a phone's menu rose 32 px, kept +28 px, lost its top); every menu is in .player-controls, which sets --pad-top */
+  bottom:calc(100% - var(--lift));
   z-index:4;
   display:grid;
   min-width:220px;
-  max-height:min(50vh,calc(100dvh - var(--player-controls-h,180px) + 28px));
+  max-height:min(50vh,calc(100dvh - var(--player-controls-h,180px) + var(--lift) - 12px));
   overflow-y:auto;
   padding:6px;
   border:1px solid rgb(255 255 255 / 0.14);
@@ -3424,12 +3822,49 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   display:flex;
   align-items:center;
   gap:10px;
-  min-height:44px;
-  padding:0 14px 0 10px;
+  min-height:40px;
+  padding:0 12px 0 10px;
   border:0;
   border-radius:8px;
   background:transparent;
   text-align:left;
+}
+
+.player-menu-item .menu-chevron {
+  order:2;
+  margin-left:auto;
+  display:grid;
+  place-items:center;
+  color:rgb(255 255 255 / 0.45);
+}
+
+.player-menu-item .menu-chevron .icon {
+  width:15px;
+  height:15px;
+}
+
+.player-sub-timing-note {
+  margin-top:4px;
+  padding-top:8px;
+  border-top:1px solid rgb(255 255 255 / 0.12);
+}
+
+.player-sub-look-btn {
+  margin-top:4px;
+  padding-top:6px;
+  padding-bottom:6px;
+  border-top:1px solid rgb(255 255 255 / 0.12);
+  border-radius:0 0 8px 8px;
+}
+
+.player-sub-look-btn::after {
+  content:"";
+  margin-left:auto;
+  width:6px;
+  height:6px;
+  border-right:1.6px solid rgb(255 255 255 / 0.45);
+  border-top:1.6px solid rgb(255 255 255 / 0.45);
+  transform:rotate(45deg);
 }
 
 .player-advanced .player-menu-item[data-view]::after { content:attr(aria-label); }
@@ -3522,7 +3957,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 
-.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) .player-upnext {
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) .player-upnext {
   bottom:calc(24px + env(safe-area-inset-bottom));
 }
 
@@ -3766,6 +4201,83 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .player-stage:not(.is-audio) .player-touch-hide { display:none; }
 @media (pointer:fine) { .player-sound:is(:hover,:focus-within) .player-volume { display:block; } }
 
+/* Batch B1: Native desktop split control bar on wide fine-pointer screens (no 260px empty black chasms). */
+@media (min-width: 768px) and (pointer: fine) {
+  .player-controls {
+    gap:4px;
+    padding-bottom:max(14px, env(safe-area-inset-bottom));
+  }
+
+  .player-buttons {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:16px;
+  }
+
+  .player-transport {
+    display:flex;
+    align-items:center;
+    gap:4px;
+  }
+
+  .player-stage:not(.is-audio) .player-touch-hide {
+    display:inline-grid;
+  }
+
+  .player-options {
+    display:flex;
+    align-items:center;
+    flex:1;
+    gap:6px;
+  }
+
+  .player-options > [aria-label*="Mini"] { order:2; }
+  .player-options > [aria-label*="full screen"],
+  .player-options > [aria-label*="Full screen"] { order:3; }
+
+  .player-sound {
+    display:flex;
+    flex-direction:row;
+    align-items:center;
+    gap:6px;
+    margin-right:auto;
+  }
+
+  .player-controls input.player-volume {
+    display:block;
+    width:86px;
+    height:36px;
+  }
+
+  .player-buttons .icon-btn[data-label] {
+    width:40px;
+    min-height:40px;
+    padding:0;
+    gap:0;
+  }
+
+  .player-buttons .icon-btn[data-label]::after {
+    display:none;
+  }
+
+  .player-action {
+    flex-direction:row;
+    width:auto;
+    min-height:38px;
+    padding:0 12px;
+    gap:7px;
+    border-radius:999px;
+    font-size:13px;
+    font-weight:550;
+  }
+
+  .player-controls .icon {
+    width:20px;
+    height:20px;
+  }
+}
+
 .player-spinner {
   position:absolute;
   top:var(--player-center-y);
@@ -3863,12 +4375,28 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 .prep-meter[hidden],
+.prep-more[hidden],
 .prep-detail[hidden] {
   display:none;
 }
 
-.prep-detail {
+/* Day 32: the numbers sit behind "Details" (closed); the one plain status line is all most people read. */
+.prep-more {
   margin:-8px 0 0;
+  max-width:min(34rem, 100%);
+  color:rgb(255 255 255 / 0.8);
+  font-size:var(--fs-sm);
+}
+
+.prep-more > summary {
+  cursor:pointer;
+  display:inline-block;
+  padding:6px 10px; /* a finger-sized target */
+  text-shadow:0 1px 8px rgb(0 0 0 / 0.6);
+}
+
+.prep-detail {
+  margin:0;
   color:rgb(255 255 255 / 0.8);
   font-size:var(--fs-sm);
   font-variant-numeric:tabular-nums;
@@ -3882,11 +4410,11 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 @media (max-height:500px) {
-  .player-controls { padding-top:12px; }
+  .player-controls { --pad-top:12px; }
 }
 @media (max-width: 640px) {
   .player-controls {
-    padding-top:16px;
+    --pad-top:16px;
     padding-right:max(12px, env(safe-area-inset-right));
     padding-left:max(12px, env(safe-area-inset-left));
   }
@@ -3957,6 +4485,34 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   width:18px;
   height:18px;
   color:var(--warning);
+}
+
+/* Day 32: a status sentence with its facts behind a Details button (44 px to touch; the pill's padding makes up the rest). */
+.player-more {
+  min-width:44px;
+  min-height:44px;
+  margin:-8px -10px -8px 0;
+  padding:0 12px;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:inherit;
+  font:inherit;
+  text-decoration:underline;
+}
+
+.player-note:has(.player-facts:not([hidden])) {
+  border-radius:20px;
+}
+
+.player-note:has(.player-facts:not([hidden])) .player-more {
+  margin-block:0;
+}
+
+.player-facts {
+  flex-basis:100%;
+  font-size:var(--fs-xs);
+  opacity:0.8;
 }
 
 /* A damaged stretch coming up (docs/IOS-PLAYBACK.md, "Phone player start (2026-11-21)"): a small note under the top
@@ -4212,8 +4768,9 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   pointer-events:none;
 }
 
-/* A popover host is display: none until shown; the class rule above must not reveal an empty, closed host. */
-.toasts[popover]:not(:popover-open) {
+/* In a modal dialog the host is a popover, display: none until shown (the class rule above must not reveal an empty,
+   closed host). In <body> it is a plain fixed layer, never an open popover (placeToasts: the iPhone app's dock). */
+dialog .toasts[popover]:not(:popover-open) {
   display:none;
 }
 
@@ -4304,19 +4861,18 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 
 /* ---------- Auth ---------- */
 
-/* Day 31 (the owner: "finer film grain globally"): its own ground hid the page's grain, so the grain (html.grain's
-   --grain, styles.css "Day 30 film grain") is its top layer, as on every page; none without it. */
+/* Day 33: the sign-in ground carries the film grain (styles.css "Day 33 backdrop grain") as its top layer. */
 .auth-view {
   display:grid;
   place-items:center;
   min-height:100dvh;
   padding:24px;
   background:
-    var(--grain, none) 0 0 / var(--grain-size, 32px),
+    var(--grain, none) 0 0 / var(--grain-size, 480px),
+    var(--grain, none) 61px 37px / var(--grain-size-2, 384px),
     radial-gradient(ellipse 70% 50% at 50% 0%, rgb(56 189 248 / 0.12), transparent),
     radial-gradient(ellipse 50% 40% at 100% 100%, rgb(94 234 212 / 0.08), transparent),
     var(--bg);
-  background-blend-mode:overlay, normal, normal, normal;
 }
 
 .auth-card {
@@ -4324,12 +4880,36 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   gap:18px;
   width:min(400px, 100%);
   padding:clamp(28px, 5vw, 40px) clamp(22px, 5vw, 36px);
-  border:1px solid var(--line);
+  border:1px solid rgb(255 255 255 / 0.12);
   border-radius:20px;
-  background:rgb(23 23 28 / 0.82);
-  box-shadow:var(--shadow-lg);
+  background:rgb(23 23 28 / 0.86);
+  box-shadow:var(--shadow-lg), inset 0 1px 0 rgb(255 255 255 / 0.08);
   backdrop-filter:blur(20px);
   -webkit-backdrop-filter:blur(20px);
+}
+
+.pass-wrap {
+  position:relative;
+  display:flex;
+  align-items:center;
+}
+
+.pass-wrap input {
+  width:100%;
+  padding-right:44px;
+}
+
+.pass-toggle {
+  position:absolute;
+  right:4px;
+  width:38px;
+  height:38px;
+  color:var(--text-3);
+}
+
+.pass-toggle:hover,
+.pass-toggle:focus-visible {
+  color:var(--text);
 }
 
 .auth-wordmark {
@@ -4371,18 +4951,8 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 .auth-card .btn[aria-disabled="true"]:not([aria-busy]) {
-  opacity:0.6;
+  opacity:0.7;
   cursor:not-allowed;
-}
-
-.auth-card .btn .spinner {
-  flex:none;
-  width:16px;
-  height:16px;
-  border:2px solid currentColor;
-  border-top-color:transparent;
-  border-radius:50%;
-  animation:player-spin 0.9s linear infinite;
 }
 
 /* ---------- Boot ---------- */
@@ -4398,10 +4968,10 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   justify-items:center;
   gap:22px;
   background:
-    var(--grain, none) 0 0 / var(--grain-size, 32px),
+    var(--grain, none) 0 0 / var(--grain-size, 480px),
+    var(--grain, none) 61px 37px / var(--grain-size-2, 384px),
     radial-gradient(ellipse 70% 50% at 50% 0%, rgb(56 189 248 / 0.09), transparent),
     var(--bg);
-  background-blend-mode:overlay, normal, normal; /* day 31: the grain on the splash too (.auth-view) */
 }
 
 .boot-wordmark {
@@ -4584,7 +5154,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
     height:44px;
   }
 
-  .search .icon {
+  .search > .icon {
     left:13px;
     color:var(--text-2);
   }
@@ -4718,8 +5288,15 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
     justify-items:stretch;
   }
 
+  dialog .toasts {
+    inset:auto 12px calc(env(safe-area-inset-bottom) + 12px);
+  }
+
   .toast {
     max-width:none;
+    background:#1e1f26;
+    border-color:rgb(255 255 255 / 0.18);
+    box-shadow:var(--shadow-lg);
   }
 
   /* Day 29 round 6 (docs/UI.md), round 8: the hero under the category chips is full-bleed and taller (the judges:
@@ -4756,7 +5333,6 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   /* The desk's review: the title page's logo too, so a phone's Play doesn't sit 50-70 px lower under a wide logo. */
   .hero-logo,
   .title-logo {
-    height:72px;
     min-height:72px;
   }
 
@@ -4769,7 +5345,6 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
     content:"";
     position:absolute;
     inset:-90px 0 -70px;
-    z-index:-1;
     background:var(--glow) center / cover;
     filter:blur(40px) saturate(2);
     opacity:0.8;
@@ -4809,10 +5384,16 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
     inset:auto 8px max(8px, env(safe-area-inset-bottom));
     width:auto;
     max-height:calc(100dvh - 80px);
+    grid-template-columns:minmax(0, 1fr);
+    overflow-x:hidden;
     overflow-y:auto;
+    overscroll-behavior:contain;
+    touch-action:pan-y;
     padding:16px 8px;
     border-radius:24px;
   }
+
+  .menu > * { min-width: 0; max-width: 100%; }
 
   .menu::backdrop { background: rgb(0 0 0 / 0.6); }
   .menu .menu-item { min-height: 52px; margin-top: 6px; background: rgb(255 255 255 / 0.05); font-size: var(--fs-base); }
@@ -4843,6 +5424,202 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   }
 }
 
+/* Day 34: the glass top bar (docs/UI.md "Day 34: the glass top bar"; the owner, on Netflix's header: "it feels so much more
+   open because their top bar isn't stuck black"). Portrait phones only; laptops, TVs and phone landscape keep the solid
+   bar. The bar is two layers behind its marks: a dark tint gradient (everywhere: it keeps the wordmark and icons at 4.5:1
+   and up over the brightest art, and it is the whole look off iOS) and, on iOS/WebKit only, a real backdrop blur over the
+   bar strip itself (no further: the chips sit on the tint, unblurred; a taller blur cost 2.5x compositor time). No dither,
+   no texture. Home's chips float under the bar, collapsing on scroll-down and returning on scroll-up (app.js sets
+   body.bar-min); the hero's art runs up under both. Everything here is transform and opacity, so a scroll frame never
+   lays out. Under less transparency / more contrast the bar is the solid one. */
+@media (max-width: 767px) and (orientation: portrait) {
+  :root {
+    --safe-top:max(env(safe-area-inset-top, 0px), var(--app-safe-top, 0px)); /* 0 in a browser tab; the app/PWA's status bar */
+    --chips-h:52px;
+    --appbar-h:calc(56px + var(--safe-top));
+    --home-top:calc(var(--appbar-h) + var(--chips-h));
+  }
+
+  html {
+    scroll-padding-top:var(--appbar-h);
+  }
+
+  html:has(.view-home .home-chips) {
+    scroll-padding-top:var(--home-top);
+  }
+
+  .appbar,
+  .appbar.is-scrolled {
+    padding-top:var(--safe-top);
+    border-bottom-color:transparent;
+    background:none;
+  }
+
+  .appbar::before,
+  .appbar::after {
+    content:"";
+    position:absolute;
+    inset:0 0 auto;
+    pointer-events:none;
+    transition:transform var(--base) var(--ease), opacity var(--base) var(--ease), visibility 0s linear var(--base);
+  }
+
+  /* The tint: dark at the top, thinning to nothing, so the art shows through and white marks stay readable. */
+  .appbar::after {
+    z-index:-1;
+    height:calc(var(--appbar-h) + 22px);
+    background:linear-gradient(rgb(10 10 12 / 0.9), rgb(10 10 12 / 0.78) calc(var(--appbar-h) - 8px), #0000);
+  }
+
+  /* Round 3: once content is under the bar, a near-opaque dark band over the status bar and the bar, dissolving just below it,
+     so a row sliding up never shows crisp half-pills above the wordmark. Off at rest: the hero art shows through the tint. */
+  .appbar::before {
+    z-index:-2;
+    height:calc(var(--appbar-h) + 22px);
+    background:linear-gradient(rgb(10 10 12 / 0.97), rgb(10 10 12 / 0.97) calc(var(--appbar-h) - 12px), #0000);
+    opacity:0;
+    visibility:hidden;
+  }
+
+  .appbar.is-scrolled::before {
+    opacity:1;
+    visibility:visible;
+    transition-delay:0s;
+  }
+
+  .appbar-inner {
+    transition:transform var(--base) var(--ease);
+  }
+
+  .brand-wordmark {
+    transform-origin:0 50%;
+    transition:opacity var(--fast) var(--ease), transform var(--base) var(--ease);
+  }
+
+  /* Compact (scrolling down): the bar tightens upward; the marks stay put in the tap sense (transform only). */
+  body.bar-min .appbar::before,
+  body.bar-min .appbar::after {
+    transform:translateY(-8px);
+  }
+
+  body.bar-min .appbar-inner {
+    transform:translateY(-4px);
+  }
+
+  body.bar-min .brand-wordmark {
+    transform:scale(0.9);
+  }
+
+  /* Batch B2: Dedicated sticky genre-chip strip cleanly ABOVE the hero art on phones so chips never cover faces,
+     while still tucking away on scroll-down (Day 34 bar-min) and returning sticky under the glass bar on scroll-up. */
+  .view-home .home-chips.chips {
+    position:sticky;
+    top:var(--appbar-h);
+    z-index:41;
+    margin:var(--appbar-h) 0 4px;
+    padding:4px 16px;
+    transition:transform var(--base) var(--ease), opacity var(--base) var(--ease), visibility 0s linear 0s;
+  }
+
+  body.bar-min .view-home .home-chips.chips {
+    transform:translateY(-14px);
+    opacity:0;
+    visibility:hidden;
+    transition-delay:0s, 0s, var(--base);
+  }
+
+  .view-home .hero {
+    height:clamp(330px, 94vw, 410px);
+    margin:0 0 10px;
+  }
+
+  .view-home .hero .hero-art {
+    object-position:center 18%;
+    mask-image:linear-gradient(#0000, #000 10%, #000 55%, #0000);
+  }
+
+  /* No feature yet (a new account): the rows still start under the bar and the chips. */
+  .view-home .hero.is-empty {
+    display:block;
+    height:8px;
+    margin:0;
+    visibility:hidden;
+  }
+}
+
+/* The real blur: iOS/WebKit only (Safari and the app's WKWebView), the bar strip alone, on the scrolled band's layer (at rest
+   the hero art is still and nothing pays for a filter). Chrome, Firefox and Android WebView get the near-opaque band above;
+   here the blur dissolves what slides under, so the band is lighter and the frost shows. */
+@supports ((-webkit-backdrop-filter: blur(1px)) and (-webkit-touch-callout: none)) {
+  @media (max-width: 767px) and (orientation: portrait) {
+    .appbar::before {
+      height:var(--appbar-h);
+      background:linear-gradient(rgb(10 10 12 / 0.7), rgb(10 10 12 / 0.5));
+      -webkit-backdrop-filter:blur(14px) saturate(1.6);
+      backdrop-filter:blur(14px) saturate(1.6);
+    }
+  }
+}
+
+@media (max-width: 767px) and (orientation: portrait) and (prefers-reduced-transparency: reduce),
+  (max-width: 767px) and (orientation: portrait) and (prefers-contrast: more),
+  (max-width: 767px) and (orientation: portrait) and (forced-colors: active) {
+  .appbar,
+  .appbar.is-scrolled {
+    border-bottom-color:var(--line);
+    background-color:rgb(10 10 12 / 0.96);
+  }
+
+  .appbar::before,
+  .appbar::after {
+    display:none;
+  }
+}
+
+@media (max-width: 767px) and (orientation: portrait) and (prefers-reduced-motion: reduce) {
+  .appbar::before,
+  .appbar::after,
+  .appbar-inner,
+  .brand-wordmark,
+  .view-home .home-chips.chips {
+    transition:none;
+  }
+}
+
+@media (max-width: 700px) and (min-height: 501px) {
+  /* Day 33 (the owner: the phone hero "is oversized and doesn't look good"): the art was as tall as the whole header
+     (467-601 px), so a 16:9 backdrop was zoomed 2-3x, cropped to its middle and stretched (a 828 px picture drawn 1800
+     px tall). Now the art is a band the shape of a backdrop (--art-h: 4:3 at most, 38% of the screen at most),
+     shown whole and sharp; it fades into the title's own glow, and the name, facts and buttons start on its fade. */
+  .title-hero {
+    --art-h:min(72vw, 38svh);
+    min-height:0;
+    padding-top:calc(var(--art-h) - 56px);
+  }
+
+  .title-art,
+  .title-art-fallback,
+  .title-scrim {
+    inset:0 0 auto;
+    height:var(--art-h);
+  }
+
+  /* No backdrop: the poster (small, portrait) is only a colour field, never a zoomed, soft picture. */
+  .title-art.is-poster {
+    filter:blur(28px) saturate(1.3);
+    transform:scale(1.3);
+  }
+
+  .title-scrim {
+    background:linear-gradient(0deg, rgb(18 18 22 / 0.5), #0000 65%);
+    mask-image:linear-gradient(#000 60%, #0000);
+  }
+
+  #title-content::before {
+    opacity:calc(0.5 * var(--gk, 1));
+  }
+}
+
 /* Phone landscape (about 390 px tall): the centred sheet with a 340 px+ hero put Play below the fold (live audit
    round 2). Full screen, a slimmer bar, and a hero only as tall as its headline, so the action row is in view. */
 @media (max-height: 500px) and (orientation: landscape) {
@@ -4851,6 +5628,8 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 
   .title-sheet {
     --sheet-bar-h:52px;
+    --sheet-pad-l:max(24px, env(safe-area-inset-left));
+    --sheet-pad-r:max(24px, env(safe-area-inset-right));
     width:100vw;
     height:100dvh;
     max-height:100dvh;
@@ -4885,13 +5664,9 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
     font-size:1.5rem;
   }
 
-  .title-tagline {
-    -webkit-line-clamp:2;
-    line-clamp:2;
-  }
-
   .title-body {
-    padding-inline:max(24px, env(safe-area-inset-left)) max(24px, env(safe-area-inset-right));
+    --sheet-pad:max(24px, env(safe-area-inset-left));
+    padding-inline:var(--sheet-pad) max(24px, env(safe-area-inset-right));
   }
 }
 
@@ -4968,9 +5743,9 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   .episode { grid-template-columns:112px minmax(0,1fr) auto; gap:12px; padding:16px 0; }
   .episode:not(:has(.episode-thumb)) { grid-template-columns:minmax(0,1fr) auto; }
   .episode-thumb { width:100%; grid-row:auto; }
-  .episode-overview { grid-column:1 / -1; font-size:var(--fs-sm); }
+  .episode-overview { grid-column:1/-1; font-size:var(--fs-sm); }
 
-  .episode:has(.episode-actions, [aria-busy="true"]) > :is(.episode-actions, [aria-busy="true"]) { grid-column:1 / -1; justify-self:end; }
+  .episode:has(.episode-actions, [aria-busy="true"]) > :is(.episode-actions, [aria-busy="true"]) { grid-column:1/-1; justify-self:end; }
 
   .page-header .stats,
   .page-header > .btn {
@@ -4986,15 +5761,6 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   .modal-actions .btn {
     flex:none;
     width:100%;
-  }
-
-  .kv {
-    grid-template-columns:1fr;
-    gap:2px;
-  }
-
-  .kv dd {
-    margin-bottom:10px;
   }
 }
 
@@ -5015,9 +5781,11 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .collection-section-head { display:flex; justify-content:space-between; gap:20px; align-items:center; margin-bottom:22px; }
 .collection-section-head h2 { margin:0 0 7px; font-size:1.5rem; letter-spacing:-.03em; }
 .collection-section-head p { margin:0; }
-.collection-shows { display:flex; flex-direction:column; }
-.collection-show { display:flex; gap:26px; padding:26px 0; border-top:1px solid var(--line); }
-.collection-show:first-child { padding-top:0; border-top:0; }
+.collection-shows { display:flex; flex-direction:column; gap:16px; }
+.collection-show { display:flex; gap:24px; padding:20px; border:1px solid var(--line); border-radius:var(--radius-lg); background:var(--bg-elevated); }
+@media (min-width: 1024px) {
+  .collection-shows { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:20px; }
+}
 .collection-art { width:132px; flex:none; border:0; padding:0; background:none; align-self:flex-start; border-radius:var(--radius); }
 .collection-art .poster { width:100%; }
 .collection-show-body { flex:1; min-width:0; padding:3px 0; }
@@ -5072,8 +5840,22 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .collection-series-summary { font-size:var(--fs-sm); margin:0; }
 /* Day 29 round 8 (docs/UI.md): the pickers sit side by side at their own width; a toolbar with nothing left to show
    (one season, nothing here, no count) takes no room. */
-.episode-toolbar { display:grid; grid-template-columns:repeat(2,max-content); gap:10px; }
-.episode-toolbar .season-completion { grid-column:1 / -1; margin:0; }
+/* Day 32 (user team P2-6): minmax(0, …) so two pickers wider than the sheet shrink (ellipsis) instead of pushing the
+   whole episode section past its right gutter (14 px right against 20 left at 390 px). */
+/* Day 33 (real-person user team): the Season picker keeps its full words ("Season 1 · 7 episodes", it read "Season 1 · 7
+   episod…" on Chrome with a scrollbar); when the row is short the status picker, whose words are shorter, gives way. */
+/* Day 37: by default both columns may shrink, so a long count line wraps instead of widening the sheet past a phone;
+   while the Season picker shows it keeps its words (below). */
+.episode-toolbar { display:grid; grid-template-columns:repeat(2,minmax(0,max-content)); gap:10px; }
+.episode-toolbar .select-wrap, .episode-toolbar select { min-width:0; max-width:100%; text-overflow:ellipsis; }
+.episode-toolbar .season-completion { grid-column:1/-1; margin:0; }
+/* Day 37: while the Season picker shows (the first .select-wrap; alone, or beside the status one) it keeps its words and
+   the count line wraps under the pickers instead of widening their columns; with no Season picker the line sizes them
+   (a one-season show; contained there it shrank to the gap, one word a line). */
+.episode-toolbar:has(> .select-wrap:first-child:not([hidden])) { grid-template-columns:max-content minmax(0,max-content); }
+.episode-toolbar:has(> .select-wrap:first-child:not([hidden])) .season-completion { contain:inline-size }
+/* Day 33 tidy: at 360 px (the usual Android width) "All episodes" read "All epis…"; less padding either side of the words. */
+@media (max-width:380px) { .episode-toolbar select { padding-inline:10px 34px } }
 .season-completion { color:var(--text-3); font-size:var(--fs-sm); }
 .season-completion:empty, .collection-episodes .episode-toolbar:not(:has(> :not([hidden], :empty))) { display:none; }
 @media (max-width:600px) { .title-main, .title-body { gap:20px; } }
@@ -5107,14 +5889,16 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .completion-release .completion-warning { display:flex; align-items:center; gap:6px; color:var(--warning); }
 .completion-release .completion-warning .icon { width:14px; height:14px; flex:none; }
 @media(max-width:700px) {
-  .collection-show { gap:14px; padding:22px 0; }
-  .collection-art { width:85px; }
-  .collection-show-heading { align-items:flex-start; flex-direction:column; gap:8px; }
-  .collection-show-body > p { margin:8px 0 14px; font-size:11px; }
+  .collection-show { display:grid; grid-template-columns:84px minmax(0, 1fr); align-items:start; gap:10px 14px; padding:16px; }
+  .collection-art { width:84px; grid-row:1 / 3; }
+  .collection-show-body { display:contents; }
+  .collection-show-heading { grid-column:2; grid-row:1; align-items:flex-start; flex-direction:column; gap:4px; }
+  .collection-show-body > p { grid-column:2; grid-row:2; align-self:start; margin:0; font-size:12px; }
+  .collection-completeness { grid-column:1/-1; margin-top:4px; }
   .collection-counts { align-items:flex-start; flex-direction:column; gap:5px; font-size:11px; }
   .collection-counts > span { text-align:left; }
-  .collection-actions { gap:8px; margin-top:15px; }
-  .collection-actions .btn { font-size:11px; padding:8px 10px; }
+  .collection-actions { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; }
+  .collection-actions .btn { font-size:12px; padding:8px 12px; }
   .collection-films { grid-template-columns:repeat(auto-fill,minmax(115px,1fr)); gap:18px; }
   .collection-episodes .section-head { align-items:flex-start; flex-wrap:wrap; }
 }
@@ -5123,7 +5907,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .card-wrap { position: relative; min-width: 0; }
 .card-wrap > .card { width: 100%; }
 .card-remove {
-  position:absolute; top: 6px; right: 6px; z-index: 1;
+  position:absolute; top: 6px; right: 6px; z-index: 4; /* above the raised card (2) and every card's words (3), see the glow rules */
   display:grid; place-items: center; width: 30px; height: 30px; padding: 0;
   border:1px solid var(--line-strong); border-radius: 50%;
   background:rgb(10 10 12 / 0.78); color: var(--text);
@@ -5135,7 +5919,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 /* Continue watching: × on hover/focus with a pointer; a small ⋯ menu on touch (see continueCard). */
 .card-more { display: none; }
 .card-menu {
-  position:absolute; top: 40px; right: 6px; z-index: 2;
+  position:absolute; top: 40px; right: 6px; z-index: 5;
   min-width:220px; padding: 6px;
   border:1px solid var(--line-strong); border-radius: var(--radius);
   background:var(--surface); box-shadow: var(--shadow-lg);
@@ -5150,7 +5934,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   .card-remove { top: 0; right: 0; width: 44px; height: 44px; opacity: 1; }
   .has-menu .card-remove { display: none; }
   .has-menu .card-more {
-    position:absolute; top: 0; right: 0; z-index: 1;
+    position:absolute; top: 0; right: 0; z-index: 4;
     display:grid; place-items: center; width: 44px; height: 44px; padding: 0;
     border:0; background: none; color: var(--text);
   }
@@ -5198,9 +5982,19 @@ p .added-by, small .added-by { margin-left: 8px; }
   .shelf-head .picks-refresh.icon-btn { width: 44px; height: 44px; }
   .hero .hero-dismiss { min-height: 44px; }
 }
-/* Day 28: the trailer, as wide as fits with its 16:9 picture whole (a phone held sideways too). */
-.trailer { width: min(960px, calc(100vw - 32px), (100dvh - 150px) * 16 / 9); }
-.trailer iframe { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: var(--radius); background: #000; }
+/* Day 28/33: the trailer is its picture alone, 16:9 as wide as fits (a phone held sideways too): no card, border or padding
+   around the player. The title, × and link sit outside the frame; the backdrop sits behind a clear player until it plays. */
+.trailer { width: min(960px, calc(100vw - 32px), (100dvh - 150px) * 16 / 9); background: none; border: 0; box-shadow: none; overflow: visible; }
+.trailer::backdrop { background: #000; } /* lights down: the sheet's words must never show between the player's */
+.trailer .modal-body { padding: 0; gap: 10px; }
+.trailer-head { display: flex; align-items: center; gap: 12px; }
+.trailer-head h2 { flex: 1; min-width: 0; padding: 0; font-size: var(--fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trailer .dialog-close { position: static; flex: none; }
+.trailer-frame { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: var(--radius-lg); background: #000; }
+.trailer-frame > * { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; object-fit: cover; }
+.trailer-note { display: grid; place-items: center; padding: 16px; background: rgb(0 0 0 / .55); color: #fff; text-align: center; font-size: var(--fs-sm); }
+.trailer-frame iframe { opacity: 0; transition: opacity .5s var(--ease); }
+.trailer-frame.is-playing iframe { opacity: 1; }
 .field-error { color: var(--danger); font-size: var(--fs-xs); }
 .field-error:empty { display: none; }
 input[aria-invalid="true"] { border-color: var(--danger); }
@@ -5219,10 +6013,16 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .discovery-empty {padding:12px var(--gutter)}
 /* "New picks" is a quiet icon button beside the "For you" heading; it spins while picks refresh. */
 .shelf-head .picks-title {display:flex;align-items:center;gap:4px;min-width:0}
-.shelf-head .picks-refresh {width:36px;height:36px;color:var(--text-3)}
-.shelf-head .picks-refresh:hover:not(:disabled), .shelf-head .picks-refresh:focus-visible {color:var(--text)}
-.shelf-head .picks-refresh .icon {width:16px;height:16px}
-.shelf-head .picks-refresh[aria-busy="true"] .icon {animation:player-spin 0.9s linear infinite}
+.shelf-head .picks-refresh { min-height:32px; padding:0 12px; gap:6px; border:1px solid var(--line); border-radius:999px; background:rgb(255 255 255 / 0.04); color:var(--text-2); font-size:var(--fs-xs); }
+.shelf-head .picks-refresh:hover:not(:disabled), .shelf-head .picks-refresh:focus-visible { border-color:var(--line-strong); background:rgb(255 255 255 / 0.09); color:var(--text); }
+.shelf-head .picks-refresh .icon { width:14px; height:14px; }
+.shelf-head .picks-refresh[aria-busy="true"] .icon { animation:player-spin 0.9s linear infinite; }
+@media (max-width: 767px) {
+  .poster-badge.is-ribbon { padding:3px 7px; font-size:9px; letter-spacing:0.04em; }
+  .card-meta { min-width:0; overflow:hidden; }
+  .card-meta > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
+  .has-menu:not(.continue-wrap) .card-meta { display:block; padding-right:34px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+}
 .shelf-head .picks-note {color:var(--text-3);font-size:var(--fs-xs)}
 /* Day 17: a relaunch's remembered Home (app.js paintSnapshot), until the server answers. Continue watching says
    "Updating…" and its times are dimmed: they are the last ones this device saw, not the server's yet. The hero's
@@ -5241,12 +6041,173 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 /* No pick and nothing in the library to feature: a short, quiet band instead of an empty stage. */
 .hero.is-empty {min-height:calc(var(--appbar-h) + 24px);padding:0}
 .hero.is-empty + .home-rows {margin-top:0}
-.hero-dismiss {justify-self:start;order:4;background:none;border:0;color:var(--text-2);font:inherit;font-size:12px;padding:6px 0;min-height:32px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
-.hero-dismiss:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+.hero-dismiss { justify-self:start; order:4; padding:0 14px; min-height:44px; border:1px solid rgb(255 255 255 / 0.14); border-radius:999px; background:rgb(255 255 255 / 0.06); color:var(--text-2); font-size:var(--fs-sm); }
+.hero-dismiss:hover, .hero-dismiss:focus-visible { background:rgb(255 255 255 / 0.14); color:var(--text); }
+
+/* Batch B6: Modern right-aligned toggle switches for Settings. */
+.check-switch {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  width:100%;
+  cursor:pointer;
+}
+
+.check-switch input[role="switch"] {
+  position:relative;
+  flex:none;
+  width:44px;
+  height:26px;
+  margin:0;
+  border:1px solid var(--line-strong);
+  border-radius:999px;
+  background:var(--surface-3);
+  appearance:none;
+  -webkit-appearance:none;
+  cursor:pointer;
+  transition:background-color var(--fast) var(--ease), border-color var(--fast) var(--ease);
+}
+
+.check-switch input[role="switch"]::after {
+  content:"";
+  position:absolute;
+  top:2px;
+  left:2px;
+  width:20px;
+  height:20px;
+  border-radius:50%;
+  background:#fff;
+  box-shadow:0 1px 4px rgb(0 0 0 / 0.4);
+  transition:transform var(--fast) var(--ease);
+}
+
+.check-switch input[role="switch"]:checked {
+  background:var(--accent);
+  border-color:var(--accent);
+}
+
+.check-switch input[role="switch"]:checked::after {
+  transform:translateX(18px);
+}
+
+/* Batch C2: One-Tap Continuity / Resume Surface on Home. */
+.continuity-surface.card {
+  display:flex;
+  flex-direction:row;
+  align-items:center;
+  gap:16px;
+  width:auto;
+  max-width:780px;
+  margin:0 0 28px;
+  cursor:default;
+  padding:12px 14px;
+  border:1px solid rgb(255 255 255 / 0.12);
+  border-radius:16px;
+  background:linear-gradient(135deg, rgb(24 27 34 / 0.88), rgb(16 17 22 / 0.92));
+  box-shadow:0 12px 32px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.07);
+}
+
+.continuity-thumb {
+  position:relative;
+  flex:none;
+  width:128px;
+  aspect-ratio:16 / 9;
+  padding:0;
+  border:0;
+  border-radius:10px;
+  overflow:hidden;
+  background:var(--surface-2);
+}
+
+.continuity-thumb img {
+  width:100%;
+  height:100%;
+  object-fit:cover;
+}
+
+.continuity-thumb-fb {
+  display:grid;
+  place-items:center;
+  width:100%;
+  height:100%;
+  color:var(--text-3);
+}
+
+.continuity-meta {
+  display:grid;
+  flex:1;
+  min-width:0;
+  gap:3px;
+}
+
+.continuity-eyebrow {
+  color:var(--brand-aqua);
+  font-size:11px;
+  font-weight:650;
+  letter-spacing:0.06em;
+  text-transform:uppercase;
+}
+
+.continuity-title {
+  font-size:var(--fs-md);
+  font-weight:700;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.continuity-sub {
+  color:var(--text-2);
+  font-size:var(--fs-sm);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.continuity-actions {
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex:none;
+}
+
+.continuity-hide {
+  width:36px;
+  height:36px;
+  color:var(--text-3);
+}
+
+@media (pointer: coarse) {
+  .player-menu-item, .shelf-head .picks-refresh { min-height:44px; }
+  .continuity-hide, .pass-toggle { width:44px; height:44px; }
+}
+
+@media (max-width: 640px) {
+  .continuity-surface.card {
+    display:grid;
+    grid-template-columns:96px minmax(0, 1fr) auto;
+    gap:10px 12px;
+    padding:10px 12px;
+    margin-bottom:20px;
+  }
+
+  .continuity-thumb {
+    width:96px;
+  }
+
+  .continuity-actions {
+    grid-column:1/-1;
+    justify-content:space-between;
+  }
+
+  .continuity-play {
+    flex:1;
+  }
+}
 #home-hero[data-art="poster"] .hero-art {object-position:50% 35%!important}
 
 /* Library health: a damaged copy on its title page and in Settings. */
-.health-note,
 .health-row {
   display:flex;
   align-items:center;
@@ -5257,18 +6218,11 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   background:color-mix(in srgb, var(--warning) 8%, var(--surface));
 }
 
-.health-note + .health-note,
-.local-match + .health-note {
-  margin-top:8px;
-}
-
-.health-note > .icon,
 .health-row > .icon {
   flex:none;
   color:var(--warning);
 }
 
-.health-note > div,
 .health-row > div:not(.health-actions) {
   display:grid;
   flex:1;
@@ -5276,14 +6230,12 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   min-width:0;
 }
 
-.health-note strong,
 .health-row strong {
   font-size:var(--fs-sm);
   font-weight:600;
   overflow-wrap:anywhere;
 }
 
-.health-note small,
 .health-row small {
   color:var(--text-2);
   font-size:var(--fs-xs);
@@ -5291,16 +6243,6 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 
 /* Settings' health list, its rows' wrapping and actions, the spots players reported (docs/LIBRARY-HEALTH.md "Day 5")
    and a Check again under way (day 16): Settings' own, in settings.js (day 30; the list and actions since day 31). */
-
-@media (max-width: 560px) {
-  .health-note {
-    flex-wrap:wrap;
-  }
-
-  .health-note > .btn {
-    width:100%;
-  }
-}
 
 /* ---------- Followed shows (app/follow.py) ---------- */
 /* Round 10 area 5 (lead): at 380 px and under (iPhone SE/mini), Auto-get is its bell or ✓ alone, named
@@ -5399,12 +6341,6 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 
 .follow-actions .follow-stop {
   color:var(--danger);
-}
-
-/* Day 22 (U22-8): a Library show's name is beside its art; on a phone the tile broke it mid-word ("Sandbo/x Show").
-   (Settings' Auto-get rows, which share it, are settings.js's since round 12.) */
-.collection-art .poster-fallback span {
-  display:none;
 }
 
 /* Scrub bubble: the frame and time under the pointer or the dragged thumb (docs/TRICKPLAY.md). */
@@ -5530,32 +6466,19 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   color:var(--warning);
 }
 
-/* Get & play's one confirm names the version it fetches, with another one a click away (docs/LOCAL-INDEX.md). */
-.rights-offer .btn-link {
-  padding:0;
-  border:0;
-  background:none;
-  color:var(--accent);
-  font:inherit;
-  text-decoration:underline;
-  cursor:pointer;
-}
-@media (pointer: coarse) {
-  .rights-offer .btn-link {
-    min-height:44px;
-  }
-}
+/* Get & play's one confirm names the version it fetches, with another one a click away (docs/LOCAL-INDEX.md): that
+   link is a quiet button now (day 32; it was a bare underlined link). */
 
 /* Day 15 (docs/IOS-PLAYBACK.md "Day 15: gapless switch"): a quality switch's re-attach, under the held frame
    (`is-switching`, set by warmSwitch's go for at most GAPLESS_SPIN_MS). `is-loading` made it look like a wait: the
    hidden controls faded in and out, the status pill jumped to the middle and back, and the spinner flashed, over
    0.1-0.2 s of the same picture. While it lasts the chrome follows the rules of a playing film, the pill stays where it
    was, and the spinner waits. These come after the `is-loading` rules on purpose (same specificity). */
-.player:has(.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady)) {
+.player:has(.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady)) {
   opacity:0;
 }
 
-.player:has(.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady), .player-head *, .player-controls *, .player-center *, .player-note:not(.is-steady) *) {
+.player:has(.player-stage.is-switching:not(.is-active, .is-paused, .is-audio, .is-preparing, .is-error)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) :is(.player-head, .player-controls, .player-center, .player-note:not(.is-steady), .player-head *, .player-controls *, .player-center *, .player-note:not(.is-steady) *) {
   pointer-events:none;
 }
 
@@ -5653,93 +6576,130 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 
 /* Settings read as one column of panels, each as tall as what it says (U20-7): in settings.js since day 30. */
 
-/* Day 30 film grain (the owner picked "finer" on the beta; docs/UI.md), finer still on day 31 (the owner: "can we go
-   finer film grain globally"). html.grain, on by default. One static tile (grain.png, made by scripts/grain-tile.py)
-   drawn at 32px on a 2x screen and up, half a CSS pixel a speck (a device pixel on a 2x screen), and at 64px below
-   (a 1x screen can't draw a finer speck, and averaging half-pixel specks only made it fainter: the lead's decision),
-   blended with overlay: black stays black and the grain shows in mid-tones. Under every page, the hero's and the title's glow, the bars, menus and sheets; always under
-   their words. Never on the player: it is a dialog of its own, so the page's grain can't reach it. --grain:none
-   turns all of it off. */
-.grain {
-  --grain:url("/static/grain.png");
-  --grain-size:32px;
+/* Day 34 card glow (the owner: "make each card bleed its edge colors onto the grain card back"; docs/UI.md "Day 34: the card
+   glow"). One soft glow behind the card you are on: the hovered card, the card the keyboard or the remote is on, on a phone
+   the one being pressed. The poster's two edge colours (--c0..--c3: its four corners; the server read them, app/arttint.py) bloom in
+   behind it as one soft gradient over the page's grain, which shows through. A pseudo-element that exists only on that card,
+   painted once, faded by opacity alone. Under the poster and the words (z-index -1 in the rail's own stacking context), never tinting a poster.
+   Reduced motion: the global rule above already ends every transition. */
+.grid, .rail { isolation:isolate; }
+.rail {
+  /* Room for the glow: the rail clips what overflows it, so its clip box grows by the same amount its margins give back. */
+  padding-block:56px 84px;
+  margin-block:-50px -74px;
+}
+@media (max-width: 767px) { .rail { padding-block-start:50px; margin-block-start:-44px; } } /* the phone's rows (shelf margin 20 px at 767 and narrower) sit closer: 6 px or more clear of the row above, and room for larger text */
+.card.has-tint { position:relative; }
+/* The glow has to be seen over what is next to the card, not hidden behind it: in a grid every other poster sat on top of
+   it, so a card in a middle row showed its bloom only in the 16 px gutters (the owner: "only works on the first and last
+   rows"). The card you are on is raised (its own stacking context keeps the glow under its poster); every card's words
+   are raised above that, so a neighbour's title is never washed. Only a poster takes the neighbour's light. */
+.card.has-tint:focus-visible, .card.has-tint:active { z-index:2; }
+@media (hover: hover) { .card.has-tint:hover { z-index:2; } }
+.card.has-tint::before {
+  content:""; display:none; position:absolute; inset:0 0 auto; aspect-ratio:2 / 3; z-index:-1;
+  border-radius:var(--radius); opacity:0; pointer-events:none;
+  /* Narrower than the poster (0.6 wide): the bloom fills the gap between cards and only grazes the neighbours' edges (it was a visible
+     tint over them), while it stays as tall as before above and below. */
+  transform:scaleX(0.6);
+  box-shadow:-30px -6px 52px -4px var(--c0), 30px -6px 52px -4px var(--c1), -34px 54px 116px -4px var(--c2), 34px 54px 116px -4px var(--c3);
+  transition:opacity 250ms var(--ease), display 250ms allow-discrete;
+}
+.card.has-tint:focus-visible::before, .card.has-tint:active::before { display:block; opacity:0.8; }
+@media (hover: hover) {
+  .card.has-tint:hover::before { display:block; opacity:0.8; transform:translateY(-4px) scaleX(0.6); /* with the lifted poster */ }
+  /* The poster's black drop shadow would eat the glow's lower half: the glow is the lift's depth now. */
+  .card.has-tint:hover .poster { box-shadow:0 0 0 1px var(--line-strong); }
+}
+@starting-style {
+  .card.has-tint:hover::before, .card.has-tint:focus-visible::before, .card.has-tint:active::before { opacity:0; }
+}
+@media (forced-colors: active), (prefers-contrast: more) {
+  .card.has-tint::before, #title-content::after { display:none !important; } /* and the title page's atmosphere (Day 34) */
 }
 
-@media (max-resolution: 1.5dppx), (-webkit-max-device-pixel-ratio: 1.5) {
-  .grain {
-    --grain-size:64px;
+/* Day 33 backdrop grain (the owner: the film grain "looks too cheap", the same small tile over every page, then, shown Spotify
+   Wrapped's branding, "that's the kind of grain I want"; docs/UI.md "Day 33: the texture goes quiet"). Fine (one device pixel),
+   monochrome, organic and not repeating, on the dark ground and in the glows; never on a poster, a word or the player.
+   grain.png (scripts/grain-tile.py) is a 480 px softened-noise tile. It is drawn at 480/320/240/160 CSS px for a 1x/1.5x/2x/3x
+   screen, so a noise pixel is a device pixel, and again at 4/5 of that size and offset (--grain-size-2), so no single
+   tile repeats on its own. It is the BODY's background (the canvas: no layer, scrolls with the page, behind every card and
+   word), the title sheet's own ground (a dialog paints over the canvas), and a top background layer of the grounds that
+   paint over the canvas (the desktop hero, the title's fallback, the sign-in and the splash). Plain alpha, never a blend
+   mode: no blend surface. The page's colour spill and the title's glow are translucent, so the canvas grain shows through
+   them (and hides WebKit's gradient bands, which Chromium dithers away); the phone hero's glow is nearly opaque, so it gets
+   its own grain layer, faded at the edges. --grain:none (more contrast) turns it all off. */
+:root {
+  --grain:url("/static/grain.png");
+  --grain-size:480px;
+  --grain-size-2:384px;
+}
+
+@media (min-resolution: 1.25dppx) {
+  :root {
+    --grain-size:320px;
+    --grain-size-2:256px;
   }
 }
 
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  .grain {
+@media (min-resolution: 1.75dppx) {
+  :root {
+    --grain-size:240px;
+    --grain-size-2:192px;
+  }
+}
+
+@media (min-resolution: 2.75dppx) {
+  :root {
+    --grain-size:160px;
+    --grain-size-2:128px;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
     --grain:none;
   }
 }
 
-.grain body::before,
-.grain #title-content::after {
-  content:"";
-  position:fixed;
-  inset:0;
-  z-index:-1;
-  background:var(--grain) 0 0 / var(--grain-size);
-  mix-blend-mode:overlay;
-  pointer-events:none;
+body,
+.title-sheet {
+  background-image:var(--grain), var(--grain);
+  background-size:var(--grain-size), var(--grain-size-2);
+  background-position:0 0, 61px 37px;
 }
 
-/* The title's grain lies over its glow (#title-content::before) and under its rows. Its group is isolated, so it gets
-   the sheet's own ground to blend with; over nothing, overlay would draw the specks as they are. */
-.grain #title-content {
-  background:var(--bg-elevated);
-}
+/* The desktop hero's art and its fade to the page hide the canvas's grain, so the grain used to switch on in one line under
+   it. A grain layer over the art, behind the words, arrives as the art dissolves: a little over the glow (the Wrapped
+   look), full where the scrim has turned to the page's own colour, so the ground below carries on from it. */
+@media (min-width: 768px) {
+  .hero:not(.is-loading):not(.is-empty):not(.is-setup)::after {
+    content:"";
+    position:absolute;
+    inset:0;
+    z-index:0;
+    background:var(--grain) 0 0 / var(--grain-size), var(--grain) 61px 37px / var(--grain-size-2);
+    mask-image:linear-gradient(#0000, rgb(0 0 0 / 0.35) 45%, #000 92%);
+    pointer-events:none;
+  }
 
-.grain #title-content::after {
-  position:absolute;
-}
-
-/* The hero's glow spills past the hero: under the page's grain, not over it. The desk's review: and the hero has its
-   own grain over its glow, so the order holds while Home arrives too (a fading page is a stack of its own, where the
-   glow would sit over the page's grain for those 0.22 s). */
-.grain .hero:not([class*="is-"])::before {
-  z-index:-2;
+  .hero-content {
+    z-index:1;
+  }
 }
 
 @media (max-width: 767px) {
-  .grain .hero:not([class*="is-"])::after {
+  .hero:not([class*="is-"])::before {
+    z-index:-2;
+  }
+
+  .hero:not([class*="is-"])::after {
     content:"";
     position:absolute;
     inset:-90px 0 -70px;
     z-index:-1;
-    background:var(--grain) 0 0 / var(--grain-size);
-    mix-blend-mode:overlay;
+    background:var(--grain) 0 0 / var(--grain-size), var(--grain) 61px 37px / var(--grain-size-2);
+    mask-image:linear-gradient(#0000, #000 22%, #000 70%, #0000);
     pointer-events:none;
-  }
-}
-
-/* The desk's review: nothing of it lives under the open player (a full-screen layer iOS kept in GPU memory, 4-12 MB). */
-.grain:has(#player-dialog[open]) body::before,
-.grain:has(#player-dialog[open]) #title-content::after {
-  display:none;
-}
-
-/* The desk's review: a page's colour spill is its own background (round 10), which paints over the page's grain; the
-   grain lies over it here, an overlay layer on the page's own ground, so black stays black there too. */
-.grain .view.page {
-  background:var(--grain) 0 0 / var(--grain-size), var(--spill) var(--bg);
-  background-blend-mode:overlay, normal, normal;
-}
-
-.grain :is(.appbar, .tabbar, .menu, .card-menu, .modal, .title-sheet.is-scrolled > .sheet-bar) {
-  background-image:var(--grain);
-  background-size:var(--grain-size);
-  background-blend-mode:overlay;
-}
-
-@media (min-width: 768px) {
-  .grain .hero {
-    background-image:var(--grain), radial-gradient(ellipse at 70% 20%, #10202a 0%, var(--bg) 70%);
-    background-size:var(--grain-size), auto;
-    background-blend-mode:overlay, normal;
   }
 }

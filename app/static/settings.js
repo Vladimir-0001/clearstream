@@ -13,15 +13,23 @@ const LOOKS = [
 try {
   const sheet = new CSSStyleSheet();
   // Settings' groups and Library health's spots and checks (moved from styles.css, day 30), the index, the look; the
-  // storage bars and the Devices card's rows and buttons (lean, day 31); the picture's faces (round 12: 40 px a face on
-  // a desktop, in a menu that widens for them; on a phone still 8 a row, 44.5 px at 390 wide with no gap (their clear
-  // 2 px ring parts them), 6 a row under 390; they were 25 and 38).
-  sheet.replaceSync(`#avatar-pick{display:grid;grid-template-columns:repeat(8,1fr);gap:6px;padding:8px 4px}
-#avatar-pick button{aspect-ratio:1;padding:0;border:2px solid transparent;border-radius:28%;background:none}#avatar-pick [aria-checked=true]{border-color:var(--text)}
-@media (min-width:768px){.menu.is-picking{width:396px}}@media (max-width:767px){#avatar-pick{gap:0;margin:0 -4px;padding:8px 0}}
-@media (max-width:389px){#avatar-pick{grid-template-columns:repeat(6,1fr);gap:6px}}
+  // storage bars and the Devices card's rows and buttons (lean, day 31); the 2-part picture picker (12 unique icons
+  // tinted with the active hue + 8 distinct colour swatches below — zero repeated icons).
+  sheet.replaceSync(`#avatar-pick:not([hidden]){display:grid;gap:10px;padding:8px 4px}
+.avatar-faces{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;justify-items:center}
+.avatar-faces button{width:100%;aspect-ratio:1;padding:2px;border:2px solid transparent;border-radius:30%;background:none;cursor:pointer}
+.avatar-faces [aria-checked=true]{border-color:var(--text)}
+.avatar-colors{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;padding-top:10px;border-top:1px solid var(--line)}
+.avatar-swatch{display:grid;place-items:center;min-width:0;min-height:36px;padding:0;border:0;border-radius:999px;background:none;cursor:pointer}
+.avatar-swatch::before{content:"";width:24px;height:24px;border-radius:50%;border:2px solid rgb(255 255 255 / 0.16);background:radial-gradient(circle at 32% 28%,hsl(var(--hue) 86% 70%),hsl(var(--hue) 74% 48%));transition:transform var(--fast) var(--ease),box-shadow var(--fast) var(--ease)}
+.avatar-swatch[aria-checked=true]::before{border-color:var(--bg);box-shadow:0 0 0 2px var(--text);transform:scale(1.12)}
+@media (hover:hover){.avatar-faces button:hover{border-color:var(--line-strong)}.avatar-faces [aria-checked=true]:hover{border-color:var(--text)}.avatar-swatch:hover::before{transform:scale(1.1)}}
+#avatar-saved{margin:0;padding:0 6px}#avatar-saved:not(:empty){padding-bottom:4px}
+@media (min-width:768px){.menu.is-picking{width:364px}}
+@media (max-width:767px){.avatar-faces{gap:6px}.avatar-colors{gap:0}.avatar-swatch{min-height:44px}.avatar-swatch::before{width:26px;height:26px}}
+@media (max-width:389px){.avatar-faces{grid-template-columns:repeat(4,1fr);gap:8px}.avatar-faces button{max-width:58px}}
 .follow-list{display:grid;gap:4px}.follow-row{display:grid;grid-template-columns:40px minmax(0,1fr);align-items:center;gap:4px 12px;padding:10px 0;border-top:1px solid var(--line)}
-.follow-row:first-child{border-top:0}.follow-row>.poster{width:40px;border-radius:var(--radius-sm)}.follow-row>.poster .poster-fallback span{display:none}
+.follow-row:first-child{border-top:0}.follow-row>.poster{width:40px;border-radius:var(--radius-sm)}
 .follow-row-text{display:grid;gap:2px;min-width:0}.follow-name{padding:0;border:0;background:none;color:var(--text);font:inherit;font-weight:600;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .follow-name:hover{text-decoration:underline}.follow-row-actions{grid-column:2;display:flex;flex-wrap:wrap;align-items:center;gap:8px}.follow-row-actions .chip{min-height:32px;padding:0 12px}
 .follow-row-actions .select-sm select{min-width:0}.follow-row-actions .icon-btn{width:36px;height:36px;margin-left:auto}
@@ -36,22 +44,35 @@ try {
 .health-spot.is-confirmed{border-left-color:var(--warning)}.health-spot>div:not(.health-actions){display:grid;flex:1;gap:2px;min-width:12em}
 .health-spot>.health-actions{width:auto;padding-left:0}
 .health-progress{width:100%;margin:0;padding-left:36px;color:var(--text-2);font-size:var(--fs-xs)}.health-progress-time{font-variant-numeric:tabular-nums}
-.settings-index{display:grid;gap:14px;padding:12px 8px;border:1px solid var(--line);border-radius:var(--radius-lg)}
-.settings-index div{display:grid;gap:4px}.settings-index p{padding-left:12px}#account-language{max-width:24rem}
-.settings-index ul{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:2px 8px;margin:0;padding:0;list-style:none}
-.settings-index button{width:100%;min-height:44px;padding:0 12px;border:0;border-radius:var(--radius-sm);background:none;color:var(--text-2);font:inherit;text-align:left;cursor:pointer}
-.settings-index button:hover,.settings-index button:focus-visible{background:var(--surface-2);color:var(--text)}
-@media (min-width:900px){.has-index{grid-template-columns:200px minmax(0,1fr);gap:0 40px;align-items:start}.has-index>*{grid-column:2;margin-bottom:32px}
-.has-index>.settings-index{grid-area:1/1/span 9;position:sticky;top:calc(var(--appbar-h) + 16px);padding:0;border:0}.settings-index ul{grid-template-columns:1fr}
-#system-cards.has-index .settings-group>.cards{max-width:880px}}
+.settings-index{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;padding:2px 0 6px;margin:-4px 0 4px}
+.settings-index::-webkit-scrollbar{display:none}
+.settings-index div{display:contents}
+.settings-index p{display:none}#account-language{max-width:24rem}
+.settings-index ul{display:contents;margin:0;padding:0;list-style:none}
+.settings-index li{flex:none}
+.settings-index button{min-height:36px;padding:0 14px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--text-2);font:inherit;font-size:var(--fs-sm);font-weight:550;white-space:nowrap;cursor:pointer;transition:background-color var(--fast) var(--ease),color var(--fast) var(--ease),border-color var(--fast) var(--ease)}
+@media (pointer:coarse){.settings-index button{min-height:44px}}
+.settings-index button:focus-visible{background:var(--surface-2);color:var(--text)}
+@media (hover:hover){.settings-index button:hover{background:var(--surface-2);color:var(--text)}}
+.settings-index button[aria-current="true"]{background:var(--accent-soft);border-color:rgb(56 189 248 / 0.35);color:var(--text);font-weight:600}
+.smart-row-account{min-height:6.5rem}.smart-admin-sk{min-height:16.5rem}
+@media (min-width:900px){#view-system .page-header,#view-system .system-foot,#system-cards.has-index{max-width:1100px;margin-inline:auto}.has-index{grid-template-columns:210px minmax(0,1fr);gap:0 44px;align-items:start}.has-index>*{grid-column:2;margin-bottom:32px}
+.has-index>.settings-index{grid-area:1/1/span 9;position:sticky;top:calc(var(--appbar-h) + 16px);display:grid;gap:18px;overflow:visible;padding:0;margin:0;border:0}
+.has-index>.settings-index div{display:grid;gap:4px}.has-index>.settings-index p{display:block;padding-left:12px}
+.has-index>.settings-index ul{display:grid;grid-template-columns:1fr;gap:2px}
+.has-index>.settings-index button{width:100%;min-height:40px;padding:0 12px;border:0;border-radius:var(--radius-sm);background:none;text-align:left}
+.has-index>.settings-index button:focus-visible{background:var(--surface-2)}
+@media (hover:hover){.has-index>.settings-index button:hover{background:var(--surface-2)}}
+.has-index>.settings-index button[aria-current="true"]{background:var(--accent-soft);color:var(--text);font-weight:600}
+#system-cards.has-index .settings-group>.cards{max-width:820px}}
 .sub-head{margin:6px 0 -4px;font-size:var(--fs-sm);font-weight:600}
 .sub-look{display:flex;flex-wrap:wrap;gap:12px 24px}.sub-look fieldset{display:flex;gap:4px;margin:0;padding:0;border:0}
 .sub-look legend{float:left;margin:0 8px 0 0;line-height:40px;color:var(--text-2)}
 .sub-look label{position:relative}.sub-look input{position:absolute;opacity:0}
 .sub-look span{display:block;min-width:44px;padding:0 14px;border-radius:999px;background:var(--surface-2);line-height:40px;text-align:center;cursor:pointer}
 .sub-look input:checked+span{background:var(--text);color:var(--bg)}.sub-look input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
-.sub-preview{position:relative;height:clamp(96px,16vh,150px);border-radius:var(--radius);background:linear-gradient(160deg,#d8dee4,#7d8b97 45%,#141b24);overflow:hidden}
-.sub-preview .player-subs{bottom:10px!important}.player-menu .sub-look{display:grid;gap:4px;padding:0 6px}
+.sub-preview{position:relative;height:clamp(108px,16vh,156px);padding-bottom:12px;border-radius:var(--radius);background:linear-gradient(160deg,#d8dee4,#7d8b97 45%,#141b24);overflow:hidden}
+.sub-preview .player-subs{bottom:16px!important}.player-menu .sub-look{display:grid;gap:4px;padding:0 6px}
 .volume{display:grid;gap:8px}.volume-head{display:flex;justify-content:space-between;gap:12px;font-size:var(--fs-base);font-weight:550}
 .volume-head small{color:var(--text-3);font-weight:450;font-variant-numeric:tabular-nums}.device-buttons{display:flex;flex-wrap:wrap;gap:8px}
 .device-list{display:grid;gap:8px}.device-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}.device-row>.icon{flex:none;color:var(--text-2)}.device-row>div{display:grid;flex:1 1 160px;gap:2px;min-width:0}.device-row strong{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:var(--fs-sm);font-weight:600;overflow-wrap:break-word}.device-row small{color:var(--text-2);font-size:var(--fs-xs)}.device-count{white-space:nowrap}.device-this{padding:1px 8px;border-radius:999px;background:color-mix(in srgb,#38bdf8 20%,transparent);color:#7dd3fc;font-size:var(--fs-xs);font-weight:600}.device-link{justify-self:start}`);
@@ -60,43 +81,105 @@ try {
 
 const parts = (look) => (look || "m-shadow").split("-");
 
-// The account menu's picture opens "Choose your picture" (day 30 P0, docs/UI.md): every face in every colour, saved at
-// once. Round 11 area 14 (UX pass 2: 32 Tab stops): one radio group, one Tab stop, the arrows move (app.js's menu
-// keydown); and here, not in app.js, since only a press on the picture needs it.
-// Round 12 (UX pass 2 area 17): each face says what it is ("Teal, laughing"; was "Teal face 2"); before a first pick
-// the face nearest the picture made from the name is the checked one (that picture's own colour isn't among these);
-// a pick says "Picture saved" quietly under the faces.
-const HUES = [["Red", 0], ["Orange", 28], ["Yellow", 50], ["Green", 130], ["Teal", 175], ["Blue", 215], ["Purple", 270], ["Pink", 320]];
-const FACES = ["smiling", "laughing", "winking", "surprised"];
-export function pickAvatar(app, open = document.querySelector("#avatar-pick").hidden, saved = "") {
-  const { h, api, toast, state, setIdentity, avatar } = app, grid = document.querySelector("#avatar-pick");
-  const note = document.querySelector("#avatar-saved") || grid.after(h("p", { id: "avatar-saved", class: "muted small", role: "status" })) || grid.nextSibling;
-  grid.hidden = note.hidden = !open;
-  grid.parentElement.classList.toggle("is-picking", open); // the menu widens for the faces (a class, not :has(): no
+// The account menu's picture opens "Choose your picture" (day 30 P0, docs/UI.md): 12 unique icons tinted with the
+// current colour plus 8 colour swatches below (zero repeated icons), saved at once. Each group is a radiogroup with
+// one Tab stop (roving tabindex) and arrow keys move across icons and into/across colours.
+const HUES = [["Red", 0], ["Orange", 28], ["Gold", 50], ["Green", 130], ["Teal", 175], ["Blue", 215], ["Purple", 270], ["Pink", 320]];
+const FACES = ["Smiling", "Laughing", "Winking", "Surprised", "Star", "Cat", "Rocket", "Film", "Headphones", "Crown", "Moon", "Lightning"];
+let avatarSaveSeq = 0;
+export function pickAvatar(app, open = document.querySelector("#avatar-pick").hidden, saved = "", focusGroup = "face") {
+  const { h, api, toast, state, setIdentity, avatar } = app, box = document.querySelector("#avatar-pick"), menu = box.parentElement;
+  const note = document.querySelector("#avatar-saved") || box.after(h("p", { id: "avatar-saved", class: "muted small", role: "status" })) || box.nextSibling;
+  if (menu && !menu._avatarClose) {
+    menu._avatarClose = 1;
+    menu.addEventListener("toggle", (e) => { if (e.newState === "closed") pickAvatar(app, false); });
+  }
+  box.hidden = note.hidden = !open;
+  menu.classList.toggle("is-picking", open); // the menu widens for the picker (a class, not :has(): no
   if (!open) return; // style check on every change of the page, the player's included)
   note.textContent = saved;
-  // The picture shown now (app.js avatar: "#i-face<n>" and its --hue), as "face:hue", its hue the nearest of HUES'.
-  const now = document.querySelector("#menu-avatar .av"), at = +now?.style.getPropertyValue("--hue");
-  const near = (x) => Math.min(Math.abs(x - at), 360 - Math.abs(x - at));
-  const mine = state.avatar || `${now?.querySelector("use")?.getAttribute("href").slice(-1)}:${HUES.reduce((a, b) => near(b[1]) < near(a[1]) ? b : a)[1]}`;
-  grid.replaceChildren(...HUES.flatMap(([word, hue]) => FACES.map((look, face) => h("button", {
-    type: "button", role: "radio", tabindex: -1, "aria-label": `${word}, ${look}`, "aria-checked": String(mine === `${face}:${hue}`),
-    onclick: async () => {
-      try { setIdentity(await api("/api/auth/avatar", { method: "PUT", json: { avatar: `${face}:${hue}` } })); pickAvatar(app, true, "Picture saved"); } catch (ex) { toast(ex.message); }
-    },
-  }, avatar("", `${face}:${hue}`)))));
-  const on = grid.querySelector('[aria-checked="true"]') || grid.firstChild;
-  on.tabIndex = 0;
-  on.focus();
-  // Day 30 P0 review: the arrows move within it (a row is 8 faces, 6 on a phone under 390 px), so a remote needs no 32 Tabs; up off
-  // its top row is the picture; down off its bottom row goes on to the menu's own keys (its first item).
-  grid.onkeydown = (e) => {
-    const row = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
-    const pick = [...grid.children], to = pick.indexOf(e.target) + ({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -row, ArrowDown: row }[e.key] ?? NaN);
-    if (pick[to] || e.key === "ArrowUp") {
-      e.preventDefault();
-      e.stopPropagation();
-      (pick[to] || document.querySelector("#menu-avatar")).focus();
+  // Current "face:hue" (from state.avatar or the drawn #menu-avatar), snapping hue to the nearest of HUES.
+  const now = document.querySelector("#menu-avatar .av"), at = +now?.style.getPropertyValue("--hue") || 0;
+  const parsed = /^(?:[0-9]|1[01]):\d{1,3}$/.test(state.avatar)
+    ? state.avatar.split(":").map(Number)
+    : [+(now?.querySelector("use")?.getAttribute("href")?.slice(7) || 0), at];
+  const curFace = parsed[0];
+  const near = (x) => Math.min(Math.abs(x - parsed[1]), 360 - Math.abs(x - parsed[1]));
+  const curHue = HUES.reduce((a, b) => near(b[1]) < near(a[1]) ? b : a)[1];
+  let wantFace = curFace, wantHue = curHue;
+  const menuOpen = () => { try { return menu?.matches(":popover-open") ?? true; } catch { return true; } };
+  const save = async (face, hue, group) => {
+    wantFace = face; wantHue = hue;
+    const seq = ++avatarSaveSeq, who = state.username;
+    try {
+      const res = await api("/api/auth/avatar", { method: "PUT", json: { avatar: `${face}:${hue}` } });
+      if (seq !== avatarSaveSeq || state.username !== who) return;
+      setIdentity(res);
+      if (!box.hidden && menuOpen()) pickAvatar(app, true, "Picture saved", group);
+    } catch (ex) {
+      if (seq !== avatarSaveSeq || state.username !== who) return;
+      wantFace = curFace; wantHue = curHue;
+      toast(ex.message, "error");
+    }
+  };
+  const facesEl = h("div", { class: "avatar-faces", role: "radiogroup", "aria-label": "Icon" },
+    FACES.map((look, face) => h("button", {
+      type: "button", role: "radio", tabindex: face === curFace ? 0 : -1,
+      "aria-label": look, "aria-checked": String(face === curFace),
+      onclick: () => save(face, wantHue, "face"),
+    }, avatar("", `${face}:${curHue}`))));
+  const colorsEl = h("div", { class: "avatar-colors", role: "radiogroup", "aria-label": "Color" },
+    HUES.map(([word, hue]) => {
+      const btn = h("button", {
+        type: "button", role: "radio", class: "avatar-swatch", tabindex: hue === curHue ? 0 : -1,
+        "aria-label": word, "aria-checked": String(hue === curHue),
+        onclick: () => save(wantFace, hue, "color"),
+      });
+      btn.style.setProperty("--hue", hue);
+      return btn;
+    }));
+  box.replaceChildren(facesEl, colorsEl);
+  const targetGroup = focusGroup === "color" ? colorsEl : facesEl;
+  (targetGroup.querySelector('[aria-checked="true"]') || targetGroup.firstChild).focus();
+  const focusRadio = (group, btn) => {
+    for (const el of group.children) el.tabIndex = el === btn ? 0 : -1;
+    btn.focus();
+  };
+  // Arrow keys move across the icon grid (6 cols, 4 on narrow phones) and into/across the 8 colour swatches:
+  // Up off the top row of icons focuses #menu-avatar; Down off the bottom row enters colours; Up from colours returns
+  // to the bottom row of icons; Down from colours lets #account-menu handle the next menu item.
+  box.onkeydown = (e) => {
+    const faces = [...facesEl.children], colors = [...colorsEl.children];
+    const fi = faces.indexOf(e.target), ci = colors.indexOf(e.target);
+    const cols = getComputedStyle(facesEl).gridTemplateColumns.split(" ").length;
+    if (fi >= 0) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault(); e.stopPropagation();
+        const to = fi + (e.key === "ArrowLeft" ? -1 : 1);
+        if (faces[to]) focusRadio(facesEl, faces[to]);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault(); e.stopPropagation();
+        if (fi - cols >= 0) focusRadio(facesEl, faces[fi - cols]);
+        else document.querySelector("#menu-avatar").focus();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault(); e.stopPropagation();
+        if (fi + cols < faces.length) focusRadio(facesEl, faces[fi + cols]);
+        else {
+          const j = Math.min(colors.length - 1, Math.round((fi % cols) * (colors.length - 1) / Math.max(1, cols - 1)));
+          focusRadio(colorsEl, colors[j]);
+        }
+      }
+    } else if (ci >= 0) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault(); e.stopPropagation();
+        const to = ci + (e.key === "ArrowLeft" ? -1 : 1);
+        if (colors[to]) focusRadio(colorsEl, colors[to]);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault(); e.stopPropagation();
+        const col = Math.min(cols - 1, Math.round(ci * (cols - 1) / Math.max(1, colors.length - 1)));
+        const bottomStart = faces.length - ((faces.length % cols) || cols);
+        focusRadio(facesEl, faces[Math.min(faces.length - 1, bottomStart + col)]);
+      }
     }
   };
 }
@@ -152,6 +235,81 @@ export function language(app) {
       h("div", { class: "player-subs" }, h("span", {}, "This is how subtitles will look."))));
 }
 
+// Day 35 (docs/IDLE.md): the idle screen's switch, for this device. It writes the "clearstream.idle" record app.js reads
+// at every idle tick, so a change applies at once.
+export function idle({ h, panel, toast }) {
+  const key = "clearstream.idle", read = () => { try { return JSON.parse(localStorage.getItem(key)) || {}; } catch { return {}; } };
+  const box = h("input", { type: "checkbox", role: "switch", id: "idle-screen-toggle", checked: !read().off });
+  box.addEventListener("change", () => {
+    try { localStorage.setItem(key, JSON.stringify({ ...read(), off: box.checked ? undefined : true })); }
+    catch { box.checked = !box.checked; toast("This browser can’t save settings."); }
+  });
+  return panel("sparkle", "Idle screen",
+    h("label", { class: "check check-switch" }, h("span", {}, "Show posters when Home is left alone"), box),
+    h("p", { class: "muted small" }, "Left alone for a while, Home eases into big posters. Any key, tap or mouse move brings it back. This device only."));
+}
+
+// Day 36 (docs/PARENTAL.md; docs/UI.md "Day 36: ratings"): who sees what. The administrator sets each member's level and the
+// household PIN (a grown-up's key to a member's tile on a device where someone with a limit is signed in); a member with a
+// limit sees only theirs, with no controls. Levels are the server's words (app/ratings.py); nothing is kept on this device.
+const LEVELS = [["kids", "Kids"], ["older", "Older kids"], ["teens", "Teens"], ["all", "Everything"]];
+export function ratings({ h, api, panel, toast, state, formDialog }) {
+  if (!state.admin) {
+    const own = LEVELS.find(([value]) => value === state.ratings);
+    return own && own[0] !== "all" ? panel("lock", "Ratings", h("p", {}, `Your ratings: ${own[1]}. Ask a grown-up to change this.`)) : null;
+  }
+  const list = h("div", { class: "device-list" }, h("div", { class: "sk sk-line sk-mid" })), pin = h("div", { class: "device-buttons" });
+  const row = (a) => {
+    const level = () => a.ratings || "all", name = h("span", {}, a.username);
+    const pick = h("select", { id: `ratings-${a.username}` }, LEVELS.map(([value, label]) => h("option", { value, selected: level() === value }, label)));
+    const note = () => { name.textContent = level() === "all" ? a.username : `${a.username} · limited`; };
+    note();
+    pick.addEventListener("change", async () => {
+      pick.disabled = true;
+      try {
+        await api(`/api/admin/accounts/${encodeURIComponent(a.username)}`, { method: "PATCH", json: { ratings: pick.value } });
+        a.ratings = pick.value;
+        toast(`${a.username} now sees ${LEVELS.find(([value]) => value === pick.value)[1].toLowerCase()}.`);
+      } catch (ex) {
+        pick.value = level();
+        toast(ex.message, "error");
+      } finally {
+        pick.disabled = false;
+        note();
+      }
+    });
+    return h("label", { class: "field", for: pick.id }, name, pick);
+  };
+  const drawPin = (set) => {
+    pin.replaceChildren(
+      h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => formDialog({
+        title: set ? "Change the PIN" : "Set a PIN", text: "Six to eight digits. A grown-up uses it to switch to a member's account.",
+        fields: [{ name: "pin", label: "PIN", type: "password", autocomplete: "off", inputmode: "numeric", maxlength: 8,
+          check: (v) => (/^\d{6,8}$/.test(v) ? "" : "Use 6 to 8 digits.") }],
+        action: set ? "Change PIN" : "Set PIN", busy: "Saving…",
+        submit: async ({ pin: value }) => { await api("/api/admin/ratings-pin", { method: "PUT", json: { pin: value } }); drawPin(true); toast("PIN saved."); },
+      }) }, set ? "Change PIN" : "Set PIN"),
+      set ? h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: () => formDialog({
+        title: "Remove the PIN?", text: "Only the administrator's password will open a member's account on a device where someone with a limit is signed in.",
+        action: "Remove PIN", busy: "Removing…", danger: true,
+        submit: async () => { await api("/api/admin/ratings-pin", { method: "PUT", json: { pin: null } }); drawPin(false); toast("PIN removed."); },
+      }) }, "Remove PIN") : null);
+  };
+  api("/api/admin/accounts").then((data) => {
+    const members = data.accounts.filter((a) => a.role === "member");
+    list.replaceChildren(...(members.length ? members.map(row) : [h("p", { class: "muted small" }, "No one else has an account yet.")]));
+    drawPin(!!data.ratings_pin);
+    if (data.ratings_source === false && members.some((a) => a.ratings && a.ratings !== "all")) {
+      list.after(h("p", { class: "muted small" }, "Ratings come from TMDB. Turn it on in Settings → Connectors, or people with a limit will see nothing yet."));
+    }
+  }).catch((ex) => list.replaceChildren(h("p", { class: "muted small" }, ex.message)));
+  return panel("lock", "Ratings",
+    h("p", { class: "muted small" }, "Kids sees G and TV-Y; Older kids adds PG; Teens adds PG-13 and TV-14. Titles with no rating are hidden from anyone with a limit."),
+    list,
+    h("p", { class: "muted small" }, "A PIN lets someone switch to a member on a device where a person with limits is signed in. It never opens the administrator’s account."),
+    pin);
+}
+
 // The administrator's Health card (day 30; docs/OPERATIONS.md "Health page: the host helper"), in place of Services:
 // health.js, loaded only here, so a member never downloads it. `s`: /api/system/status. Day 31 (the merge desk, #377 on
 // #379 and #401): the Library caretaker card follows (caretaker.js), and while files are held "Forget them" (#401).
@@ -162,7 +320,9 @@ export function health(app, s) {
     () => box.replaceWith(panel("server", "Health", h("p", { class: "muted small" }, "Couldn’t load. Reload the page."))));
   const care = h("div", { class: "panel sk", "data-title": "Library caretaker" });
   import("/static/caretaker.js").then((m) => care.replaceWith(m.default({ h, api, panel, toast })), () => care.remove());
-  return [box, forget(app, s), care].filter(Boolean);
+  const smart = h("div", { class: "panel sk smart-admin-sk", "data-title": "Smart Auto-get" });
+  import("/static/smart.js").then((m) => smart.replaceWith(m.admin({ h, api, panel, toast })), () => smart.remove());
+  return [box, forget(app, s), care, smart].filter(Boolean);
 }
 
 // #401: the administrator's word lets held files go, only for held files on a drive that's there, after a confirmation
@@ -186,19 +346,62 @@ function forget({ h, api, panel }, s) {
 // heading takes the focus. A card still loading (Connectors) is named by its placeholder's data-title and found again
 // by its title when pressed.
 export function index(h, root) {
-  const jump = (group, name) => {
+  root._tocStop?.();
+  const buttons = [];
+  const mark = (active) => buttons.forEach((b) => (b === active ? b.setAttribute("aria-current", "true") : b.removeAttribute?.("aria-current")));
+  let lockUntil = 0, raf = 0;
+  const jump = (group, name, btn) => {
     const title = [...root.querySelectorAll(".panel-title")].find((t) => t.textContent === name);
-    (title ?? group).scrollIntoView({ block: "start" });
+    lockUntil = Date.now() + 700;
+    mark(btn);
+    (title ?? group).scrollIntoView({ block: "start", behavior: "smooth" });
     if (title) { title.tabIndex = -1; title.focus({ preventScroll: true }); }
   };
-  root.prepend(h("nav", { class: "settings-index", "aria-label": "Settings sections" },
+  const nav = h("nav", { class: "settings-index", "aria-label": "Settings sections" },
     [...root.querySelectorAll(".settings-group")].map((group) => h("div", {},
       h("p", {}, group.querySelector("h2").textContent),
       h("ul", {}, [...group.querySelector(".cards").children].map((card) => {
         const name = card.querySelector(".panel-title")?.textContent || card.dataset.title;
-        return name ? h("li", {}, h("button", { type: "button", onclick: () => jump(group, name) }, name)) : null;
-      }))))));
+        if (!name) return null;
+        const btn = h("button", { type: "button", dataset: { section: name }, onclick: () => jump(group, name, btn) }, name);
+        buttons.push(btn);
+        return h("li", {}, btn);
+      })))));
+  root.prepend(nav);
   root.classList.add("has-index");
+  if (buttons[0]) mark(buttons[0]);
+  if (typeof globalThis.addEventListener === "function" && buttons.length > 1) {
+    const stop = () => {
+      globalThis.removeEventListener("scroll", onScroll);
+      if (raf) { globalThis.cancelAnimationFrame?.(raf); raf = 0; }
+      if (root._tocStop === stop) root._tocStop = null;
+    };
+    const sync = () => {
+      raf = 0;
+      if (!nav.isConnected) return stop();
+      if (root.hidden || root.closest?.("[hidden]")) return;
+      if (Date.now() < lockUntil) return;
+      const y = globalThis.scrollY || 0;
+      if (y <= 8) return mark(buttons[0]);
+      const doc = globalThis.document?.documentElement;
+      if (doc && globalThis.innerHeight && y + globalThis.innerHeight >= doc.scrollHeight - 4) return mark(buttons.at(-1));
+      const titles = new Map();
+      for (const t of root.querySelectorAll(".panel-title")) titles.set(t.textContent, t);
+      let chosen = buttons[0];
+      for (const b of buttons) {
+        const top = titles.get(b.dataset.section)?.getBoundingClientRect?.().top;
+        if (typeof top === "number" && top <= 112) chosen = b;
+      }
+      mark(chosen);
+    };
+    const onScroll = () => {
+      if (!nav.isConnected) return stop();
+      if (root.hidden || root.closest?.("[hidden]")) return;
+      if (!raf) raf = globalThis.requestAnimationFrame?.(sync) || 0;
+    };
+    root._tocStop = stop;
+    globalThis.addEventListener("scroll", onScroll, { passive: true });
+  }
 }
 
 // Settings: this account's signed-in browsers and TVs, each with Sign out.
@@ -314,7 +517,9 @@ export function follows(app) {
     }
   };
   show();
-  return panel("bell", "Auto-get shows", h("p", { class: "muted small" }, "New episodes download as they air."), box);
+  const smart = h("div", { class: "smart-row smart-row-account" });  // smart.js (day 32): the account's own switch for the shows it watches
+  import("/static/smart.js").then((m) => smart.replaceWith(m.account(app)), () => smart.remove());
+  return panel("bell", "Auto-get shows", h("p", { class: "muted small" }, "New episodes download as they air."), box, smart);
 }
 function followRow({ h, toast, icon, posterEl, openTitle, saveFollow, unfollow, qualityPicker, sizePicker, followDay }, f, fresh, refresh) {
   const title = { kind: "series", id: f.title_id, title: f.title, poster: f.poster, year: "", description: "", genres: [], cast: [], directors: [], episodes: [] };

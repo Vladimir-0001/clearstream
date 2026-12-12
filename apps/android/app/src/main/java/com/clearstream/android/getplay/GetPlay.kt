@@ -34,7 +34,7 @@ object GetPlay {
     private val STUCK_STAGES = setOf("metadata", "stalled")
     const val STUCK_WORDS = "try again later or choose a different version"
     /** Review S3: the NAS didn't answer; the press waits on (Cancel leaves), nothing given up on stale facts. */
-    const val NAS_AWAY = "Can’t reach your NAS right now. Asking again…"
+    const val NAS_AWAY = "Can’t reach your library right now. Asking again…"
     const val AWAY_PAUSE_MS = 2_000L
 
     /** The web's `playPollMs`: just over the NAS's 1 s read cache, every 2 s after a minute. */
@@ -209,7 +209,7 @@ object GetPlay {
         if (d.phase == "error") return Step(d.label ?: "Download error", words = words())
         if (w == null && d.phase != "downloading") return Step(d.label?.let { "$it…" } ?: "Waiting for the download…", words = words())
         if (w?.connected != true && offline(ctx.network))
-            return Step("The NAS can’t reach anyone sharing files right now", words = words("its download client has lost its connection", age))
+            return Step("Your library can’t reach anyone sharing files right now", words = words("its download client has lost its connection", age))
         if (ctx.stuck && (w?.stage == "metadata" || w?.stage == "stalled"))
             return if (w.connected) Step("Stuck: connected, but nobody is sending this copy", words = words(people(d), age, STUCK_WORDS))
             else Step("Stuck: nobody sharing this copy can be reached", words = words("0 found", age, STUCK_WORDS))
@@ -218,11 +218,12 @@ object GetPlay {
                 else Step("Looking for people sharing this…", words = words("0 found so far", age))
             "queued" -> return Step("Waiting for a free download slot…",
                 words = words("other downloads are using them all", w.queue?.let { "number $it in the queue" }, age))
-            "checking" -> return Step("Checking what’s already on the NAS…", words = words(age))
-            "allocating" -> return Step("Making room for it on the NAS…", words = words(age))
+            "checking" -> return Step("Checking what’s already in your library…", words = words(age))
+            "allocating" -> return Step("Making room for it in your library…", words = words(age))
             "moving" -> return Step("Moving it into place…", words = words(age))
-            "paused" -> return if (ctx.resumed) Step("Resuming the download…", words = words())
-                else Step("This download is paused", words = words("resume it in Downloads"))
+            // Day 38 P0 (the web's): the server starts a stopped copy again (watch.wake_for_play), so never "paused"
+            "paused" -> return if (w?.held != null) Step("The library’s disk is full", words = words("not something you did"))
+                else Step("This download was resting. Starting it again…", words = words())
         }
         val s = d.stream
         val size = s?.media?.size ?: 0
@@ -260,17 +261,18 @@ object GetPlay {
     /** The web's `swapReason`: why Play gave up on a copy, from the very answer it acted on. [theirs]: one already here. */
     fun swapReason(d: DownloadRow?, network: NetworkFacts? = null, theirs: Boolean = false): String {
         val after = "${SWAP_AFTER_MS / 1000} s"
-        if (d == null) return "it never showed up in the NAS’s downloads within $after"
+        if (d == null) return "it never showed up in your library’s downloads within $after"
         val w = d.wait
         if (d.phase == "error" && w?.dead == "no_peers")
             return when {
-                offline(network) -> "the NAS couldn’t reach anyone sharing it (its download client is offline)"
+                offline(network) -> "your library couldn’t reach anyone sharing it (its download client is offline)"
                 theirs && (w.age ?: 0.0) > w.deadAfter -> "nobody has been sharing it for ${age(w.age)}"
                 else -> "nobody was sharing it (none found in ${w.deadAfter.roundToInt()} s)"
             }
         if (theirs && w?.stage in STUCK_STAGES && w?.connected == false && (w.age ?: 0.0) >= DEAD_ON_ARRIVAL_S)
             return "nobody has been sharing it for ${age(w.age)}"
         if (d.phase == "error") return (d.label ?: "Download error").replaceFirstChar { it.lowercaseChar() }
+        if (w?.stage == "paused") return if (w?.held != null) "the library’s disk is full" else "it wouldn’t start"  // day 38
         if (w?.stage == "queued" || d.phase == "queued") return "it was still waiting for a download slot after $after"
         if (w?.stage == "metadata" || d.phase == "preparing")
             return if (w?.connected == true) "its file details hadn’t arrived after $after" else "nobody sharing it was found in $after"
@@ -279,5 +281,5 @@ object GetPlay {
     }
 
     /** Is this download stuck: nothing arriving, a stuck stage? (the web's `stuck` test, with its other conditions). */
-    fun stuckStage(d: DownloadRow?) = d?.wait?.stage in STUCK_STAGES
+    fun stuckStage(d: DownloadRow?) = d?.wait?.stage in STUCK_STAGES || d?.wait?.stage == "paused"  // day 38
 }

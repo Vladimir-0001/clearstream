@@ -2,13 +2,13 @@
 name = "clearstream-nas"
 version = "1.0.0"
 description = "Lawful torrent discovery, qBittorrent download management and media streaming for a home NAS."
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 readme = "README.md"
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
 extend-exclude = ["app/static"]
 
 [tool.ruff.lint]
@@ -17,6 +17,11 @@ ignore = [
     "S101",   # asserts are fine in tests
     "B008",   # FastAPI Depends/Query/File defaults in signatures are idiomatic
     "RUF001", # intentional typographic characters in user-facing strings
+    # Day 37: the floor moved to 3.12 (config only). These py312 rules flag existing code (UP041 61, UP017 34,
+    # ASYNC109 16 across the tree); a later tidy PR rewrites them and drops these ignores.
+    "UP041",  # asyncio.TimeoutError -> TimeoutError
+    "UP017",  # timezone.utc -> datetime.UTC
+    "ASYNC109", # an async function's own timeout parameter
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -24,7 +29,7 @@ ignore = [
 "tests/*" = ["S105", "S106", "S108", "E501"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 exclude = ["tests/"]

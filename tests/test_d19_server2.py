@@ -177,22 +177,44 @@ def test_native_dry_run_leaves_out_this_screen_s_own_held_low(no_gpu) -> None:  
 
 def test_route_an_iphone_s_next_native_low_takes_its_own_slot_over(mkv_client, no_gpu, monkeypatch) -> None:  # noqa: F811
     """A 2-slot NAS: the iPhone's native low, then its next one (the next episode, a reload) before the first ends.
-    Was ``auto`` with ``kept``. The first session's low ends there (its next fragment: X-Clearstream-Quality: auto)."""
+    Was ``auto`` with ``kept``. Since #494 the first (the same viewer id: its ghost) is replaced and its slot taken.
+    Day 37 audit: one viewer id, as one iPhone sends; two ids tested ``_take_own_hold`` instead."""
     client, mid = mkv_client
     apple = {"User-Agent": IPHONE}
     params = {"quality": "low", "native_vod": "true"}
+    # Day 37 audit (item 5): one iPhone, one viewer id (the app's own), as the phone sends it.
+    apple |= {"X-Clearstream-Client-Id": "iphone-app-1111"}
     first = client.get(f"/api/media/{mid}/hls", headers=apple, params=params).json()
     assert first["quality"] == "low" and first["timeline"] == "vod"
     second = client.get(f"/api/media/{mid}/hls", headers=apple, params=params).json()
     print("day 19 (server 2): an iPhone's second native low on a 2-slot NAS:", second)
     assert second["quality"] == "low" and "quality_code" not in second, "before: auto, kept"
     assert isinstance(transcode._gpu_holds.get(second["session"]), transcode.CpuHold)
-    assert first["session"] not in transcode._gpu_holds and transcode.low_ended(first["session"])
+    # #494: the same viewer's earlier session is its ghost, replaced outright (not stepped down to auto): its slot is
+    # the new low's, and nothing of it is left holding one.
+    assert first["session"] not in transcode._gpu_holds and vod.get(first["session"]) is None
     assert transcode.encodes_in_use() == 1, "one slot for the one screen"
     for body in (first, second):
         assert client.delete(f"/api/media/hls/{body['session']}").status_code in (200, 204)
     assert transcode.encodes_in_use() == 0
 
+
+
+def test_route_two_tabs_on_one_iphone_step_the_first_low_down(mkv_client, no_gpu, monkeypatch) -> None:  # noqa: F811
+    """Two windows of one sign-in (two viewer ids): the second low takes the first's slot by stepping it down
+    (``_take_own_hold``; its next fragment: X-Clearstream-Quality: auto), not by replacing it."""
+    client, mid = mkv_client
+    params = {"quality": "low", "native_vod": "true"}
+    first = client.get(f"/api/media/{mid}/hls", headers={"User-Agent": IPHONE, "X-Clearstream-Client-Id": "iphone-tab-1111"},
+                       params=params).json()
+    second = client.get(f"/api/media/{mid}/hls", headers={"User-Agent": IPHONE, "X-Clearstream-Client-Id": "iphone-tab-2222"},
+                        params=params).json()
+    assert second["quality"] == "low" and "quality_code" not in second
+    assert first["session"] not in transcode._gpu_holds and transcode.low_ended(first["session"])
+    assert vod.get(first["session"]) is not None, "the other window's film plays on"
+    assert transcode.encodes_in_use() == 1
+    for body in (first, second):
+        assert client.delete(f"/api/media/hls/{body['session']}").status_code in (200, 204)
 
 # ----- 3. a magnet's name against other downloads, as libtorrent writes both
 

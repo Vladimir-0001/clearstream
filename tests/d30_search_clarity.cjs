@@ -154,8 +154,8 @@ test('S. at most 6 rows, 3 a group; a name exactly as typed passes both (review 
   await up.local({ movie: [1, 2, 3].map((i) => film(`Up ${i}`, '2001', `tt730000${i}`)), series: [1, 2, 3].map((i) => show(`Up Show ${i}`, '2002', `tt740000${i}`)) });
   const before = up.names().slice(0, 6);
   await up.catalog('movie', [film('Up', '2009', 'tt1049413', 'exact')]);
-  assert.deepEqual(up.names().slice(0, 7), [...before, 'Up2009'], 'last, under the Movies head again; nothing moved');
-  assert.deepEqual(up.heads(), ['Movies', 'TV Shows', 'Movies']);
+  assert.deepEqual(up.names().slice(0, 7), [...before, 'Up2009'], 'last, under More matches; nothing moved');
+  assert.deepEqual(up.heads(), ['Movies', 'TV Shows', 'More matches']);
   // Same-named films all exact (hands-on): up to 8 rows, not every one.
   const q = typeahead();
   await q.type('quiet floor');
@@ -232,8 +232,8 @@ async function results(q, { items = [], corrected = '', library = [], movie = { 
 
 test('N. no results: one line to try, and nothing made up', async () => {
   const root = await results('zqxjvwpk');
-  // Round 12: the page's heading says "No results for …" (it said "Results for …" over the box's own "No results for …").
-  assert.match(root.textContent, /^Try the title, an actor or a year\.$/, `before: only "No results for …" (${root.textContent})`);
+  // Round 12 + Day 35 Batch B5: one plain line plus Clear search action (nothing made up).
+  assert.match(root.textContent, /^Try the title, an actor or a year\.(?:Clear search)?$/, `before: only "No results for …" (${root.textContent})`);
   assert.equal(root.heading.textContent, 'No results for “zqxjvwpk”', 'before: "Results for “zqxjvwpk”"');
   assert.equal(root.querySelectorAll('a.chip').length, 0);
 });
@@ -266,7 +266,8 @@ test('E. the results page hides a group with nothing instead of "No … match"',
   const root = await results('heat', { library: [heat] });
   const groups = root.querySelectorAll('section.search-group');
   assert.deepEqual(groups.map((s) => [s.attrs['aria-label'], s.hidden]),
-    [['Movies', true], ['TV Shows', true], ['In your library', false]], `before: each shown (${root.textContent})`);
+    // Day 34 (docs/PLAY-NOW.md "Day 34: find what you own"): your library, holding a title, goes first.
+    [['In your library', false], ['Movies', true], ['TV Shows', true]], `before: each shown (${root.textContent})`);
   assert.doesNotMatch(root.textContent, /match “heat”/);
 });
 

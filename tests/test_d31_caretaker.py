@@ -997,6 +997,7 @@ def test_a_skipping_copy_never_beats_the_copy_fetched_to_replace_it(tmp_path: Pa
                                                                                time.time(), "[]"))
         probes(monkeypatch, {"Arrival.2016.1080p.BluRay.mkv": {"tier": 1080, "audio": ["en"]},
                              "Arrival.2016.1080p.WEB.mkv": {"tier": 1080, "audio": ["en"]}})
+        monkeypatch.setattr(caretaker, "decodes_again", lambda path: True)  # day 32: the second look finds them again
         assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1, broken
         assert fresh["path"].is_file() and not skipping["path"].exists(), broken
         assert caretaker.lately(state.db)[0][0]["detail"] == "kept the complete copy"
@@ -1601,6 +1602,7 @@ def test_a_fixable_lesser_copy_looked_at_last_still_ends_the_look(tmp_path: Path
     add_file(state, "Arrival.2016.1080p.mkv", 3000)
     small = add_file(state, "Arrival.2016.720p.mkv", 1000, status="warning", issues=[issue("decode_errors", "warning")])
     probes(monkeypatch, ALL)
+    monkeypatch.setattr(caretaker, "decodes_again", lambda path: True)  # day 32: the second look finds them again
     caretaker.save(state.db, "en", {"quiet": {"start": 2, "hours": 4}})
     remuxed: list[str] = []
 

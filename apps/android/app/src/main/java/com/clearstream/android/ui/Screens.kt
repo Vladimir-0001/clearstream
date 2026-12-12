@@ -321,7 +321,7 @@ private fun HomeRows(model: AppModel, first: FocusRequester, undo: FocusRequeste
                                 progress = 0f,
                                 onClick = { model.openNextUp(u) },
                                 onLongClick = longPress,
-                                note = HomeTab.nextUpNote(u), // "Not on your NAS yet. Get it with Get & play …"
+                                note = HomeTab.nextUpNote(u), // "Not in your library yet. Get it with Get & play …"
                             )
                             menu()
                         }
@@ -450,7 +450,7 @@ fun SearchScreen(model: AppModel) {
         val groups = listOf("In your library" to null, "Movies" to "movie", "TV Shows" to "series")
         when {
             searching && list.isNullOrEmpty() && fresh.isEmpty() -> Text("Searching…", color = Brand.Muted, modifier = Modifier.padding(top = 16.dp))
-            list == null -> Text("Films and shows on your NAS, and new ones to Get & play.", color = Brand.Muted, modifier = Modifier.padding(top = 16.dp))
+            list == null -> Text("Films and shows in your library, and new ones to Get & play.", color = Brand.Muted, modifier = Modifier.padding(top = 16.dp))
             list.isEmpty() && fresh.isEmpty() -> Message("Nothing called “$query”", "Check the spelling, or try fewer words.")
             else -> LazyVerticalGrid(
                 GridCells.Adaptive(if (tv) 160.dp else 112.dp),
@@ -513,7 +513,7 @@ fun SettingsScreen(model: AppModel) {
 
         Section("Player")
         Toggle("Download ahead while watching",
-            "Saves the whole film to this device, in order, as fast as the NAS sends it. Pauses and slow Wi-Fi then don't stop playback, and skipping within what is saved is instant.",
+            "Saves the whole film to this device, in order, as fast as your library sends it. Pauses and slow Wi-Fi then don't stop playback, and skipping within what is saved is instant.",
             greedy) { greedy = it; settings.greedy = it }
         Text("Space for downloaded video: ${budget.toInt()} GB", color = Brand.Text)
         Slider(

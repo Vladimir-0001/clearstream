@@ -9,7 +9,7 @@ import java.io.File
 
 /**
  * Day 18 review fixes, TV and apps team (docs/PLAY-NOW.md "Day 18 review fixes: apps"), item 2: before a load's first
- * frame, ten quiet seconds said "Nothing is arriving from your NAS. Waiting for the connection…", where a transcode
+ * frame, ten quiet seconds said "Nothing is arriving from your library. Waiting for the connection…", where a transcode
  * warming up or a torrent opening (the link fine) looks the same to the app. [WaitWatch] `starting`.
  */
 class Day18ReviewTest {

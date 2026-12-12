@@ -192,6 +192,12 @@ def test_a_tunnel_change_keeps_the_dht_s_nodes(tmp_path: Path, loopback_nodes: N
     hub = _hub()
     with _engine(tmp_path) as engine:
         _bootstrapped(engine, hub)
+        # Day 37 (flake team; CI 5331, 5360): the change came one tick after the tunnel first came up, while that
+        # socket's listen_succeeded alerts were still queued. The re-bind's tick handled them after resetting the seed
+        # clock, so the known nodes went to the socket being replaced and the new socket's own alerts were skipped
+        # (DHT_SEED_ONCE): 20 of 20 changes on the desktop. The test then passed only while libtorrent's table
+        # outlived the re-bind. Production's tunnel changes come long after it came up: wait for that first seed.
+        until(lambda: engine._dht_seeded > 0, 15, what="the first socket's listen alerts handled")
         port = engine.ses.listen_port()
         (tmp_path / "sysfs" / "lo" / "ifindex").write_text("999999\n")  # a new tunnel: re-bind in place (port 0: new)
         until(lambda: engine.kill.changes == 1 and engine.ses.listen_port() != port, 15, what="the re-bind")

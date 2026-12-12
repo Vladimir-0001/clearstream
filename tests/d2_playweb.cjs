@@ -269,7 +269,7 @@ test('F6. a library file whose playlist can never be loaded ends on an error car
   for (; asks < 200 && !t.alert(); asks++) if (!(await t.step())) break;
   assert.ok(t.alert(), `no error card after ${asks} steps and ${t.requests.length} sessions; the note said “${t.note()}”`);
   assert.deepEqual(t.card(), { title: 'Couldn’t start playing',
-    text: 'This device couldn’t load the stream from your NAS. Check your connection (a VPN or a content filter can block it), then try again.',
+    text: 'This device couldn’t load the stream from your library. Check your connection (a VPN or a content filter can block it), then try again.',
     buttons: ['Try again', 'Close'] });
   assert.equal(t.requests.length, 3, 'three starts in all, the same mode each time');
   assert.ok(!t.requests.some((r) => /force=true/.test(r.path)), 'converting can’t fix an unreachable stream');
@@ -282,7 +282,7 @@ test('F6. a still-downloading file keeps trying (the day-2 rule) and says it is 
   for (let i = 0; i < 80; i++) await t.step();
   assert.equal(t.alert(), undefined, 'no dead end while the download is still coming');
   assert.ok(t.requests.length >= 5, `${t.requests.length} starts`);
-  assert.match(t.note(), /^Stuck: this device can’t load the stream from your NAS \(\d+ tries\)\. Still trying…$/);
+  assert.match(t.note(), /^Stuck: this device can’t load the stream from your library \(\d+ tries\)\. Still trying…$/);
 });
 
 test('F6. a playlist that is only slow to come (503 while the encoder starts) is not called unreachable', async () => {

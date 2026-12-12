@@ -25,6 +25,7 @@ import argparse
 import calendar
 import contextlib
 import datetime
+import errno
 import fcntl
 import hmac
 import json
@@ -37,6 +38,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -57,7 +59,9 @@ QBIT_WATCHDOG_STATE = HOME / ".local/state/clearstream/qbit-watchdog"  # deploym
 APP, ENGINE, QBIT, GLUETUN = "clearstream-app", "clearstream-engine", "clearstream-qbittorrent", "clearstream-gluetun"
 BITMAGNET, BITMAGNET_DB, BETA = "bitmagnet", "bitmagnet-postgres", "clearstream-beta"
 CONTAINERS = (APP, ENGINE, QBIT, GLUETUN, BITMAGNET, BITMAGNET_DB, BETA)
-VPN_GROUP = (QBIT, ENGINE, BITMAGNET)  # they live in Gluetun's network namespace, so they restart after it
+# THE list of what lives in Gluetun's network namespace (#528 review nit: one list): they restart after it, start
+# only with it running and healthy, and no Fix it touches them unless the person opts in (VPN_STACK_FIXES below).
+IN_VPN_NETNS = (QBIT, ENGINE, BITMAGNET)
 TUNNEL_UNIT = "clearstream-cloudflare.service"
 TUNNEL_METRICS = "http://127.0.0.1:49314/metrics"  # the unit's --metrics address (deployment/cloudflare)
 # The first-MB probe's two doors (day 31; docs/SELF-HEALING.md "outside-access-slow"), set in the helper's unit, which
@@ -78,13 +82,198 @@ APP_DB = os.environ.get("CLEARSTREAM_HELPER_APP_DB", "")
 # is measured afresh at the press: the app's word is never trusted, and nothing outside these rules is ever touched.
 SHM = Path("/dev/shm")  # noqa: S108 - the folder cleaned, never a temp file written
 SBX_ROOT = SHM / f"clearstream-sbx-{os.getuid()}"  # the sandbox kit's data folders, one per sandbox name
-SHM_DIRS = ("clearstream-promises-*", "cs-sheet-browser-*")  # gate evidence and test browsers left on the tmpfs
-SHM_FILES = ("*pytest*.txt", "*-node*.txt")  # teams' test outputs
+# Day 37 (desk review of fbcebcbc, M2): never a glob. /dev/shm is listed once (its direct entries only) and each name
+# must match one of these whole; the plan keeps each entry's exact path and its device and inode, and Clean up removes
+# only that same entry, re-checked the moment before (Host._still_stale).
+SHM_DIRS = (re.compile(r"clearstream-promises-[A-Za-z0-9._-]{1,80}"),  # gate evidence
+            re.compile(r"cs-sheet-browser-[A-Za-z0-9._-]{1,80}"))  # test browsers left on the tmpfs
+# Day 37 (the lead, after the g519a incident): a name only says where to look. Clean up removes a folder only when its
+# creator marked it as its own: this file directly inside, a regular file of the same owner, never a link. Written by
+# sandbox.sh up (a sandbox's data folder), promises.py (its default gate folder) and tests/sheet_browser.js (its
+# browser profile). A folder from before the marker, or anyone else's look-alike, is never removed. Loose files (the
+# teams' *pytest*.txt and *-node*.txt) can carry no marker, so Clean up no longer removes any file.
+CLEAN_MARKER = ".clearstream-cleanable"
+SBX_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")  # a sandbox's name (its data folder under SBX_ROOT)
 STALE_DAYS = 2.0  # by the newest file inside: nothing touched in two days
 IMAGE_REPOS = ("clearstream-nas", "clearstream-engine")
 IMAGE_DAYS = 3.0  # an image tag younger than this is kept
 RELEASE_DAYS = 14.0  # release-* tags (they double as the teams' test images) kept longer
 KEEP_ROLLBACKS = 3  # the newest before-* tags per repository, always kept
+# Day 37 (desk, production 12-09; the lead's rule): every rollback tag made in the last 7 days is kept, by the time in
+# its name. A before-* tag points at the image a deploy replaced, often built long before, so the image's own age
+# (IMAGE_DAYS) said nothing about it: the dry run planned 64 rollback tags from 12-03 to 12-08.
+ROLLBACK_DAYS = 7.0
+def clean_roots_refusal() -> str | None:
+    """Why Clean up must not run now, or None. Day 37 (the g519a incident: a test that left SHM at its default emptied a
+    live gate sandbox in the real /dev/shm). Fails closed: SHM must be an absolute, real directory (not a link, not /)
+    and SBX_ROOT a direct child of it. Under pytest both must also sit inside a pytest temp folder (``pytest-of-``),
+    so a test that forgets to redirect them is refused instead of cleaning the host."""
+    roots = (SHM, SBX_ROOT)
+    if not all(isinstance(r, Path) and r.is_absolute() and len(r.parts) > 1 for r in roots):
+        return "its folders are not set"
+    if SHM.is_symlink() or not SHM.is_dir() or SBX_ROOT.parent != SHM or SBX_ROOT.is_symlink():
+        return "its folders are not where they should be"
+    if under_test():
+        for root in roots:
+            if not any(part.startswith("pytest-of-") for part in Path(os.path.realpath(root)).parts):
+                return f"a test left {root} outside its own folder"
+    return None
+
+
+def under_test() -> bool:
+    """Day 37 (desk, #545 review Minor 2): pytest is running this, in a test, at collection or anywhere it is loaded
+    (the helper itself never imports it)."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
+
+
+def entry_in_clean_roots(path: Path) -> bool:
+    """The entry sits directly in SHM or SBX_ROOT, and that folder's path is its real path: no link anywhere in it
+    (#545 review Minor 1: a root swapped for a link after the plan resolved to itself, so the old check always held)."""
+    return (path.name not in ("", ".", "..") and path.parent in (SHM, SBX_ROOT)
+            and os.path.realpath(path.parent) == str(path.parent))
+
+
+DIR_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+MAX_DEPTH = 64  # folder levels Clean up walks or removes; a deeper folder is left alone (marker review m4)
+MOUNTINFO = "/proc/self/mountinfo"  # this process's mount table (#547 review M1: a bind mount from the same filesystem)
+
+
+def mount_points() -> list[str] | None:
+    """Every mount point this process sees (/proc/self/mountinfo field 5, with its octal escapes such as \\040 for a
+    space decoded). #547 review M1: a bind mount of a folder from the same filesystem has the same st_dev, so only the
+    mount table shows it. None when the table can't be read: Clean up then removes no folder (as with the locks)."""
+    try:
+        text = Path(MOUNTINFO).read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    out = []
+    for line in text.splitlines():
+        fields = line.split(" ")
+        if len(fields) > 4:
+            out.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
+    return out
+
+
+def mounted_inside(real: str, mounts: list[str]) -> bool:
+    """A mount point at the folder ``real`` (a real path) or anywhere under it."""
+    return any(m == real or m.startswith(real.rstrip("/") + "/") for m in mounts)
+
+
+FDINFO = "/proc/self/fdinfo"  # each open file's mount id (the lead, #547 round 3)
+
+
+def mnt_id(fd: int) -> int | None:
+    """The id of the mount an open file or folder is on (``mnt_id:`` in /proc/self/fdinfo/<fd>), or None if it can't be
+    read. The lead (#547 round 3): a bind mount from the same filesystem has the folder's st_dev but its own mount id,
+    so the removal compares each folder it opens with the top folder's."""
+    try:
+        text = Path(FDINFO, str(fd)).read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key == "mnt_id" and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
+def marker_text(st: os.stat_result) -> str:
+    """What a creator writes in CLEAN_MARKER: its folder's own device and inode, "<st_dev>:<st_ino>" in decimal (marker
+    review m2, the lead: a copied marker, cp -a or rsync -a, names the folder it came from, so it doesn't count)."""
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def marker_ok(st: os.stat_result, folder_fd: int) -> bool:
+    """Day 37: the open folder ``folder_fd`` (``st``, its fstat) holds CLEAN_MARKER as its creator left it: a regular
+    file (never a link; never opened past one, and a FIFO never blocks) of the folder's owner, this user, with one name
+    only (m2: a hard-linked copy, cp -al, has two), on the folder's device, naming this very folder."""
+    try:
+        fd = os.open(CLEAN_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder_fd)
+    except OSError:
+        return False
+    try:
+        mark = os.fstat(fd)
+        if not (stat.S_ISREG(mark.st_mode) and mark.st_uid == st.st_uid == os.getuid() and mark.st_nlink == 1
+                and mark.st_dev == st.st_dev):
+            return False
+        return os.read(fd, 64).decode("ascii", "replace").strip() == marker_text(st)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def remove_folder_at(parent_fd: int, name: str, expect: tuple[int, int] | None = None) -> None:
+    """Removes the folder ``name`` in the open folder ``parent_fd`` and everything in it, by open folders only: a link
+    at any level is unlinked itself, never followed (#545 review Minor 1; shutil.rmtree's dir_fd needs Python 3.11 and
+    the host runs 3.10). Day 37 (the desk's marker review):
+    - ``expect``, the planned (device, inode): the folder as opened must be that very folder, still marked, read
+      through the open folder itself (m1: a folder swapped in after the last check was removed);
+    - never across a mount: an entry or folder on another device stops it (M1: a bind or FUSE mount inside); so does
+      a folder it opens on another mount than the top folder (``mnt_id``), and any entry that is a mount point in
+      the mount table read at the start (#547 round 3, the lead: a bind mount from the same filesystem, made even
+      after the plan; an unreadable mount id or table removes nothing);
+    - iterative, at most MAX_DEPTH levels (m4: a very deep tree raised RecursionError).
+    The marker itself goes last, just before the folder (#547 review nit 2: a removal that stops part-way still
+    reads as Clean up's own, never as "not marked").
+    Raises OSError and stops at the first refusal or error; what was removed before it stays removed."""
+    top = os.open(name, DIR_NOFOLLOW, dir_fd=parent_fd)
+    stack: list[tuple[int, list[os.DirEntry[str]], str, str]] = []
+    try:
+        st = os.fstat(top)
+        if expect is not None:
+            if (st.st_dev, st.st_ino) != expect:
+                raise OSError(errno.ESTALE, "not the folder Clean up checked", name)
+            if not marker_ok(st, top):
+                raise OSError(errno.EPERM, "not marked", name)
+        dev, mount, mounts = st.st_dev, mnt_id(top), mount_points()
+        try:
+            where = os.readlink(f"/proc/self/fd/{top}")  # the open folder's own path, as the mount table names it
+        except OSError:
+            where = None
+        if mount is None or mounts is None or where is None:
+            raise OSError(errno.EPERM, "the mount table or mount id can't be read", name)
+        points = set(mounts)
+        if mounted_inside(where, mounts):
+            raise OSError(errno.EXDEV, "a mount point in it", name)
+        with os.scandir(top) as found:
+            # popped from the end: the marker first in the list is the last entry to go
+            stack.append((top, sorted(found, key=lambda e: e.name != CLEAN_MARKER), name, where))
+        top = -1
+        while stack:
+            fd, entries, here, here_path = stack[-1]
+            if not entries:
+                stack.pop()
+                os.close(fd)
+                os.rmdir(here, dir_fd=stack[-1][0] if stack else parent_fd)
+                continue
+            entry = entries.pop()
+            entry_path = os.path.join(here_path, entry.name)
+            if entry.stat(follow_symlinks=False).st_dev != dev or entry_path in points:
+                raise OSError(errno.EXDEV, "on another device (a mount)", entry.name)
+            if not entry.is_dir(follow_symlinks=False):
+                os.unlink(entry.name, dir_fd=fd)
+                continue
+            if len(stack) >= MAX_DEPTH:
+                raise OSError(errno.ELOOP, "too deep", entry.name)
+            child = os.open(entry.name, DIR_NOFOLLOW, dir_fd=fd)
+            try:
+                if os.fstat(child).st_dev != dev or mnt_id(child) != mount:
+                    raise OSError(errno.EXDEV, "on another device (a mount)", entry.name)
+                with os.scandir(child) as found:
+                    stack.append((child, list(found), entry.name, entry_path))
+            except BaseException:
+                os.close(child)
+                raise
+    finally:
+        if top >= 0:
+            os.close(top)
+        for fd, *_ in stack:
+            os.close(fd)
+
+
 KEEP_IMAGES = HOME / ".config/clearstream/host-helper/keep-images.txt"  # repo:tag lines kept (install.sh seeds)
 KEEP_DIR = HOME / ".local/state/clearstream/keep-images.d"  # the desk's *.txt: open PRs' gate images (#382 review B1)
 # Always kept, whatever the keep files say or whether they can be read (#382 re-review SF1): the merge desk's
@@ -92,16 +281,29 @@ KEEP_DIR = HOME / ".local/state/clearstream/keep-images.d"  # the desk's *.txt: 
 KEEP_FLOOR = frozenset({"release-6d244b6", "release-6d244b6-l", "pdl-688d265-643902c8"})
 ROLLBACK_STAMP = re.compile(r"(\d{8})T(\d{4,6})Z?$")  # the time at the end of a before-*/rollback-* tag
 CLEANUP_TTL = 600.0  # the dry run's figure is reused this long (Health asks every 30 s)
+CLEANUP_STALE = 3 * CLEANUP_TTL  # a status serves an older figure than this as "measuring" (#547 review Minor 2)
+LOCKS_FILE = "/proc/locks"  # the kernel's list of held file locks (day 37: a locked folder is never removed)
 WALK_LIMIT = 20000  # entries looked at per folder; a bigger folder counts as fresh (left alone)
 
 # Limits on what the socket may do, whatever the app asks (a compromised app included: SECURITY.md "Day 30").
 ACTION_COOLDOWN = 120.0  # seconds before the same restart is taken again
-RESTARTS_PER_HOUR = 6  # every restart the socket takes, together
+RESTARTS_PER_HOUR = 6  # every fix the socket takes, together: restarts, prunes and clean-ups (day 37: all of them)
 # The watchdog's own rule (docs/OPERATIONS.md "The first watchdog: outside access").
 # The watchdog's rules are data (rules.json beside this file; docs/SELF-HEALING.md): each names a signal, when it is
 # bad, how long, the guards, one action from ACTIONS, a cool-down, an hourly cap and its alert. The engine is below.
 RULES_FILE = Path(os.environ.get("CLEARSTREAM_HELPER_RULES", Path(__file__).resolve().with_name("rules.json")))
 TUNNEL_SETTLE = 180.0  # the guard "tunnel_settled": a tunnel up for less than this is still connecting
+# Day 37: the VPN's tunnel changes (SELF-HEALING.md "Still open" 2). Gluetun recreates tun0 on every reconnect, so a
+# new tun0 ifindex within one Gluetun start is a new tunnel (a new start is not: #531 review 3). Read from the host's
+# /proc (Gluetun's PID from `docker inspect`, then its network namespace's /proc/PID/net/igmp), never `docker exec`
+# into Gluetun (#528 m1).
+PROC = Path("/proc")
+VPN_TUNNEL_KEEP = 86400.0  # seconds of tunnel changes kept in vpn-tunnel.json
+VPN_STORM_SPAN = 3600.0  # the signal vpn_tunnel_changes_1h counts changes in this span
+# Gluetun's VPN_INTERFACE (its default, tun0, for OpenVPN and WireGuard alike). An install that renames it sets the same
+# name here in helper.env, or the VPN connection row reads "down" and hides (#531 review nit). Never read from
+# Gluetun's own environment: that holds the VPN's keys.
+# A name Linux allows (15 characters at most) or tun0, with a journal line: a typo isn't silent (desk nit). Set below.
 EVENTS_KEPT = 200
 SNAPSHOT_TTL = 5.0  # seconds a snapshot is reused (the Health page asks every 30 s per open tab)
 RECHECK_REUSE = 60.0  # "Check again" measures afresh at most this often (desk review S4)
@@ -112,15 +314,44 @@ REQUEST_DEADLINE = 3.0  # seconds a client has to send its whole request
 # Desk review B1, lead decision 2026-12-04: the VPN stack's restarts are a person's Fix it on a broken row only. The
 # helper checks "broken" itself (Host.downloads_broken / vpn_broken), whatever the app says, and no rule may name them.
 NEEDS_BROKEN = {"restart-downloads": "downloads_broken", "restart-vpn": "vpn_broken"}
+# Day 37 (desk review of fbcebcbc, M1): the VPN stack's Fix it buttons are OFF unless the helper's unit sets
+# CLEARSTREAM_HELPER_VPN_FIXES=1 (helper.env, written by install.sh on a yes). Production never sets it: its rule is
+# that nothing but the qBittorrent watchdog or the owner touches Gluetun and what lives in its network. Off, the
+# helper answers "not_configured" before any reading or cap, and its snapshot lists them in "fixes_off" so the
+# Health page offers no button and says what to do instead.
+VPN_FIXES_ENV = "CLEARSTREAM_HELPER_VPN_FIXES"
+
+
+def vpn_fixes_on() -> bool:
+    return os.environ.get(VPN_FIXES_ENV, "").strip() == "1"
+
+
+def fixes_off() -> list[str]:
+    return [] if vpn_fixes_on() else list(VPN_OPT_IN)
+
+
 BROKEN_STATES = ("exited", "dead", "restarting", "paused")  # a container read as one of these is broken
 PRESS_INSPECT_WAIT = 4.0  # seconds a press's own docker inspect may take (inside the app's 5 s wait, re-review nit)
 QBIT_CHECKS_NEEDED = 3  # the qBittorrent watchdog's own threshold (deployment/qbit-watchdog CHECKS_NEEDED)
 QBIT_FRESH = 120.0  # its timer runs every minute: a `bad` file older than two runs is not trusted (re-review S-B)
+# Day 37 (b; docs/SELF-HEALING.md "qBittorrent's watchdog in the helper", the lead's approval): where the VPN fixes are
+# on, the helper's watchdog runs deployment/qbit-watchdog's rules itself, with its own caps, log and alerts. Signals:
+# qBittorrent's network as the app reads it (qbit-network.json beside its database: the helper never holds
+# qBittorrent's password), the VPN's tunnel changes (Host.vpn_tunnel), and qBittorrent left in the network of a Gluetun
+# that has since restarted. Guard: the container's own egress (only possible through the VPN). One runner: the helper
+# marks ``helper-owns`` in the timer's folder each run; that timer, seeing it fresh, marks ``deferred`` and exits; the
+# helper acts only while the timer is off or ``deferred`` is fresh. Production (no VPN fixes) marks nothing.
+QBIT_ACTION = "restart-stuck-downloads"
+QBIT_NETWORK_FILE = "qbit-network.json"  # app/healthnotes.py writes it once a minute
+QBIT_NETWORK_FRESH = 150.0  # seconds: an older file is not trusted (the app writes every 60 s)
+QBIT_TIMER = "clearstream-qbit-watchdog.timer"
+QBIT_HANDSHAKE_FRESH = 180.0  # seconds a ``helper-owns`` or ``deferred`` mark counts (each is touched every minute)
+EGRESS_URL = "https://1.1.1.1/cdn-cgi/trace"  # deployment/qbit-watchdog's EGRESS_URL
 # The read-only actions: answered at once, no cap. job-status (re-review S-D): a connector action's outcome by its id.
 MEASURING = ("status", "recheck", "job-status")
 JOBS_KEPT = 20
 WATCHDOG_ACTIONS = ("restart-outside-access", "prune-build-cache", "alert",  # the only actions a rule may name
-                    "start-exited-container")
+                    "start-exited-container", QBIT_ACTION)
 # Day 31 (docs/SELF-HEALING.md "start-exited-container, its limits"; lead decision 2026-12-04, an allowlist change in
 # SECURITY.md): a container the Docker
 # daemon couldn't start because a bind source was missing (a media drive late at boot, with `create_host_path: false`)
@@ -129,8 +360,15 @@ WATCHDOG_ACTIONS = ("restart-outside-access", "prune-build-cache", "alert",  # t
 # moment it acts (Host.start_exited). Only the app and qBittorrent, one container per rule (the rule's ``container``,
 # review S1); qBittorrent only while Gluetun runs healthy (it lives in Gluetun's network namespace). Gluetun and
 # Bitmagnet are never started or restarted here: they stay a person's Fix it on a broken row (desk review B1).
-WATCHDOG_STARTS = {"start-exited-container": ("started what a late drive had kept from starting", True, False)}
-STARTABLE = (APP, QBIT)
+WATCHDOG_STARTS = {"start-exited-container": ("started what a late drive had kept from starting", True, False),
+                   # day 37 (b): the watchdog's own, never the socket's; only with the VPN fixes on (Host.restart)
+                   QBIT_ACTION: ("restarted downloads", True, False)}
+# Day 37 (desk review of fbcebcbc, minor 4): the engine too. Production's engine binds the media drive's downloads
+# folder (a long-syntax bind, which Docker never creates) and lives in Gluetun's network namespace
+# (`docker inspect clearstream-engine`, read-only, 2026-12-09), so a late drive or a reboot that starts it before
+# Gluetun leaves it Exited exactly as qBittorrent; without it Get & play loses its fast starts until someone notices.
+# The same conditions as qBittorrent: only `docker start`, only once its cause is gone, Gluetun running healthy.
+STARTABLE = (APP, QBIT, ENGINE)
 # The soak's reboot-order (lead decision 2026-12-04): qBittorrent started before Gluetun fails with this and stays
 # Exited; once Gluetun runs healthy, starting it is all it needs (qBittorrent only, the same caps).
 # Docker 29 (production's 29.0.4; the Jetson soak's 29.6.2) says "cannot join network namespace of a non running
@@ -153,6 +391,14 @@ ACTIONS: dict[str, tuple[str, bool, bool]] = {
     "prune-build-cache": ("cleared old build files", False, False),
     "clean-up": ("cleaned up old test files and images", False, False),  # day 31: disk tier 2, a person's press only
 }
+# The container each restart action restarts (Host.restart runs exactly these).
+ACTION_TARGET = {"restart-app": APP, "restart-engine": ENGINE, "restart-downloads": QBIT, "restart-vpn": GLUETUN}
+# #528 review M-A: EVERY action restarting Gluetun or a container in its network (IN_VPN_NETNS), the engine
+# included, is behind the switch: derived, so a new one can't be left out.
+VPN_STACK_FIXES = tuple(a for a, c in ACTION_TARGET.items() if c == GLUETUN or c in IN_VPN_NETNS)
+# #528 review m1 (lead decision): Switch (apply-vpn) recreates gluetun and qBittorrent, so it needs the same opt-in
+# (connector_actions.py refuses it too, and reads gluetun's key only with it on).
+VPN_OPT_IN = (*VPN_STACK_FIXES, "apply-vpn")
 # Parameters (day 30, the shape the Connectors team's actions will use; SECURITY.md "Day 30: the host helper"): an
 # action takes parameters only if PARAMS declares them, each checked by one of the validators below. A request's
 # "params" must name exactly the declared ones, and Host.restart gets only the validated values (a Path, a choice, a
@@ -276,8 +522,27 @@ WATCH_ONLY = {"alert": ("sent the owner an alert", False, False)}
 UNITS = (TUNNEL_UNIT, "clearstream-beta-nightly.service")  # the units a rule may read the state of
 
 
+# #547 review nit 1: `clean-up-plan`'s stdout is its JSON only, so its log lines (an import-time one included) go to
+# stderr. Every other command logs to stdout, the unit's journal.
+_PLAN_RUN = __name__ == "__main__" and sys.argv[1:2] == ["clean-up-plan"]
+
+
 def log(message: str) -> None:
-    print(f"clearstream-helper: {message}", flush=True)  # the unit's journal
+    print(f"clearstream-helper: {message}", flush=True, file=sys.stderr if _PLAN_RUN else sys.stdout)
+
+
+def vpn_interface(raw: str | None) -> str:
+    """CLEARSTREAM_HELPER_VPN_INTERFACE, checked: a bad name is logged and tun0 used instead."""
+    name = (raw or "").strip()
+    if not name:
+        return "tun0"
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
+        return name
+    log(f"CLEARSTREAM_HELPER_VPN_INTERFACE {name[:40]!r} isn't an interface name; reading tun0")
+    return "tun0"
+
+
+VPN_INTERFACE = vpn_interface(os.environ.get("CLEARSTREAM_HELPER_VPN_INTERFACE"))
 
 
 class Runner:
@@ -312,12 +577,26 @@ class Runner:
             return None
         return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
 
+    def device(self, path: str) -> int | None:
+        """The disk a path is on (st_dev), so the app can tell Docker's disk from its films drive (#552 r3)."""
+        try:
+            return os.stat(path).st_dev
+        except OSError:
+            return None
+
     def first_mb(self, base: str) -> float | None:  # the module's first_mb, here so tests fake it
         return first_mb(base)
 
     def notify(self, title: str, text: str) -> None:
         if NOTIFY.exists():
             self.run([NODE, str(NOTIFY), "--title", title, text], timeout=30)
+
+
+def _read_at(folder: int, name: str) -> str:
+    """A small text file under an open directory handle (the tunnel signal's /proc/PID reads)."""
+    handle = os.open(name, os.O_RDONLY, dir_fd=folder)
+    with os.fdopen(handle, encoding="utf-8", errors="replace") as file:
+        return file.read(1 << 20)
 
 
 class Store:
@@ -328,10 +607,11 @@ class Store:
         self.root = root
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    def lock(self, wait: float | None = None) -> Any:
+    def lock(self, wait: float | None = None, create: bool = True) -> Any:
         """The state lock. ``wait`` (the socket's): give up after that many seconds with ``Busy``, so a press never
-        queues behind the watchdog's action while the app has already stopped waiting (desk review S2)."""
-        handle = open(self.root / "lock", "a")  # noqa: SIM115 - closed by the caller's ``with``
+        queues behind the watchdog's action while the app has already stopped waiting (desk review S2).
+        ``create=False`` (the dry run): FileNotFoundError rather than make the lock file."""
+        handle = open(self.root / "lock", "a" if create else "r")  # noqa: SIM115 - closed by the caller's ``with``
         if wait is None:
             fcntl.flock(handle, fcntl.LOCK_EX)
             return handle
@@ -396,9 +676,9 @@ def event(by: str, action: str, ok: bool, why: str, now: float) -> dict[str, Any
 
 class Limits:
     """The socket's caps: one of each non-measuring action per ACTION_COOLDOWN (connectors too), RESTARTS_PER_HOUR
-    pressed restarts an hour. Re-review S-C: the watchdog keeps its own caps (each rule's ``per_hour`` and
-    ``cooldown``), so presses can never use up its slots; its actions still note ``last`` here, so a press right after
-    one waits the cool-down."""
+    pressed actions an hour (day 37: every non-measuring action counts, prune and clean-up included). Re-review S-C:
+    the watchdog keeps its own caps (each rule's ``per_hour`` and ``cooldown``), so presses can never use up its
+    slots; its actions still note ``last`` here, so a press right after one waits the cool-down."""
 
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -411,14 +691,14 @@ class Limits:
         if now - last < ACTION_COOLDOWN:
             return f"done {int(now - last)} s ago; try again in {int(ACTION_COOLDOWN - (now - last)) + 1} s"
         recent = [t for t in data.get("restarts", []) if now - float(t) < 3600]
-        if ACTIONS[action][1] and len(recent) >= RESTARTS_PER_HOUR:
-            return f"{RESTARTS_PER_HOUR} restarts in the last hour already; ask the lead"
+        if len(recent) >= RESTARTS_PER_HOUR:  # day 37: every action, not only restarts (a prune or a clean-up too)
+            return f"{RESTARTS_PER_HOUR} fixes in the last hour already; try again in an hour"
         return None
 
     def note(self, action: str, now: float, counted: bool = True) -> None:
         data = self.store.read("limits.json")
         data.setdefault("last", {})[action] = now
-        if counted and ACTIONS.get(action, ("", False, False))[1]:
+        if counted and action not in MEASURING and action not in WATCH_ONLY:
             data["restarts"] = [t for t in data.get("restarts", []) if now - float(t) < 3600] + [now]
         self.store.write("limits.json", data)
 
@@ -431,6 +711,57 @@ def size_bytes(text: str) -> int:
     """``docker system df``'s "2.152GB" or "3.215GB (63%)" as bytes (0 when it isn't a size)."""
     found = _SIZE.search(text or "")
     return int(float(found.group(1)) * _UNITS.get(found.group(2), 1)) if found else 0
+
+
+def prune_reclaimed(out: str) -> int:
+    """`docker builder prune`'s last line, "Total:\t1.2GB", as bytes: what the prune freed (0 when it says nothing)."""
+    totals = [line for line in (out or "").splitlines() if line.strip().lower().startswith("total")]
+    return size_bytes(totals[-1].split(":", 1)[-1]) if totals else 0
+
+
+CACHE_PRUNE_AGE = 48 * 3600.0  # the prune's --filter until=48h (Host.restart "prune-build-cache")
+
+
+def _cache_used(text: Any) -> float | None:
+    """`docker system df -v`'s "2026-09-09 20:58:25.847740873 +0000 UTC" as a Unix time; None when unreadable."""
+    try:
+        base, zone = str(text).split(".")[0], str(text).split(" ")[2]
+        return datetime.datetime.strptime(f"{base} {zone}", "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except (IndexError, ValueError):
+        return None
+
+
+def prunable_cache(out: str, now: float) -> int:
+    """Day 37 (desk, production 12-09): the bytes the prune can free, from ``docker system df -v``'s build cache
+    records. Docker's "Reclaimable" (1.727 GB) counts every record no image shares, but the prune freed 0 B: each
+    record older than 48 h had a newer child, and BuildKit removes a record only once its children are gone. So a
+    record counts only when it is unshared, not in use, last used 48 h or more ago (an unreadable time: not), and
+    every record built on it counts too. Anything unreadable counts nothing."""
+    try:
+        records = json.loads(out or "[]")
+    except ValueError:
+        return 0
+    if not isinstance(records, list):
+        return 0
+    rows = {str(r.get("ID")): r for r in records if isinstance(r, dict) and r.get("ID")}
+    children: dict[str, list[str]] = {}
+    for rid, r in rows.items():
+        for parent in str(r.get("Parent") or "").split(","):
+            if parent.strip():
+                children.setdefault(parent.strip(), []).append(rid)
+
+    def old_enough(r: dict[str, Any]) -> bool:
+        used = _cache_used(r.get("LastUsedAt") or r.get("CreatedAt"))
+        return used is not None and now - used >= CACHE_PRUNE_AGE
+
+    goes = {rid for rid, r in rows.items() if str(r.get("Shared")).lower() == "false"
+            and str(r.get("InUse")).lower() == "false" and old_enough(r)}
+    changed = True
+    while changed:  # a record stays only while every record built on it goes too (no recursion: chains run long)
+        stays = {rid for rid in goes if any(c not in goes for c in children.get(rid, []))}
+        goes -= stays
+        changed = bool(stays)
+    return sum(size_bytes(str(rows[rid].get("Size") or "")) for rid in goes)
 
 
 def parse_started(text: str) -> float | None:
@@ -510,6 +841,14 @@ def first_mb(base: str, *, timeout: float = PROBE_TIMEOUT) -> float | None:
     return None  # under PROBE_MIN_BYTES in all: too little to time
 
 
+def _rollback_time(stamp: re.Match[str]) -> float | None:
+    """The UTC time in a rollback tag's name ("20261208T060942Z"); None when it isn't a real time."""
+    try:
+        return float(calendar.timegm(time.strptime(stamp.group(1) + stamp.group(2).ljust(6, "0"), "%Y%m%d%H%M%S")))
+    except ValueError:
+        return None
+
+
 class Host:
     """What the helper measures and does on the host, through ``Runner``: tests pass a fake runner."""
 
@@ -518,9 +857,15 @@ class Host:
         self.runner = runner or Runner()
         self.store = store or Store()
         self.clock, self.monotonic = clock, monotonic
-        self._snapshot: tuple[float, dict[str, Any]] | None = None
+        self._snapshot: tuple[float, dict[str, Any], bool] | None = None  # (when, snapshot, quick)
         self._disk: tuple[float, dict[str, Any]] | None = None
         self._measuring = threading.Lock()
+        self._slow_guard = threading.Lock()
+        self._slow_thread: threading.Thread | None = None  # the background refresh of the slow figures, if running
+        # #547 review Minor 2: bumped by a Clean up press and a prune; a background reading taken before either never
+        # overwrites what they saved (it would advertise bytes already freed)
+        self._generation = 0
+        self._saving = threading.Lock()
 
     # ----- measuring
     def containers(self, timeout: float = 15.0) -> dict[str, dict[str, Any]]:
@@ -557,6 +902,69 @@ class Host:
         return {"active": active, "since": since, "connections": tunnel_connections(self.runner.get(TUNNEL_METRICS)),
                 "zero_since": (watch.get("outside-access") or {}).get("first_bad"), "present": present}
 
+    def _tunnel_generation(self) -> str | None:
+        """Gluetun's current tunnel as "STARTED#IFINDEX"; "down": Gluetun isn't running or has no tun0; None: can't
+        tell (no Gluetun container, Docker didn't answer, or the PID isn't Gluetun's in this host's /proc, as under a
+        Docker-in-Docker engine whose PIDs are its own)."""
+        rc, out = self.runner.run(["docker", "inspect", "--format", "{{.State.Pid}}|{{.State.StartedAt}}", GLUETUN],
+                                  timeout=10)
+        parts = out.strip().split("|")
+        # isdecimal and isascii (#531 review nit): isdigit takes "²", which int() refuses
+        if rc != 0 or len(parts) != 2 or not (parts[0].isdecimal() and parts[0].isascii()) or not parts[1].strip():
+            return None
+        pid, started = int(parts[0]), parts[1].strip()
+        if pid <= 0:
+            return "down"
+        try:  # one directory handle for both reads, so both are of the same process (#531 review nit)
+            folder = os.open(PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return None  # gone between the inspect and here, or no such /proc
+        try:
+            if not _read_at(folder, "comm").startswith("gluetun"):
+                return None
+            igmp = _read_at(folder, "net/igmp")
+        except OSError:
+            return None
+        finally:
+            os.close(folder)
+        found = re.search(rf"^(\d+)\s+{re.escape(VPN_INTERFACE)}(?=[\s:])", igmp, re.M)  # 10+ chars: "name:"
+        return f"{started}#{found.group(1)}" if found else "down"
+
+    def vpn_tunnel(self) -> dict[str, Any]:
+        """The VPN tunnel's state and how many new tunnels came in the last hour, sampled each watchdog run (a minute
+        apart, so two reconnects inside one minute count once). The first tunnel seen, and the same tunnel back after
+        "down", are no change. So is the first tunnel of a new Gluetun start (the lead, #531 review 3): a deploy, a
+        Switch or a reboot recreates Gluetun on purpose. Only tunnels within one container start count, so a crash
+        loop sends no phone alert (no rule watches Gluetun's health; the Health page's Downloads row shows it).
+        Kept in vpn-tunnel.json: the times of new tunnels, and the current tunnel's identity (Gluetun's start time
+        and the interface's number). "changes_1h" is None while it can't tell."""
+        now, gen = self.clock(), self._tunnel_generation()
+        data = self.store.read("vpn-tunnel.json")
+        changes = [t for t in data.get("changes", []) if isinstance(t, int | float) and 0 <= now - t <= VPN_TUNNEL_KEEP]
+        last = data.get("last") if isinstance(data.get("last"), str) else None
+        if gen not in (None, "down"):
+            if last is not None and gen != last and gen.rpartition("#")[0] == last.rpartition("#")[0]:
+                changes.append(now)
+            last = gen
+        state = None if gen is None else "down" if gen == "down" else "up"
+        self.store.write("vpn-tunnel.json", {"at": now, "state": state, "last": last, "changes": changes})
+        return self._tunnel_summary({"at": now, "state": state, "changes": changes})
+
+    def _tunnel_summary(self, data: dict[str, Any]) -> dict[str, Any]:
+        now, changes = self.clock(), [t for t in data.get("changes", []) if isinstance(t, int | float)]
+        return {"state": data.get("state"), "at": data.get("at"),
+                "changes_1h": None if data.get("state") is None
+                else sum(1 for t in changes if 0 <= now - t < VPN_STORM_SPAN),
+                "last_change": max(changes) if changes else None}
+
+    def vpn_tunnel_saved(self) -> dict[str, Any] | None:
+        """The watchdog's last tunnel reading, for the Health page (nothing measured; None before any, or when it
+        is over 10 minutes old: the watchdog isn't running)."""
+        data = self.store.read("vpn-tunnel.json")
+        if not isinstance(data.get("at"), int | float) or not 0 <= self.clock() - data["at"] <= 600:
+            return None
+        return self._tunnel_summary(data)
+
     def tailscale(self) -> dict[str, Any]:
         """The host's own tailscaled. "present": its CLI runs (125: not installed); "dns": the node's name."""
         rc, out = self.runner.run(["tailscale", "status", "--json"], timeout=10)
@@ -572,28 +980,67 @@ class Host:
         """Free and total bytes of Docker's disk (statvfs: cheap, asked every minute by the disk rule)."""
         return self.runner.disk("/var/lib/docker") or self.runner.disk("/")
 
-    def build_cache(self) -> int:
-        """Reclaimable build cache in bytes. `docker system df` walks it, so a reading is kept with its time in the
-        state folder and reused for DISK_TTL: each watchdog run is a new process (desk review S3)."""
+    def docker_device(self) -> int | None:
+        """Docker's disk as a device number (st_dev of the path docker_disk measured). #552 r3, the lead: two disks of
+        one size are two disks, so the app matches the films drive by this, never by size. Unknown: None (the app
+        then treats them as two disks, the safe side)."""
+        device = getattr(self.runner, "device", None)
+        if device is None:
+            return None
+        return device("/var/lib/docker") if self.runner.disk("/var/lib/docker") else device("/")
+
+    def build_cache(self, quick: bool = False, gen: int | None = None) -> int | None:
+        """The build cache the prune (``docker builder prune --filter until=48h``) can free, in bytes
+        (``prunable_cache``). `docker system df -v` walks it, so a reading is kept with its time in the state folder
+        and reused for DISK_TTL: each watchdog run is a new process (desk review S3). Unreadable: 0 (nothing is
+        promised or pruned on a guess). ``quick`` (a status call): the last reading at any age, or None when there is
+        none yet (#547 review Minor 2: not measured is not 0), measured again in the background. ``gen``: the
+        background pass's generation; its reading isn't saved once a press or a prune came after it started."""
         kept = self.store.read("disk.json")
         if isinstance(kept.get("at"), int | float) and 0 <= self.clock() - kept["at"] < DISK_TTL:
             return int(kept.get("build_cache") or 0)
-        _, out = self.runner.run(["docker", "system", "df", "--format", "{{.Type}}|{{.Size}}|{{.Reclaimable}}"],
-                                 timeout=60)
-        cache = next((line.split("|") for line in out.splitlines() if line.startswith("Build Cache|")), None)
-        found = size_bytes(cache[2]) if cache and len(cache) > 2 else 0
-        self.store.write("disk.json", {"at": self.clock(), "build_cache": found})
+        if quick:
+            self.refresh_slow_later()
+            return int(kept.get("build_cache") or 0) if isinstance(kept.get("at"), int | float) else None
+        rc, out = self.runner.run(["docker", "system", "df", "-v", "--format", "{{json .BuildCache}}"], timeout=60)
+        found = prunable_cache(out, self.clock()) if rc == 0 else 0
+        self._save("disk.json", {"at": self.clock(), "build_cache": found}, gen)
         return found
 
+    def _save(self, name: str, data: dict[str, Any], gen: int | None) -> None:
+        """Saves a reading, unless it is a background one (``gen``) taken before a press or a prune since."""
+        with self._saving:
+            if gen is None or gen == self._generation:
+                self.store.write(name, data)
+
+    def _forget(self, name: str) -> None:
+        """A press or a prune: what was saved is gone, and so is any background reading still being taken."""
+        with self._saving:
+            self._generation += 1
+            self.store.write(name, {})
+
     # ----- disk tier 2: "Clean up" (day 31)
-    def _walk(self, path: Path) -> tuple[float, int] | None:
-        """(newest mtime, bytes) of a folder, never following links; None past WALK_LIMIT entries, or when the folder
-        went meanwhile (left alone; #382 review S2: a folder removed after the glob never fails the dry run)."""
+    def _walk(self, path: Path, locked: set[tuple[int, int, int]] | None = None) -> tuple[float, int] | None:
+        """(newest mtime, bytes) of a folder, never following links; None past WALK_LIMIT entries, when the folder
+        went meanwhile (left alone; #382 review S2: a folder removed after the glob never fails the dry run), or when
+        ``locked`` names any entry in it (day 37: a held lock keeps the folder)."""
+        def held(st: os.stat_result) -> bool:
+            return locked is not None and (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in locked
+
         try:
-            newest, size, seen = os.lstat(path).st_mtime, 0, 0
+            top = os.lstat(path)
         except OSError:
             return None
-        for root, dirs, files in os.walk(path, followlinks=False):
+        if held(top):
+            return None
+        newest, size, seen, broke = top.st_mtime, 0, 0, []
+        base = len(path.parts)
+        # Day 37 (the desk's marker review): an unreadable folder anywhere keeps it (m3: os.walk skipped it silently,
+        # and removal then stopped half-way); so does one more than MAX_DEPTH levels down (m4) or an entry on another
+        # device (M1: a mount inside is never walked into or removed through).
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=broke.append):
+            if broke or len(Path(root).parts) - base >= MAX_DEPTH:
+                return None
             for name in dirs + files:
                 seen += 1
                 if seen > WALK_LIMIT:
@@ -602,54 +1049,160 @@ class Host:
                     st = os.lstat(os.path.join(root, name))
                 except OSError:
                     continue
+                if held(st) or st.st_dev != top.st_dev:
+                    return None
                 newest = max(newest, st.st_mtime)
                 if stat.S_ISREG(st.st_mode):
                     size += st.st_size
-        return newest, size
+        return None if broke else (newest, size)
 
     def _busy_paths(self) -> list[str]:
-        """Where this user's processes sit (their working folders): a folder holding one is never removed."""
+        """Where this user's processes sit or hold a file open (working folder, open files, mapped files): a folder
+        holding one is never removed. Day 37 (the lead): an open handle keeps a folder, not only a working folder."""
         found = []
         for pid in os.listdir("/proc"):
-            if pid.isdigit():
-                try:
-                    found.append(os.readlink(f"/proc/{pid}/cwd"))
-                except OSError:
-                    continue
+            if not pid.isdigit():
+                continue
+            with contextlib.suppress(OSError):
+                found.append(os.readlink(f"/proc/{pid}/cwd"))
+            try:
+                fds = os.listdir(f"/proc/{pid}/fd")
+            except OSError:
+                fds = []
+            for fd in fds:
+                with contextlib.suppress(OSError):
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                    if target.startswith("/"):
+                        found.append(target.removesuffix(" (deleted)"))
+            with contextlib.suppress(OSError, UnicodeDecodeError), open(f"/proc/{pid}/maps", encoding="utf-8") as maps:
+                for line in maps:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6 and parts[5].startswith("/"):
+                        found.append(parts[5].strip().removesuffix(" (deleted)"))
         return found
 
-    def _stale_folders(self) -> list[tuple[Path, int]]:
-        now, busy, out = self.clock(), self._busy_paths(), []
-        rc, names = self.runner.run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=15)
-        containers = set(names.split())
-        candidates = [p for pattern in (*SHM_DIRS, *SHM_FILES) for p in sorted(SHM.glob(pattern))]
-        # #382 review S1: fails closed: without Docker's list of containers no sandbox folder counts as abandoned
-        if rc == 0 and SBX_ROOT.is_dir() and not SBX_ROOT.is_symlink():
+    def _locked_inodes(self) -> set[tuple[int, int, int]] | None:
+        """(major, minor, inode) of every file with a lock held on it now (flock, POSIX or OFD, from /proc/locks): a
+        folder holding one is never removed. None when /proc/locks can't be read: Clean up then removes no folder."""
+        found: set[tuple[int, int, int]] = set()
+        try:
+            text = Path(LOCKS_FILE).read_text()
+        except (OSError, UnicodeDecodeError):
+            return None
+        for line in text.splitlines():
+            m = re.search(r"\b([0-9a-f]+):([0-9a-f]+):(\d+) ", line)
+            if m and "->" not in line:  # a waiter ("1: -> FLOCK ...") holds nothing yet
+                found.add((int(m.group(1), 16), int(m.group(2), 16), int(m.group(3))))
+        return found
+
+    def _shm_candidates(self, containers: set[str] | None) -> list[Path]:
+        """The exact entries Clean up may look at: direct entries of SHM whose whole name matches SHM_DIRS, and the
+        sandbox folders directly in SBX_ROOT whose containers are all gone. ``containers`` None (Docker didn't list
+        them): no sandbox folder (#382 review S1). Never a glob. Each must still carry CLEAN_MARKER (_stale_entry)."""
+        out: list[Path] = []
+        try:
+            entries = sorted(os.listdir(SHM))
+        except OSError:
+            return out
+        for entry in entries:
+            if any(r.fullmatch(entry) for r in SHM_DIRS):
+                out.append(SHM / entry)
+        if containers is not None and SBX_ROOT.parent == SHM and SBX_ROOT.is_dir() and not SBX_ROOT.is_symlink():
+            try:
+                boxes = sorted(os.listdir(SBX_ROOT))
+            except OSError:
+                boxes = []
             # A sandbox's data folder whose containers are all gone (sandbox.sh down never ran)
-            candidates += [p for p in sorted(SBX_ROOT.iterdir())
-                           if not any(c == f"clearstream-sbx-{p.name}" or c.startswith(f"clearstream-sbx-{p.name}-")
-                                      for c in containers)]
-        for path in candidates:
+            out += [SBX_ROOT / b for b in boxes if SBX_NAME.fullmatch(b)
+                    and not any(c == f"clearstream-sbx-{b}" or c.startswith(f"clearstream-sbx-{b}-")
+                                for c in containers)]
+        return out
+
+    def _kind_ok(self, path: Path, st: os.stat_result) -> bool:
+        """The entry is still what its name promised: a folder (SHM_DIRS, or a sandbox's), the owner's own, never a
+        link, directly in SHM (or SBX_ROOT, itself directly in SHM), and marked by its creator (CLEAN_MARKER)."""
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        if path.parent == SBX_ROOT and SBX_ROOT.parent == SHM:
+            named = bool(SBX_NAME.fullmatch(path.name))
+        else:
+            named = path.parent == SHM and any(r.fullmatch(path.name) for r in SHM_DIRS)
+        return named and self._marked(path, st)
+
+    @staticmethod
+    def _marked(path: Path, st: os.stat_result) -> bool:
+        """Day 37: CLEAN_MARKER directly in the folder ``path`` (``st``, its lstat), as marker_ok requires it, read
+        through the folder opened without following a link and checked to be the same folder."""
+        try:
+            fd = os.open(path, DIR_NOFOLLOW)
+        except OSError:
+            return False
+        try:
+            here = os.fstat(fd)
+            return (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino) and marker_ok(here, fd)
+        finally:
+            os.close(fd)
+
+    def _stale_entry(self, path: Path, busy: list[str], locked: set[tuple[int, int, int]] | None = None,
+                     mounts: list[str] | None = None) -> tuple[int, int, int] | None:
+        """(device, inode, bytes) of a folder Clean up may remove now, or None: not the kind its name says or not
+        marked, a process sits in it or holds a file in it open, a lock is held on anything in it (``locked`` None:
+        the locks couldn't be read, so nothing), a mount point at or under it (#547 review M1; ``mounts`` None: the
+        mount table couldn't be read, so nothing), too big to walk, or written to in the last STALE_DAYS."""
+        if locked is None or mounts is None:
+            return None
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        if not self._kind_ok(path, st):
+            return None
+        real = os.path.realpath(path)
+        if any(b == real or b.startswith(real + os.sep) for b in busy) or mounted_inside(real, mounts):
+            return None
+        walked = self._walk(path, locked)
+        if walked is None:
+            return None
+        newest, size = walked
+        if self.clock() - newest < STALE_DAYS * 86400:
+            return None
+        return st.st_dev, st.st_ino, size
+
+    def left_alone(self) -> list[dict[str, str]]:
+        """Day 37 (the lead): every entry of Clean up's kinds, by name, that it never removes, with why: "not marked",
+        "a link", "not a folder" or "another user's". The plan lists them and a press logs them, so a production dry
+        run shows exactly what is there. A sandbox folder is listed whether or not its containers still run."""
+        out = []
+        for path in self._shm_candidates(set()):
             try:
                 st = os.lstat(path)
             except OSError:
                 continue
-            if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-                continue  # only the owner's own real files and folders
-            real = os.path.realpath(path)
-            if any(b == real or b.startswith(real + os.sep) for b in busy):
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                walked = self._walk(path)
-                if walked is None:
-                    continue
-                newest, size = walked
-            elif stat.S_ISREG(st.st_mode):
-                newest, size = st.st_mtime, st.st_size
+            if stat.S_ISLNK(st.st_mode):
+                why = "a link"
+            elif not stat.S_ISDIR(st.st_mode):
+                why = "not a folder"
+            elif st.st_uid != os.getuid():
+                why = "another user's"
+            elif not self._marked(path, st):
+                why = "not marked"
             else:
                 continue
-            if now - newest >= STALE_DAYS * 86400:
-                out.append((path, size))
+            out.append({"path": str(path), "why": why})
+        return out
+
+    def _stale_folders(self) -> list[tuple[Path, int]]:
+        return [(path, size) for path, _, _, size in self._stale_plan()]
+
+    def _stale_plan(self) -> list[tuple[Path, int, int, int]]:
+        """(exact path, device, inode, bytes) of each stale entry, from one listing of SHM and SBX_ROOT."""
+        busy, locked, mounts = self._busy_paths(), self._locked_inodes(), mount_points()
+        rc, names = self.runner.run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=15)
+        out = []
+        for path in self._shm_candidates(set(names.split()) if rc == 0 else None):
+            found = self._stale_entry(path, busy, locked, mounts)
+            if found:
+                out.append((path, *found))
         return out
 
     def _keep_names(self) -> set[str] | None:
@@ -672,16 +1225,50 @@ class Host:
             found |= {line.split("#", 1)[0].strip() for line in text.splitlines()} - {""}
         return found
 
+    def _in_use_images(self) -> set[str] | None:
+        """Day 37 M2: the image ID of every container, running or stopped, from Docker's own list (not `system df`'s
+        count): `docker ps -a -q` then `docker inspect` of those. None when either can't be read: plan no image."""
+        rc, ids = self.runner.run(["docker", "ps", "-a", "-q", "--no-trunc"], timeout=30)
+        if rc != 0:
+            return None
+        ids_list = [i for i in ids.split() if re.fullmatch(r"[0-9a-f]{12,64}", i)]
+        if not ids_list:
+            return set()
+        rc, out = self.runner.run(["docker", "inspect", "--format", "{{.Image}}", *ids_list], timeout=60)
+        found = {line.strip() for line in out.splitlines() if line.strip().startswith("sha256:")}
+        if rc != 0 or len(found) == 0:
+            return None  # containers there but no image read: can't tell which are used
+        return found
+
+    def _image_still_removable(self, iid: str, names: list[str], again: dict[str, tuple[list[str], int]]) -> bool:
+        """The moment before removing an image: in ``again`` (the plan read afresh once, right before the removals:
+        no container uses it, still not kept by the floor, the keep files or the newest-3 rollbacks), and every
+        planned tag still names this very image (read now, per tag)."""
+        if iid not in again or sorted(again[iid][0]) != sorted(names):
+            return False
+        for tag in names:
+            rc, out = self.runner.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], timeout=30)
+            if rc != 0 or out.strip() != iid:
+                return False
+        return True
+
     def _stale_images(self) -> list[tuple[list[str], int]]:
-        """(every tag of one image, bytes freed) for the images "Clean up" removes. #382 review B1: `docker system df
-        -v` lists one row per image with only one of its tags, so the tags come from `docker image ls`, and the keep
-        rules apply per image across all its tags: one kept tag keeps the image, and an image goes whole (its bytes
-        count once, when its last tag goes). Anything unreadable keeps everything (fails closed)."""
+        return [(names, size) for _, names, size in self._stale_images_by_id()]
+
+    def _stale_images_by_id(self) -> list[tuple[str, list[str], int]]:
+        """(image ID, every tag of one image, bytes freed) for the images "Clean up" removes. #382 review B1:
+        `docker system df -v` lists one row per image with only one of its tags, so the tags come from `docker image
+        ls`, and the keep rules apply per image across all its tags: one kept tag keeps the image, and an image goes
+        whole (its bytes count once, when its last tag goes). Day 37: never one a container uses (_in_use_images).
+        Anything unreadable keeps everything (fails closed)."""
         rc, out = self.runner.run(["docker", "image", "ls", "--no-trunc", "--format",
                                    "{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedAt}}"], timeout=60)
         rc2, df = self.runner.run(["docker", "system", "df", "-v", "--format", "{{json .Images}}"], timeout=60)
         if rc != 0 or rc2 != 0:
             return []
+        in_use = self._in_use_images()
+        if in_use is None:
+            return []  # day 37 M2: which images containers use can't be read: plan none
         try:
             usage = {str(i.get("ID")): i for i in json.loads(df or "[]")}
         except ValueError:
@@ -712,61 +1299,113 @@ class Host:
                         kept.add(iid)
                     else:
                         rollbacks.append((stamp.group(1) + stamp.group(2).ljust(6, "0"), iid))
+                        made = _rollback_time(stamp)
+                        if made is None or (now - made) / 86400 < ROLLBACK_DAYS:  # a time it can't read: kept
+                            kept.add(iid)
             kept |= {iid for _, iid in sorted(rollbacks, reverse=True)[:KEEP_ROLLBACKS]}
         out_plan = []
         for iid, ts in tags.items():
             row = usage.get(iid)
-            if iid in kept or row is None or str(row.get("Containers", "0")) not in ("0", ""):
-                continue  # a kept rollback, an image Docker gave no usage for, or one a container uses
+            if iid in kept or iid in in_use or row is None or str(row.get("Containers", "0")) not in ("0", ""):
+                continue  # a kept rollback, one a container uses (either reading), or one Docker gave no usage for
             if any(r not in IMAGE_REPOS for r, _, _ in ts):
                 continue  # also another project's
             if any(f"{r}:{t}" in keep or t in keep or t == "local"
                    or (now - c) / 86400 < (RELEASE_DAYS if t.startswith("release-") else IMAGE_DAYS) for r, t, c in ts):
                 continue
-            out_plan.append(([f"{r}:{t}" for r, t, _ in ts], size_bytes(str(row.get("UniqueSize", "")))))
+            out_plan.append((iid, [f"{r}:{t}" for r, t, _ in ts], size_bytes(str(row.get("UniqueSize", "")))))
         return out_plan
 
-    def _cleanup_or_none(self) -> dict[str, Any] | None:
+    def _cleanup_or_none(self, quick: bool = False, gen: int | None = None) -> dict[str, Any] | None:
         """#382 review S2: the dry run's own failure is the snapshot's "cleanup": None (Clean up says it can't work
-        out right now), never a failed status that blanks the whole Health page."""
+        out right now), never a failed status that blanks the whole Health page. #547 review Minor 2: a failure is
+        saved too, so a status after a failing background dry run says so instead of serving an old figure; and
+        "measuring" (not None) while there is no figure yet."""
         try:
-            return self.cleanup_summary()
+            return self.cleanup_summary(quick, gen)
+        except LookupError:
+            return {"measuring": True}  # quick, and no figure yet (refresh_slow_later is measuring it)
         except Exception as exc:  # noqa: BLE001 - any failure of the dry run stays inside it
             log(f"clean-up dry run failed: {type(exc).__name__}")
+            self._save("cleanup.json", {"failed": self.clock()}, gen)
             return None
 
-    def cleanup_summary(self) -> dict[str, Any]:
+    def cleanup_summary(self, quick: bool = False, gen: int | None = None) -> dict[str, Any]:
         """The dry run for the Health card ("Can free 4.2 GB · Clean up"): what Clean up would free, measured at most
-        every CLEANUP_TTL s and kept in cleanup.json."""
+        every CLEANUP_TTL s and kept in cleanup.json. ``quick`` (a status call): the last figure under
+        CLEANUP_STALE s old, measured again in the background; none, or too old: LookupError ("measuring"); the last
+        dry run failed: RuntimeError (the failure words)."""
         kept = self.store.read("cleanup.json")
-        if isinstance(kept.get("at"), int | float) and 0 <= self.clock() - kept["at"] < CLEANUP_TTL:
+        at = kept.get("at") if isinstance(kept.get("at"), int | float) else None
+        if at is not None and 0 <= self.clock() - at < CLEANUP_TTL:
             return kept
+        if quick:
+            self.refresh_slow_later()
+            if at is not None and 0 <= self.clock() - at < CLEANUP_STALE:
+                return kept
+            if "failed" in kept:
+                raise RuntimeError("the last dry run failed")
+            raise LookupError("no dry run yet")
         folders, images = self._stale_folders(), self._stale_images()
-        cache = self.build_cache()
+        cache = self.build_cache(gen=gen) or 0
         found = {"at": self.clock(), "bytes": sum(s for _, s in folders) + sum(s for _, s in images) + cache,
                  "folders": len(folders), "images": len(images), "build_cache": cache}
-        self.store.write("cleanup.json", found)
+        self._save("cleanup.json", found, gen)
         return found
 
     def clean_up(self) -> tuple[bool, str]:
         """Clean up, by the plan measured now: the stale folders and files, the stale image tags (by tag, never
         forced), build cache older than 48 h."""
-        folders, images = self._stale_folders(), self._stale_images()
-        freed, failed = 0, 0
-        for path, size in folders:
-            try:  # re-checked at the last moment: still the owner's, not a link, under /dev/shm, and still stale
-                st = os.lstat(path)
-                if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or SHM not in path.parents:
+        refused = clean_roots_refusal()
+        if not refused and under_test() and type(self.runner).run is Runner.run:
+            refused = "a test gave it the real Docker"  # #545 review Minor 3: never a real rmi or prune from a test
+        if refused:  # day 37 (the g519a incident): fail closed, nothing removed, not even images or cache
+            return False, f"not cleaning up: {refused}"
+        roots: dict[Path, tuple[int, int]] = {}
+        for root in (SHM, SBX_ROOT):  # each folder as it is now (a real folder, never a link): removals happen in it
+            with contextlib.suppress(OSError):
+                st = os.lstat(root)
+                if stat.S_ISDIR(st.st_mode):
+                    roots[root] = (st.st_dev, st.st_ino)
+        plan, images = self._stale_plan(), self._stale_images_by_id()
+        freed, failed, gone_folders = 0, 0, 0
+        busy, locked = self._busy_paths(), self._locked_inodes()  # #528 review nit: read once for the pass
+        for path, dev, ino, size in plan:
+            # Day 37 M2: re-checked the moment before: the same entry (device and inode) at the same exact path, still
+            # the kind its name says, marked, the owner's, not a link, nobody in it or holding it open or locked, and
+            # still stale. Anything else is skipped.
+            # #547 review M1: the mount table read again for each folder, the moment before
+            again = self._stale_entry(path, busy, locked, mount_points())
+            if again is None or again[:2] != (dev, ino):
+                continue
+            if not entry_in_clean_roots(path) or path.parent not in roots:
+                continue
+            try:
+                # #545 review Minor 1: through the root opened as it was at the start of the pass (never a link), and
+                # the very entry checked in it (#528 review m2: device and inode), a folder (day 37: never a file)
+                parent = os.open(path.parent, DIR_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                held = os.fstat(parent)
+                last = os.lstat(path.name, dir_fd=parent)
+                if ((held.st_dev, held.st_ino) != roots[path.parent] or (last.st_dev, last.st_ino) != (dev, ino)
+                        or not stat.S_ISDIR(last.st_mode)):
                     continue
-                newest = (self._walk(path) or (self.clock(), 0))[0] if stat.S_ISDIR(st.st_mode) else st.st_mtime
-                if self.clock() - newest < STALE_DAYS * 86400:
-                    continue  # written to since the plan (#382 review nit)
-                shutil.rmtree(path) if stat.S_ISDIR(st.st_mode) else path.unlink()
+                remove_folder_at(parent, path.name, expect=(dev, ino))  # marker review m1: the opened folder itself
                 freed += size
+                gone_folders += 1
             except OSError:
                 failed += 1
+            finally:
+                os.close(parent)
         removed = 0
-        for names, size in images:
+        # Day 37 M2: the image plan read again right before the removals (#528 review nit: once, not per image): not
+        # used by any container (Docker's own list), still not kept; then each tag still names this very image.
+        fresh = {i: (n, size) for i, n, size in self._stale_images_by_id()} if images else {}
+        for iid, names, size in images:
+            if not self._image_still_removable(iid, names, fresh):
+                continue
             gone = 0
             for tag in names:  # by tag, never --force: an image in use refuses
                 rc, _ = self.runner.run(["docker", "rmi", tag], timeout=120)
@@ -775,14 +1414,18 @@ class Host:
             removed += gone
             if gone == len(names):
                 freed += size  # its bytes go only with its last tag
-        cache = self.build_cache()
-        rc, _ = self.runner.run(["docker", "builder", "prune", "--force", "--filter", "until=48h"], timeout=600)
+        rc, out = self.runner.run(["docker", "builder", "prune", "--force", "--filter", "until=48h"], timeout=600)
         if rc == 0:
-            freed += cache
+            freed += prune_reclaimed(out)  # day 37 (#538 review): what the prune says it reclaimed, not the estimate
         self.forget_build_cache()
-        self.store.write("cleanup.json", {})
-        why = (f"freed about {freed / 1024**3:.1f} GB: {len(folders)} old test folders and files, {removed} image "
-               f"tags, old build cache" + (f"; {failed} couldn't go" if failed else ""))
+        self._forget("cleanup.json")  # #547 review Minor 2: and a background dry run from before the press isn't saved
+        alone = self.left_alone()
+        for entry in alone:  # the lead: the result lists them too (here, in the helper's journal; the words count them)
+            log(f"clean-up left alone ({entry['why']}): {entry['path']}")
+        # the folders actually removed, not the plan's count (a folder skipped at the last check read as removed)
+        why = (f"freed about {freed / 1024**3:.1f} GB: {gone_folders} old test folders, {removed} image "
+               f"tags, old build cache" + (f"; {failed} couldn't go" if failed else "")
+               + (f"; {len(alone)} left alone (not Clean up's)" if alone else ""))
         return failed == 0 or freed > 0, why
 
     def door_probe(self) -> dict[str, Any]:
@@ -842,7 +1485,7 @@ class Host:
         return int(count) == 0
 
     def forget_build_cache(self) -> None:  # after a prune, the next reading is a fresh one
-        self.store.write("disk.json", {})
+        self._forget("disk.json")
 
     def _broken_container(self, name: str) -> str | None:
         """Re-review blocker A: broken only from a positive reading of that container (exited, dead, restarting,
@@ -862,6 +1505,12 @@ class Host:
         broken = self._broken_container(QBIT)
         if broken:
             return broken
+        if self.helper_owns_qbit():  # #541 r2 Minor 2: the timer stands aside and writes bad=0; read it ourselves
+            net = self.qbit_network()
+            down = _qbit_no_network(net)  # #545 review Minor 4: a reading without DHT or status is "can't tell"
+            if net is None or down is None:
+                raise CantTell("qBittorrent's network reading is missing, too old or incomplete")
+            return f"qBittorrent has no network (0 DHT nodes, {net['conn']})" if down else None
         path = QBIT_WATCHDOG_STATE / "bad"
         try:
             bad, age = int(path.read_text().strip() or 0), self.clock() - path.stat().st_mtime
@@ -897,7 +1546,7 @@ class Host:
         except ValueError:
             return None
         stopped = isinstance(error, str) and lines[0] in ("exited", "created")
-        if stopped and name == QBIT and NETNS_ERROR.search(error):
+        if stopped and name in IN_VPN_NETNS and NETNS_ERROR.search(error):
             return "ready"  # started before Gluetun: start_exited (and the rule's vpn_healthy) wait for Gluetun healthy
         found = MOUNT_ERROR.search(error) if stopped else None
         if found is None:
@@ -939,22 +1588,49 @@ class Host:
             return False, "not a container this rule may start"
         if self.mount_blocked(name) != "ready":
             return False, "it isn't waiting to start any more"
-        if name == QBIT:
+        if name in IN_VPN_NETNS:
             g = self.containers(timeout=PRESS_INSPECT_WAIT)[GLUETUN]
             if g["status"] != "running" or g["health"] != "healthy":
                 return False, "downloads wait for the VPN"
         rc, _ = self.runner.run(["docker", "start", name], timeout=120)
         if rc != 0:
             return False, f"docker start {name} failed (exit {rc})"
-        return True, f"started {({APP: 'Clearstream', QBIT: 'downloads'})[name]} once what it needed was back"
+        return True, (f"started {({APP: 'Clearstream', QBIT: 'downloads', ENGINE: 'fast starts'})[name]} once what it "
+                      "needed was back")
 
-    def disk(self) -> dict[str, Any]:
+    def refresh_slow_later(self) -> None:
+        """Day 37 (desk, production 20:33Z: the first status after a helper restart took 13.0 s, the next 0.03 s): the
+        two slow figures, the build cache (`docker system df -v`) and Clean up's dry run (its image list), are measured
+        on one background thread, never while a status call waits; the next status reads what it saved."""
+        def measure(gen: int) -> None:
+            try:
+                self.build_cache(gen=gen)
+                self._cleanup_or_none(gen=gen)
+            finally:
+                with self._slow_guard:
+                    self._slow_thread = None
+
+        with self._slow_guard:
+            if self._slow_thread is not None:
+                return
+            thread = threading.Thread(target=measure, args=(self._generation,), name="slow-readings", daemon=True)
+            thread.start()  # #547 review Minor 2: set only once it started (a failed start never blocks the next)
+            self._slow_thread = thread
+
+    def disk(self, quick: bool = False) -> dict[str, Any]:
+        if quick:  # statvfs now (cheap); the build cache as last measured
+            free_total = self.docker_disk()
+            # #547 round 3 (the lead): a saved reading carries its time ("cleanup" has its own "at")
+            return {"free": free_total[0] if free_total else None, "total": free_total[1] if free_total else None,
+                    "build_cache": self.build_cache(quick=True),
+                    "build_cache_at": self.store.read("disk.json").get("at")}
         now = self.monotonic()
         if self._disk and now - self._disk[0] < DISK_TTL:
             return self._disk[1]
         free_total = self.docker_disk()
         found = {"free": free_total[0] if free_total else None, "total": free_total[1] if free_total else None,
-                 "build_cache": self.build_cache()}
+                 "device": self.docker_device(), "build_cache": self.build_cache(),
+                 "build_cache_at": self.store.read("disk.json").get("at")}
         self._disk = (now, found)
         return found
 
@@ -964,36 +1640,127 @@ class Host:
         except (OSError, ValueError):
             return None
 
+    # ----- day 37 (b): qBittorrent's watchdog in the helper (QBIT_ACTION)
+    def qbit_network(self) -> dict[str, Any] | None:
+        """qBittorrent's DHT node count and connection status as the app last read them (``qbit-network.json`` beside
+        its database, 0600). None: no database named, no file, unreadable, or older than QBIT_NETWORK_FRESH."""
+        if not APP_DB:
+            return None
+        try:
+            data = json.loads(_read_small(Path(APP_DB).parent / QBIT_NETWORK_FILE, 1024))
+        except (OSError, ValueError):
+            return None
+        # #541 review 1: only the version written today; a later format is not guessed at
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1 \
+                or not isinstance(data.get("at"), int | float) \
+                or not 0 <= self.clock() - data["at"] <= QBIT_NETWORK_FRESH:
+            return None
+        dht, conn = data.get("dht"), data.get("conn")
+        return {"dht": dht if isinstance(dht, int) and not isinstance(dht, bool) else None,
+                "conn": conn if isinstance(conn, str) else None}
+
+    def qbit_egress(self) -> bool:
+        """qBittorrent's container reaches the internet (2xx/3xx). It lives behind Gluetun's firewall, so an answer
+        can only have come through the VPN: then the fault is qBittorrent's, and a restart can't send traffic outside
+        it. The only exec the helper runs, into qBittorrent, never Gluetun (#528 m1), and only for this guard."""
+        rc, out = self.runner.run(["docker", "exec", QBIT, "curl", "-s", "-m", "10", "-o", "/dev/null", "-w",
+                                   "%{http_code}", EGRESS_URL], timeout=20)
+        return rc == 0 and re.fullmatch(r"[23]\d\d", out.strip()) is not None
+
+    def qbit_timer_stands_aside(self, timer_state: str | None) -> bool:
+        """The one-runner handshake, the helper's side: deployment/qbit-watchdog's timer isn't running here, or it
+        marked ``deferred`` within QBIT_HANDSHAKE_FRESH (it saw ``helper-owns`` and exited without acting)."""
+        if timer_state is not None and timer_state not in ("active", "activating", "reloading"):
+            return True
+        try:
+            return 0 <= self.clock() - (QBIT_WATCHDOG_STATE / "deferred").stat().st_mtime <= QBIT_HANDSHAKE_FRESH
+        except OSError:
+            return False
+
+    def _note_qbit_restart(self) -> None:
+        """#541 review 4, the handback: the timer's own last-restart and 24 h restarts list learn of the helper's
+        restart, so a timer that runs again keeps its cool-down and its daily cap counts both runners'."""
+        now = int(self.clock())
+        try:
+            QBIT_WATCHDOG_STATE.mkdir(parents=True, exist_ok=True)
+            part = QBIT_WATCHDOG_STATE / "last-restart.helper"  # #541 r2 nit: atomic, the timer never reads half
+            part.write_text(f"{now}\n")
+            os.replace(part, QBIT_WATCHDOG_STATE / "last-restart")
+            with open(QBIT_WATCHDOG_STATE / "restarts", "a") as f:
+                f.write(f"{now}\n")
+        except OSError as exc:
+            log(f"can't note the restart for the qBittorrent watchdog ({type(exc).__name__})")
+
+    def qbit_restarts_today(self) -> int:
+        """#541 r2 nit: the restarts in the timer's 24 h list (``restarts``: the timer's own and, since review 4, the
+        helper's), so the helper's daily cap counts both runners' restarts, not only its own."""
+        try:
+            lines = (QBIT_WATCHDOG_STATE / "restarts").read_text().split()
+        except OSError:
+            return 0
+        now = self.clock()
+        return sum(1 for t in lines if t.isdigit() and 0 <= now - int(t) < 86400)
+
+    def helper_owns_qbit(self) -> bool:
+        """The helper marked ``helper-owns`` within QBIT_HANDSHAKE_FRESH: the timer stands aside, ``bad`` stays 0."""
+        try:
+            return 0 <= self.clock() - (QBIT_WATCHDOG_STATE / "helper-owns").stat().st_mtime <= QBIT_HANDSHAKE_FRESH
+        except OSError:
+            return False
+
+    def helper_can_watch_qbit(self) -> bool:
+        """#541 review 3: the helper takes the qBittorrent watchdog over only when it can act: the VPN fixes are on,
+        the app's database is named (install.sh writes it empty) and its network file is fresh. Otherwise it marks
+        nothing, and the timer keeps running."""
+        return vpn_fixes_on() and bool(APP_DB) and self.qbit_network() is not None
+
+    def mark_helper_owns(self) -> None:
+        """The handshake's other side: tell the timer, each watchdog run, that the helper runs these rules here."""
+        try:
+            QBIT_WATCHDOG_STATE.mkdir(parents=True, exist_ok=True)
+            (QBIT_WATCHDOG_STATE / "helper-owns").write_text(f"{int(self.clock())}\n")
+        except OSError as exc:
+            log(f"can't mark helper-owns for the qBittorrent watchdog ({type(exc).__name__})")
+
     def snapshot(self, fresh: bool = False) -> dict[str, Any]:
         """One reading at a time (desk review S4: each connection has a thread); "fresh" reuses one under
-        RECHECK_REUSE s old, so a flood of rechecks measures at most once a minute."""
+        RECHECK_REUSE s old, so a flood of rechecks measures at most once a minute. A plain status (not fresh) never
+        waits on the slow figures (refresh_slow_later); "Check again" (fresh) still measures everything."""
         with self._measuring:
             now = self.monotonic()
             age = now - self._snapshot[0] if self._snapshot else None
-            if age is not None and age < (RECHECK_REUSE if fresh else SNAPSHOT_TTL):
+            # #547 review Minor 1: "Check again" reuses only a full reading, never a status's quick one
+            reuse = age is not None and not (fresh and self._snapshot[2])  # type: ignore[index]
+            if reuse and age < (RECHECK_REUSE if fresh else SNAPSHOT_TTL):  # type: ignore[operator]
                 return self._snapshot[1]  # type: ignore[index]
             if fresh:
                 self._disk = None
                 self.forget_build_cache()
-            return self._measure(now)
+            return self._measure(now, quick=not fresh)
 
-    def _measure(self, now: float) -> dict[str, Any]:
+    def _measure(self, now: float, quick: bool = False) -> dict[str, Any]:
         events = self.store.events()
         qbit_at = self.qbit_watchdog_restart()
-        if qbit_at:
+        # #541 r2 Minor 1: the helper's own restart writes last-restart too; its event already shows it
+        if qbit_at and not any(e.get("action") == QBIT_ACTION and abs(float(e.get("at") or 0) - qbit_at) <= 120
+                               for e in events):
             events.append({"id": f"{int(qbit_at)}-qbit-watchdog", "at": qbit_at, "by": "watchdog",
                            "action": "restart-downloads", "ok": True, "words": "restarted downloads",
                            "why": "downloads had lost the network behind a working VPN"})
         snap = {"at": self.clock(), "containers": self.containers(), "tunnel": self.tunnel(),
-                "tailscale": self.tailscale(), "disk": self.disk(), "cleanup": self._cleanup_or_none(),
+                "tailscale": self.tailscale(), "disk": self.disk(quick), "cleanup": self._cleanup_or_none(quick),
                 "events": sorted(events, key=lambda e: e.get("at", 0))[-20:],
-                "jobs": self.store.read("jobs.json")}  # re-review S-D: connector actions, running and done
-        self._snapshot = (now, snap)
+                "jobs": self.store.read("jobs.json"),  # re-review S-D: connector actions, running and done
+                "fixes_off": fixes_off(),  # day 37 M1: the Health page offers no button for these
+                "vpn_tunnel": self.vpn_tunnel_saved()}  # day 37: the VPN's reconnects (the watchdog measures)
+        self._snapshot = (now, snap, quick)
         return snap
 
     # ----- doing (each one a fixed command)
     def restart(self, action: str, params: dict[str, Any] | None = None) -> tuple[bool, str]:
         """``params``: check_params's validated values only (none of today's actions takes any)."""
+        if action in VPN_OPT_IN and not vpn_fixes_on():  # day 37 M1 / #528 M-A, m1: whoever calls, never the VPN stack
+            return False, "turned off on this server"
         if action in CONNECTOR:
             if not connector_ready():
                 return False, "not set up here"
@@ -1005,20 +1772,16 @@ class Host:
                 return False, f"failed ({type(exc).__name__})"
             return bool(ok), str(words)[:200]
         run = self.runner.run
-        if action == "restart-app":
-            rc, out = run(["docker", "restart", "--time", "20", APP], timeout=120)
-        elif action == "restart-engine":
-            rc, out = run(["docker", "restart", "--time", "20", ENGINE], timeout=120)
-        elif action == "restart-downloads":
-            rc, out = run(["docker", "restart", "--time", "20", QBIT], timeout=120)
+        if action in ("restart-app", "restart-engine", "restart-downloads"):
+            rc, out = run(["docker", "restart", "--time", "20", ACTION_TARGET[action]], timeout=120)
         elif action == "restart-outside-access":
             rc, out = run(["systemctl", "--user", "restart", TUNNEL_UNIT], timeout=60)
         elif action == "restart-vpn":
-            rc, out = run(["docker", "restart", "--time", "20", GLUETUN], timeout=120)
+            rc, out = run(["docker", "restart", "--time", "20", ACTION_TARGET[action]], timeout=120)
             if rc == 0 and not self._healthy(GLUETUN, 120):
                 return False, "the VPN didn't come back healthy within 2 minutes; downloads left as they were"
             if rc == 0:
-                rc, out = run(["docker", "restart", "--time", "20", *VPN_GROUP], timeout=180)
+                rc, out = run(["docker", "restart", "--time", "20", *IN_VPN_NETNS], timeout=180)
         elif action == "prune-build-cache":
             # Build cache only (never images, so every rollback tag stays), older than 48 h: what the agents cleared
             # by hand on 12-02 (RECOVERY-20261202.md: "build cache older than 48 h (3.2 GB)").
@@ -1028,6 +1791,12 @@ class Host:
             return self.clean_up()
         elif action == "start-exited-container":
             return self.start_exited((params or {}).get("container"))
+        elif action == QBIT_ACTION:  # day 37 (b): the watchdog's own; never the socket's (not in ACTIONS)
+            if not vpn_fixes_on():
+                return False, "turned off on this server"
+            rc, out = run(["docker", "restart", "--time", "20", QBIT], timeout=120)
+            if rc == 0:
+                self._note_qbit_restart()
         else:
             return False, "not an action"
         return rc == 0, "done" if rc == 0 else f"failed (exit {rc})"
@@ -1090,6 +1859,11 @@ class Helper:
         if action == "job-status":  # re-review S-D: a connector action's outcome, polled by its id
             job = self.host.store.read("jobs.json").get(params["job"])
             return {"ok": True, "job": job} if job else {"ok": False, "error": "unknown job"}
+        if action in VPN_OPT_IN and not vpn_fixes_on():  # day 37 M1, #528 M-A and m1: before any reading or cap
+            log(f"{action} refused: the VPN stack's fixes are off here ({VPN_FIXES_ENV})")
+            return {"ok": False, "error": NOT_CONFIGURED,
+                    "words": "Restarting or switching the VPN, downloads or fast starts from here is turned off on "
+                             "this server."}
         if action in CONNECTOR and not connector_ready():  # before any cap: production says so and spends nothing
             # "not_configured": the code Connectors (#378) reads (contract test pins it); the words are for people
             return {"ok": False, "error": NOT_CONFIGURED, "words": "not set up here"}
@@ -1251,6 +2025,12 @@ class Reading:
             self._seen[name] = getattr(self.host, name)()
         return self._seen[name]
 
+    def get_flag(self, name: str) -> bool:
+        return bool(self._seen.get(f"flag:{name}"))
+
+    def set_flag(self, name: str) -> None:
+        self._seen[f"flag:{name}"] = True
+
     def mount_blocked(self, name: str) -> str | None:
         key = f"mount:{name}"
         if key not in self._seen:
@@ -1270,6 +2050,47 @@ def _gb(n: int | None) -> float | None:
     return None if n is None else n / 1024**3
 
 
+def _read_small(path: Path, limit: int) -> str:
+    """At most ``limit`` bytes of a regular file, never through a link and never blocking (#541 review 2: the app's
+    container writes that folder; a FIFO or a link to /dev/zero must not hang a run that holds the state lock)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        return os.read(fd, limit).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+
+
+def _running_since(r: Reading, name: str) -> float | None:
+    """When ``name`` started, while it runs; None otherwise or when Docker didn't say."""
+    c = r.get("containers")[name]
+    return c["since"] if c["status"] == "running" else None
+
+
+def _qbit_no_network(found: dict[str, Any] | None) -> bool | None:
+    """deployment/qbit-watchdog's test: 0 DHT nodes and not "connected". None: the app couldn't tell (no fresh file,
+    or qBittorrent didn't answer it)."""
+    if not found or found.get("dht") is None or found.get("conn") is None:
+        return None
+    return found["dht"] == 0 and found["conn"] != "connected"
+
+
+def _vpn_tunnel_new_s(r: Reading) -> float | None:
+    """Seconds since the VPN's latest new tunnel, while qBittorrent hasn't restarted since (once per tunnel)."""
+    last, since = r.get("vpn_tunnel").get("last_change"), _running_since(r, QBIT)
+    if last is None or since is None or last <= since:
+        return None
+    return r.host.clock() - last
+
+
+def _qbit_orphaned(r: Reading) -> bool | None:
+    """qBittorrent started before the Gluetun that runs now: it kept the old container's network namespace, which has
+    no network at all (deployment/qbit-watchdog, day 31). None while either start time is unknown."""
+    qbit, gluetun = _running_since(r, QBIT), _running_since(r, GLUETUN)
+    return None if qbit is None or gluetun is None else qbit < gluetun
+
+
 # What a rule may measure, by name, and the guards it may name. Each signal returns a value, or None (no answer: the
 # condition's "missing" says whether that counts as bad). A rule names only these; it can't name a command.
 SIGNALS: dict[str, Callable[[Reading, dict[str, Any]], Any]] = {
@@ -1284,6 +2105,13 @@ SIGNALS: dict[str, Callable[[Reading, dict[str, Any]], Any]] = {
     "tailnet_first_mb_s": lambda r, c: r.get("door_probe").get("tailnet"),
     # Day 31: "ready" | "waiting" | "unreadable" | "fine" (Host.mount_blocked), one of STARTABLE
     "mount_blocked": lambda r, c: r.mount_blocked(c["container"]),
+    # Day 37: new VPN tunnels in the last hour (Host.vpn_tunnel; None while it can't tell)
+    "vpn_tunnel_changes_1h": lambda r, c: r.get("vpn_tunnel")["changes_1h"],
+    # Day 37 (b): qBittorrent's watchdog (QBIT_ACTION)
+    "qbit_no_network": lambda r, c: _qbit_no_network(r.get("qbit_network")),
+    "qbit_up_s": lambda r, c: None if _running_since(r, QBIT) is None else r.host.clock() - _running_since(r, QBIT),
+    "vpn_tunnel_new_s": lambda r, c: _vpn_tunnel_new_s(r),
+    "qbit_orphaned": lambda r, c: _qbit_orphaned(r),
 }
 GUARDS: dict[str, Callable[[Reading], bool]] = {
     # Stopped on purpose, or failed (systemd's Restart=on-failure has it): not the watchdog's to start.
@@ -1300,14 +2128,31 @@ GUARDS: dict[str, Callable[[Reading], bool]] = {
     # Day 31: Gluetun runs and is healthy (qBittorrent lives in its network namespace)
     "vpn_healthy": lambda r: r.get("containers")[GLUETUN]["status"] == "running"
     and r.get("containers")[GLUETUN]["health"] == "healthy",
+    # Day 37 (b): qBittorrent's watchdog. The VPN fixes are on (helper.env); deployment/qbit-watchdog's timer stands
+    # aside (the one-runner handshake); qBittorrent's own egress works (only possible through the VPN).
+    "vpn_fixes_on": lambda r: vpn_fixes_on(),
+    "qbit_timer_retired": lambda r: r.host.qbit_timer_stands_aside(r.unit(QBIT_TIMER)),
+    "qbit_egress": lambda r: bool(r.get("qbit_egress")),
 }
 OPS: dict[str, Callable[[Any, Any], bool]] = {
     "<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
     "==": lambda a, b: a == b, "!=": lambda a, b: a != b,
 }
 RULE_KEYS = {"name", "about", "evidence", "when", "only_if", "requires", "checks", "span", "action", "cooldown",
-             "per_hour", "per_day", "container", "why", "title", "alert", "gave_up_title", "gave_up_alert"}
+             "per_hour", "per_day", "container", "why", "title", "alert", "gave_up_title", "gave_up_alert",
+             "recovered_title", "recovered_alert"}
 PER_DAY_MAX = 3  # day 31: a rule's optional per_day cap (start-exited-container: 3 a day, lead decision 2026-12-04)
+# Day 37 (desk review of fbcebcbc, minor 2): a daily cap per watchdog ACTION, across every rule that names it. A
+# Cloudflare outage with the internet up reads as "no connection" all day: outside-access alone (cool-down 15 min,
+# 2 an hour) could restart the tunnel ~48 times. Past this the watchdog says once that it stopped until tomorrow.
+ACTION_PER_DAY = {"restart-outside-access": 6, "prune-build-cache": 4, "start-exited-container": 9,
+                  QBIT_ACTION: 6}  # deployment/qbit-watchdog's DAY_CAP (#390 review S1)
+
+
+def _named(value: Any, known: Any) -> bool:
+    """``value`` is a string in ``known``. A list or an object where a name belongs is simply unknown, never a
+    TypeError (#528 r2 review nit: ``"container": [...]`` raised "unhashable" past main's ValueError)."""
+    return isinstance(value, str) and value in known
 
 
 def rule_errors(rules: Any) -> list[str]:
@@ -1315,6 +2160,7 @@ def rule_errors(rules: Any) -> list[str]:
     if not isinstance(rules, list) or not rules:
         return ["the rules file must be a non-empty list"]
     errors, names = [], set()
+    started: set[Any] = set()  # #528 review m3: one start rule per container, so its caps are the container's
     for i, rule in enumerate(rules):
         where = f"rule {i + 1}"
         if not isinstance(rule, dict):
@@ -1325,26 +2171,29 @@ def rule_errors(rules: Any) -> list[str]:
         if not isinstance(rule.get("name"), str) or not re.fullmatch(r"[a-z0-9-]{1,40}", rule["name"]) \
                 or rule["name"] in names:
             errors.append(f"{where}: needs a unique name of a-z, 0-9 and -")
-        names.add(rule.get("name"))
+        if isinstance(rule.get("name"), str):
+            names.add(rule["name"])
         action = rule.get("action")
-        if action not in WATCHDOG_ACTIONS:  # never a VPN-stack restart, a connector or the app (desk review B1)
+        if not _named(action, WATCHDOG_ACTIONS):  # never a VPN-stack restart, a connector or the app (desk review B1)
             errors.append(f"{where}: the action must be one of {', '.join(WATCHDOG_ACTIONS)}")
         conditions = rule.get("when")
         if not isinstance(conditions, list) or not conditions:
             errors.append(f"{where}: 'when' needs at least one condition")
             conditions = []
         for cond in conditions:
-            if not isinstance(cond, dict) or cond.get("signal") not in SIGNALS or cond.get("op") not in OPS \
-                    or "value" not in cond or cond.get("missing", "ok") not in ("ok", "bad"):
+            if not isinstance(cond, dict) or not _named(cond.get("signal"), SIGNALS) \
+                    or not _named(cond.get("op"), OPS) or "value" not in cond \
+                    or not _named(cond.get("missing", "ok"), ("ok", "bad")):
                 errors.append(f"{where}: a condition needs a known signal, op and value")
-            elif cond["signal"].startswith("container_") and cond.get("container") not in CONTAINERS:
+            elif cond["signal"].startswith("container_") and not _named(cond.get("container"), CONTAINERS):
                 errors.append(f"{where}: a container condition needs one of the known containers")
-            elif cond["signal"] == "unit_state" and cond.get("unit") not in UNITS:
+            elif cond["signal"] == "unit_state" and not _named(cond.get("unit"), UNITS):
                 errors.append(f"{where}: a unit condition needs one of the known units")
-            elif cond["signal"] == "mount_blocked" and cond.get("container") not in STARTABLE:
-                errors.append(f"{where}: a mount_blocked condition needs the app or qBittorrent")
+            elif cond["signal"] == "mount_blocked" and not _named(cond.get("container"), STARTABLE):
+                errors.append(f"{where}: a mount_blocked condition needs the app, qBittorrent or the engine")
         for key in ("only_if", "requires"):
-            if any(g not in GUARDS for g in rule.get(key, [])):
+            guards = rule.get(key, [])
+            if not isinstance(guards, list) or any(not _named(g, GUARDS) for g in guards):
                 errors.append(f"{where}: unknown guard in {key}")
         for key, low in (("checks", 1), ("span", 0), ("cooldown", 60), ("per_hour", 1)):
             if not isinstance(rule.get(key), int | float) or rule[key] < low:
@@ -1356,16 +2205,52 @@ def rule_errors(rules: Any) -> list[str]:
         if action == "start-exited-container" and not isinstance(rule.get("per_day"), int):
             errors.append(f"{where}: start-exited-container needs a per_day cap")
         if action == "start-exited-container" and (
-                rule.get("container") not in STARTABLE
+                not _named(rule.get("container"), STARTABLE)
                 or any(c.get("container") != rule.get("container") for c in conditions
                        if isinstance(c, dict) and c.get("signal") == "mount_blocked")):
-            errors.append(f"{where}: start-exited-container needs its container (the app or qBittorrent), the same "
-                          "as its mount_blocked condition's")
+            errors.append(f"{where}: start-exited-container needs its container (the app, qBittorrent or the engine), "
+                          "the same as its mount_blocked condition's")
+        if action == "start-exited-container" and _named(rule.get("container"), started):
+            errors.append(f"{where}: another rule starts {rule.get('container')} already (one start rule each)")
+        if action == "start-exited-container" and isinstance(rule.get("container"), str):
+            started.add(rule["container"])
+        if action == "start-exited-container" and _named(rule.get("container"), IN_VPN_NETNS) \
+                and "vpn_healthy" not in (rule.get("requires") if isinstance(rule.get("requires"), list) else []):
+            errors.append(f"{where}: a container in the VPN's network starts only with requires vpn_healthy")
+        if action == QBIT_ACTION:
+            errors += _qbit_rule_errors(where, rule, conditions)
         if "container" in rule and action != "start-exited-container":
             errors.append(f"{where}: only start-exited-container takes a container")
         for key in ("why", "title", "alert", "gave_up_title", "gave_up_alert"):
             if not isinstance(rule.get(key), str) or not rule[key]:
                 errors.append(f"{where}: needs its {key} text")
+        # Day 34: an alert-only rule may say once that it is fine again (both texts, or neither)
+        recovered = [k for k in ("recovered_title", "recovered_alert") if k in rule]
+        if recovered and (action not in WATCH_ONLY or len(recovered) != 2
+                          or not all(isinstance(rule[k], str) and rule[k] for k in recovered)):
+            errors.append(f"{where}: recovered_title and recovered_alert go together, on an alert-only rule")
+    return errors
+
+
+def _qbit_rule_errors(where: str, rule: dict[str, Any], conditions: list[Any]) -> list[str]:
+    """Day 37 (b): a rule restarting qBittorrent carries its guards, whatever else it says: only with the VPN fixes on
+    and the timer standing aside, only with Gluetun healthy, and only once qBittorrent's own egress works, except for
+    the orphaned case (qBittorrent in a gone Gluetun's network can't reach anything; the timer didn't ask either)."""
+    def names(key: str) -> set[str]:
+        found = rule.get(key)
+        return {g for g in found if isinstance(g, str)} if isinstance(found, list) else set()
+
+    orphaned = any(isinstance(c, dict) and c.get("signal") == "qbit_orphaned" and c.get("op") == "=="
+                   and c.get("value") is True for c in conditions)
+    errors = []
+    if not {"vpn_fixes_on", "qbit_timer_retired"} <= names("only_if"):
+        errors.append(f"{where}: {QBIT_ACTION} needs only_if vpn_fixes_on and qbit_timer_retired")
+    if not ({"vpn_healthy"} if orphaned else {"vpn_healthy", "qbit_egress"}) <= names("requires"):
+        errors.append(f"{where}: {QBIT_ACTION} needs requires vpn_healthy and qbit_egress (vpn_healthy alone only "
+                      "for qbit_orphaned)")
+    if not any(isinstance(c, dict) and c.get("signal") == "qbit_up_s" and c.get("op") == ">="
+               and isinstance(c.get("value"), int | float) and c["value"] >= 300 for c in conditions):
+        errors.append(f"{where}: {QBIT_ACTION} needs qbit_up_s >= 300 (never twice in five minutes, whoever restarted)")
     return errors
 
 
@@ -1380,14 +2265,19 @@ def load_rules(path: Path = RULES_FILE) -> list[dict[str, Any]]:
     return rules
 
 
-def _holds(reading: Reading, cond: dict[str, Any]) -> bool:
+def _eval(reading: Reading, cond: dict[str, Any]) -> tuple[bool, bool]:
+    """Evaluate one condition: ``(holds, missing)``."""
     value = SIGNALS[cond["signal"]](reading, cond)
     if value is None:
-        return cond.get("missing", "ok") == "bad"
+        return cond.get("missing", "ok") == "bad", True
     try:
-        return OPS[cond["op"]](value, cond["value"])
+        return OPS[cond["op"]](value, cond["value"]), False
     except TypeError:
-        return False
+        return False, False
+
+
+def _holds(reading: Reading, cond: dict[str, Any]) -> bool:
+    return _eval(reading, cond)[0]
 
 
 def _say(text: str, **values: Any) -> str:
@@ -1398,17 +2288,41 @@ def _say(text: str, **values: Any) -> str:
 
 
 def run_rule(host: Host, reading: Reading, rule: dict[str, Any], st: dict[str, Any], now: float,
-             save: Callable[[], None] = lambda: None) -> str:
-    """One rule, one check: "ok", "counting", "off:GUARD", "waiting:GUARD", "cooldown", "capped", "acted", "failed"."""
+             save: Callable[[], None] = lambda: None, dry: bool = False,
+             day_log: dict[str, list[float]] | None = None) -> str:
+    """One rule, one check: "ok", "counting", "off:GUARD", "waiting:GUARD", "cooldown", "capped", "capped-day",
+    "acted", "failed". ``dry`` (``watchdog --dry-run``): the same evaluation on a copy of the state, nothing run,
+    sent or saved; where it would act it answers "would:ACTION". ``day_log``: each action's times in the last day,
+    across rules (ACTION_PER_DAY)."""
     name = rule["name"]
+    if dry:
+        host = host if isinstance(host, _DryHost) else _DryHost(host)  # type: ignore[assignment]
+        save = lambda: None  # noqa: E731
     for guard in rule.get("only_if", []):
         if not GUARDS[guard](reading):
             st.update(bad=0, first_bad=None)
             return f"off:{guard}"
-    if not all(_holds(reading, cond) for cond in rule["when"]):  # in order: a cheap first condition spares the rest
-        if st.get("bad"):
+    missing = False
+    for cond in rule["when"]:  # in order: a cheap first condition spares the rest
+        holds, is_missing = _eval(reading, cond)
+        if not holds:
+            missing = is_missing
+            break
+    else:
+        holds = True
+    if not holds:
+        if missing:  # unreadable/stale signal: don't claim recovery, keep alerting state until a real reading clears it
+            if st.get("bad"):
+                log(f"{name}: fine again")
+            st.update(bad=0, first_bad=None)
+            return "ok"
+        recovered = bool(st.get("alerting") and rule.get("recovered_alert"))
+        if st.get("bad") or recovered:
             log(f"{name}: fine again")
-        st.update(bad=0, first_bad=None, gave_up=None)
+        st.update(bad=0, first_bad=None, gave_up=None, alerting=None)
+        if recovered:  # day 34: save before notifying so a crash can't double-send "working again"
+            save()
+            host.runner.notify(rule["recovered_title"], rule["recovered_alert"])
         return "ok"
     st["bad"] = int(st.get("bad") or 0) + 1
     st["first_bad"] = st.get("first_bad") or now
@@ -1435,12 +2349,34 @@ def run_rule(host: Host, reading: Reading, rule: dict[str, Any], st: dict[str, A
             st["gave_up"] = now
             host.runner.notify(rule["gave_up_title"], _say(rule["gave_up_alert"], per_hour=rule["per_hour"]))
         return "capped"
+    action = rule["action"]
+    if action in ACTION_PER_DAY and day_log is not None:
+        today = len([t for t in day_log.get(action, []) if now - float(t) < 86400])
+        if action == QBIT_ACTION:  # #541 r2 nit: the timer's restarts count too (its list holds both runners')
+            today = max(today, host.qbit_restarts_today())
+        if today >= ACTION_PER_DAY[action]:
+            if not st.get("gave_up_day"):
+                st["gave_up_day"] = now
+                host.runner.notify(rule["gave_up_title"],
+                                   f"The watchdog has done this {today} times today, so it has stopped trying "
+                                   "until tomorrow. Settings → Health still has Fix it.")
+            return "capped-day"
+        st["gave_up_day"] = None
+    if action == QBIT_ACTION:  # day 37 (b): one restart a run, whichever rule asks first (the reading predates it)
+        if reading.get_flag(f"acted:{action}"):
+            return "cooldown"
+        reading.set_flag(f"acted:{action}")
+    if dry:
+        return f"would:{action}"
     limits = Limits(host.store)  # re-review S-C: only the rule's own caps; presses never use up the watchdog's slots
     minutes = max(1, int(now - st["first_bad"]) // 60)
     # Noted before acting and saved at once (desk review S1): a run killed mid-action has still spent its cool-down.
     # gave_up cleared: a later cap window (still bad) alerts once more (re-review S-C: one alert per cap window)
     st.update(bad=0, first_bad=None, acted=[*acted, now], last=now, gave_up=None,
-              **({"acted_day": [*day, now]} if "per_day" in rule else {}))
+              **({"acted_day": [*day, now]} if "per_day" in rule else {}),
+              **({"alerting": True} if rule.get("recovered_alert") else {}))
+    if day_log is not None and action in ACTION_PER_DAY:
+        day_log[action] = [*(t for t in day_log.get(action, []) if now - float(t) < 86400), now]
     save()
     if rule["action"] not in WATCH_ONLY:
         limits.note(rule["action"], now, counted=False)  # a press waits its cool-down; the presses' count is theirs
@@ -1455,22 +2391,132 @@ def run_rule(host: Host, reading: Reading, rule: dict[str, Any], st: dict[str, A
     return "acted" if ok else "failed"
 
 
-def watchdog(host: Host, rules: list[dict[str, Any]] | None = None) -> dict[str, str]:
-    """One check of every rule (clearstream-watchdog.timer, every minute). Returns each rule's outcome."""
+class _DryRunner:
+    """The runner for ``--dry-run``: only the reads below pass through; every other command is refused (and
+    recorded), so a dry run can never restart, start, stop, prune, remove, pull, exec or phone (#528 r2 review: an
+    allowlist of reads, not a list of known changes)."""
+
+    READS = (["docker", "inspect"], ["docker", "image", "inspect"], ["docker", "image", "ls"], ["docker", "ps"],
+             ["docker", "system", "df"], ["systemctl", "--user", "show"], ["tailscale", "status", "--json"])
+    PASS = ("get", "reachable", "disk")  # cloudflared's loopback metrics, the internet check's TCP connect, statvfs
+
+    def __init__(self, real: Any, probe: dict[str, Any] | None = None) -> None:
+        self.real, self.refused = real, []  # type: ignore[var-annotated]
+        self.probe = probe or {}  # the last saved first-MB probe: a dry run never fetches through a door
+
+    def first_mb(self, base: str) -> float | None:
+        """#528 review M-B: never a real download; the last saved figure for that door stands in (None: none saved)."""
+        self.refused.append(["first_mb", base])
+        value = self.probe.get("public" if base == PUBLIC_URL else "tailnet")
+        return float(value) if isinstance(value, int | float) else None
+
+    def run(self, argv: list[str], timeout: float = 60.0) -> tuple[int, str]:
+        if not any(argv[:len(c)] == c for c in self.READS):
+            self.refused.append(list(argv))
+            return 125, "dry run"
+        return self.real.run(argv, timeout)
+
+    def notify(self, title: str, text: str) -> None:
+        self.refused.append(["notify", title])
+
+    def __getattr__(self, name: str) -> Any:  # only the reading methods; anything else is an AttributeError
+        if name in self.PASS:
+            return getattr(self.real, name)
+        raise AttributeError(name)
+
+
+class _DryHost(Host):
+    """``--dry-run``'s Host (#528 review M-B): a real Host over a _DryRunner and a throwaway copy of the state, so
+    every measurement that saves something (probe.json, requests.json, disk.json, cleanup.json) saves it in the copy,
+    never in the helper's folder; restart() never acts (belt and braces)."""
+
+    def restart(self, action: str, params: dict[str, Any] | None = None) -> tuple[bool, str]:
+        return False, "dry run"
+
+
+def _state_copy(store: Store, into: Path) -> None:
+    """The state's regular files, copied under the state lock (so never half-way through the timer's write). No lock
+    file yet (nothing has run here): copy without it rather than make one (#528 r2 review nit). Every save is a
+    rename, so a file is never read half-written either way."""
+    try:
+        held = store.lock(create=False)
+    except FileNotFoundError:
+        held = contextlib.nullcontext()
+    with held:
+        for entry in os.scandir(store.root):
+            if entry.is_file(follow_symlinks=False) and entry.name != "lock":
+                shutil.copy2(entry.path, into / entry.name)
+
+
+def clean_up_plan(host: Host) -> dict[str, Any]:
+    """What Clean up would remove now, by exact path and tag, measured as the press would (day 37: the desk's check
+    before lifting its hold). Read-only: Docker's reads only (_DryRunner), and nothing saved in the helper's state."""
+    refused = clean_roots_refusal()
+    if refused:
+        return {"refused": refused}
+    with tempfile.TemporaryDirectory(prefix="clearstream-helper-dry-") as scratch:
+        runner = _DryRunner(host.runner)
+        dry = _DryHost(runner, Store(Path(scratch)), clock=host.clock, monotonic=host.monotonic)
+        return {"folders": [{"path": str(path), "bytes": size, "marked": _plan_marked(path)}
+                            for path, size in dry._stale_folders()],
+                "images": [{"tags": tags, "bytes": size} for tags, size in dry._stale_images()],
+                "left_alone": dry.left_alone(),  # the lead: what matches by name but isn't Clean up's, and why
+                "build_cache": True,  # a real press also runs docker builder prune --filter until=48h (marker review)
+                "refused_commands": runner.refused}
+
+
+def _plan_marked(path: Path) -> bool:
+    """The plan's "marked": the very check Clean up makes (marker review nit: is_file() was true for every one)."""
+    try:
+        return Host._marked(path, os.lstat(path))
+    except OSError:
+        return False
+
+
+def watchdog(host: Host, rules: list[dict[str, Any]] | None = None, dry: bool = False) -> dict[str, str]:
+    """One check of every rule (clearstream-watchdog.timer, every minute). Returns each rule's outcome. ``dry``: what
+    it WOULD do, from the saved state, without acting, alerting or saving (``watchdog --dry-run``)."""
     rules = load_rules() if rules is None else rules
+    if dry:
+        with tempfile.TemporaryDirectory(prefix="clearstream-helper-dry-") as scratch:
+            _state_copy(host.store, Path(scratch))
+            copy = Store(Path(scratch))
+            runner = host.runner if isinstance(host.runner, _DryRunner) else _DryRunner(host.runner)
+            runner.probe = copy.read("probe.json")
+            dry_host = _DryHost(runner, copy, clock=host.clock, monotonic=host.monotonic)
+            state = copy.read("watchdog.json")
+            day_log = copy.read("limits.json").get("watchdog_day") or {}
+            now, reading, out = host.clock(), Reading(dry_host), {}
+            for rule in rules:
+                try:
+                    out[rule["name"]] = run_rule(dry_host, reading, rule, state.setdefault(rule["name"], {}), now,
+                                                 dry=True, day_log=day_log)
+                except Exception as exc:  # noqa: BLE001
+                    out[rule["name"]] = f"error {type(exc).__name__}"
+        return out
     store, now, reading = host.store, host.clock(), Reading(host)
     out = {}
+    if any(rule.get("action") == QBIT_ACTION for rule in rules) and host.helper_can_watch_qbit():
+        host.mark_helper_owns()  # day 37 (b): the one-runner handshake (deployment/qbit-watchdog stands aside)
     with store.lock():
         state = store.read("watchdog.json")
+        limits = store.read("limits.json")
+        day_log = {k: list(v) for k, v in (limits.get("watchdog_day") or {}).items() if isinstance(v, list)}
+
+        def save_all() -> None:
+            store.write("watchdog.json", state)
+            data = store.read("limits.json")
+            data["watchdog_day"] = day_log
+            store.write("limits.json", data)
+
         for rule in rules:
             st = state.setdefault(rule["name"], {})
             try:
-                out[rule["name"]] = run_rule(host, reading, rule, st, now,
-                                             save=lambda: store.write("watchdog.json", state))
+                out[rule["name"]] = run_rule(host, reading, rule, st, now, save=save_all, day_log=day_log)
             except Exception as exc:  # noqa: BLE001 - one rule's failure never stops the others
                 log(f"{rule['name']}: error {type(exc).__name__}")
                 out[rule["name"]] = "error"
-            store.write("watchdog.json", state)
+            save_all()
     return out
 
 
@@ -1483,11 +2529,14 @@ def read_token(path: Path = TOKEN_FILE) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", choices=["serve", "watchdog", "status"])
+    parser.add_argument("command", choices=["serve", "watchdog", "status", "clean-up-plan"])
+    parser.add_argument("--dry-run", action="store_true",
+                        help="watchdog only: evaluate every rule from the saved state and print what it WOULD do; "
+                             "nothing is run, sent or saved")
     args = parser.parse_args(argv)
     host = Host()
     added = load_connector_actions()
-    if added:
+    if added and not args.dry_run and args.command != "clean-up-plan":  # their stdout is JSON only (marker review)
         log(f"connector actions: {', '.join(added)} ({'on' if connector_ready() else 'not set up here'})")
     if args.command == "serve":
         token = read_token()
@@ -1501,7 +2550,29 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             log(f"watchdog: no rule runs: {exc}")
             return 2
+        if args.dry_run:
+            import contextlib
+
+            with contextlib.redirect_stdout(sys.stderr):  # any log line while measuring; stdout is the JSON only
+                outcomes = watchdog(host, rules, dry=True)
+            for rule, outcome in outcomes.items():
+                print(json.dumps({"rule": rule, "outcome": outcome,
+                                  "would_act": outcome.startswith("would:")}))
+            return 0
         log("watchdog: " + ", ".join(f"{k} {v}" for k, v in watchdog(host, rules).items()))
+    elif args.command == "clean-up-plan":
+        import contextlib
+
+        try:  # #547 review nit 1: stdout is the JSON only, an error included
+            with contextlib.redirect_stdout(sys.stderr):
+                plan: dict[str, Any] = clean_up_plan(host)
+        except Exception as exc:  # noqa: BLE001 - the desk parses stdout; the traceback goes to stderr
+            import traceback
+
+            traceback.print_exc()
+            print(json.dumps({"error": type(exc).__name__}))
+            return 1
+        print(json.dumps(plan, indent=2))
     else:
         print(json.dumps(host.snapshot(fresh=True), indent=2))
     return 0

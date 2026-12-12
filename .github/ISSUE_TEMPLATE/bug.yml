@@ -30,9 +30,18 @@ body:
     id: setup
     attributes:
       label: How you run it
-      description: Operating system, Docker version, which screen or app (browser, phone, TV), VPN or no VPN.
+      description: Operating system, Docker version, which screen or app (browser, phone, TV).
     validations:
       required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        On newer versions, an admin can press Settings → About → **Report a problem**. It fills this box in for you (and
+        copies the same text): version, platform, browser and the kinds of recent errors, never titles, names or
+        addresses. Read it before you send. Optional, but it saves a round of questions.
+      render: text
   - type: textarea
     id: logs
     attributes:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import logging
 import mimetypes
@@ -15,20 +16,28 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute, request_response
 from starlette.exceptions import HTTPException
+from starlette.routing import BaseRoute
 
 from app import (
     __version__,
     artsource,
+    arttint,
     caretaker,
     diskguard,
     follow,
+    freefilms,
+    gpu,
     grab,
     greedy,
     health,
     healthnotes,
+    ratings,
     readyahead,
     saves,
+    smartget,
+    sourcehealth,
     subfinder,
     transcode,
     trickplay,
@@ -53,16 +62,19 @@ from app.middleware import (
     build_csp,
 )
 from app.providers import ProviderError, build_registry
+from app.providers.catalog import CatalogProvider
+from app.public_domain import PublicDomainList
 from app.qbit import ACCOUNT as QBIT_ACCOUNT
 from app.qbit import QbitAuthError, QbitClient, QbitRequestError, QbitUnavailable
 from app.ratelimit import RateLimiter
 from app.routers import access as access_routes
-from app.routers import admin, auth, entertainment, firstrun, library, media, playback, search, system, torrents
+from app.routers import admin, auth, entertainment, firstrun, free, library, media, playback, search, system, torrents
 from app.routers import caretaker as caretaker_routes
 from app.routers import follow as follow_routes
 from app.routers import health as health_routes
 from app.routers import hosthealth as hosthealth_routes
 from app.routers import readyahead as readyahead_routes
+from app.routers import smartget as smartget_routes
 from app.security import AuthService
 from app.watch import ReleaseFinder
 
@@ -84,6 +96,11 @@ def build_state(
     engine_transport: httpx.AsyncBaseTransport | None = None,
 ) -> AppState:
     db = Database(settings.db_path)
+    # Beta's public-domain downloader (docs/BETA-DOWNLOADS.md): qBittorrent takes only the list's info-hashes
+    public_domain = PublicDomainList.load(settings.public_domain_list) if settings.public_domain_list else None
+    if public_domain is not None and (bad := public_domain.verify_files()):
+        # fail closed: a bundled .torrent that is not its pinned hash is what Get & play would add
+        raise RuntimeError("CLEARSTREAM_PUBLIC_DOMAIN_LIST: " + "; ".join(bad))
     qbit = QbitClient(
         settings.qbit_url,
         settings.qbit_username,
@@ -92,6 +109,8 @@ def build_state(
         transport=qbit_transport,
         readonly=settings.qbit_readonly,
         readonly_accounts=settings.qbit_readonly_accounts,
+        allowed_hashes=public_domain.hashes if public_domain else None,
+        pinned_torrent=public_domain.torrent_bytes if public_domain else None,
     )
     # Day 27 (app/greedy.py): copies warmed before the press are in no answer, the flag on or off (one turned off after
     # it was on leaves its warms until start-up's sweep; beta reads production's qBittorrent and never sees them).
@@ -102,6 +121,9 @@ def build_state(
         # Merge desk item 4: on with no token, every engine call is refused; qBittorrent alone, said once here.
         log.error("CLEARSTREAM_DEADLINE_ENGINE is on without a token (CLEARSTREAM_DEADLINE_ENGINE_TOKEN_FILE); "
                   "Get & play uses qBittorrent alone")
+    elif settings.deadline_engine and public_domain:
+        log.error("CLEARSTREAM_PUBLIC_DOMAIN_LIST is on with the deadline engine; the engine is not held to the list, "
+                  "so Get & play uses qBittorrent alone")
     elif settings.deadline_engine:
         torrents_engine = EngineRouter(qbit, DeadlineEngine(
             settings.deadline_engine_token.get_secret_value(),
@@ -116,7 +138,7 @@ def build_state(
         timeout=settings.provider_timeout_seconds,
         headers={"User-Agent": f"ClearstreamNAS/{__version__} (+self-hosted; authorized sources only)"},
     )
-    registry = build_registry(settings, http)
+    registry = build_registry(settings, http, public_domain)
     catalog = EntertainmentCatalog(http, db)
     state = AppState(
         settings=settings,
@@ -193,6 +215,60 @@ def marker_listed(state: AppState, loop: asyncio.AbstractEventLoop, path: Path) 
         return None
 
 
+_API_ROUTERS = (
+    system.router,
+    auth.router,
+    admin.router,
+    access_routes.router,
+    firstrun.router,
+    entertainment.router,
+    playback.router,
+    search.router,
+    torrents.router,
+    readyahead_routes.router,
+    follow_routes.router,
+    smartget_routes.router,
+    health_routes.router,
+    caretaker_routes.router,
+    hosthealth_routes.router,  # day 30: Settings → Health
+    media.router,
+    library.router,
+    free.router,  # day 32: free films (404 unless CLEARSTREAM_FREE_FILMS)
+)
+
+
+def _router_sig() -> tuple[tuple[int, tuple[int, ...]], ...]:
+    return tuple((id(r), tuple(id(rt) for rt in r.routes)) for r in _API_ROUTERS)
+
+
+def _compile_api_routes() -> tuple[tuple[tuple[int, tuple[int, ...]], ...], tuple[BaseRoute, ...]]:
+    """Pre-compile the static FastAPI routers once at import time (CI Turbo Slice 1).
+
+    ``FastAPI.include_router`` re-runs ``get_dependant`` and Pydantic ``TypeAdapter`` construction
+    for all ~160 routes (~760 ms on Jetson arm64) on every ``create_app()`` call. Pre-compiling once
+    into an immutable constant tuple and shallow-cloning each route per app (rebinding
+    ``dependency_overrides_provider`` and its request handler) cuts ``create_app()`` by ~50x while
+    keeping 100% per-app isolation (zero shared mutable app/state references).
+    """
+    seed = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    for router in _API_ROUTERS:
+        seed.include_router(router)
+    routes = tuple(seed.router.routes)
+    for rt in routes:
+        if isinstance(rt, APIRoute):
+            rt.dependency_overrides_provider = None
+    return _router_sig(), routes
+
+
+_COMPILED_SIG, _COMPILED_ROUTES = _compile_api_routes()
+# Pre-build immutable static assets (SHA-256 versions + brotli/gzip variants) once per process when STATIC_DIR is
+# unchanged; saves ~90 ms/app on Jetson without sharing any mutable request/account state.
+_COMPILED_STATIC_DIR = STATIC_DIR
+_COMPILED_ASSETS = Assets(STATIC_DIR)
+_COMPILED_SHELL = Shell(_COMPILED_ASSETS.version_urls((STATIC_DIR / "index.html").read_text()))
+_COMPILED_WORKER = ShellWorker((STATIC_DIR / "sw.js").read_text(), _COMPILED_SHELL, _COMPILED_ASSETS)
+
+
 def create_app(
     settings: Settings | None = None,
     state: AppState | None = None,
@@ -206,6 +282,7 @@ def create_app(
                       file_keep_days=settings.log_file_days)
     app_state = state or build_state(settings)
     subfinder.configure(settings.data_dir)  # day 28: the writable folder found subtitles are kept in
+    gpu.configure(settings.data_dir)  # persist CUDA_CACHE_PATH in data_dir across container recreates
     # Day-22 review (SHOULD-1): every full list qBittorrent answers is the last one a stall decides by (PT-75).
     app_state.qbit.on_torrents = functools.partial(media.remember_coming, weakref.proxy(app_state))  # no cycle
 
@@ -223,10 +300,14 @@ def create_app(
         # Day 29: Settings → Connectors (seeded from the *_FILE secrets on its first start) and the artwork picks it
         # feeds the catalog (docs/CATALOG.md "Day 29: artwork connectors").
         await asyncio.to_thread(artsource.of, app_state)
+        await asyncio.to_thread(arttint.of, app_state)  # day 34: every Title carries its poster's glow colours
+        await asyncio.to_thread(ratings.of, app_state)  # day 36: every Title carries its age rating (docs/PARENTAL.md)
         # Day 31: the household's Get & play preferences to the copy ranking (Settings → Library caretaker)
         caretaker.apply(await asyncio.to_thread(caretaker.config, app_state.db), settings.household_language)
         # Day 32 (docs/SOURCES.md): a public-domain source the administrator turned off (#407 N1: off the event loop)
         await asyncio.to_thread(grab.apply_off, app_state)
+        if settings.free_films:  # day 32: half files of a fetch a stop interrupted (docs/FREE-FILMS.md)
+            await asyncio.to_thread(freefilms.sweep, settings)
         tasks: list[asyncio.Task[None]] = []
         if start_background or warm_catalog:
             # Browse's first page of films and shows, after startup (docs/CATALOG.md "Round 5"): never awaited here.
@@ -242,10 +323,13 @@ def create_app(
             if settings.qbit_automation:
                 tasks.append(asyncio.create_task(readyahead.service(app_state).run_forever()))
                 tasks.append(asyncio.create_task(follow.service(app_state).run_forever()))
+                tasks.append(asyncio.create_task(smartget.service(app_state).run_forever()))  # day 32
                 tasks.append(asyncio.create_task(watch.keep_sweeper(app_state)))  # copies Play kept on close
                 tasks.append(asyncio.create_task(diskguard.service(app_state).run_forever()))  # day 31: disk floor
                 # Day 31: the notes up now, for the host helper's phone alerts (health-notes.json; app/healthnotes.py)
                 tasks.append(asyncio.create_task(healthnotes.run_forever(app_state)))
+                # Day 34: Rackett's per-source health every 5 min, for Connections and the source_failing note
+                tasks.append(asyncio.create_task(sourcehealth.run_forever(app_state)))
                 tasks.append(asyncio.create_task(torrents.rewatch_metadata(app_state)))  # day 19: PT-60's guards again
                 # Day 27: warms left from before go at start-up whatever the flag; then, flag on, the layer's rounds
                 tasks.append(asyncio.create_task(greedy.service(app_state)))
@@ -258,6 +342,7 @@ def create_app(
             if settings.warmup_enabled:
                 tasks.append(asyncio.create_task(warmup.run_forever(app_state)))
             tasks.append(asyncio.create_task(artsource.run_forever(app_state)))  # day 29: while a connector is on
+            tasks.append(asyncio.create_task(arttint.run_forever(app_state)))  # day 34: the card glow's colours
             monitor = health.service(app_state)
             app_state.indexer.listeners.append(monitor.poke)
             tasks.append(asyncio.create_task(monitor.run_forever()))
@@ -279,6 +364,9 @@ def create_app(
                 await gate.close()
             await app_state.qbit.aclose()
             await library.drain_lookups()  # the desk's review: no lookup meets the closed client and stores a miss
+            for provider in list(app_state.registry.providers.values()):
+                if isinstance(provider, CatalogProvider):
+                    await provider.close()  # day 34 (#480 review): drain late typed-search tasks before http closes
             await app_state.entertainment.aclose()
             await app_state.http.aclose()
             # Day-22 review (NIT-4): resume points still waiting for the disk are written before the pool closes.
@@ -364,30 +452,24 @@ def create_app(
         log.info("number out of range in a request", extra={"path": request.url.path[:200]})
         return _error(request, 422, "A number in this request is out of range.")
 
-    for router in (
-        system.router,
-        auth.router,
-        admin.router,
-        access_routes.router,
-        firstrun.router,
-        entertainment.router,
-        playback.router,
-        search.router,
-        torrents.router,
-        readyahead_routes.router,
-        follow_routes.router,
-        health_routes.router,
-        caretaker_routes.router,
-        hosthealth_routes.router,  # day 30: Settings → Health
-        media.router,
-        library.router,
-    ):
-        app.include_router(router)
+    if _router_sig() == _COMPILED_SIG:
+        for rt in _COMPILED_ROUTES:
+            clone = copy.copy(rt)
+            if isinstance(clone, APIRoute):
+                clone.dependency_overrides_provider = app
+                clone.app = request_response(clone.get_route_handler())
+            app.router.routes.append(clone)
+    else:
+        for router in _API_ROUTERS:
+            app.include_router(router)
 
-    assets = Assets(STATIC_DIR)
+    if STATIC_DIR == _COMPILED_STATIC_DIR:
+        assets, shell, worker = _COMPILED_ASSETS, _COMPILED_SHELL, _COMPILED_WORKER
+    else:
+        assets = Assets(STATIC_DIR)
+        shell = Shell(assets.version_urls((STATIC_DIR / "index.html").read_text()))
+        worker = ShellWorker((STATIC_DIR / "sw.js").read_text(), shell, assets)
     app.mount("/static", assets, name="static")
-    shell = Shell(assets.version_urls((STATIC_DIR / "index.html").read_text()))
-    worker = ShellWorker((STATIC_DIR / "sw.js").read_text(), shell, assets)
 
     if TV_DIR.is_dir():
         app.mount("/tv", FreshFiles(directory=TV_DIR, html=True), name="tv")

@@ -106,8 +106,11 @@ def test_a_plan_stored_before_round_4_runs_ffprobe_once_then_keeps_the_streams(f
     info = client.get(f"/api/media/{mid}/playback-info").json()
     assert isinstance(info["subtitle_streams"], list)
     key = (str(path), stamp[0], stamp[1], "video/mp4", False)
+    sibling = key[:4] + (True,)
     old = {k: v for k, v in transcode._load_plan(state.db, key).items() if k != "subtitle_streams"}
-    transcode._store_plan(state.db, key, old)  # a row from production before this change
+    transcode._store_plan(state.db, key, old)  # a row from production before this change (only hevc=False stored)
+    with state.db.connect() as conn:
+        conn.execute("DELETE FROM probe_cache WHERE cache_key=?", (transcode._plan_key(sibling),))
     transcode._probe_cache.clear()
     assert transcode.subtitle_streams(path, stamp, "video/mp4", state.db) is None
     assert _rows(client.get(f"/api/media/{mid}/subtitles").json()) == ROUTE
@@ -127,9 +130,13 @@ def test_an_old_plan_in_memory_gets_the_streams_too(film, probes):
     client, mid, path, stamp, state = film
     client.get(f"/api/media/{mid}/playback-info")
     key = (str(path), stamp[0], stamp[1], "video/mp4", False)
+    sibling = key[:4] + (True,)
     old = {k: v for k, v in transcode._probe_cache[key].items() if k != "subtitle_streams"}
     transcode._probe_cache[key] = old
+    transcode._probe_cache.pop(sibling, None)
     transcode._store_plan(state.db, key, old)
+    with state.db.connect() as conn:
+        conn.execute("DELETE FROM probe_cache WHERE cache_key=?", (transcode._plan_key(sibling),))
     client.get(f"/api/media/{mid}/subtitles")
     assert len(probes) == 2 and transcode._probe_cache[key]["subtitle_streams"]
     assert transcode._probe_cache[key]["mode"] == old["mode"]
@@ -203,9 +210,13 @@ def test_the_in_memory_plans_change_only_on_the_event_loop(film, probes, monkeyp
     client, mid, path, stamp, state = film
     client.get(f"/api/media/{mid}/playback-info")
     key = (str(path), stamp[0], stamp[1], "video/mp4", False)
+    sibling = key[:4] + (True,)
     old = {k: v for k, v in transcode._probe_cache[key].items() if k != "subtitle_streams"}
     transcode._probe_cache[key] = old
+    transcode._probe_cache.pop(sibling, None)
     transcode._store_plan(state.db, key, old)
+    with state.db.connect() as conn:
+        conn.execute("DELETE FROM probe_cache WHERE cache_key=?", (transcode._plan_key(sibling),))
     assert transcode.keep_subtitle_streams(path, stamp, "video/mp4", state.db, RAW)  # the thread's half
     assert "subtitle_streams" not in transcode._probe_cache[key]  # memory untouched by it
     transcode._store_plan(state.db, key, old)

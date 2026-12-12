@@ -49,13 +49,13 @@ class AudioCarryTest {
         val want = AudioCarry.want(spa)
         val tracks = listOf(eng.copy(default = true), spa)
         assertEquals(AudioCarry.Start(1, null), AudioCarry.start(tracks, want, direct = false))
-        assertEquals(AudioCarry.Start(0, "This episode can't switch to Spanish audio: your NAS can't convert it. Playing English."),
+        assertEquals(AudioCarry.Start(0, "This episode can't switch to Spanish audio: your library can't convert it. Playing English."),
             AudioCarry.start(tracks, want, direct = true))
         assertEquals("the default is the Spanish one", AudioCarry.Start(1, null),
             AudioCarry.start(listOf(eng, spa.copy(default = true)), want, direct = true))
         assertEquals("another Spanish track is the default: nothing to say", AudioCarry.Start(0, null),
             AudioCarry.start(listOf(AudioTrack(language = "spa", title = "Latino", default = true), spa), want, direct = true))
-        assertEquals("a default naming no language", AudioCarry.Start(0, "This episode can't switch to Spanish audio: your NAS can't convert it. Playing its own soundtrack."),
+        assertEquals("a default naming no language", AudioCarry.Start(0, "This episode can't switch to Spanish audio: your library can't convert it. Playing its own soundtrack."),
             AudioCarry.start(listOf(AudioTrack(language = "und", default = true), spa), want, direct = true))
         assertEquals("nothing carried: the default, nothing said", AudioCarry.Start(0, null), AudioCarry.start(tracks, null, direct = true))
         assertEquals("not in this episode: the day-9 words, direct or not", AudioCarry.Start(0, "This episode has no Spanish audio track. Playing English."),

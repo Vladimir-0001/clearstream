@@ -302,9 +302,10 @@ def test_an_unanswered_lookup_stores_no_miss_and_waits_a_backoff(authed, monkeyp
         again = authed.get("/api/library", params={"page_size": "24"}).json()
         assert len(fetched) == tried and again["naming"] is False
         assert [i["name"] for i in _movies(authed.get("/api/library"))] == ["Sita Sings the Blues"]
-        # The hung fetch ends (the catalog's one fetch per row would join it otherwise), still failing; then the
-        # backoff ends on the injected clock.
+        # The hung fetch ends (the catalog's one fetch per row would join it otherwise), still failing; wait for its
+        # inflight entry in ``_refreshes`` to clear before advancing the injected clock and asserting the retry ask.
         gate.set()
+        assert wait_until(lambda: not authed.app.state.cs.entertainment._refreshes, 10)
         clock[0] += library.RETRY_FIRST + 1
         assert authed.get("/api/library", params={"page_size": "24"}).status_code == 200
         assert wait_until(lambda: not library._lookups, 30)
@@ -314,6 +315,7 @@ def test_an_unanswered_lookup_stores_no_miss_and_waits_a_backoff(authed, monkeyp
         assert _setting(authed, SITA) is None
     finally:
         gate.set()
+        wait_until(lambda: not authed.app.state.cs.entertainment._refreshes, 10)
 
 
 def test_guard_the_catalog_s_real_no_match_still_stores_the_miss(authed, monkeypatch):
@@ -337,6 +339,7 @@ def test_a_stored_title_id_is_never_overwritten_by_a_timeout(authed, monkeypatch
         assert _setting(authed, SITA) == "tt0000777"  # before: "miss:…" for an hour
     finally:
         gate.set()
+        wait_until(lambda: not authed.app.state.cs.entertainment._refreshes, 10)
 
 
 def test_the_lookups_take_two_of_the_catalog_s_slots_whatever_the_reads(authed, media_root, monkeypatch):

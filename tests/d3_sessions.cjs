@@ -224,9 +224,9 @@ test('2. a start that stopped another screen says which, once the picture plays,
 test('3. a conversion another account needed: its own title, the server\'s words', async () => {
   const t = player();
   await t.open();
-  const words = 'The NAS converts 2 films at once, and another account needed one, so the film converting here was stopped. Your account keeps the one on its other screen. Stop that to watch here, or try again when another film stops converting.';
+  const words = 'Your library converts 2 films at once, and another account needed one, so the film converting here was stopped. Your account keeps the one on its other screen. Stop that to watch here, or try again when another film stops converting.';
   await t.answer({}, { status: 409, message: words });
-  assert.deepEqual(t.card(), { title: 'The NAS is converting other films', text: words });
+  assert.deepEqual(t.card(), { title: 'Your library is converting other films', text: words });
 });
 
 test('review fix: while the picture moves, the 10 s check says playing=1 (the server counts it as watching)', async () => {

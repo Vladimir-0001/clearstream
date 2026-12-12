@@ -192,7 +192,7 @@ test('V3. a failed ask says why and the button works again; a 409 (no screen hol
   assert.equal(t.said().textContent, '', 'the old words go with the new ask');
   t.posts[1].reject(refused('Unreachable', 0));
   await t.flush();
-  assert.equal(t.said().textContent, 'Can’t reach your NAS. Check your connection, then try again.');
+  assert.equal(t.said().textContent, 'Lost the connection. Check it, then try again.');
   here.attrs.onclick();
   await t.flush();
   t.posts[2].reject(refused("No other screen of yours took this screen's place"));

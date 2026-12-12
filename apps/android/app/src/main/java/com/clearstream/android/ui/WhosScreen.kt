@@ -139,7 +139,7 @@ private fun AddPerson(model: AppModel) {
         start = d
         // The composition leaving (Cancel, Back) cancels this effect, and with it the poll.
         when (val r = DeviceLink.poll({ model.api.devicePoll(d.deviceCode) }, d.interval, d.expiresIn, cancelled = { false },
-            onBusy = { note = if (it) "Your NAS is busy writing to its disk. This TV keeps checking…" else said })) {
+            onBusy = { note = if (it) "Your library is busy writing to its disk. This TV keeps checking…" else said })) {
             // Review: an answer without a name is nobody to watch as (a TV signed in as "" asked again at every key).
             is DeviceLink.Result.Ok -> r.session.username?.takeIf { it.isNotEmpty() }?.let(model::linked) ?: run { said = ""; round++ }
             DeviceLink.Result.Denied -> { said = "The phone said no. Here is a new code."; round++ }

@@ -211,7 +211,7 @@ private fun RightsDialog(model: AppModel, ask: AppModel.RightsAsk) {
         Column(Modifier.background(Brand.Surface).padding(if (tv) 32.dp else 20.dp).widthIn(max = 560.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text("Before your first new title", color = Brand.Text, fontSize = if (tv) 26.sp else 20.sp, fontWeight = FontWeight.Bold)
-            Text("Titles that aren’t on your NAS yet are fetched from the sources you connected when you press Get & play. " +
+            Text("Titles that aren’t in your library yet are fetched from the sources you connected when you press Get & play. " +
                 "Only play what you have the right to download. You won’t be asked again on this device.", color = Brand.Muted)
             ask.offer?.let { Text("You’ll get: $it", color = Brand.Text) }
             Focusable(onClick = { ahead = !ahead }, lift = 1.02f, modifier = Modifier.fillMaxWidth()) {

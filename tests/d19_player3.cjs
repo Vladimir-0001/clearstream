@@ -13,8 +13,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
 
-const PICK_UP = 'This playback ended on your NAS. Picking it up again where you are…';
-const QUIET = /Nothing is arriving from your NAS/;
+const PICK_UP = 'Playback stopped. Picking it up again where you are…';
+const QUIET = /Lost the connection|Nothing is arriving/; // the quiet-link words (day 32: the sentence and its facts)
 const warm = (r) => /[?&]warm=true(&|$)/.test(r.path);
 
 // An event playlist of `seconds` written in 2 s fragments (tests/d13_player.cjs's).
@@ -100,7 +100,7 @@ test('G1. a fragment 404 after a restart: /stats asked once, then the film is pi
   await t.plays(t.client().config.startPosition + 0.1);
   t.look();
   assert.equal(t.note(), '');
-  assert.ok(!t.notes.some((n) => QUIET.test(n) || /Reconnecting/.test(n)), `never blamed the connection: ${JSON.stringify(t.notes)}`);
+  assert.ok(!t.notes.some((n) => QUIET.test(n.all) || /Reconnecting/.test(n.all)), `never blamed the connection: ${JSON.stringify(t.notes)}`);
 });
 
 test('G1. the gone session\'s fatal playlist 404 during the pick-up: no "Reconnecting…", no second session, its loading stops; the buffer plays on', async () => {
@@ -119,7 +119,7 @@ test('G1. the gone session\'s fatal playlist 404 during the pick-up: no "Reconne
   holds.release(); holds.stop();
   await playOn(t, 1);
   assert.equal(t.first.destroyed, true, 'switched once the new session holds the spot');
-  assert.ok(!t.notes.some((n) => QUIET.test(n) || /Reconnecting/.test(n)), JSON.stringify(t.notes));
+  assert.ok(!t.notes.some((n) => QUIET.test(n.all) || /Reconnecting/.test(n.all)), JSON.stringify(t.notes));
 });
 
 test('G1. the fatal 404 first, /stats still on its way: the buffer plays first (day 18), then the pick-up, one session', async () => {
@@ -140,7 +140,7 @@ test('G1. the fatal 404 first, /stats still on its way: the buffer plays first (
   assert.equal(t.first.destroyed, true);
   await playOn(t, 30);
   assert.equal(t.requests.length, 2, `no reconnect after the buffer: ${t.requests.map((r) => r.path)}`);
-  assert.ok(!t.notes.some((n) => QUIET.test(n) || /Reconnecting/.test(n)), JSON.stringify(t.notes));
+  assert.ok(!t.notes.some((n) => QUIET.test(n.all) || /Reconnecting/.test(n.all)), JSON.stringify(t.notes));
 });
 
 test('G1. a 404 while the session still runs (/stats 200): nothing changes, and it is asked once per session', async () => {
@@ -244,24 +244,24 @@ test('N3. guards: a paused film says nothing of it, and a link measured slow kee
 
 // ---------- H4: U19-4, the hold's count on 6 s parts
 
-const HOLD = /Building up (\d+) s so it stops less often: (\d+) s ready\.(?: The next part is (\d+) % in\.)?/;
+const HOLD = /Building up (\d+) s so it stops less often: (\d+) s ready\./, SHARE = /The next part is (\d+) % in\./; // day 32: the count is visible, the part on its way behind Details
 
 test('H4. a slow hold on 6 s parts at 350 kbit/s: the part on its way is said with the count, so the words never stand still for long, and its share only goes up within a part (before: "5 s ready" for ~12 s)', async () => {
   const t = await playing({ intervals: (fn, ms) => ms === 1000 });
   t.video().buffered = { length: 1, start: () => 0, end: () => 3 };
   const run = await t.slowLink({ kbps: 350, bytes: 510_000, duration: 6, seconds: 120 });
-  const held = run.notes.map((n, i) => ({ ...n, until: run.notes[i + 1]?.s ?? run.seconds, m: HOLD.exec(n.note) })).filter((n) => n.m);
+  const held = run.notes.map((n, i) => ({ ...n, until: run.notes[i + 1]?.s ?? run.seconds, m: HOLD.exec(n.note), share: SHARE.exec(n.note)?.[1] })).filter((n) => n.m);
   assert.ok(held.length >= 3, `a hold came: ${JSON.stringify(run.notes.map((n) => n.note))}`);
   const longest = Math.max(...held.map((n) => n.until - n.s));
-  assert.ok(longest <= 2.5, `the hold's words stood still at most ${longest} s: ${JSON.stringify(held.map((n) => [n.s, n.m[2], n.m[3]]))}`);
-  assert.ok(held.some((n) => n.m[3] !== undefined), 'the part on its way is said');
+  assert.ok(longest <= 2.5, `the hold's words stood still at most ${longest} s: ${JSON.stringify(held.map((n) => [n.s, n.m[2], n.share]))}`);
+  assert.ok(held.some((n) => n.share !== undefined), 'the part on its way is said');
   for (let i = 1; i < held.length; i++) {
-    const [a, b] = [held[i - 1].m, held[i].m];
-    if (a[2] === b[2] && a[3] !== undefined && b[3] !== undefined && held[i].s - held[i - 1].until < 0.01) {
-      assert.ok(+b[3] >= +a[3], `never down within a part: ${a[3]} → ${b[3]} at ${held[i].s} s`);
+    const [a, b] = [held[i - 1], held[i]];
+    if (a.m[2] === b.m[2] && a.share !== undefined && b.share !== undefined && b.s - a.until < 0.01) {
+      assert.ok(+b.share >= +a.share, `never down within a part: ${a.share} → ${b.share} at ${b.s} s`);
     }
   }
-  assert.ok(held.every((n) => +n.m[3] <= 99 || n.m[3] === undefined));
+  assert.ok(held.every((n) => +n.share <= 99 || n.share === undefined));
 });
 
 // ---------- G2: U19-2, Play during the reconnect's wait after the session ended
@@ -355,7 +355,7 @@ test('R2. one gone session, one pick-up: Pause, the fatal 404 (a reconnect waits
     assert.deepEqual(t.deletes, [], 'nothing started and ended for nothing');
     await playOn(t, 20);
     assert.equal(t.requests.length, 2, 'and nothing after');
-    assert.ok(!t.notes.slice(1).some((n) => QUIET.test(n)), JSON.stringify(t.notes));
+    assert.ok(!t.notes.slice(1).some((n) => QUIET.test(n.all)), JSON.stringify(t.notes));
   }
 });
 

@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app import display, saves, transcode
+from app import display, ratings, saves, transcode
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.qbit import QbitError
 from app.routers.auth import DISK_BUSY, DISK_BUSY_RETRY_SECONDS
@@ -273,7 +273,7 @@ def _next_words(status: dict[str, Any], episode_title: str) -> tuple[str, str]:
         said = f"Still downloading: {int(progress * 100)}% so far" if isinstance(progress, int | float) else (
             "Downloading")
     elif kind == "missing":
-        said = "Not on your NAS yet"
+        said = "Not in your library yet"
     elif kind == "upcoming":
         try:
             day = date.fromisoformat(released[:10])
@@ -462,6 +462,19 @@ async def _watching(state: Any, username: str, reuse: float = 0.0) -> tuple[list
 
 
 async def _continue_watching(state: Any, username: str) -> tuple[list[ContinueItem], list[NextUp]]:
+    """``_read_watching`` within the person's ratings level (day 36, docs/PARENTAL.md): a card whose title is above it,
+    or unrated, is not offered: neither Continue watching, a next episode, nor the Library's resume names it."""
+    items, upcoming = await _read_watching(state, username)
+    if not ratings.restricted(state, username):
+        return items, upcoming
+    keep = ratings.keeper(state, username)
+    kept = [i for i in items if keep((i.display or {}).get("title_id"))]
+    coming = [n for n in upcoming if keep(n.title.get("id"))]
+    ratings.counted("continue", len(items) - len(kept) + len(upcoming) - len(coming))
+    return kept, coming
+
+
+async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem], list[NextUp]]:
     columns = ("SELECT media.*, playback.position, playback.duration, playback.hidden, playback.provisional, "
                "playback.updated_at AS played_at, playback.saved_by, playback.saved_from ")
     since = time.time() - NEXT_UP_SECONDS
@@ -873,6 +886,12 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
                             headers={"Retry-After": str(DISK_BUSY_RETRY_SECONDS)})
     if saved.written.is_set() and saved.error is not None:
         raise saved.error  # not the disk being busy (that is tried again): an error, as before
+    # Notify background services AFTER SQLite commit so ReadyAhead reads the committed >=50% position.
+    if saved.written.is_set() and (ahead := getattr(state, "_ready_ahead", None)) is not None:
+        ahead.progress(session.username, media_id, point, body.duration)
+    from app import health
+
+    health.notify_play()
     return Response(status_code=204)
 
 

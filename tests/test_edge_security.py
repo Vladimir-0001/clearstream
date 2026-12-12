@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-from app import middleware, ratelimit
+from app import middleware, ratelimit, security
 from app.config import Settings
 from app.ratelimit import LoginGuard
 from tests.conftest import ADMIN_PASSWORD, FakeQbit, login, make_torrent
@@ -216,32 +216,36 @@ IPHONE_APP = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit
 
 def test_app_sessions_end_at_the_absolute_cap_however_often_used(client: TestClient,
                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    # Give AuthService._write_seen plenty of room so a loaded CI worker never skips sliding expires_at on day 60/120.
+    monkeypatch.setattr(security, "SEEN_ANSWER_WAIT", 10.0)
     resp = client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD, "app": True},
                        headers={"User-Agent": IPHONE_APP})
     assert resp.json()["admin"] is True, "the owner keeps administering from the iPhone app"
-    real = time.time
+    base = time.time()
     for day in (60, 120, 170):  # used every couple of months: each use slides the expiry ...
-        monkeypatch.setattr(time, "time", lambda day=day: real() + day * 86400)
+        monkeypatch.setattr(time, "time", lambda day=day: base + day * 86400)
         assert client.get("/api/auth/session").json()["authenticated"] is True
     # ... but never past 180 days from sign-in, and the cookie says so.
     session = client.get("/api/auth/session")
     max_age = int(session.headers["set-cookie"].split("Max-Age=")[1].split(";")[0])
     assert 9 * 86400 <= max_age <= 10 * 86400
-    monkeypatch.setattr(time, "time", lambda: real() + 181 * 86400)
+    monkeypatch.setattr(time, "time", lambda: base + 181 * 86400)
     assert client.get("/api/auth/session").json()["authenticated"] is False
 
 
 def test_tv_sessions_have_the_same_cap(authed: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(security, "SEEN_ANSWER_WAIT", 10.0)
     auth = authed.app.state.cs.auth
+    base = time.time()
+    monkeypatch.setattr(time, "time", lambda: base)
     token, session = auth.create_session("admin", kind="device", client="Clearstream Roku")
-    assert session.expires_at == pytest.approx(time.time() + 90 * 86400, abs=5)
-    real = time.time
-    monkeypatch.setattr(time, "time", lambda: real() + 179 * 86400)
+    assert session.expires_at == pytest.approx(base + 90 * 86400, abs=5)
+    monkeypatch.setattr(time, "time", lambda: base + 179 * 86400)
     with authed.app.state.cs.db.connect() as conn:  # a TV used daily: its expiry kept sliding
         conn.execute("UPDATE sessions SET expires_at = ?, last_seen_at = 0 WHERE kind = 'device'",
-                     (real() + 200 * 86400,))
+                     (base + 200 * 86400,))
     assert auth.get_session(token, bearer=True) is not None
-    monkeypatch.setattr(time, "time", lambda: real() + 181 * 86400)
+    monkeypatch.setattr(time, "time", lambda: base + 181 * 86400)
     assert auth.get_session(token, bearer=True) is None
 
 

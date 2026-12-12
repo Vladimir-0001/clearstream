@@ -79,14 +79,15 @@ def test_detection_runs_real_test_encodes(device: None, monkeypatch: pytest.Monk
     fake = FakeRun()
     monkeypatch.setattr(gpu.subprocess, "run", fake)
     found = gpu.detect()
-    assert found.encode and found.decode
-    encode, sample, pipeline = fake.calls
+    assert found.encode and found.decode and found.decode_av1
+    encode, sample, pipeline, av1_probe = fake.calls
     # The NVENC test uses the session options, so an old driver fails here rather than at Play.
     assert _value(encode, "-c:v") == "h264_nvenc" and _value(encode, "-forced-idr") == "1"
     assert _value(encode, "-preset") == "p6" and _value(encode, "-bf") == "0"
     assert _value(sample, "-c:v") == "hevc_nvenc" and _value(sample, "-pix_fmt") == "p010le"
     assert pipeline[pipeline.index("-hwaccel"):pipeline.index("-i")] == gpu.cuda_input()
     assert "format=nv12" in _value(pipeline, "-vf")
+    assert av1_probe[av1_probe.index("-hwaccel"):av1_probe.index("-i")] == gpu.cuda_input()
 
 
 def test_failed_test_encode_means_cpu(device: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -118,7 +119,7 @@ def test_detection_runs_once_in_the_background(device: None, monkeypatch: pytest
         return first, await gpu.chain(HEVC10_4K)
 
     assert asyncio.run(run()) == ([gpu.CUDA, gpu.NVENC, gpu.CPU],) * 2
-    assert len(fake.calls) == 3  # one detection for both sessions
+    assert len(fake.calls) == 4  # one detection (encode + sample + pipeline + av1 probe) for both sessions
 
 
 # ----- encoder choice
@@ -126,7 +127,7 @@ def test_detection_runs_once_in_the_background(device: None, monkeypatch: pytest
 
 @pytest.mark.parametrize(("info", "expected"), [
     (HEVC10_4K, [gpu.CUDA, gpu.NVENC, gpu.CPU]),
-    (AV1_1080, [gpu.NVENC, gpu.CPU]),  # no AV1 NVDEC on Turing: decode on the CPU, encode on the GPU
+    (AV1_1080, [gpu.NVENC, gpu.CPU]),  # AV1 NVDEC gated on Status.decode_av1 (off on Turing / Debian FFmpeg 5.1)
     (HEVC10_4K | {"video": {"codec": "h264", "pix_fmt": "yuv420p10le"}}, [gpu.NVENC, gpu.CPU]),  # Hi10P
     (HEVC10_4K | {"copy_video": True}, [gpu.CPU]),  # nothing to encode
 ])

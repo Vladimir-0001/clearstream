@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import weakref
 from typing import Any
 
 from app import subtitles
@@ -34,15 +35,16 @@ _COMMENTARY = re.compile(r"comment|kommentar|comentario|commento|komentarz", re.
 LOOK = r"^[sml]-(none|shadow|box)$"
 
 
-# (database, account) -> its (language, subtitle look) choices (None: none), read once
-_known: dict[tuple[int, str], tuple[str | None, str | None]] = {}
+# database -> {account: its (language, subtitle look) choices (None: none)}, read once. Keyed weakly by the database
+# itself: an ``id(db)`` key aliased a new database that landed on a freed one's address (day 32).
+_known: weakref.WeakKeyDictionary[Any, dict[str, tuple[str | None, str | None]]] = weakref.WeakKeyDictionary()
 
 
 def _choices(db: Any, username: str) -> tuple[str | None, str | None] | None:
     """The account's row, remembered after the first read, so a player's start adds no SQLite read (a stalled root
     disk held sign-ins for seconds, day 6). Blocking on a miss; None when the database can't answer."""
-    key = (id(db), username)
-    if key not in _known:
+    mine = _known.setdefault(db, {})
+    if username not in mine:
         try:
             with db.connect() as conn:
                 row = conn.execute("SELECT language, subtitle_look FROM user_language WHERE username = ?",
@@ -51,11 +53,11 @@ def _choices(db: Any, username: str) -> tuple[str | None, str | None] | None:
             # Round 2 (the desk's MAJOR 7): a locked or busy database never fails a player's start; the household's
             # language this once, and the account's read again next time (nothing is remembered).
             return None
-        if len(_known) > 4096:
-            _known.clear()
+        if len(mine) > 4096:
+            mine.clear()
         # '' (the desk's review of #354): a look chosen before any language; the household's language still applies.
-        _known[key] = (str(row["language"]) or None, row["subtitle_look"]) if row else (None, None)
-    return _known[key]
+        mine[username] = (str(row["language"]) or None, row["subtitle_look"]) if row else (None, None)
+    return mine[username]
 
 
 def account(db: Any, username: str, household: str = "en") -> str:
@@ -79,13 +81,13 @@ def choose(db: Any, username: str, language: str | None, subtitle_look: str | No
                      (username, language, subtitle_look, language))
         row = conn.execute("SELECT language, subtitle_look FROM user_language WHERE username = ?",
                            (username,)).fetchone()
-    _known[(id(db), username)] = (str(row["language"]) or None, row["subtitle_look"])
+    _known.setdefault(db, {})[username] = (str(row["language"]) or None, row["subtitle_look"])
 
 
 def forget(username: str) -> None:
     """An account removed (``Auth.delete_user`` deletes its row): a re-created name starts from the household's."""
-    for key in [k for k in _known if k[1] == username]:
-        _known.pop(key, None)
+    for mine in list(_known.values()):
+        mine.pop(username, None)
 
 
 def members(db: Any, usernames: list[str], household: str = "en") -> set[str]:

@@ -152,14 +152,17 @@ def test_pt62_a_torrent_named_like_a_pack_but_for_a_dropped_mark_is_refused(pack
         assert (r.status_code, r.json()["detail"]) == (409, REFUSED), repr(name)
     assert _upload(rowan, "Harmless", top=PACK + "\u200e").status_code == 409, "a file's first folder (no root)"
     assert _upload(rowan, "Harmless", utf8=PACK + "\u200f").status_code == 409, "name.utf-8, which libtorrent prefers"
-    # A control character becomes "_": a folder already named that way is landed on.
+    # A control character becomes "_": a folder already named that way is landed on. (Day 37: with a file in it; an
+    # empty folder is nothing to land on, tests/test_d37_empty_leftover.py.)
     (media_root / f"{head}_{tail}").mkdir()
+    (media_root / f"{head}_{tail}" / "e01.mp4").write_bytes(b"\0")
     assert _upload(rowan, f"{head}\x01{tail}").status_code == 409
     # Invalid UTF-8 becomes "_" too, but how many can't be told from the decoded name: refused.
     assert _upload(rowan, PACK.encode()[:10] + b"\xe2\x80" + PACK.encode()[10:]).status_code == 409
     # The name as given too long for the disk (OSError) while the one libtorrent writes fits: still checked.
     long = "L" * 250
     (media_root / long).mkdir()
+    (media_root / long / "e01.mp4").write_bytes(b"\0")
     assert _upload(rowan, long + "\u200e" * 3).status_code == 409, "was 201: the OSError skipped every variant"
     assert len(fake_qbit.added) == added, "nothing reached qBittorrent"
 

@@ -90,8 +90,13 @@ function switcher(reduce) {
   const calls = [], picked = new Set();
   const row = { av: { classList: { add: (c) => picked.add(c) } } };
   const timers = [];
+  // Day 32: a tap is the server's switch (one request, no sign-out, no password), then the page enters as the account.
   const ctx = vm.createContext({ $: (s, root) => (root === row && s === '.av' ? row.av : { value: '', focus() {} }),
-    matchMedia: () => ({ matches: reduce }), closeMenu: () => calls.push('close'), signOut: async () => { calls.push('out'); return true; },
+    matchMedia: () => ({ matches: reduce }), closeMenu: () => calls.push('close'),
+    state: { accounts: [{ username: 'ana', asks: false }] },
+    api: async (path, o) => { calls.push(`switch ${o.json.username}`); return { username: o.json.username }; },
+    history: { replaceState() {} }, location: { pathname: '/' }, toast() {}, refreshSession: async () => {},
+    forgetResumeCheckpoints() {}, showAuth: () => calls.push('auth'), setIdentity: () => calls.push('identity'), enterApp: () => calls.push('enter'),
     setTimeout: (fn, ms) => { timers.push(ms); fn(); } });
   vm.runInContext(`${between('async function switchAccount(', '\n}\n')}this.switchAccount = switchAccount;`, ctx);
   return { ctx, row, calls, picked, timers };
@@ -102,7 +107,7 @@ test('Z. Switch account: the picked picture grows into place first; never under 
   await s.ctx.switchAccount('ana', s.row);
   assert.ok(s.picked.has('is-picked'), 'before: the sheet closed at once');
   assert.deepEqual(s.timers, [320]);
-  assert.deepEqual(s.calls, ['close', 'out'], 'then the same sign-out as before');
+  assert.deepEqual(s.calls, ['close', 'switch ana', 'auth', 'identity', 'enter'], 'then the switch itself, no sign-out');
   const r = switcher(true);
   await r.ctx.switchAccount('ana', r.row);
   assert.equal(r.picked.size, 0, 'reduced motion: no zoom');

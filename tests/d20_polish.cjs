@@ -166,7 +166,7 @@ function showCard(group, { admin = false } = {}) {
   const { h } = dom();
   const ctx = vm.createContext({
     h, state: { admin, library: { downloadsAvailable: true } }, icon: () => h('svg'),
-    posterEl: (name) => h('span', { class: 'poster' }, name), collectionOpen() {}, openCompletionPlan() {}, openTitle() {},
+    posterEl: (name) => h('span', { class: 'poster' }, name), collectionOpen() {}, openCompletionPlan() {}, warmCompletion() {}, openTitle() {},
     playButton: (m, { label }) => h('button', { class: 'btn' }, `Play ${label}`), primaryTarget: () => null,
     epShort: (s, e) => `S${s} E${e}`, $: () => null,
   });
@@ -342,7 +342,6 @@ function sheetPage({ title, copies = [], downloads = [], releases = () => null }
       return renderPrimary;
     }
     function availability(title, sheet, isSeries, content, local, section) {
-      const damagedNote = () => null;
       ${between('  const renderLocal = () => {', '  const update = () => {')}
       return renderLocal;
     }
@@ -409,12 +408,13 @@ test('T. U20-9: the availability row: quality in words, "Added by you" on its ow
 // ---------- S: Settings (words only)
 
 test('S. U20-7: Settings says one plain sentence per panel, keeps the rights Ready-ahead confirms, one About panel', () => {
-  const system = between('async function loadSystem(', '// ---------- link a TV');
+  const SYSTEM = fs.readFileSync('app/static/system.js', 'utf8'); // day 37 lean: Settings' page's own file
+  const system = SYSTEM.slice(SYSTEM.indexOf('export default function draw('));
   assert.doesNotMatch(system, /Turning it on confirms|Episodes that aired before you followed|Older films are removed when the space/);
-  assert.match(system, /For titles you have the right to download/, 'turning Ready-ahead on still says what it confirms');
+  assert.match(system, /Only for titles you may download/, 'turning Ready-ahead on still says what it confirms');
   assert.equal((system.match(/settingsGroup\("About",/g) ?? []).length, 1);
-  assert.doesNotMatch(between('settingsGroup("About",', '  } catch (ex) {'), /Responsible use|Movie & TV metadata/);
-  const notice = vm.runInContext(`${between('const MEMBER_NOTICE', 'async function loadSystem(')}; MEMBER_NOTICE`, vm.createContext({}));
+  assert.doesNotMatch(system.slice(system.indexOf('settingsGroup("About",')), /Responsible use|Movie & TV metadata/);
+  const notice = vm.runInContext(`${SYSTEM.slice(SYSTEM.indexOf('const MEMBER_NOTICE'), SYSTEM.indexOf('export default function draw('))}; MEMBER_NOTICE`, vm.createContext({}));
   assert.equal(notice, 'Only download and watch what you have the right to.');
   // Round 11: the Devices card is settings.js's now (moved as it was).
   const settings = fs.readFileSync('app/static/settings.js', 'utf8');

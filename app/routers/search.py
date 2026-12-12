@@ -9,7 +9,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 
-from app import family, grab
+from app import family, grab, sourcehealth
 from app.attribution import record
 from app.deps import AdminCsrfDep, AdminDep, SessionDep, StateDep
 from app.providers import ProviderError, ProviderInfo, SearchPage, SearchResult
@@ -201,8 +201,10 @@ def catalogs(state: StateDep, _: AdminDep) -> list[dict[str, Any]]:
             return {"checked_at": None, "ok": None, "error": None, "failing": []}
         return provider.health()  # the same model the header's status badge reads
 
+    readings = sourcehealth.service(state)  # day 34: Rackett's own per-source word (app/sourcehealth.py)
     listed = [
-        {"id": c.id, "name": c.name, "url": c.url, "items": len(c.magnets), "health": health(c.id)}
+        {"id": c.id, "name": c.name, "url": c.url, "items": len(c.magnets), "health": health(c.id),
+         "source_health": readings.view(c.id)}
         for c in load_catalogs(state.settings.config_dir / "catalogs.json")
         if c.id != LOCAL_INDEX_ID
     ]
@@ -257,11 +259,14 @@ async def test_catalog(body: IndexerTest, state: StateDep, _: AdminCsrfDep) -> d
     except ValueError:
         raise HTTPException(422, "Enter the feed address as http://… or https://…, without anything after "
                                  "“?”.") from None
+    probe = CatalogProvider(state.http, config)
     try:
-        page = await CatalogProvider(state.http, config).search("", media_type="video", page=1, page_size=5)
+        page = await probe.search("", media_type="video", page=1, page_size=5)
     except ProviderError:  # #407 N4: never the upstream's own error text
         return {"ok": False, "words": "It didn’t answer as an indexer. Check the feed address and API key, and that "
                                       "this server can reach it."}
+    finally:
+        await probe.close()
     return {"ok": True, "words": f"It answers. {page.total or len(page.results)} recent films and shows found."}
 
 
@@ -277,7 +282,11 @@ def save_catalog(body: CatalogConfig, request: Request, state: StateDep, session
     configs = [c for c in load_catalogs(path) if c.id != body.id]
     configs.append(body)
     save_catalogs(path, configs)
+    old = state.registry.providers.get(body.id)
     state.registry.providers[body.id] = CatalogProvider(state.http, body)
+    if isinstance(old, CatalogProvider):
+        old.cancel_typed()
+    sourcehealth.service(state).forget(body.id)
     if body.id not in state.registry.enabled:
         state.registry.enabled.append(body.id)
     if body.id not in state.registry.report.loaded:
@@ -296,7 +305,10 @@ def delete_catalog(catalog_id: str, state: StateDep, session: RecentAuthDep) -> 
     name = next((c.name for c in configs if c.id == catalog_id), catalog_id)
     save_catalogs(path, [c for c in configs if c.id != catalog_id])
     if catalog_id.startswith("catalog_"):
-        state.registry.providers.pop(catalog_id, None)
+        old = state.registry.providers.pop(catalog_id, None)
+        if isinstance(old, CatalogProvider):
+            old.cancel_typed()
+        sourcehealth.service(state).forget(catalog_id)
         state.registry.enabled = [pid for pid in state.registry.enabled if pid != catalog_id]
         state.registry.report.loaded = [pid for pid in state.registry.report.loaded if pid != catalog_id]
     record(state.db, session.username, "remove-source", name, catalog_id)

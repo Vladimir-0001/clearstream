@@ -91,7 +91,7 @@ test("an unreachable NAS says so; a 409 (no screen holds this one's place now) s
   });
   await t.key("ok");
   await t.flush();
-  assert.equal(modal(t).querySelector(".said").textContent, "Can’t reach your NAS. Check the TV’s connection, then try again.");
+  assert.equal(modal(t).querySelector(".said").textContent, "Can’t reach your library. Check the TV’s connection, then try again.");
   assert.equal(t.sessions.length, 2);
 
   const u = await replaced({
@@ -133,9 +133,12 @@ test("guards: an older server (no record) and another account's conversion keep 
   const t = await replaced({ "/api/media/screens/taken": { text: null } });
   assert.equal(!!modal(t), false);
   assert.equal(t.note(), LIMIT);
-  const share = "The NAS converts 2 films at once, and other accounts are using both. Try again when one finishes.";
-  const u = await replaced({ "/api/media/screens/taken": { text: TAKEN, holds: true, ago: 1 } }, [refused(share)]);
-  assert.equal(!!modal(u), false);
-  assert.equal(u.note(), share);
-  assert.equal(u.asked(/screens\/taken/).length, 0, "nothing to take back from another account");
+  // The server's words, before round 4 of day 32 ("The NAS converts") and since ("Your library converts").
+  for (const who of ["The NAS", "Your library"]) {
+    const share = `${who} converts 2 films at once, and other accounts are using both. Try again when one finishes.`;
+    const u = await replaced({ "/api/media/screens/taken": { text: TAKEN, holds: true, ago: 1 } }, [refused(share)]);
+    assert.equal(!!modal(u), false);
+    assert.equal(u.note(), share);
+    assert.equal(u.asked(/screens\/taken/).length, 0, "nothing to take back from another account");
+  }
 });

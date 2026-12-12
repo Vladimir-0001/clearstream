@@ -22,11 +22,12 @@ test('B. the season block is no opaque box on the spill, and the half-width divi
   const bar = rule('.collection-episodes .episode-toolbar');
   assert.ok(bar, 'the sticky season bar');
   assert.doesNotMatch(bar, /background:var\(--bg/, 'before: background:var(--bg-elevated), a hard dark rectangle on the spill');
-  // Desk review (#341): at most a faint tint (alpha <= 0.4), so the count line stays readable over bright stills.
+  // Transparent at rest (no dark box over the title-sheet atmosphere); full-bleed solid once .is-stuck.
   const tint = /background:rgb\([^/]*\/\s*([\d.]+)\)/.exec(bar);
-  assert.ok(!/background/.test(bar) || (tint && Number(tint[1]) <= 0.4), 'no opaque box: a tint of at most 0.4');
-  assert.match(bar, /\bbackdrop-filter:blur\(16px\);/, 'rows scrolling under it while it sticks are blurred, not shown through');
-  assert.match(bar, /-webkit-backdrop-filter:blur\(16px\);/, 'Safari before 18: without the prefix the bar was fully see-through');
+  assert.ok(!/background/.test(bar) || /background:transparent;/.test(bar) || (tint && Number(tint[1]) <= 0.4), 'no opaque box at rest');
+  const stuck = rule('.collection-episodes .episode-toolbar.is-stuck');
+  assert.match(stuck, /background:rgb\(18 18 22\);/, 'solid when stuck under the sheet bar');
+  assert.match(stuck, /margin-inline:calc\(var\(--sheet-pad-l\) \* -1\)/, 'full-bleed when stuck, no side bleed gaps');
   assert.match(bar, /position:sticky;/, 'guard: the picker still stays in reach while the list scrolls');
   const line = /\.season-completion \{([^}]*)\}/.exec(css)[1];
   assert.doesNotMatch(line, /border-bottom/, 'before: a divider only as wide as the pickers (max-content columns)');

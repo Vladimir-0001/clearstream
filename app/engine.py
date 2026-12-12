@@ -31,6 +31,7 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 
 import httpx
 
+from app import legalhold
 from app.qbit import (
     ACCOUNT,
     QbitClient,
@@ -95,8 +96,10 @@ class TorrentEngine(Protocol):
     async def add_tags(self, hashes: list[str], tags: str) -> None: ...
     async def remove_tags(self, hashes: list[str], tags: str) -> None: ...
     # --- deadlines (optional: qBittorrent has none, ``QbitClient.focus`` does nothing) ---
-    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]], need: int, position: int,
-                    bitrate: int | None = None, playing: bool = False) -> None: ...
+    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]] | None, need: int, position: int,
+                    bitrate: int | None = None, playing: bool = False,
+                    seek_index: list[tuple[int, int]] | None = None,
+                    positions: list[int] | None = None) -> None: ...
 
 
 class DeadlineEngine(QbitClient):
@@ -158,13 +161,19 @@ class DeadlineEngine(QbitClient):
     async def remove_tags(self, hashes: list[str], tags: str) -> None:
         return None
 
-    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]], need: int, position: int,
-                    bitrate: int | None = None, playing: bool = False) -> None:
+    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]] | None, need: int, position: int,
+                    bitrate: int | None = None, playing: bool = False,
+                    seek_index: list[tuple[int, int]] | None = None,
+                    positions: list[int] | None = None) -> None:
         body: dict[str, Any] = {"hash": normalize_hashes([info_hash]), "file": int(file),
-                                "index": [[int(a), int(b)] for a, b in index], "need": int(need),
-                                "position": int(position), "playing": bool(playing)}
+                                "index": None if index is None else [[int(a), int(b)] for a, b in index],
+                                "need": int(need), "position": int(position), "playing": bool(playing)}
         if bitrate:
             body["bitrate"] = int(bitrate)
+        if seek_index:
+            body["seek_index"] = [[int(a), int(b)] for a, b in seek_index]
+        if positions and len(positions) > 1:
+            body["positions"] = [int(p) for p in positions]
         await self._request("POST", "/api/v2/clearstream/focus", json=body)
 
     async def health(self) -> dict[str, Any]:
@@ -204,7 +213,7 @@ class DeadlineEngine(QbitClient):
 
 def _hash_of_magnet(uri: str) -> str | None:
     try:
-        return validate_magnet(uri).info_hash.lower()
+        return validate_magnet(uri, max_length=65536).info_hash.lower()  # with_trackers may have lengthened it
     except InvalidTorrentError:
         return None
 
@@ -496,8 +505,7 @@ class EngineRouter:
     def _journal_drop(self, digest: str) -> None:
         path = self._journal_path(digest)
         if path is not None:
-            with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
+            legalhold.set_aside(path)  # unlinked, or kept aside under the legal hold
 
     def _settle(self, listed: set[str] | None) -> None:
         """After each list: the pending adds the engine now lists are its own; the others are rescued once
@@ -561,8 +569,8 @@ class EngineRouter:
                 self._quiet_until = time.monotonic() + ENGINE_QUIET
             if not quiet:
                 log.warning("opening engine list failed", extra={"error": str(exc)[:200] or type(exc).__name__})
-            opening = [{**row, "dlspeed": 0, "upspeed": 0} for h, row in self._rows.items() if h in self._held
-                       and (category is None or row.get("category") == category)]
+            opening = [{**row, "dlspeed": 0, "dlspeed_carried": False, "upspeed": 0} for h, row in self._rows.items()
+                       if h in self._held and (category is None or row.get("category") == category)]
             self._settle(None)
         else:
             if category is None:
@@ -598,7 +606,8 @@ class EngineRouter:
     async def _read(self, info_hash: str, read: Callable[[TorrentEngine], Awaitable[T]]) -> T:
         """A per-hash read from its holder. The engine's, at most HEALTH_WAIT (item 10: a hung engine made each
         piece-map ask wait the client's 10 s), then ``QbitUnavailable``, which the gate and the polls already treat as
-        "not answering" (the gate serves the last map)."""
+        "not answering" (the gate serves the last map). On a 404 from the opening engine (during the post-handover
+        window before ``torrents()`` refreshes ``_held``), drop ``_held`` and fall back seamlessly to qBittorrent."""
         engine = self.engine_for(info_hash)
         if engine is self.qbittorrent:
             return await read(engine)
@@ -606,6 +615,14 @@ class EngineRouter:
             return await asyncio.wait_for(read(engine), HEALTH_WAIT)
         except asyncio.TimeoutError as exc:
             raise QbitUnavailable("opening engine didn't answer in time") from exc
+        except QbitRequestError as exc:
+            if "not found" not in str(exc).lower():
+                raise
+            digest = info_hash.strip().lower()
+            self._held.discard(digest)
+            self._both.discard(digest)
+            self._rows.pop(digest, None)
+            return await read(self.qbittorrent)
 
     async def files(self, info_hash: str) -> list[dict[str, Any]]:
         return await self._read(info_hash, lambda engine: engine.files(info_hash))
@@ -815,7 +832,20 @@ class EngineRouter:
         await self._each(hashes, lambda engine, group: engine.top_priority(group))
 
     async def set_file_priority(self, info_hash: str, file_ids: list[int], priority: int) -> None:
-        await self.engine_for(info_hash).set_file_priority(info_hash, file_ids, priority)
+        engine = self.engine_for(info_hash)
+        if engine is self.qbittorrent:
+            await engine.set_file_priority(info_hash, file_ids, priority)
+            return
+        try:
+            await engine.set_file_priority(info_hash, file_ids, priority)
+        except QbitRequestError as exc:
+            if "not found" not in str(exc).lower():
+                raise
+            digest = info_hash.strip().lower()
+            self._held.discard(digest)
+            self._both.discard(digest)
+            self._rows.pop(digest, None)
+            await self.qbittorrent.set_file_priority(info_hash, file_ids, priority)
 
     async def toggle_first_last_piece_prio(self, hashes: list[str]) -> None:
         await self._each(hashes, lambda engine, group: engine.toggle_first_last_piece_prio(group))
@@ -830,10 +860,15 @@ class EngineRouter:
     async def remove_tags(self, hashes: list[str], tags: str) -> None:
         await self._each(hashes, lambda engine, group: engine.remove_tags(group, tags))
 
-    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]], need: int, position: int,
-                    bitrate: int | None = None, playing: bool = False) -> None:
-        await self.engine_for(info_hash).focus(info_hash, file=file, index=index, need=need, position=position,
-                                               bitrate=bitrate, playing=playing)
+    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]] | None, need: int, position: int,
+                    bitrate: int | None = None, playing: bool = False,
+                    seek_index: list[tuple[int, int]] | None = None,
+                    positions: list[int] | None = None) -> None:
+        engine = self.engine_for(info_hash)
+        if engine is self.qbittorrent:
+            return
+        await self.opening.focus(info_hash, file=file, index=index, need=need, position=position,
+                                 bitrate=bitrate, playing=playing, seek_index=seek_index, positions=positions)
 
 
 RECOVER_WINDOW = FALLEN_KEEP  # seconds back a restart looks for removals and audit rows (``recover``)
@@ -860,8 +895,7 @@ def _journal_read(folder: Path | None, now: float) -> list[dict[str, Any]]:
                 and (press.get("magnet") or press.get("torrent"))):
             continue
         if now - float(press.get("at") or 0) > RECOVER_WINDOW:
-            with contextlib.suppress(OSError):
-                path.unlink()
+            legalhold.set_aside(path)  # unlinked, or kept aside under the legal hold
             log.info("an old kept Play add expired", extra={"hash": press["hash"]})
             continue
         presses.append(press)

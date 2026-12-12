@@ -175,7 +175,7 @@ class StartPacer(
             !pending && !idle && local >= 0 && local * 1000 <= bufferedMs
 
         /** The web player's day-4 `slowDown` words (and the TV's), said while a 429's wait runs. */
-        const val SLOW_DOWN = "Your NAS asked this screen to slow down. Going on in a moment…"
+        const val SLOW_DOWN = "Your library asked this screen to slow down. Going on in a moment…"
 
         /** Retry-After in ms, within 1..10 s (a broken header never holds the film long); 2 s without one. */
         fun waitFor(retryAfter: Double?): Long =

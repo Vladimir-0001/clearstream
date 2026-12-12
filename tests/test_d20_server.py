@@ -61,7 +61,7 @@ def test_a_playlist_that_already_says_where_to_start_is_left_alone():
 def _growing(tmp_path: Path, monkeypatch) -> tuple[Path, list[tuple[object, float]], list[object]]:
     src = tmp_path / "film.mkv"
     src.write_bytes(b"\0" * 4096)
-    def tracks(path, stored=None, stamp=None, keep=None, media_root=None):
+    def tracks(path, stored=None, stamp=None, keep=None, media_root=None, probe_ok=None):
         pytest.fail("no ffprobe: the stored streams answer")
 
     monkeypatch.setattr(subtitles, "tracks", tracks)
@@ -135,8 +135,10 @@ def test_a_gate_window_waiting_at_the_downloads_edge_answers_by_its_cues(tmp_pat
 def test_a_finished_films_subtitles_are_unchanged(tmp_path, monkeypatch):
     """Without ``source`` (a finished file) the window reads the file itself and the whole read fills in behind it."""
     src, reads, wholes = _growing(tmp_path, monkeypatch)
-    monkeypatch.setattr(subtitles, "tracks", lambda path, stored=None, stamp=None, keep=None, media_root=None: [
-        {"id": "e0"}])
+    monkeypatch.setattr(
+        subtitles, "tracks",
+        lambda path, stored=None, stamp=None, keep=None, media_root=None, probe_ok=None: [{"id": "e0"}],
+    )
 
     async def run():
         body = await subtitles.vtt(src, "e0", tmp_path / "cache", at=120.0)
@@ -165,7 +167,8 @@ def test_the_route_hands_a_downloading_files_gate_to_the_subtitles(authed, monke
     monkeypatch.setattr(media_router.subtitles, "vtt", vtt)
     assert authed.get(f"/api/media/{item['id']}/subtitles/e0.vtt", params={"at": 60}).status_code == 200
     assert authed.get(f"/api/media/{item['id']}/subtitles/e0.vtt").status_code == 200
-    assert str(asked[0]).startswith("http://127.0.0.1:") and asked[1] is None, "only a playhead ask uses the gate"
+    assert str(asked[0]).startswith("http://127.0.0.1:") and str(asked[1]).startswith("http://127.0.0.1:"), \
+        "downloading files always route embedded subtitles through the gate, even without ?at="
     gate = partial.gate_for(authed.app.state.cs)  # type: ignore[attr-defined]
     assert not gate.reading("ab" * 20), "a subtitle read is not the picture being played"
 

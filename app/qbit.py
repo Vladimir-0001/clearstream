@@ -19,6 +19,10 @@ from urllib.parse import quote
 
 import httpx
 
+from app.public_domain import REFUSAL as PUBLIC_DOMAIN_REFUSAL
+from app.public_domain import Refused, pin_magnet_trackers, pin_uploads, refuse_unless_listed
+from app.torrentfile import InvalidTorrentError, canonical_magnet, vetted_trackers
+
 log = logging.getLogger(__name__)
 
 HASH_CHARS = set("0123456789abcdef")
@@ -62,8 +66,9 @@ def with_trackers(uri: str, trackers: tuple[str, ...] = PUBLIC_TRACKERS) -> str:
     are kept as they are."""
     if not uri.lower().startswith("magnet:?"):
         return uri
-    keys = {part.split("=", 1)[0].lower() for part in uri[8:].split("&")}
-    if any(k == "tr" or k.startswith("tr.") for k in keys):  # tr.1=, tr.2= (numbered trackers) count too
+    # Cycle 32 round 2: only a tracker ``canonical_magnet`` would send counts (tr.N too). A magnet whose only trackers
+    # are ws/wss (WebTorrent), unparsable or not http/https/udp reaches qBittorrent with none, so it gets the defaults.
+    if vetted_trackers(uri):
         return uri
     return uri + "".join(f"&tr={quote(t, safe='')}" for t in trackers)
 
@@ -88,10 +93,10 @@ class QbitReadOnly(QbitRequestError):
     """A change refused by this client itself (``CLEARSTREAM_QBIT_READONLY``); qBittorrent never saw it."""
 
 
-READONLY_REFUSAL = "Downloads are turned off on this server. It plays what is already on the NAS."
+READONLY_REFUSAL = "Downloads are turned off on this server. It plays what is already in your library."
 # Release channels, a lead decision (docs/ROADMAP.md): beta's agent accounts never change production's qBittorrent.
-ACCOUNT_REFUSAL = ("Downloads are turned off for this account on beta. It plays what is already on the NAS; only the "
-                   "owner's account downloads here.")
+ACCOUNT_REFUSAL = ("Downloads are turned off for this account on beta. It plays what is already in your library; "
+                   "only the owner's account downloads here.")
 # The account this request acts for (set by ``deps.session_for``, as MEMBER_VIEW is); work the request starts copies
 # it, and work started outside a request never has it.
 ACCOUNT: ContextVar[str | None] = ContextVar("qbit_account", default=None)
@@ -141,12 +146,17 @@ class QbitClient:
         transport: httpx.AsyncBaseTransport | None = None,
         readonly: bool = False,
         readonly_accounts: str = "",
+        allowed_hashes: frozenset[str] | None = None,
+        pinned_torrent: Callable[[str], bytes | None] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
         self.readonly = readonly  # CLEARSTREAM_QBIT_READONLY: every change refused here (``_request``)
         self.readonly_accounts = readonly_accounts  # CLEARSTREAM_QBIT_READONLY_ACCOUNTS: a name prefix (beta: beta-)
+        # CLEARSTREAM_PUBLIC_DOMAIN_LIST (beta's downloader): every change must name only these info-hashes
+        self.allowed_hashes = allowed_hashes
+        self.pinned_torrent = pinned_torrent  # with the list: an uploaded .torrent is swapped for the list's own copy
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
@@ -206,6 +216,13 @@ class QbitClient:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self._client.aclose()
+
+    def forget_reads(self) -> None:
+        """The next read asks qBittorrent afresh (day 37 round 4: a placement's name check, never the shared second
+        from before another's add). Reads already in flight finish for their own callers only."""
+        self._read_generation += 1
+        self._read_cache.clear()
+        self._reads.clear()
 
     async def _read(self, path: str, params: dict[str, str] | None = None) -> httpx.Response:
         """One second of raw upstream data, shared before account-specific enrichment. A read of one download (a
@@ -280,6 +297,17 @@ class QbitClient:
         if method != "GET":  # (the login posts on its own, not through here)
             if self.readonly:
                 raise QbitReadOnly(READONLY_REFUSAL)
+            if self.allowed_hashes is not None:  # beta's own downloader: the list decides, for every account
+                try:
+                    refuse_unless_listed(path, kwargs.get("data"), kwargs.get("files"), self.allowed_hashes)
+                    if self.pinned_torrent is not None and kwargs.get("files"):
+                        kwargs = {**kwargs, "files": pin_uploads(kwargs["files"], self.pinned_torrent)}
+                    if self.pinned_torrent is not None and (kwargs.get("data") or {}).get("urls"):
+                        data = {**kwargs["data"], "urls": pin_magnet_trackers(kwargs["data"]["urls"], PUBLIC_TRACKERS)}
+                        kwargs = {**kwargs, "data": data}
+                except Refused as exc:
+                    log.warning("qbittorrent change refused: not on the public-domain list", extra={"why": str(exc)})
+                    raise QbitReadOnly(PUBLIC_DOMAIN_REFUSAL) from exc
             account = ACCOUNT.get()
             if self.readonly_accounts and account and account.startswith(self.readonly_accounts):
                 raise QbitReadOnly(ACCOUNT_REFUSAL)
@@ -407,6 +435,14 @@ class QbitClient:
 
     async def _add(self, data: dict[str, str], files: dict[str, Any] | None = None, *, top: bool = False,
                    tags: str | None = None) -> None:
+        # Cycle 32, PT-96: the one place every add goes through (the API's, Get & play, ready-ahead, Follow, a warm and
+        # the engine's, which is this class's subclass): a magnet is never passed on as the caller wrote it, but rebuilt
+        # from the info-hash that was checked (``canonical_magnet``), so what libtorrent adds is what the app guarded.
+        if "urls" in data:
+            try:
+                data = {**data, "urls": canonical_magnet(data["urls"])}
+            except InvalidTorrentError as exc:
+                raise QbitRequestError(f"refused a magnet that is not a plain info-hash link: {exc}") from exc
         # Download in order, header/index pieces first, so a file is readable from the start as it fills in.
         data = {**data, "sequentialDownload": "true", "firstLastPiecePrio": "true"}
         if tags:
@@ -491,8 +527,10 @@ class QbitClient:
             "POST", "/api/v2/torrents/toggleFirstLastPiecePrio", data={"hashes": normalize_hashes(hashes)}
         )
 
-    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]], need: int, position: int,
-                    bitrate: int | None = None, playing: bool = False) -> None:
+    async def focus(self, info_hash: str, *, file: int, index: list[tuple[int, int]] | None, need: int, position: int,
+                    bitrate: int | None = None, playing: bool = False,
+                    seek_index: list[tuple[int, int]] | None = None,
+                    positions: list[int] | None = None) -> None:
         """The play-position window (app/engine.py ``TorrentEngine.focus``). qBittorrent has no piece deadlines: its
         sequential, first-and-last-pieces-first download is its only approximation, so this does nothing."""
 

@@ -160,7 +160,7 @@ test('T1. paused, gone: the words say Play goes on from the frame, with its time
   v.paused = true; v.emit('pause'); await t.flush();
   t.nas.end('s0', 'delete');
   await t.advance(5 * 60_000);
-  assert.equal(t.note(), 'This playback ended on your NAS. Press Play to go on from 7:34.');
+  assert.equal(t.note(), 'Playback stopped. Press Play to go on from 7:34.');
   assert.equal(playlistAsks(t) - 1, 3, 'asked 3 times, then nothing');
   const asked = t.requests.length;
   v.paused = false; v.emit('play'); await t.flush();
@@ -302,7 +302,7 @@ test('L3. guards: a 2.1 Mbit/s copy at 350 kbit/s still names it (it would need 
   // (docs/STREAMING.md "Day 24: adaptive quality, first step"; before: offered, "Lower, under Quality").
   const h2 = await iphoneApp({ position: 0, played: false, info: { duration: 270, rates: { auto: null, low: 1170000 } } });
   const s2 = await greedyLink(h2.t, { kbps: 700, bytes: 1_575_000, seconds: 12 });
-  assert.ok(h2.t.requests.some((r) => /quality=low&only_low=true/.test(r.path)), JSON.stringify(h2.t.requests.map((r) => r.path)));
+  assert.ok(h2.t.requests.some((r) => /[?&]quality=low(&|$)/.test(r.path) && /[?&]only_low=true(&|$)/.test(r.path)), JSON.stringify(h2.t.requests.map((r) => r.path)));
   assert.ok(!s2.notes.some((n) => /Lower, under Quality/.test(n.note)), JSON.stringify(s2.notes));
 });
 
@@ -310,7 +310,7 @@ test('L3. guards: a 2.1 Mbit/s copy at 350 kbit/s still names it (it would need 
 
 // Day 23, U23-5: no claim of whose it is when the page can't tell (before: "Your NAS didn't answer within 20 s…").
 // Day 23 review (N2): here the NAS's /healthz answers, so the page can tell: the NAS's work, as whose() says.
-const LATE = 'Your NAS is taking a while to answer. Still loading…';
+const LATE = 'Your library is slow to answer. Still loading…';
 
 test('A4. a start whose session ask never answers: at 20 s the words say so and it asks again, then the card "took too long" (before: "Preparing playback…" and the spinner for good); a late answer\'s session is ended', async () => {
   const t = harness.player({ watchdog: true, mediaEvents: true, position: 0, limit: 7200 });

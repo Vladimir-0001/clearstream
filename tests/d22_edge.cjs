@@ -21,7 +21,7 @@ const harness = require('./player_harness.js');
 const LEVEL = 'hlsLevelLoaded';
 const APPLE = { vendor: 'Apple Computer, Inc.', userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 clearstream-app' };
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
-const SLOW = 'Waiting for the download · your NAS is slow to answer right now';
+const SLOW = 'Held at what has downloaded · your library is slow to answer right now';
 const ESTIMATE = /^Waiting for the download · playing on in (?:about (\d+) (s|min)|a moment)$/;
 const stageClasses = (t) => t.classesOf(t.elements.filter((e) => t.classesOf(e).includes('player-stage')).find((e) => t.classesOf(e).includes('is-active')));
 const bar = (t) => t.elements.find((e) => e.tag === 'input' && e.attrs?.type === 'range');

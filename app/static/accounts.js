@@ -30,6 +30,7 @@ const ACTIVITY = {
   "ready-ahead-added": (t) => `fetched the ready-to-play start${t ? ` of ${t}` : " of a title"}`,
   "ready-ahead-cycled": (t) => `fetched and later cleared the ready-to-play start${t ? ` of ${t}` : " of a title"}`,
   "login-slowed": (t) => `slowed sign-in to ${t} from new devices after many wrong passwords`,
+  "ratings-pin-slowed": () => "slowed switching on shared screens after many wrong PINs",
   "delete-download": (t) => `deleted ${t || "a download"} and its files`,
   "cancel-download": (t) => `cancelled ${t || "a download"}`,
   "kept-download": (t) => `closed Play and kept the start of ${t || "a download"} (paused, 30 min)`,

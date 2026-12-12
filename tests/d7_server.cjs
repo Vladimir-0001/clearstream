@@ -160,7 +160,7 @@ test('4. a slow sign-in says it is still signing in; a quick one never does', { 
     assert.equal(await buttonText(slow), 'Signing in…');
     await wait(2000);
     assert.equal(await buttonText(slow), 'Signing in…', 'not before 3 s');
-    await slow.waitFor(() => document.querySelector('#login-form button').textContent.includes('Still signing in…'), { what: 'still', timeout: 3000 });
+    await slow.waitFor(() => document.querySelector('#login-form button[type=submit]').textContent.includes('Still signing in…'), { what: 'still', timeout: 3000 });
     assert.equal(await slow.evaluate(() => document.querySelector('#login-error').textContent), '', 'the error line is for errors');
     release();
     await slow.waitFor(() => !document.querySelector('#login-form button[aria-busy=true]'), { what: 'answered' });

@@ -73,7 +73,7 @@ with sync_playwright() as p:
      page.locator('.player-stage').focus()
      page.locator('.player-resumed').evaluate('(x,hidden)=>x.hidden=hidden',not resumed)
      page.locator('.player-controls').evaluate('(x,p)=>x.style.paddingBottom=p+"px"',max(10,padding))
-     page.wait_for_timeout(80)
+     page.wait_for_function("()=>document.querySelector('.player-stage').style.getPropertyValue('--player-controls-h')===document.querySelector('.player-controls').offsetHeight+'px'",timeout=10000)
      result=page.evaluate(measure)
      if not coarse:
       page.locator('.player-sound button').focus();page.wait_for_timeout(80)
@@ -100,7 +100,8 @@ print(json.dumps(results))`, chrome, dir], { encoding: 'utf8', timeout: 120000 }
           assert.ok(r.actions.includes(name), where + ' keeps ' + name);
         assert.ok(r.actions.some(n => n?.startsWith('Subtitles')), where + ' subtitles reachable');
         if (r.kind === 'video') assert.ok(r.actions.includes('Full screen'), where + ' full screen reachable');
-        assert.ok(!r.actions.includes('Volume'), where + ' volume quiet by default');
+        if (r.expectedCoarse || r.width < 768) assert.ok(!r.actions.includes('Volume'), where + ' volume quiet by default');
+        else assert.ok(r.actions.includes('Volume'), where + ' desktop split bar keeps volume visible');
         assert.ok(!r.actions.includes('Playback speed 1x'), where + ' advanced actions belong in Options');
         if (!r.expectedCoarse) {
           const v = r.volumeFocused;
@@ -143,7 +144,8 @@ with sync_playwright() as p:
   c=b.new_context(viewport={'width':width,'height':height});page=c.new_page();page.goto(Path(sys.argv[2],'captions.html').as_uri())
   for padding in [10,34]:
    page.locator('.player-controls').evaluate('(e,p)=>e.style.paddingBottom=p+"px"',padding)
-   page.wait_for_timeout(250)
+   # Day 34: until the observer has the controls' height now; a fixed 250 ms lost under the suite's parallel load
+   page.wait_for_function("()=>document.querySelector('.player-stage').style.getPropertyValue('--player-controls-h')===document.querySelector('.player-controls').offsetHeight+'px'",timeout=10000)
    out.append(page.evaluate('''() => {
     const s=document.querySelector('.player-subs'),r=s.getBoundingClientRect(),cs=getComputedStyle(s);
     const controls=[...document.querySelectorAll('.player-controls button,.player-controls input')].filter(e=>e.getBoundingClientRect().width && getComputedStyle(e).visibility!=='hidden').map(e=>({label:e.getAttribute('aria-label'),...e.getBoundingClientRect().toJSON()}));

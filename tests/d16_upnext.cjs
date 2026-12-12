@@ -63,6 +63,7 @@ const ctx = vm.createContext({
   document: { activeElement: null },
   WIDE_CARD_SIZES: '340px',
   HOME_TTL: 60000,
+  hintContinue: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
   keepHomeSnapshot: () => {}, SNAPSHOT_CARDS: 12, // day 17 (tests/d17_relaunch.cjs)
   routeSignal: () => undefined,
   isAbort: (ex) => ex?.name === 'AbortError',
@@ -85,7 +86,7 @@ const film = { media: media(7, 'Film.mkv'), position: 600, duration: 5400, playe
 const kestrelyn = {
   title: { id: 'tt8100005', kind: 'series', title: 'Kestrelyn', backdrop: 'https://img/ch.jpg', episodes: [] }, show: 'Kestrelyn',
   season: 1, episode: 4, episode_title: 'The Common Good', state: 'missing', progress: null, released: '2019-05-07',
-  words: 'Next: S1 E4 · The Common Good', status_words: 'Not on your NAS yet', after_media_id: 13, played_at: 700,
+  words: 'Next: S1 E4 · The Common Good', status_words: 'Not in your library yet', after_media_id: 13, played_at: 700,
   display: { title: 'Kestrelyn', subtitle: 'S1 E3 · Low Ground, Dark Sky', kind: 'series', title_id: 'tt8100005' },
 };
 const reset = () => { calls.player = []; calls.title = []; calls.api = []; shelfRoot.replaceChildren(); shelfRoot._shown = shelfRoot._shownUps = null; };
@@ -115,7 +116,7 @@ test('a next episode not on the NAS opens its title page, which offers Get & pla
   answers['/api/playback/next-up'] = [kestrelyn];
   await ctx.loadContinue();
   const [card] = cards();
-  assert.equal(meta(card), 'Next: S1 E4 · The Common Good · Not on your NAS yet');
+  assert.equal(meta(card), 'Next: S1 E4 · The Common Good · Not in your library yet');
   assert.equal(card.querySelector('.card-title').textContent, 'Kestrelyn');
   assert.equal(card.querySelector('.poster').url, 'https://img/ch.jpg');
   await card.press();

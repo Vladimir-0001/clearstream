@@ -218,9 +218,12 @@ class Screen(TestClient):
     Entering a second ``TestClient`` on the same app started the app again, and its exit shut the app down under the
     test's own client: qBittorrent's and the catalog's HTTP clients closed, the database pool closed. qBittorrent's
     1 s read cache hid it until a slow host (CI) asked again more than a second later: "Cannot send a request, as
-    the client has been closed" (day 21's d16 flake, docs/SANDBOX.md "Day 22"). Like an entered client, a Screen
-    runs its requests on its own event loop (a portal thread), from ``__enter__`` to ``__exit__``. conftest.py fails
-    a test that enters a second plain TestClient on a running app."""
+    the client has been closed" (day 21's d16 flake, docs/SANDBOX.md "Day 22"). Made by ``screen(client)``, a Screen
+    runs its requests on that entered client's event loop, the app's one loop as in production (day 37; before, a
+    portal thread of its own: "attached to a different loop" when it awaited a qBittorrent read the app's loop had
+    started, CI 4827, 5343, 5279; tests/test_d37_screens.py). Made of a bare app, or of a client not entered, it
+    runs its own loop from ``__enter__`` to ``__exit__``. conftest.py fails a test that enters a second plain
+    TestClient on a running app."""
 
     _screen_stack: contextlib.ExitStack | None = None
     open_screens: ClassVar[list[Screen]] = []  # conftest exits what a test left entered (its portal thread kept pytest alive at exit)
@@ -243,8 +246,11 @@ class Screen(TestClient):
 
 
 def screen(client: TestClient, **kwargs: Any) -> Screen:
-    """A ``Screen`` of ``client``'s app, entered: ``TestClient(client.app, **kwargs)`` as the old helpers made it."""
-    return Screen(client.app, **kwargs).__enter__()
+    """A ``Screen`` of ``client``'s app, entered: ``TestClient(client.app, **kwargs)`` as the old helpers made it, on
+    ``client``'s own event loop (its portal) while ``client`` is entered."""
+    other = Screen(client.app, **kwargs)
+    other.portal = client.portal  # None (a client not entered): the Screen starts a loop of its own
+    return other.__enter__()
 
 
 def admin_search(client: TestClient, params: dict[str, str]) -> list[dict[str, Any]]:

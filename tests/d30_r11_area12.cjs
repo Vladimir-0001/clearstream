@@ -44,19 +44,26 @@ async function player() {
   return b;
 }
 
-test('area 12: Off, the account\'s language, the timing, the look, then the other languages; every one a menu item, reached by ↓', { skip }, async () => {
+test('area 12 / Batch B1: languages first, timing hidden while Off and revealed once a language is on; every one a menu item reached by ↓', { skip }, async () => {
   const b = await player();
   try {
     await b.evaluate(() => [...document.querySelectorAll('#player-dialog button[aria-haspopup="menu"]')].find((n) => n.textContent === 'Subtitles').focus());
     await b.key('Enter');
     await b.waitFor(() => document.activeElement?.textContent.trim() === 'Off', { what: 'the focus on Off' });
-    assert.deepEqual(await b.evaluate(items), ['menuitemradio:Off', 'menuitemradio:English', 'p:Timing: in sync', 'menuitem:Earlier', 'menuitem:Later',
-      'menuitem:Reset', 'menuitem:Subtitle look…', 'menuitemradio:French', 'menuitemradio:Spanish', 'menuitemradio:German'],
-    'before: every language first, then Earlier and Later as plain buttons');
-    for (const want of ['English', 'Earlier', 'Later', 'Reset', 'Subtitle look…', 'French']) {
+    assert.deepEqual(await b.evaluate(items), ['menuitemradio:Off', 'menuitemradio:English', 'menuitemradio:French',
+      'menuitemradio:Spanish', 'menuitemradio:German', 'menuitem:Subtitle look…'],
+    'Batch B1: languages above timing, and timing sync controls stay hidden while Off');
+    for (const want of ['English', 'French', 'Spanish', 'German', 'Subtitle look…']) {
       await b.key('ArrowDown');
       assert.equal(await b.evaluate(() => document.activeElement?.textContent.trim()), want, `↓ to ${want}`);
     }
+    // Selecting English reveals the timing controls below the languages.
+    await b.evaluate((f) => eval(f)('English').click(), `${menuItem}`);
+    await b.waitFor((f) => eval(f)() === 'Line A', { what: 'Line A in sync' }, `${said}`);
+    await b.evaluate(() => [...document.querySelectorAll('#player-dialog button[aria-haspopup="menu"]')].find((n) => n.textContent === 'Subtitles').click());
+    assert.deepEqual(await b.evaluate(items), ['menuitemradio:Off', 'menuitemradio:English', 'menuitemradio:French',
+      'menuitemradio:Spanish', 'menuitemradio:German', 'p:Timing: in sync', 'menuitem:Earlier', 'menuitem:Later',
+      'menuitem:Reset', 'menuitem:Subtitle look…']);
   } finally {
     await b.close();
   }

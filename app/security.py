@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -23,6 +24,7 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from app import legalhold
 from app.config import Settings
 from app.db import Database
 
@@ -229,6 +231,37 @@ class Session:
     lan_http: bool = False
 
 
+@dataclass(frozen=True)
+class Remembered:
+    """Day 32: a session this device keeps beside the active one (AuthService.remembered). ``token`` is the secret
+    the device's own cookie holds: it never leaves the server in an answer."""
+
+    token: str = field(repr=False)
+    username: str
+    kind: str
+    expires_at: float
+
+
+# Day 32: accounts one device remembers, the active one included. The cookie holds at most one fewer.
+MAX_REMEMBERED = 6
+
+
+@dataclass(frozen=True)
+class DevicePlan:
+    """What a write transaction settling a device's accounts decides once it holds the write lock (day 32 follow-up:
+    the routes used to read the device's sessions before the lock, so two tabs settled the same stale picture).
+    ``park``: tokens that stay, parked; ``end``: tokens whose sessions end; ``end_digests``: sessions ended by digest
+    (the row a request resolved, Session.digest); ``target``: the parked session a switch makes the usable one."""
+
+    park: Sequence[str] = ()
+    end: Sequence[str] = ()
+    end_digests: Sequence[str] = ()
+    target: str | None = None
+
+
+DevicePlanner = Callable[[sqlite3.Connection], "DevicePlan | None"]
+
+
 def client_name(user_agent: str | None) -> str:
     """'Chrome on Windows' from a User-Agent, for the signed-in devices list (display only)."""
     ua = user_agent or ""
@@ -246,6 +279,46 @@ def client_name(user_agent: str | None) -> str:
     return f"{browser} on {system}" if system else browser
 
 
+def _forget_resume_points(conn: sqlite3.Connection, username: str) -> None:
+    """Day 32 review: a set-aside copy's action keeps each account's resume point in its stamp (``resume``: username,
+    position, ...) so Undo can give it back. Deleting the account removes those entries with its ``user_playback`` rows,
+    so a name created again never inherits them. A stamp that can't be read is left alone (one bad row never stops an
+    account's deletion). Here and not in the caretaker: the caretaker imports most of the app."""
+    for row in conn.execute("SELECT id, stamp FROM caretaker_actions WHERE stamp LIKE '%\"resume\"%'").fetchall():
+        try:
+            stamp = json.loads(row[1] or "{}")
+            points = stamp.get("resume") or []
+            kept = [p for p in points if not (isinstance(p, list) and p and p[0] == username)]
+        except (ValueError, AttributeError, TypeError):
+            continue
+        if len(kept) != len(points):
+            stamp["resume"] = kept
+            conn.execute("UPDATE caretaker_actions SET stamp = ? WHERE id = ?", (json.dumps(stamp), row[0]))
+
+
+def _forget_reports(conn: sqlite3.Connection, username: str) -> None:
+    """Day 32 review (N-B): the account is removed from the spots it reported (``media_damage.reporters``), so its word
+    stops steering anything, the caretaker's fix pass included. A spot left with no reporter goes, unless it was
+    confirmed (only the administrator, whose confirmation adds no name, or two accounts could have: it stays
+    confirmed, with the names left). A spot nobody named (the server's own) stays as it was. The list is read in Python:
+    a row whose JSON can't be read is left alone, and never stops an account's deletion."""
+    for row in conn.execute("SELECT media_id, at_seconds, reporters, confirmed FROM media_damage "
+                            "WHERE instr(reporters, ?) > 0", (json.dumps(username),)).fetchall():
+        try:
+            names = json.loads(row[2])
+            if not isinstance(names, list) or username not in names:
+                continue
+            names = [n for n in names if n != username]
+        except (ValueError, TypeError):
+            continue
+        key = (row[0], row[1])
+        if not names and not row[3]:
+            conn.execute("DELETE FROM media_damage WHERE media_id = ? AND at_seconds = ?", key)
+        else:
+            conn.execute("UPDATE media_damage SET reporters = ? WHERE media_id = ? AND at_seconds = ?",
+                         (json.dumps(names), *key))
+
+
 class AuthService:
     """Administrator and member authentication backed by server-side sessions in SQLite."""
 
@@ -253,6 +326,9 @@ class AuthService:
         self.settings = settings
         self.db = db
         self.revoke_listeners = []
+        # Day 32 follow-up: told the digests of sessions just parked (a parked session is no session, but it lives on):
+        # media registers what a stream trusts for HLS_AUTH_TTL.
+        self.park_listeners: list[Callable[[set[str]], None]] = []
         self._valid: OrderedDict[str, float] = OrderedDict()
         # Session token digest -> when its person last typed the password (in memory: a restart asks again).
         self._checked: OrderedDict[str, float] = OrderedDict()
@@ -499,9 +575,11 @@ class AuthService:
             # per device (health.record_start's player_starts).
             for table in ("sessions", "user_watchlist", "user_playback", "recommendation_feedback",
                           "recommendation_slates", "account_activity", "user_ready_ahead", "user_language",
-                          "user_avatar", "user_tracks", "user_follows", "device_codes", "player_reports",
-                          "player_starts", "users"):
+                          "user_avatar", "user_ratings", "user_tracks", "user_follows", "user_smart", "smart_accounts",
+                          "smart_grabs", "device_codes", "player_reports", "player_starts", "users"):
                 conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))  # noqa: S608 - fixed names
+            _forget_resume_points(conn, username)  # day 32: the points kept in a set-aside's stamp for Undo go too
+            _forget_reports(conn, username)  # and its reports of unplayable spots
             conn.execute("COMMIT")
         from app import language  # day 28: its remembered choice goes with its row
 
@@ -572,12 +650,17 @@ class AuthService:
     def create_session(self, username: str, *, kind: str = "browser", client: str | None = None,
                        replaces: str | Sequence[str] | None = None,
                        claim: Callable[[sqlite3.Connection], None] | None = None,
-                       lan_http: bool = False) -> tuple[str, Session]:
+                       lan_http: bool = False, park: Sequence[str] = (),
+                       plan: DevicePlanner | None = None) -> tuple[str, Session]:
         """A new session. ``replaces``: the session token the request came with (or each of them, day-8 review: up
         to MAX_REPLACED), ended in the same transaction (sign-in rotates it, against session fixation). ``claim``:
         run in the same transaction before the session is written (a TV's approved code is deleted there, day 7
         review); whatever it raises rolls the whole transaction back and is raised here. ``lan_http``: signed in over
-        the plain-HTTP LAN port (middleware.lan_http): get_session then takes it only there (day 20, PT-65).
+        the plain-HTTP LAN port (middleware.lan_http): get_session then takes it only there (day 20, PT-65). ``park``
+        (day 32): the sessions this device keeps beside the new one (the account that was active): parked in the same
+        transaction, so no moment has two usable sessions of a device's accounts and no token is usable once parked.
+        ``plan`` (day 32 follow-up): the same decision, made once the write lock is held (it reads the device's
+        sessions then, so another tab's move is seen): its ``park`` and ``end`` add to ``park`` and ``replaces``.
 
         Raises SessionWriteBusy when the write lock stays taken for SESSION_WRITE_WAIT_MS: the transaction is
         rolled back whole, so there is no new session and the replaced one still stands."""
@@ -605,11 +688,17 @@ class AuthService:
             # Day-8 review: every session cookie the request carried (a tossed second one beside the browser's own,
             # PT-20), not just the last of them.
             replaced = [t for t in ([replaces] if isinstance(replaces, str) else replaces or ()) if t][:MAX_REPLACED]
+            planned = plan(conn) if plan is not None else None
+            if planned is not None:
+                replaced = list(dict.fromkeys([*replaced, *(t for t in planned.end if t)]))
+                park = [*park, *planned.park]
             for old in replaced:
                 rows = conn.execute("DELETE FROM sessions WHERE token_hash = ? RETURNING token_hash",
                                     (_token_digest(old),)).fetchall()
                 ended |= {row[0] for row in rows}
-            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            if not legalhold.active():  # legal hold: expired rows stay; every read checks expires_at
+                conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            parked = self._park(conn, park)
             if not self._host_cookie_since_recorded:
                 # Day 9: the first session this code signs in marks the __Host- switch (kept if already there): every
                 # session from here on was handed out under the name https now uses. Same transaction, no extra wait.
@@ -629,7 +718,8 @@ class AuthService:
             )
             conn.execute("COMMIT")
         self._host_cookie_since_recorded = True
-        if replaces:
+        self._parked(parked)
+        if replaced:
             self._ended(ended)  # as destroy_session: its playback tokens end with it
             # PT-24: whatever cookie this browser can't be rid of comes back beside the new one as a dead leftover of
             # this very sign-in, so settle_cookies can tell it from a fresh toss.
@@ -642,6 +732,115 @@ class AuthService:
                         _remember(self._leftovers, digest, new)
         self._remember_valid(token)
         return token, session
+
+    def _park(self, conn: sqlite3.Connection, tokens: Sequence[str]) -> list[str]:
+        """Mark these sessions parked (inside the caller's transaction); their digests, for ``_parked`` after COMMIT."""
+        digests = list(dict.fromkeys(_token_digest(t) for t in tokens if t and len(t) <= 128))[:MAX_REMEMBERED]
+        if digests:
+            marks = ",".join("?" * len(digests))
+            conn.execute(f"UPDATE sessions SET parked = 1 WHERE token_hash IN ({marks})", digests)  # noqa: S608 - "?" only
+        return digests
+
+    def _parked(self, digests: Sequence[str]) -> None:
+        """These sessions are parked now (the transaction committed): no memory may keep taking them in. The
+        recently-valid memory forgets them, and so does what a stream trusts for HLS_AUTH_TTL (park_listeners):
+        a just-parked token is no session for any file from this moment, not 30 s on."""
+        if not digests:
+            return
+        with self._valid_lock:
+            for digest in digests:
+                self._valid.pop(digest, None)
+        for listener in list(self.park_listeners):
+            try:
+                listener(set(digests))
+            except Exception:  # a listener must never fail a switch
+                log.exception("session park listener failed")
+
+    def settle_device(self, plan: DevicePlanner) -> DevicePlan | None:
+        """Day 32 follow-up: ``plan`` decides inside ONE write transaction (it reads the device's sessions after the
+        lock is held, so another tab's move is seen, not overwritten) which sessions this device keeps parked and which
+        end; both are done before COMMIT. None from ``plan``: nothing changed. Raises SessionWriteBusy like
+        create_session. Returns what was done."""
+        done: DevicePlan | None = None
+        parked: list[str] = []
+        ended: set[str] = set()
+
+        def apply(conn: sqlite3.Connection) -> None:
+            nonlocal done
+            done = plan(conn)
+            if done is None:
+                return
+            parked.extend(self._park(conn, done.park))
+            ended.update(self._end_in(conn, done.end, done.end_digests))
+
+        self._write(apply)
+        self._after_settle(parked, ended)
+        return done
+
+    def _end_in(self, conn: sqlite3.Connection, tokens: Sequence[str], digests: Sequence[str] = ()) -> set[str]:
+        found: set[str] = set()
+        every = dict.fromkeys([*(_token_digest(t) for t in tokens if t and len(t) <= 128), *digests])
+        for digest in every:
+            found.update(r[0] for r in conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ? RETURNING token_hash", (digest,)))
+        return found
+
+    def _after_settle(self, parked: Sequence[str], ended: set[str]) -> None:
+        self._parked(parked)
+        if ended:
+            with self._valid_lock:
+                for digest in ended:
+                    self._valid.pop(digest, None)
+                    _remember(self._dead, digest, None)
+            self._ended(ended)
+
+    def switch_sessions(self, plan: DevicePlanner) -> str | None:
+        """Day 32 (docs/SECURITY.md "Day 32: remembered accounts"): in ONE transaction, make the parked session
+        ``plan(conn).target`` the usable one, park ``park`` (the account that was active, and the other remembered
+        ones), and end ``end`` (duplicates, overflow, a cookie nothing may keep). ``plan`` runs once the write lock is
+        held. The target's token, or None, nothing changed, when the plan has none or it is no longer a live parked
+        session. Raises SessionWriteBusy like create_session."""
+        parked: list[str] = []
+        ended: set[str] = set()
+        switched: str | None = None
+
+        def swap(conn: sqlite3.Connection) -> None:
+            nonlocal switched
+            planned = plan(conn)
+            if planned is None or planned.target is None:
+                return
+            digest = _token_digest(planned.target)
+            row = conn.execute("SELECT 1 FROM sessions WHERE token_hash = ? AND parked = 1 AND expires_at >= ?",
+                               (digest, time.time())).fetchone()
+            if row is None:
+                return
+            conn.execute("UPDATE sessions SET parked = 0 WHERE token_hash = ?", (digest,))
+            parked.extend(self._park(conn, [t for t in planned.park if t != planned.target]))
+            ended.update(self._end_in(conn, [t for t in planned.end if t != planned.target],
+                                      [d for d in planned.end_digests if d != digest]))
+            switched = planned.target
+
+        self._write(swap)
+        self._after_settle(parked, ended)
+        return switched
+
+    def _write(self, fn: Callable[[sqlite3.Connection], None]) -> None:
+        """One write transaction, waiting out another writer as create_session does (SessionWriteBusy when it stays)."""
+        with self.db.connect() as conn:
+            conn.execute(f"PRAGMA busy_timeout={SESSION_WRITE_WAIT_MS}")
+            started = time.monotonic()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if _busy(exc):
+                    raise SessionWriteBusy(time.monotonic() - started) from exc
+                raise
+            try:
+                fn(conn)
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
 
     def get_session(self, token: str | None, *, bearer: bool = False, legacy: bool = False,
                     host: bool = False, lan_http: bool = False) -> Session | None:
@@ -666,7 +865,9 @@ class AuthService:
                     "FROM sessions s "
                     "LEFT JOIN users u ON u.username = s.username "
                     "LEFT JOIN account_activity a ON a.username = s.username "
-                    "WHERE s.token_hash = ? AND (s.username = ? OR (u.username IS NOT NULL AND u.disabled = 0))",
+                    # day 32: a parked (remembered) session is no session until it is switched to
+                    "WHERE s.token_hash = ? AND s.parked = 0 "
+                    "AND (s.username = ? OR (u.username IS NOT NULL AND u.disabled = 0))",
                     (key, self.settings.admin_username),
                 ).fetchall()  # finished, not fetchone(): a pending SELECT keeps its snapshot, and the last-seen write
                 # below then fails at once (SQLITE_BUSY_SNAPSHOT) whenever anyone committed since
@@ -1008,6 +1209,47 @@ class AuthService:
         return {r["token_hash"]: not legacy or (r["moved_at"] is None and r["host_seen_at"] is None and (
                     since is None or ((r["created_at"] or 0) < since and window)))
                 for r in rows if (r["created_at"] or 0) + cap >= now}
+
+    def remembered(self, tokens: Sequence[str], *, parked: bool | None, lan_http: bool = False,
+                   conn: sqlite3.Connection | None = None) -> list[Remembered]:
+        """Day 32 (docs/SECURITY.md "Day 32: remembered accounts"): of these session tokens, the ones a device may
+        keep as another account to switch to, in the order given, one per account. A token counts as ``get_session``
+        would let it in (live, inside the absolute cap, its account not disabled, a LAN-port session only on the LAN
+        port) and is a browser or app session, never a TV's (``device``). ``parked``: the sessions kept beside the
+        active one (the container cookie's), or, False, the one in the session cookie: a token only counts in its own
+        place, so a parked token is never "the active account" and an active one is never a tile. One read, no write:
+        it neither slides nor marks anything; ``get_session`` does that when the account is switched to. ``parked``
+        None: either place (a write transaction settling a device's accounts takes every session the request names, as
+        another tab may have just moved one); ``conn``: read inside that caller's transaction, not on a connection of
+        its own (day 32 follow-up: what the transaction decides on is what it commits over)."""
+        unique = list(dict.fromkeys(t for t in tokens if t and len(t) <= 128))[:MAX_REPLACED]
+        if not unique:
+            return []
+        now = time.time()
+        marks = ",".join("?" * len(unique))
+        # Only "?" placeholders are joined in, never a value.
+        query = ("SELECT s.token_hash, s.username, s.kind, s.created_at, s.expires_at, s.lan_http "  # noqa: S608
+                 "FROM sessions s LEFT JOIN users u ON u.username = s.username "
+                 f"WHERE s.token_hash IN ({marks}) AND s.expires_at >= ? AND s.kind != 'device' "
+                 f"{'' if parked is None else 'AND s.parked = ' + str(int(parked))} "
+                 "AND (s.username = ? OR (u.username IS NOT NULL AND u.disabled = 0))")
+        args = (*(_token_digest(t) for t in unique), now, self.settings.admin_username)
+        if conn is not None:
+            found = {r["token_hash"]: r for r in conn.execute(query, args).fetchall()}
+        else:
+            with self.db.connect() as own:
+                found = {r["token_hash"]: r for r in own.execute(query, args).fetchall()}
+        cap = self.settings.session_max_days * 86400.0
+        out: list[Remembered] = []
+        names: set[str] = set()
+        for token in unique:
+            row = found.get(_token_digest(token))
+            if (row is None or (row["created_at"] or 0) + cap < now or (row["lan_http"] and not lan_http)
+                    or row["username"] in names):
+                continue
+            names.add(row["username"])
+            out.append(Remembered(token, row["username"], row["kind"], row["expires_at"]))
+        return out
 
     def _end(self, digests: Sequence[str]) -> None:
         if not digests:

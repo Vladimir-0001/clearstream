@@ -9,16 +9,19 @@ opening engine) on the production shape: finished single-file downloads in /down
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from app import caretaker, health
+from app import caretaker, health, security
 from app.engine import EngineRouter
 from app.qbit import QbitUnavailable
+from app.routers import caretaker as caretaker_routes
 from tests.test_d31_caretaker import (
     ARRIVAL,
     CFG,
@@ -27,6 +30,7 @@ from tests.test_d31_caretaker import (
     download,
     gated_keeper,
     held_files,
+    issue,
     make_state,
     night,
     probes,
@@ -347,3 +351,489 @@ def test_a_failed_timestamp_look_in_the_fix_pass_keeps_the_fixs_shown_clock(tmp_
     monkeypatch.setattr(caretaker, "timestamps", unreadable)
     assert asyncio.run(keeper.tick((today + 1) * 86400 + 3 * HOUR)) == 0
     assert {e["key"]: e["shown_at"] for e in caretaker._preview(state.db)["fixes"]} == clock  # before the fix: {}
+
+
+# ----- day 32, action 8 (the lead): the better copy was set aside because one account reported a damaged spot
+
+
+def two_1080p(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reporters: str, confirmed: int,
+              ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    """A big 1080p copy (more picture) with one reported spot, and a smaller clean 1080p copy of the same film."""
+    state = make_state(tmp_path)
+    big = add_file(state, "Arrival.2016.1080p.BluRay.mkv", 3000)
+    small = add_file(state, "Arrival.2016.1080p.WEB.mkv", 1000)
+    st = big["path"].stat()
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO media_damage(media_id, rel_path, size, mtime, at_seconds, reported_at, reporters, "
+                     "confirmed) VALUES(?,?,?,?,?,?,?,?)", (big["id"], big["rel"], st.st_size, st.st_mtime, 570,
+                                                            time.time(), reporters, confirmed))
+    probes(monkeypatch, {"Arrival.2016.1080p.BluRay.mkv": {"tier": 1080, "audio": ["en"]},
+                         "Arrival.2016.1080p.WEB.mkv": {"tier": 1080, "audio": ["en"]}})
+    return state, big, small
+
+
+def test_one_accounts_unconfirmed_damage_report_does_not_make_the_better_copy_not_whole(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production 12-05: the caretaker set the 8.9 Mbps copy aside and kept a 3 Mbps one of the same size class as "the
+    complete copy", although Library health calls the big one ok. The caretaker read every spot, including one
+    account's report nobody confirmed (``_played_spots`` with no viewer is the administrator's view), which the day-4
+    review keeps from warning everyone off a healthy file. Only confirmed spots count; the picture rule then keeps the
+    big copy."""
+    state, big, small = two_1080p(tmp_path, monkeypatch, '["a"]', 0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert big["path"].is_file() and not small["path"].exists()
+    assert caretaker.lately(state.db)[0][0]["detail"] == "kept the copy with more picture"
+
+
+def test_a_confirmed_spot_still_makes_a_copy_not_whole_and_the_action_records_why(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard (the spot rule is unchanged for a confirmed spot): two accounts reported it, the clean copy is kept. The
+    action's stamp keeps the verdict that decided it (the loser's health row and spots go with its library row, so
+    action 8's reason could not be read afterwards): codes and numbers only."""
+    state, big, small = two_1080p(tmp_path, monkeypatch, '["a", "b"]', 1)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert small["path"].is_file() and not big["path"].exists()
+    with state.db.connect() as conn:
+        stamp = json.loads(conn.execute("SELECT stamp FROM caretaker_actions").fetchone()[0])
+    assert stamp["verdict"] == {
+        "set_aside": {"complete": False, "status": "ok", "codes": [], "spots": 1, "timestamps_broken": False,
+                       "decode_repeat": None},
+        "kept": {"complete": True, "status": "ok", "codes": [], "spots": 0, "timestamps_broken": False,
+                 "decode_repeat": None}}
+
+
+def test_the_administrators_undo_route_puts_a_set_aside_download_back_in_one_step_and_it_stays(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32, action 8's shape end to end: a finished qBittorrent download set aside through the router, then the
+    Settings Undo (``POST /api/caretaker/undo/{id}``, the handler itself with the administrator's session) puts the
+    file back at its library path, moves the torrent back with it (``set_location`` to the save path), says
+    ``restored`` on the card, and the next pass leaves it alone (a copy judged by the same rule is not set aside
+    again, B1)."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    through_router(state)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    card = caretaker.lately(state.db)[0][0]
+    assert card["undo"] and not small["path"].exists()
+    answer = asyncio.run(caretaker_routes.undo(state, SimpleNamespace(username="admin"), card["id"]))
+    assert small["path"].is_file() and held_files(state) == []
+    assert state.qbit.qbittorrent.moved[-1] == (got["hash"], "/downloads")
+    [listed] = asyncio.run(state.qbit.qbittorrent.torrents())  # the torrent itself says it is back, not only the call
+    assert (listed["save_path"], listed["content_path"]) == ("/downloads", f"/downloads/{got['name']}")
+    back = answer["lately"][0]
+    assert back["id"] == card["id"] and back["again"] and not back["undo"]
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 0
+    assert small["path"].is_file()
+
+
+def decode_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, severity: str) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    """The bigger 1080p copy carries one decoding-errors verdict (``severity``); the smaller one is clean."""
+    state = make_state(tmp_path)
+    big = add_file(state, "Arrival.2016.1080p.BluRay.mkv", 3000, status="warning" if severity == "warning" else "bad",
+                   issues=[issue("decode_errors", severity)])
+    small = add_file(state, "Arrival.2016.1080p.WEB.mkv", 1000)
+    probes(monkeypatch, {"Arrival.2016.1080p.BluRay.mkv": {"tier": 1080, "audio": ["en"]},
+                         "Arrival.2016.1080p.WEB.mkv": {"tier": 1080, "audio": ["en"]}})
+    return state, big, small
+
+
+def test_one_warning_of_decoding_errors_does_not_demote_a_clean_full_copy_unless_a_second_look_repeats_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 (the lead): one warning-level ``decode_errors`` is one probe's word. A second look finding none keeps the
+    bigger copy; finding them again (or failing to read it) keeps the old rule, and the action records the repeat."""
+    looks: list[str] = []
+
+    def again(path: Path) -> bool:
+        looks.append(path.name)
+        return False
+
+    monkeypatch.setattr(caretaker, "decodes_again", again, raising=False)
+    state, big, small = decode_pair(tmp_path / "a", monkeypatch, "warning")
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert big["path"].is_file() and not small["path"].exists() and looks == [big["path"].name]
+    assert caretaker.lately(state.db)[0][0]["detail"] == "kept the copy with more picture"
+
+    monkeypatch.setattr(caretaker, "decodes_again", lambda path: True, raising=False)  # the same errors again: really damaged
+    state, big, small = decode_pair(tmp_path / "b", monkeypatch, "warning")
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert small["path"].is_file() and not big["path"].exists()
+    with state.db.connect() as conn:
+        stamp = json.loads(conn.execute("SELECT stamp FROM caretaker_actions").fetchone()[0])
+    assert stamp["verdict"]["set_aside"]["decode_repeat"] is True and stamp["verdict"]["set_aside"]["codes"] == [
+        "decode_errors"]
+
+
+def test_a_second_look_that_cannot_be_made_judges_nothing_and_is_not_repeated_all_night(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of the day-32 delta: a second look that fails (a check that times out, a file that can't be read) never
+    sets a copy aside on a guess, and the copy waits ``RETRY_FAILED`` (``_skip``) instead of a full health check on
+    every pass all night. The look also counts in the night's probe budget: with none left the group is not judged."""
+    looks: list[str] = []
+
+    def unreadable(path: Path) -> bool:
+        looks.append(path.name)
+        raise IndexError("no streams")
+
+    monkeypatch.setattr(caretaker, "decodes_again", unreadable, raising=False)
+    state, big, small = decode_pair(tmp_path / "a", monkeypatch, "warning")
+    keeper = caretaker.Caretaker(state)
+    assert asyncio.run(keeper.dedupe_pass(CFG)) == 0
+    assert asyncio.run(keeper.dedupe_pass(CFG)) == 0  # the next pass: skipped, not looked at again
+    assert looks == [big["path"].name] and big["path"].is_file() and small["path"].is_file()
+
+    monkeypatch.setattr(caretaker, "decodes_again", lambda path: looks.append("again") or False, raising=False)
+    monkeypatch.setattr(caretaker, "PROBES_PER_NIGHT", 1)  # the first copy's header read spends it all
+    looks.clear()
+    state, big, small = decode_pair(tmp_path / "b", monkeypatch, "warning")
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 0
+    assert looks == [] and big["path"].is_file() and small["path"].is_file()
+
+
+def test_a_bad_severity_decoding_verdict_is_never_second_guessed(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard: ten or more errors, or errors at every sample point (severity bad), need no second look."""
+    def never(path: Path) -> bool:
+        raise AssertionError("a bad verdict is not looked at again")
+
+    monkeypatch.setattr(caretaker, "decodes_again", never, raising=False)
+    state, big, small = decode_pair(tmp_path, monkeypatch, "bad")
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert small["path"].is_file() and not big["path"].exists()
+
+
+def progress(state: Any, media_id: int, user: str, position: float, at: float) -> None:
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) VALUES(?,?,?,?,?)",
+                     (user, media_id, position, 6000.0, at))
+
+
+def accounts(state: Any, *names: str) -> Any:
+    """The household's accounts (the administrator is "admin"); returns the account service for ``delete_user``."""
+    auth = security.AuthService(state.settings, state.db)
+    for name in names:
+        auth.create_user(name, "a long enough password")
+    return auth
+
+
+def points(state: Any, rel: str) -> dict[str, tuple[float, float]]:
+    with state.db.connect() as conn:
+        return {r[0]: (r[1], r[2]) for r in conn.execute(
+            "SELECT p.username, p.position, p.updated_at FROM user_playback p JOIN media m ON m.id = p.media_id "
+            "WHERE m.rel_path = ?", (rel,))}
+
+
+def test_undo_gives_the_resume_points_back_to_the_restored_copy(tmp_path: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 (the desk, action 8): the set-aside moved each account's resume point to the copy kept, and Undo left
+    them there: the restored copy, a new library row, started everyone at 0:00. Undo now gives the points the set-aside
+    moved to the restored copy too (an account with a point there already keeps it); the kept copy keeps its own."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    accounts(state, "a", "b", "c")
+    through_router(state)
+    big_rel = "Arrival.2016.1080p.mkv"
+    progress(state, small["id"], "a", 1234.0, 1000.0)
+    progress(state, small["id"], "b", 3000.0, 2000.0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert points(state, big_rel) == {"a": (1234.0, 1000.0), "b": (3000.0, 2000.0)}  # moved to the copy kept
+    action = caretaker.lately(state.db)[0][0]["id"]
+    with state.db.connect() as conn:
+        kept_id = conn.execute("SELECT id FROM media WHERE rel_path = ?", (big_rel,)).fetchone()[0]
+    progress(state, kept_id, "c", 10.0, 3000.0)  # someone who only ever watched the kept copy
+    asyncio.run(caretaker.undo(state, action))
+    assert points(state, small["rel"]) == {"a": (1234.0, 1000.0), "b": (3000.0, 2000.0)}
+    assert points(state, big_rel) == {"a": (1234.0, 1000.0), "b": (3000.0, 2000.0), "c": (10.0, 3000.0)}
+
+
+def fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: Any, status: str = "ok",
+          issues: list[dict[str, Any]] | None = None) -> tuple[int, list[str]]:
+    """One healthy-looking copy in a household of one account; ``report(db, media_id)`` files that account's report; the
+    fix pass then runs (its remux and replace are recorded, not done). Returns how many it fixed and what it did."""
+    state = make_state(tmp_path)
+    copy = add_file(state, "Arrival.2016.1080p.mkv", 3000, status=status, issues=issues)
+    calls: list[str] = []
+
+    async def remux(self: Any, row: dict[str, Any], path: Path, torrents: Any, single: bool = False) -> int:
+        calls.append("remux")
+        return caretaker._record(state.db, "remux", "done", row, stamp={"single": 1} if single else None)
+
+    async def replace(self: Any, row: dict[str, Any], single: bool = False) -> int:
+        calls.append("replace")
+        return 1
+
+    monkeypatch.setattr(caretaker.Caretaker, "remux", remux)
+    monkeypatch.setattr(caretaker.Caretaker, "replace", replace)
+    monkeypatch.setattr(caretaker, "timestamps", lambda path, duration: False)
+    monkeypatch.setattr(caretaker, "PAUSE_SECONDS", 0)
+    accounts(state, "only")
+    report(state.db, copy["id"])
+    return asyncio.run(caretaker.Caretaker(state).fix_pass(CFG)), calls
+
+
+def server_press(db: Any, media_id: int) -> bool:
+    """The press of playback-info on a finished, unreadable file: the server's own evidence (``server=True``)."""
+    return health.report_played(db, media_id, 0, "only", False, start=True, server=True)
+
+
+def player_unplayable(db: Any, media_id: int) -> bool:
+    """A player posting ``reason="unplayable"`` at the start: the account's word, one device's perhaps."""
+    return health.report_played(db, media_id, 0, "only", False, start=True)
+
+
+def test_a_one_account_household_cant_play_report_gets_the_copy_fixed_overnight(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 (the lead): after the confirmed-only change the fix pass would never act on the day-31 "This copy can't be
+    played" press, because one account can't confirm anything. The fix pass counts one account's "can't be played at
+    all" report (the press at 0:00, ``start``), the same one that steers that account's Play; dedupe stays confirmed."""
+    assert fixes(tmp_path, monkeypatch, server_press) == (1, ["remux"])
+
+
+def test_a_players_own_unplayable_report_waits_unless_library_health_already_doubts_the_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lead's N-A: ``start`` is also set by a player posting "unplayable" at the start, which is client word (one
+    device that can't decode a codec). Alone, on a file Library health calls ok, it drives nothing; on a file health
+    already doubts (decoding errors, a bad issue, broken timestamps), it does, but not on a harmless warning (silent
+    credits, no sound track); a second account's report confirms it like any spot."""
+    assert fixes(tmp_path / "ok", monkeypatch, player_unplayable) == (0, [])
+    harmless = [issue("audio_ends", "warning"), issue("no_audio", "warning")]  # the credits' silence, no sound track
+    assert fixes(tmp_path / "harmless", monkeypatch, player_unplayable, "warning", harmless) == (0, [])
+    assert fixes(tmp_path / "doubted", monkeypatch, player_unplayable, "warning",
+                 [issue("decode_errors", "warning")]) == (1, ["remux"])
+    assert not caretaker.doubted({"issues": harmless}) and caretaker.doubted({"issues": [issue("x", "bad")]})
+    assert caretaker.doubted({"issues": []}, True) and caretaker.doubted({"issues": [issue("played_damage", "warning")]})
+    assert fixes(tmp_path / "second", monkeypatch, lambda db, mid: (
+        player_unplayable(db, mid), health.report_played(db, mid, 0, "other", False, start=True))) == (1, ["remux"])
+
+
+def test_one_accounts_reports_drive_only_a_few_fixes_a_night(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lead's N-A cap: server-evidenced single-account reports on five files fix ``SINGLE_FIXES_PER_NIGHT`` of
+    them tonight, across passes and restarts (counted in the actions); a confirmed spot is never capped."""
+    state = make_state(tmp_path)
+    calls: list[str] = []
+
+    async def remux(self: Any, row: dict[str, Any], path: Path, torrents: Any, single: bool = False) -> int:
+        calls.append(path.name)
+        return caretaker._record(state.db, "remux", "done", row, stamp={"single": 1} if single else None)
+
+    monkeypatch.setattr(caretaker.Caretaker, "remux", remux)
+    monkeypatch.setattr(caretaker, "timestamps", lambda path, duration: False)
+    monkeypatch.setattr(caretaker, "PAUSE_SECONDS", 0)
+    accounts(state, "only")
+    for n in range(5):
+        server_press(state.db, add_file(state, f"Film.{n}.2016.1080p.mkv", 3000 + n)["id"])
+    assert caretaker.SINGLE_FIXES_PER_NIGHT == 3
+    assert asyncio.run(caretaker.Caretaker(state).fix_pass(CFG, limit=10)) == 3 and len(calls) == 3
+    assert asyncio.run(caretaker.Caretaker(state).fix_pass(CFG, limit=10)) == 0 and len(calls) == 3  # a restart too
+    left = sorted({f"Film.{n}.2016.1080p.mkv" for n in range(5)} - set(calls))
+    with state.db.connect() as conn:
+        conn.execute("UPDATE media_damage SET confirmed = 1 WHERE media_id = (SELECT id FROM media WHERE rel_path = ?)",
+                     (left[0],))
+    assert len(left) == 2 and asyncio.run(caretaker.Caretaker(state).fix_pass(CFG, limit=10)) == 1
+    assert calls[-1] == left[0]
+
+
+def test_a_single_accounts_mid_film_spot_still_waits_for_confirmation_in_the_fix_pass(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The day-4 rule holds for the fix pass: one account's player reporting a spot mid-film (or the sound dropping at
+    the start, or a start report well after the first seconds) is not enough to remux or replace for everyone; the
+    administrator's report, or a second account's, is."""
+    for name, report, expected in (
+            ("mid-film", lambda db, mid: health.report_played(db, mid, 570, "only", False), (0, [])),
+            ("late start flag", lambda db, mid: health.report_played(db, mid, 300, "only", False, start=True), (0, [])),
+            ("sound only", lambda db, mid: health.report_played(db, mid, 0, "only", False, sound=True, start=True),
+             (0, [])),
+            ("administrator", lambda db, mid: health.report_played(db, mid, 570, "admin", True), (1, ["remux"]))):
+        assert fixes(tmp_path / name.replace(" ", "-"), monkeypatch, report) == expected, name
+
+
+def test_a_deleted_accounts_reports_stop_driving_the_fix_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lead's N-B: ``delete_user`` removes the account from the spots it reported. A spot left with no reporter goes,
+    unless the administrator confirmed it (``confirm_played`` adds no name: it stays confirmed with no names); a spot
+    two accounts confirmed stays confirmed with the other name; a spot nobody named (the server's own) stays; a row
+    whose reporters can't be read never stops the deletion."""
+    state = make_state(tmp_path)
+    auth = accounts(state, "kid", "mum")
+    ids = [add_file(state, f"F.{n}.mkv", 100 + n)["id"] for n in range(5)]
+    alone, shared, plain, by_admin, broken = ids
+    health.report_played(state.db, alone, 0, "kid", False, start=True, server=True)
+    health.report_played(state.db, shared, 570, "kid", False)
+    health.report_played(state.db, shared, 570, "mum", False)  # two accounts: confirmed
+    health.report_played(state.db, plain, 0, "", False, start=True, server=True)  # nobody named: the server's own
+    health.report_played(state.db, by_admin, 570, "kid", False)
+    assert health.confirm_played(state.db, by_admin, 570)  # the administrator confirms: no name is added
+    health.report_played(state.db, broken, 570, "kid", False)
+    with state.db.connect() as conn:
+        conn.execute('UPDATE media_damage SET reporters = \'["kid"\' WHERE media_id = ?', (broken,))  # unreadable
+    confirmed, single = caretaker._fix_spots(state.db)
+    assert (confirmed, single) == ({shared: 1, by_admin: 1}, {alone: True, plain: True})
+    auth.delete_user("kid")
+    confirmed, single = caretaker._fix_spots(state.db)
+    assert (confirmed, single) == ({shared: 1, by_admin: 1}, {plain: True})
+    with state.db.connect() as conn:
+        left = [tuple(r) for r in conn.execute("SELECT media_id, reporters, confirmed FROM media_damage "
+                                               "ORDER BY media_id")]
+        assert conn.execute("SELECT COUNT(*) FROM users WHERE username = 'kid'").fetchone()[0] == 0
+    assert left == [(shared, '["mum"]', 1), (plain, "[]", 0), (by_admin, "[]", 1), (broken, '["kid"', 0)]
+
+
+def test_an_action_that_ends_lost_keeps_no_resume_points(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lead's N-C: ``lost`` set through ``_claim`` (Undo, the purge) has no Undo left, so no member's points."""
+    state = make_state(tmp_path)
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO caretaker_actions(kind, state, root_index, rel_path, label, stamp, at) VALUES("
+                     "'dedupe', 'held', 0, 'x.mkv', 'x', ?, ?)", (json.dumps({"resume": [["a", 1.0, 2.0, 3.0, 0]]}),
+                                                                 time.time()))
+    assert caretaker._claim(state.db, 1, "held", "lost") and "resume" not in stamps(state)[0]
+
+
+def test_an_account_deleted_before_undo_gets_no_resume_point_back_nor_does_a_name_made_again(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 review (privacy): the set-aside keeps each account's point in the action's stamp for Undo. Deleting the
+    account removes those entries too (as its ``user_playback`` rows), and Undo gives back only to accounts that exist
+    now: not to the deleted one, and not to the same name made again, which must inherit nothing."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    auth = accounts(state, "kid", "mum")
+    through_router(state)
+    progress(state, small["id"], "kid", 1234.0, 1000.0)
+    progress(state, small["id"], "mum", 3000.0, 2000.0)
+    progress(state, small["id"], "admin", 77.0, 1500.0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    action = caretaker.lately(state.db)[0][0]["id"]
+    auth.delete_user("kid")
+    with state.db.connect() as conn:
+        stamp = json.loads(conn.execute("SELECT stamp FROM caretaker_actions WHERE id = ?", (action,)).fetchone()[0])
+    assert sorted(point[0] for point in stamp["resume"]) == ["admin", "mum"]  # nothing of "kid" is kept
+    auth.create_user("kid", "another long password")
+    asyncio.run(caretaker.undo(state, action))
+    assert points(state, small["rel"]) == {"admin": (77.0, 1500.0), "mum": (3000.0, 2000.0)}
+
+
+def test_undo_gives_a_point_only_to_accounts_that_exist_even_if_the_stamp_still_names_a_deleted_one(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The give-back itself checks, not only the scrub: a stamp written before this fix (or a deletion that missed it)
+    must never recreate a deleted account's rows."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    accounts(state, "mum")
+    through_router(state)
+    progress(state, small["id"], "ghost", 500.0, 1000.0)
+    progress(state, small["id"], "mum", 3000.0, 2000.0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    action = caretaker.lately(state.db)[0][0]["id"]
+    asyncio.run(caretaker.undo(state, action))
+    assert points(state, small["rel"]) == {"mum": (3000.0, 2000.0)}
+
+
+def stamps(state: Any) -> list[dict[str, Any]]:
+    """The set-aside's own stamp (the first action)."""
+    with state.db.connect() as conn:
+        return [json.loads(conn.execute("SELECT stamp FROM caretaker_actions ORDER BY id LIMIT 1").fetchone()[0])]
+
+
+def test_one_unreadable_stamp_never_stops_an_accounts_deletion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review N4: the scrub of the stamps' resume points skips a row it can't read; the deletion still happens."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    auth = accounts(state, "kid")
+    through_router(state)
+    progress(state, small["id"], "kid", 100.0, 1000.0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO caretaker_actions(kind, state, root_index, rel_path, label, stamp, at) "
+                     "VALUES('dedupe', 'held', 0, 'x.mkv', 'x', '{\"resume\": not json', ?)", (time.time(),))
+        conn.execute("INSERT INTO caretaker_actions(kind, state, root_index, rel_path, label, stamp, at) "
+                     "VALUES('dedupe', 'held', 0, 'y.mkv', 'y', '{\"resume\": 5}', ?)", (time.time(),))
+    auth.delete_user("kid")
+    with state.db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM users WHERE username = 'kid'").fetchone()[0] == 0
+    assert stamps(state)[0]["resume"] == []
+
+
+def test_the_resume_points_leave_the_stamp_once_given_back_or_when_no_undo_is_left(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review N5: an action that can't be undone any more (restored, purged) keeps no member's resume points."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    accounts(state, "a")
+    through_router(state)
+    progress(state, small["id"], "a", 100.0, 1000.0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    action = caretaker.lately(state.db)[0][0]["id"]
+    assert stamps(state)[0]["resume"]  # kept while Undo is possible
+    asyncio.run(caretaker.undo(state, action))
+    assert points(state, small["rel"]) == {"a": (100.0, 1000.0)} and "resume" not in stamps(state)[0]
+    with state.db.connect() as conn:  # a set-aside that is purged: the same
+        conn.execute("UPDATE caretaker_actions SET state = 'held', stamp = ? WHERE id = ?",
+                     (json.dumps({"resume": [["a", 1.0, 2.0, 3.0, 0]]}), action))
+    caretaker._finish(state.db, action, "purged")
+    assert "resume" not in stamps(state)[0]
+
+
+def test_undo_gives_the_newer_of_the_snapshot_and_the_point_on_the_kept_copy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 review: an account that went on watching the copy kept after the set-aside gets that newer point on the
+    restored copy, not its older snapshot; an older point on the kept copy never replaces the snapshot."""
+    state, small, got = finished_pair(tmp_path, monkeypatch)
+    accounts(state, "a", "b")
+    through_router(state)
+    progress(state, small["id"], "a", 100.0, 1000.0)
+    progress(state, small["id"], "b", 900.0, 2000.0)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    action = caretaker.lately(state.db)[0][0]["id"]
+    with state.db.connect() as conn:
+        conn.execute("UPDATE user_playback SET position = 4000, updated_at = 5000 WHERE username = 'a'")
+        conn.execute("UPDATE user_playback SET position = 5, updated_at = 10 WHERE username = 'b'")
+    asyncio.run(caretaker.undo(state, action))
+    assert points(state, small["rel"]) == {"a": (4000.0, 5000.0), "b": (900.0, 2000.0)}
+
+
+def test_the_empty_hold_folder_undo_cannot_remove_is_used_again_not_left_to_pile_up(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Day 32 (the desk, action 8): production mounts /downloads read-only in the app, so after Undo the app's rmdir of
+    the hold folder fails (only qBittorrent can write there) and an empty folder stays. It can't be removed, so the
+    next set-aside takes it over (``free_slot``) instead of making a folder per action."""
+    first = download("Arrival.2016.720p.mkv")
+    second = download("Dune.2021.720p.mkv")
+    state = make_state(tmp_path, [first, second])
+    add_file(state, "Arrival.2016.1080p.mkv", 3000)
+    add_file(state, "Arrival.2016.720p.mkv", 1000)
+    probes(monkeypatch, {**ARRIVAL, "Dune.2021.1080p.mkv": {"tier": 1080, "audio": ["en"]},
+                         "Dune.2021.720p.mkv": {"tier": 720, "audio": ["en"]}})
+    monkeypatch.setattr(caretaker, "_writable", lambda root: False)
+
+    def read_only(self: Path) -> None:
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(Path, "rmdir", read_only)
+    through_router(state)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    action = caretaker.lately(state.db)[0][0]["id"]
+    with caplog.at_level(logging.DEBUG, logger="clearstream.caretaker"):
+        asyncio.run(caretaker.undo(state, action))
+    quiet = [r for r in caplog.records if r.getMessage() == "caretaker left an empty hold folder"]
+    assert [(r.levelno, r.errno) for r in quiet] == [(logging.DEBUG, "EROFS")]
+    hold = state.root / ".clearstream-removed"
+    assert [p.name for p in hold.iterdir()] == [str(action)] and not list((hold / str(action)).iterdir())
+    add_file(state, "Dune.2021.1080p.mkv", 3000)
+    add_file(state, "Dune.2021.720p.mkv", 1000)
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    again = caretaker.lately(state.db)[0][0]["id"]
+    assert again != action and [p.name for p in hold.iterdir()] == [str(action)]  # the same folder, no new one
+    assert state.qbit.qbittorrent.moved[-1] == (second["hash"], f"/downloads/.clearstream-removed/{action}")
+    assert held_files(state) == ["Dune.2021.720p.mkv"]
+    asyncio.run(caretaker.undo(state, again))  # and Undo finds the file where the action says
+    assert (state.root / "Dune.2021.720p.mkv").is_file()
+
+
+def test_a_three_copy_group_with_one_copy_left_alone_settles_and_never_touches_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 (the desk): S1E8 had three copies after Undo (a pack file, the kept copy, the restored copy). A copy put
+    back with Undo is left alone whatever the new rules say (B1): the best copy is kept, the other loser is set
+    aside, the restored copy stays, and the group settles."""
+    state = make_state(tmp_path)
+    best = add_file(state, "Arrival.2016.1080p.BluRay.mkv", 3000)
+    alone = add_file(state, "Arrival.2016.1080p.WEB.mkv", 2000)
+    other = add_file(state, "Arrival.2016.1080p.HDTV.mkv", 1000)
+    caretaker._record(state.db, "dedupe", "restored", {"root_index": 0, "rel_path": alone["rel"], "size": 2000,
+                                                       "kind": "video"}, detail="x", stamp={"via": "rename"})
+    probes(monkeypatch, {f"Arrival.2016.1080p.{n}.mkv": {"tier": 1080, "audio": ["en"]}
+                         for n in ("BluRay", "WEB", "HDTV")})
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
+    assert best["path"].is_file() and alone["path"].is_file() and not other["path"].exists()
+    assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 0
+    assert alone["path"].is_file()

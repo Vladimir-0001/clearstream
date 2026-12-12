@@ -3,6 +3,47 @@
 // doesn't download it (as accounts.js). app.js's helpers it uses come with the call; its buttons and forms are wired
 // on its first open. The file pickers' "Choose file" dress stays in app.js (Downloads' torrent file uses it too).
 let api, emptyState, formDialog, h, healthStatus, icon, plural, renderReleaseResults, report, skeletonRows, sourceHealthText, state, timeEl, toast, $, $$, wired = false;
+try {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(`.sh{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);overflow-x:auto}
+.sh p{margin:0 0 6px;color:var(--text-3);font-size:var(--fs-xs)}
+.sh table{width:100%;border-collapse:collapse;font-size:var(--fs-xs);color:var(--text-2)}
+.sh th,.sh td{padding:4px 8px 4px 0;text-align:left;vertical-align:top;white-space:nowrap}
+.sh th{color:var(--text-3);font-weight:500;border-bottom:1px solid var(--line)}
+.sh .status-dot{display:inline-block;width:6px;height:6px;margin-right:6px;vertical-align:middle;box-shadow:none}
+.sh small{display:block;max-width:260px;white-space:normal;color:var(--text-3);margin-top:2px}`);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+} catch { /* an older browser: the plain layout */ }
+
+const fmtMs = (ms) => ms == null ? "—" : ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+function sourceHealthBlock(sh) {
+  if (!sh || sh.offered === false) return null;
+  const rows = sh.sources ?? [];
+  const note = sh.error ? `Health check failed (${sh.error})${sh.unreachable ? " · alert active" : ""}`
+    : sh.checked_at ? ["Sources · checked ", timeEl(sh.checked_at)] : null;
+  if (!rows.length && !note) return null;
+  const stateOf = (s) => !s.enabled ? ["Off", ""]
+    : s.failing ? [`Failing (${s.consecutive_failures})`, "is-bad"]
+    : s.consecutive_failures > 0 ? [`Trouble (${s.consecutive_failures})`, "is-warn"]
+    : s.status === "healthy" ? ["Healthy", "is-ok"]
+    : [s.status === "untested" ? "Untested" : s.status, s.status === "degraded" ? "is-warn" : ""];
+  return h("div", { class: "sh" },
+    note ? h("p", {}, ...(Array.isArray(note) ? note : [note])) : null,
+    rows.length ? h("table", { "aria-label": "Indexer source health" },
+      h("thead", {}, h("tr", {}, ...["Source", "Status", "Latency", "Last OK", "Results"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, ...rows.map((s) => {
+        const [word, dot] = stateOf(s);
+        return h("tr", { class: s.failing ? "is-failing" : "" },
+          h("td", {}, h("span", { class: `status-dot ${dot}` }), s.name),
+          h("td", {}, word, s.last_error && (s.failing || s.consecutive_failures > 0) ? h("small", {}, s.last_error) : null),
+          h("td", {}, fmtMs(s.median_latency_ms ?? s.latency_ms)),
+          h("td", {}, s.last_success ? timeEl(s.last_success) : "—"),
+          h("td", {}, s.last_results ?? "—"),
+        );
+      })),
+    ) : null,
+  );
+}
 export default function sources(app) {
   ({ api, emptyState, formDialog, h, healthStatus, icon, plural, renderReleaseResults, report, skeletonRows, sourceHealthText, state, timeEl, toast, $, $$ } = app);
   if (!wired) {
@@ -23,6 +64,11 @@ async function adultSwitch() {
 }
 function wire() {
   // Connections are setup, not the home screen.
+  // docs/SOURCES.md "Rackett": the recommended indexer in one calm line under the feed address (here, so a start's
+  // index.html carries none of it). Any Torznab feed still works.
+  $("#catalog-url-hint").after(h("small", { class: "hint", id: "catalog-rackett" }, "No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your torrent sites. ",
+    h("a", { href: "https://github.com/Vladimir-0001/rackett#quick-start", target: "_blank", rel: "noopener" }, "Set up Rackett")));
+  $("#catalog-url").setAttribute("aria-describedby", "catalog-url-hint catalog-rackett");
   $("#catalog-mode").addEventListener("change", () => {
     const list = $("#catalog-mode").value === "list";
     $("#index-fields").hidden = list;
@@ -139,7 +185,7 @@ async function showCatalogs() {
     emptyState(root, {
       icon: "plug",
       title: "No sources yet",
-      text: "Add an indexer (Jackett or Prowlarr) or a magnet list to find releases from any title.",
+      text: "Add an indexer (Rackett, Jackett or Prowlarr) or a magnet list to find releases from any title.",
     });
     return;
   }
@@ -179,8 +225,10 @@ async function showCatalogs() {
     // header badge reads the same model (provider health() on the server) and says "not answering" alike.
     const health = c.health ?? {};
     const failing = health.failing ?? [];
+    const sh = c.source_health;
+    const shBad = sh?.offered !== false && (sh?.unreachable || sh?.sources?.some((s) => s.failing));
     const status = !c.url ? `${plural(c.items, "link")}` : sourceHealthText(health);
-    const tone = { ok: failing.length || health.slow?.length ? "is-warn" : "is-ok", slow: "is-warn", failing: "is-warn", down: "is-bad" }[healthStatus(health)] ?? "";
+    const tone = { ok: failing.length || health.slow?.length || shBad ? "is-warn" : "is-ok", slow: "is-warn", failing: "is-warn", down: "is-bad" }[healthStatus(health)] ?? (shBad ? "is-warn" : "");
     root.append(
       h(
         "div",
@@ -199,6 +247,7 @@ async function showCatalogs() {
               c.words ? ` · ${c.words}` : c.local && ["slow", "failing", "down"].includes(healthStatus(health))
                 ? ` · lookups don’t wait more than ${c.budget_seconds ?? 2} s for it, then use your other sources` : null),
           ),
+          sourceHealthBlock(sh),
         ),
         remove,
       ),

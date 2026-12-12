@@ -353,6 +353,7 @@ def _not_ready(directory: Path) -> None:
 
 
 def _ready(directory: Path) -> None:
+    (directory / "init.mp4").write_bytes(b"init")
     lines = ['#EXTM3U', '#EXT-X-MAP:URI="init.mp4"']
     for i in range(3):
         (directory / f"seg{i:05d}.m4s").write_bytes(b"x")
@@ -401,7 +402,7 @@ def test_held_first_playlist_requests_share_one_poller_and_are_capped(held_sessi
     waited = [took for code, took in answers if code == "503" and took >= 0.9]
     assert transcode.HLS_STARTUP_WAITERS == 8
     assert (len(at_once), len(waited)) == (12, 8), answers
-    assert len(calls) <= 2 * (1.0 / 0.1) + 4, f"{len(calls)} polls for 20 requests in 1 s"
+    assert len(calls) <= 2 * (1.0 / transcode.HLS_STARTUP_POLL) + 4, f"{len(calls)} polls for 20 requests in 1 s"
     assert session.startup_waits == [], "every request left"
 
 

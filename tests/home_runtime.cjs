@@ -43,7 +43,7 @@ test('the web app proxies every outside picture; the server holds the one allowl
 test('a shared title link loads Home only once nothing covers it', () => {
   const dialogs = { '#title-dialog': { open: true }, '#player-dialog': { open: false } };
   let loads = 0;
-  const ctx = vm.createContext({ state: { view: 'home', homeDeferred: true }, $: (s) => dialogs[s], loadHome: () => loads++ });
+  const ctx = vm.createContext({ state: { view: 'home', homeDeferred: true }, $: (s) => dialogs[s], loadHome: () => loads++, newEnter: false });
   vm.runInContext(slice('function showDeferredHome(', '// The page\'s filters'), ctx);
   ctx.showDeferredHome();
   assert.equal(loads, 0, 'the sheet is open: Home stays unloaded');
@@ -56,7 +56,7 @@ test('a shared title link loads Home only once nothing covers it', () => {
   ctx.showDeferredHome();
   assert.equal(loads, 1, 'loads once, when the last overlay closes');
   assert.match(slice('function route()', 'window.addEventListener("hashchange"'),
-    /state\.homeDeferred = view === "home" && changed && \(params\.has\("title"\) \|\| params\.has\("watch"\)\);\n\s+if \(view === "home" && !state\.homeDeferred\) loadHome\(\);/);
+    /state\.homeDeferred = view === "home" && changed && \(params\.has\("title"\) \|\| params\.has\("watch"\)\);\n\s+if \(view === "home" && !state\.homeDeferred\) \{ newEnter = changed; loadHome\(\); \}/);
 });
 
 test('shelf arrows follow an IntersectionObserver on the end cards, not scroll reads', () => {

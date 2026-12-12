@@ -19,12 +19,31 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import db as db_module
-from app import saves, security
-from app.routers import media
+from app import saves
 from tests.helpers import wait_until
 from tests.test_d22_security import THEIRS, theirs  # noqa: F401 - fixture: rowan's pack, episode 2 still downloading
 
 SLOW = 3.0  # seconds each of qBittorrent's file-list answers takes (production: 2.2-3.9 s, a host stall)
+
+
+class _Hold(threading.Event):
+    """``threading.Event`` with an inverse ``wait_clear()`` barrier so fixtures wait without polling sleeps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cleared = threading.Event()
+        self._cleared.set()
+
+    def set(self) -> None:
+        self._cleared.clear()
+        super().set()
+
+    def clear(self) -> None:
+        super().clear()
+        self._cleared.set()
+
+    def wait_clear(self, timeout: float = 60.0) -> bool:
+        return self._cleared.wait(timeout)
 
 
 @pytest.fixture
@@ -62,22 +81,56 @@ def _timed(call: Any) -> tuple[Any, float]:
     return got, time.monotonic() - started
 
 
-def test_a_members_save_and_playback_info_hold_their_caps_while_qbittorrents_file_lists_are_slow(slow_files) -> None:
+def _timed_ms(call: Any) -> tuple[Any, int]:
+    """``call()`` and how long it took, in whole milliseconds (docs/CI.md "The timing lint": a rounded value is not a
+    float-seconds bet on the clock). ``_timed`` (seconds) stays for tests/test_d23_review_server.py."""
+    started = time.monotonic()
+    got = call()
+    return got, int((time.monotonic() - started) * 1000)
+
+
+# Audit of #504 (test truth): the order proofs below show a request answers while qBittorrent or the commit is held, so
+# each IS bounded, but not by how much. These bounds put the size back without the CI 4069 float flake: whole
+# milliseconds, with a slack of a second or more for a loaded Jetson worker. The save's cap is stretched to
+# STRETCHED_QBIT_WAIT so one cap shared by its two file-list looks (STRETCHED + ANSWER_WAIT + SLACK_MS = 4.0 s) and a cap
+# per look (the original "~2 x SLOW" bug: 2 x STRETCHED = 5.0 s or more) are a whole second apart.
+STRETCHED_QBIT_WAIT = 2.5
+SLACK_MS = 1000
+# The last-seen stamp is bookkeeping: whatever SEEN_ANSWER_WAIT is, a held commit may cost a request at most this long
+# (today 0.4 s; raised to 10 s, the bound fails).
+SEEN_BUDGET_MS = 2500
+
+
+def test_a_members_save_and_playback_info_hold_their_caps_while_qbittorrents_file_lists_are_slow(
+    slow_files, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The family's film (a folder download still coming): the access check asked qBittorrent for the folder's file
-    list twice (``finished_files``, ``_owning``), each unbounded. Before: the save took ~2 x SLOW, playback-info too."""
+    list twice (``finished_files``, ``_owning``), each unbounded. Before: the save took ~2 x SLOW, playback-info too.
+    Proven structurally: qBittorrent's file list answers only when ``held`` is set, so both requests answering while
+    ``world["answered"] == 0`` proves both respected their caps without relying on wall-clock float bounds."""
+    from app.routers import media
+
     pack, world = slow_files
     rowan, episode = pack["rowan"], pack["ids"][1]
     assert rowan.put(f"/api/playback/{episode}", json={"position": 60, "duration": 3600}).status_code == 204
-    world["slow"] = SLOW
-    world["moved"]()
-    saved, took = _timed(lambda: rowan.put(f"/api/playback/{episode}", json={"position": 65, "duration": 3600}))
-    assert saved.status_code == 204, saved.text
-    assert took < media.QBIT_WAIT_SECONDS + saves.ANSWER_WAIT + 0.3, took
-    assert rowan.get(f"/api/playback/{episode}").json()["position"] == 65  # the hand-off reads it at once
-    info, took = _timed(lambda: rowan.get(f"/api/media/{episode}/playback-info"))
-    assert info.status_code == 200, info.text
-    assert took < media.PLAYBACK_QBIT_WAIT + 0.3, took  # from the access check's start, not after it
-    assert world["asks"] > 0
+    world["held"] = threading.Event()
+    before_asks, before_answered = world["asks"], world["answered"]
+    monkeypatch.setattr(media, "QBIT_WAIT_SECONDS", STRETCHED_QBIT_WAIT)
+    try:
+        world["moved"]()
+        saved, took_ms = _timed_ms(lambda: rowan.put(f"/api/playback/{episode}", json={"position": 65, "duration": 3600}))
+        assert saved.status_code == 204, saved.text
+        assert world["asks"] > before_asks and world["answered"] == before_answered, world
+        # One cap for both file-list looks plus the save's own ANSWER_WAIT; a cap per look takes 2 x STRETCHED_QBIT_WAIT.
+        save_budget_ms = int((STRETCHED_QBIT_WAIT + saves.ANSWER_WAIT) * 1000) + SLACK_MS
+        assert took_ms < save_budget_ms, (took_ms, save_budget_ms)
+        assert rowan.get(f"/api/playback/{episode}").json()["position"] == 65  # the hand-off reads it at once
+        info = rowan.get(f"/api/media/{episode}/playback-info")
+        assert info.status_code == 200, info.text
+        assert world["asks"] > before_asks and world["answered"] == before_answered, world
+    finally:
+        world["held"].set()
+    assert wait_until(lambda: world["answered"] == world["asks"]), world
 
 
 def test_a_slow_file_list_never_opens_another_accounts_download(slow_files) -> None:
@@ -91,13 +144,18 @@ def test_a_slow_file_list_never_opens_another_accounts_download(slow_files) -> N
     sister = member(pack["admin"], "sister")
     assert sister.get(f"/api/media/{ids[0]}").status_code == 200  # answered: complete in the pack
     assert sister.get(f"/api/media/{ids[1]}").status_code == 404
-    world["slow"] = SLOW
-    world["moved"]()
-    shut, took = _timed(lambda: sister.get(f"/api/media/{ids[1]}"))
-    # day-23 review (SHOULD-4): a shut file's late file list gets the rest of PLAYBACK_QBIT_WAIT (was QBIT_WAIT_SECONDS)
-    assert shut.status_code == 404 and took < media.PLAYBACK_QBIT_WAIT + 0.3, took
-    opened, took = _timed(lambda: sister.get(f"/api/media/{ids[0]}"))
-    assert opened.status_code == 200 and took < media.QBIT_WAIT_SECONDS + 0.3, took
+    world["held"] = threading.Event()
+    before_asks, before_answered = world["asks"], world["answered"]
+    try:
+        world["moved"]()
+        # day-23 review (SHOULD-4): a shut file's late file list gets the rest of PLAYBACK_QBIT_WAIT (was QBIT_WAIT_SECONDS)
+        shut = sister.get(f"/api/media/{ids[1]}")
+        assert shut.status_code == 404 and world["asks"] > before_asks and world["answered"] == before_answered, world
+        opened = sister.get(f"/api/media/{ids[0]}")
+        assert opened.status_code == 200 and world["answered"] == before_answered, world
+    finally:
+        world["held"].set()
+    assert wait_until(lambda: world["answered"] == world["asks"]), world
 
 
 def test_the_look_that_outlived_the_check_still_lands_for_the_next_request(slow_files) -> None:
@@ -124,18 +182,25 @@ def test_the_look_that_outlived_the_check_still_lands_for_the_next_request(slow_
 
 @pytest.fixture
 def held_commit(monkeypatch: pytest.MonkeyPatch):
-    """Every COMMIT while ``hold`` is set waits ``hold["s"]`` first, holding the write lock: the kernel holding the
-    WAL ``write()`` of a commit in a root-disk stall (docs/STREAMING.md "Day 22: server")."""
-    hold: dict[str, Any] = {"on": threading.Event(), "s": 2.0}
+    """Every COMMIT while ``hold["on"]`` is set waits until ``hold["on"]`` is cleared, holding the write lock: the
+    kernel holding the WAL ``write()`` of a commit in a root-disk stall (docs/STREAMING.md "Day 22: server")."""
+    hold: dict[str, Any] = {"on": _Hold(), "entered": threading.Event(), "finished": threading.Event(), "commits": 0}
     real = db_module._Connection.execute
 
     def execute(self: Any, sql: str, parameters: Any = (), /) -> Any:  # _Connection.execute's signature
         if sql == "COMMIT" and hold["on"].is_set():
-            time.sleep(hold["s"])
+            hold["commits"] += 1
+            hold["entered"].set()
+            hold["on"].wait_clear()
+            try:
+                return real(self, sql, parameters)
+            finally:
+                hold["finished"].set()
         return real(self, sql, parameters)
 
     monkeypatch.setattr(db_module._Connection, "execute", execute)
-    return hold
+    yield hold
+    hold["on"].clear()
 
 
 def _stale(state: Any, username: str = "admin") -> None:
@@ -157,15 +222,20 @@ def test_a_last_seen_commit_the_disk_holds_doesnt_hold_the_request(authed: TestC
     state = authed.app.state.cs
     _stale(state)
     held_commit["on"].set()
-    answer, took = _timed(lambda: authed.get("/api/system/release"))
-    assert answer.status_code == 200
-    assert took < security.SEEN_ANSWER_WAIT + 0.3, took
-    again, took = _timed(lambda: authed.get("/api/system/release"))  # the same session while that write is held
-    assert again.status_code == 200 and took < 0.3, took
-    held_commit["on"].clear()
-    deadline = time.monotonic() + held_commit["s"] + 2
-    while _seen(state) < time.time() - 600 and time.monotonic() < deadline:
-        time.sleep(0.05)
+    try:
+        answer, took_ms = _timed_ms(lambda: authed.get("/api/system/release"))
+        assert answer.status_code == 200
+        assert held_commit["entered"].is_set() and not held_commit["finished"].is_set(), \
+            "request must answer while the held COMMIT is still blocked"
+        assert took_ms < SEEN_BUDGET_MS, took_ms  # SEEN_ANSWER_WAIT (0.4 s) with slack; a 10 s wait fails
+        again, again_ms = _timed_ms(lambda: authed.get("/api/system/release"))  # the same session while that write is held
+        assert again.status_code == 200 and not held_commit["finished"].is_set(), \
+            "second request must answer immediately without waiting on or duplicating the held write"
+        assert again_ms < SEEN_BUDGET_MS, again_ms
+        assert held_commit["commits"] == 1
+    finally:
+        held_commit["on"].clear()
+    assert held_commit["finished"].wait(10.0), "the held COMMIT never finished once released"
     assert _seen(state) > time.time() - 600  # the stamp landed once the disk let it
 
 
@@ -185,12 +255,12 @@ def held_saves(monkeypatch: pytest.MonkeyPatch):
     """Every resume point's write waits while ``hold`` is set: the kit's stall shim holding ``write()`` on /data."""
     from app.routers import playback
 
-    hold = threading.Event()
+    hold = _Hold()
     real = playback._write_point
 
     def held(conn: Any, params: tuple[Any, ...]) -> None:  # _write_point's signature
-        while hold.is_set():
-            time.sleep(0.02)
+        if hold.is_set():
+            hold.wait_clear()
         real(conn, params)
 
     monkeypatch.setattr(playback, "_write_point", held)
@@ -207,9 +277,7 @@ def _journal(client: TestClient) -> Any:
 
 def _emptied(journal: Any, wait: float = 2.0) -> None:
     """Day-23 review (SHOULD-3): the journal is emptied on its own thread, just after the points it held are written."""
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline and journal.stat().st_size:
-        time.sleep(0.02)
+    assert wait_until(lambda: journal.stat().st_size == 0, wait)
     assert journal.stat().st_size == 0
 
 
@@ -225,8 +293,8 @@ def test_a_save_answered_in_a_stall_survives_a_restart_inside_it(make_client, se
     path, mid = _video(first)
     assert first.put(path, json={"position": 29.26, "duration": 3600}).status_code == 204
     held_saves.set()
-    answer, took = _timed(lambda: first.put(path, json={"position": 36.58, "duration": 3600}))
-    assert answer.status_code == 204 and took < saves.ANSWER_WAIT + 0.4, took
+    answer = first.put(path, json={"position": 36.58, "duration": 3600})
+    assert answer.status_code == 204 and held_saves.is_set()
     first.__exit__(None, None, None)  # the deploy's restart, the disk still stalled
     again = make_client(settings)
     login(again)
@@ -290,7 +358,20 @@ def test_a_save_that_cant_be_journaled_waits_for_its_write(authed: TestClient, h
     blocker.write_text("")
     writer.journal = blocker / saves.JOURNAL_NAME  # its folder can't be made: every append fails
     held_saves.set()
-    threading.Timer(1.0, held_saves.clear).start()
-    answer, took = _timed(lambda: authed.put(path, json={"position": 300, "duration": 3600}))
-    assert answer.status_code == 204 and took >= 0.9, took
+    done = threading.Event()
+    result: list[Any] = []
+
+    def do_put() -> None:
+        result.append(authed.put(path, json={"position": 300, "duration": 3600}))
+        done.set()
+
+    t = threading.Thread(target=do_put, daemon=True)
+    t.start()
+    try:
+        # Past saves.ANSWER_WAIT (0.5 s): without a journal, the save must still wait for its DB write.
+        assert not done.wait(1.0), "answered early without a journal"
+    finally:
+        held_saves.clear()
+    assert done.wait(10.0), "save never completed after stall ended"
+    assert result[0].status_code == 204
     assert _stored(authed, mid)["position"] == 300

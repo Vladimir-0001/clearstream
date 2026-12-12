@@ -7,7 +7,8 @@
 //     height); Fit is the letterbox again; the head and the controls stay where they were.
 // B2  A real pinch (two touch points) out fills and in fits, and the page itself never zooms.
 // B3  Portrait phone, and a desktop: no Fill button.
-// B4  The app bar is solid once content is under it (the ghost "Get & play" buttons above CLEARSTREAM, owner's screenshot).
+// B4  The app bar is solid once content is under it (the ghost "Get & play" buttons above CLEARSTREAM, owner's screenshot):
+//     on a portrait phone the glass bar's near-opaque ::before band (day 37: B4 read the bar's own colour, none there).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { launch, chrome } = require('./sheet_browser.js');
@@ -16,6 +17,7 @@ const skip = !chrome() && 'no Chrome or Chromium';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const MEDIA = { id: 42, title: 'Sandbox.Film.mkv', rel_path: 'Films/Sandbox.Film.mkv', kind: 'video', size: 2e9, mime: 'video/mp4', mtime: 1 };
 const INFO = { mode: 'direct', reason: 'Plays as it is', duration: 5844, video: { codec: 'h264' }, convertible: true, audio: [{ codec: 'aac', channels: 2 }] };
+// pragma: allowlist nextline secret
 const WEBM = 'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAKIEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggEQTbuMU6uEHFO7a1OsggJy7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiECfQAAAAAAAFlSua8WuAQAAAAAAADzXgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSGhVZfVlA4g4EBI+ODhAvrwgDgAQAAAAAAAAmwgSC6gRKagQISVMNn33NzAQAAAAAAAFVjwItjxYgAAAAAAAAAAWfIAQAAAAAAABhFo4dFTkNPREVSRIeLTGF2YyBsaWJ2cHhnyKJFo4hEVVJBVElPTkSHlDAwOjAwOjAyLjAwMDAwMDAwMAAAH0O2dUD454EAo6SBAACAMAIAnQEqIAASAABHCIWFiIWEiAICAAeQ88nA/v+rUICjlYEAyACxAQABEBAAGAAYWC/0AAhwAKOVgQGQALEBAAEQEAAYABhYL/QACHAAo5WBAlgAsQEAARAQABgAGFgv9AAIcACjlYEDIACxAQABEBAAGAAYWC/0AAhwAKOVgQPoALEBAAEQEAAYABhYL/QACHAAo5WBBLAAsQEAARAQABgAGFgv9AAIcACjlYEFeACxAQABEBAUYABhYL/QACHAAKOVgQZAALEBAAEQEAAYABhYL/QACHAAo5WBBwgAsQEAARAQABgAGFgv9AAIcAAcU7trkbuPs4EAt4r3gQHxggF08IED';
 const FILE = `(() => {
   const url = 'data:video/webm;base64,${WEBM}', d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
@@ -127,18 +129,43 @@ test('B3. no Fill button on a portrait phone or a desktop', { skip }, async () =
   }
 });
 
+// Day 37 (lean team): B4 failed on every base since the glass top bar (docs/UI.md "Glass top bar", round 3): on a
+// portrait phone the bar's own background is `none`, its tint is `::after` and the band once content is under it is
+// `::before`, so the bar's backgroundColor (what B4 read) is transparent by design. B4 now checks that band on a phone
+// and the bar's own colour on a desktop, where the day-31 rule still paints it.
+const bar = () => {
+  const el = document.getElementById('appbar'), own = getComputedStyle(el), before = getComputedStyle(el, '::before');
+  return { own: own.backgroundColor, tint: getComputedStyle(el, '::after').backgroundImage,
+    band: { visible: before.visibility === 'visible' && +before.opacity === 1, image: before.backgroundImage } };
+};
+const firstAlpha = (image) => { const m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)/.exec(image); return m ? +(m[4] ?? 1) : NaN; };
+
 test('B4. the app bar is solid once content is under it', { skip }, async () => {
   const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true });
   try {
     await b.open('#/');
-    const alpha = () => getComputedStyle(document.getElementById('appbar')).backgroundColor;
-    const top = await b.evaluate(alpha);
+    const top = await b.evaluate(bar);
     await b.evaluate(() => document.getElementById('appbar').classList.add('is-scrolled'));
-    await wait(500); // its background transition
-    const scrolled = await b.evaluate(alpha);
-    assert.match(top, /^rgba\(10, 10, 12, 0\.9\d*\)$/, `at the top it is the translucent bar: ${top}`);
-    assert.equal(scrolled, 'rgb(10, 10, 12)', 'scrolled it is solid, so nothing shows through');
+    await wait(500); // the band's opacity transition
+    const scrolled = await b.evaluate(bar);
+    assert.equal(top.own, 'rgba(0, 0, 0, 0)', 'a portrait phone draws the bar in its layers, not its own background');
+    assert.match(top.tint, /^linear-gradient\(rgba\(10, 10, 12, 0\.9\)/, `at the top, the tint: ${top.tint}`);
+    assert.equal(top.band.visible, false, 'at the top the hero shows through: no band');
+    assert.equal(scrolled.band.visible, true, 'scrolled, the band is shown');
+    assert.ok(firstAlpha(scrolled.band.image) >= 0.97, `scrolled, the band is near-opaque so rows dissolve: ${scrolled.band.image}`);
   } finally {
     await b.close();
+  }
+  const d = await launch({ viewport: { width: 1280, height: 800 } });
+  try {
+    await d.open('#/');
+    const top = await d.evaluate(bar);
+    await d.evaluate(() => document.getElementById('appbar').classList.add('is-scrolled'));
+    await wait(500); // its background transition
+    const scrolled = await d.evaluate(bar);
+    assert.match(top.own, /^rgba\(10, 10, 12, 0\.9\d*\)$/, `a desktop's bar at the top is the translucent bar: ${top.own}`);
+    assert.equal(scrolled.own, 'rgb(10, 10, 12)', 'scrolled it is solid, so nothing shows through');
+  } finally {
+    await d.close();
   }
 });

@@ -21,43 +21,53 @@ const line = () => {
   const p = document.querySelector('#title-dialog[open] .play-hint');
   return p && !p.hidden ? p.textContent : '';
 };
-// Round 12 (UX pass 2 area 15: "103 min" in the meta row and "1 h 43 min" under Play): the running time is the meta
-// row's alone, in the line's old format; the line under Play no longer says it.
+const caps = () => [...document.querySelectorAll('#title-dialog[open] .media-caps:not([hidden]) .cap-chip')].map((n) => n.textContent.trim()).join(' · ');
+// Round 12 + Day 35 B2/C3: compact running time in the meta row alone ("1h 52m"); truthful probed capability chips
+// (.media-caps) derived strictly from /playback-info + /subtitles for an owned copy, never for unowned titles.
 const meta = () => document.querySelector('#title-dialog[open] .title-headline .meta-row')?.textContent ?? '';
+const PROBE_OK = { direct: true, duration: 6720, video: { width: 1920, height: 1080, codec: 'h264' }, audio: [{ index: 0, language: 'eng', channels: 2, label: 'English · Stereo' }] };
 
-for (const [name, avail, health, says, never] of [
-  ['an owned film with English subtitles', OWNED, { status: 'ok', subtitles: { languages: ['en', 'es'], forced: [], unknown: 0, pictures: 0 } },
-    /^English subtitles$/, null],
-  ['an owned film without them', OWNED, { status: 'ok', subtitles: { languages: ['es'], forced: ['en'], unknown: 0, pictures: 1 } },
-    /^No English subtitles yet$/, null],
-  ['an owned film not checked yet', OWNED, { status: 'unchecked' }, /^$/, /subtitles/],
-  ['a film that isn\'t here', NOT_OWNED, null, /^Plays while it downloads\.$/, /subtitles/],
+for (const [name, avail, probe, subs, wantCaps, wantLine, never] of [
+  ['an owned film with probed English subtitles', OWNED, PROBE_OK, [{ id: 's0', language: 'en', label: 'English' }, { id: 's1', language: 'es', label: 'Spanish' }],
+    /1080p · Stereo · CC \(EN, ES\)/, /^$/, null],
+  ['an owned film with only non-English subtitles', OWNED, PROBE_OK, [{ id: 's0', language: 'es', label: 'Spanish' }],
+    /1080p · Stereo · CC \(ES\)/, /^$/, /EN/],
+  ['an owned film with empty probe data', OWNED, {}, [],
+    /^$/, /^$/, /CC/],
+  ['a film that isn\'t here', NOT_OWNED, null, null,
+    /^$/, /^Plays while it downloads\.$/, /CC|subtitles/],
 ]) {
-  test(`area 2 fact line: ${name}`, { skip }, async () => {
+  test(`area 2 fact line & C3 capability strip: ${name}`, { skip }, async () => {
     const asked = [];
     const b = await launch({ answers: {
       [`/api/entertainment/title/movie/${FILM.id}`]: FILM,
       [`/api/entertainment/availability/movie/${FILM.id}`]: avail,
-      [`/api/media/${MEDIA.id}/health`]: (req) => { asked.push(req.path); return health; },
+      [`/api/media/${MEDIA.id}/playback-info`]: (req) => { asked.push(req.path); return probe; },
+      [`/api/media/${MEDIA.id}/subtitles`]: (req) => { asked.push(req.path); return subs; },
     } });
     try {
       await b.open(`#/title/movie/${FILM.id}`);
-      await b.waitFor((m) => document.querySelector(m)?.textContent.includes('1 h 52 min'), { what: 'the meta row' },
+      await b.waitFor((m) => document.querySelector(m)?.textContent.includes('1h 52m'), { what: 'the meta row' },
         '#title-dialog[open] .title-headline .meta-row');
-      if (health?.status === 'unchecked') { // its answer is in (the line stays empty: nothing to wait for on screen)
-        await b.waitFor(() => performance.getEntriesByType('resource').some((e) => e.name.includes('/health') && e.responseEnd > 0), { what: 'the health answer' });
+      if (avail === OWNED && !wantCaps.test('')) {
+        await b.waitFor((re) => new RegExp(re).test([...document.querySelectorAll('#title-dialog[open] .media-caps:not([hidden]) .cap-chip')].map((n) => n.textContent.trim()).join(' · ')),
+          { what: `probed capability strip ${wantCaps}` }, wantCaps.source);
+      } else if (avail === OWNED) {
+        await b.waitFor(() => performance.getEntriesByType('resource').some((e) => e.name.includes('/subtitles') && e.responseEnd > 0), { what: 'the subtitles probe' });
         await b.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       }
       await b.waitFor((re) => new RegExp(re).test((() => {
         const p = document.querySelector('#title-dialog[open] .play-hint');
         return p && !p.hidden ? p.textContent : '';
-      })()), { what: `the fact line ${says}` }, says.source);
+      })()), { what: `the fact line ${wantLine}` }, wantLine.source);
+      const capText = await b.evaluate(caps);
       const text = await b.evaluate(line);
-      assert.match(text, says, 'before: no subtitles fact, then "… · 1 h 52 min" under Play');
-      if (never) assert.doesNotMatch(text, never);
-      // The running time once on the sheet: "1 h 52 min" in the meta row (before: "112 min" there too).
-      assert.equal(await b.evaluate(() => (document.querySelector('#title-dialog[open]').textContent.match(/1 h 52 min|112 min/g) ?? []).join()), '1 h 52 min');
-      // The privacy rule: a title that isn't here asks no file's health.
+      assert.match(capText, wantCaps);
+      assert.match(text, wantLine);
+      if (never) { assert.doesNotMatch(capText, never); assert.doesNotMatch(text, never); }
+      // The running time once on the sheet: compact "1h 52m" in the meta row.
+      assert.equal(await b.evaluate(() => (document.querySelector('#title-dialog[open]').textContent.match(/1h 52m|112 min/g) ?? []).join()), '1h 52m');
+      // The privacy rule: a title that isn't here never probes any file.
       if (avail === NOT_OWNED) assert.deepEqual(asked, []);
     } finally {
       await b.close();
@@ -65,17 +75,17 @@ for (const [name, avail, health, says, never] of [
   });
 }
 
-// The desk's review of #356 (items 1, 2, 3, 5): a subtitles answer that comes before the title's details still lands
-// (it redraws the line of the newest render, not a dead one), it is asked exactly once, and it never rebuilds Play's
-// button (a finger-down on the old one and up on a new one was a lost tap). Opened from a search result card, so the
-// sheet starts on the card's preview (which asks the health); its details arrive at 0.8 s, the health answer at 2 s.
-test('area 2 fact line: subtitles asked once by the preview and answered after the details, still said; the newest line gets it', { skip }, async () => {
+// The desk's review of #356 (items 1, 2, 3, 5): a probe answer that comes before the title's details still lands
+// (it redraws the capability strip of the newest render, not a dead one), it is asked once, and it never rebuilds Play's
+// button (a finger-down on the old one and up on a new one was a lost tap).
+test('area 2 fact line: capability probe asked once by the preview and answered after the details still lands on the newest render', { skip }, async () => {
   const asked = [];
   const later = (ms, body) => () => new Promise((r) => setTimeout(() => r(body), ms));
   const b = await launch({ answers: {
     [`/api/entertainment/title/movie/${FILM.id}`]: later(800, FILM),
     [`/api/entertainment/availability/movie/${FILM.id}`]: OWNED,
-    [`/api/media/${MEDIA.id}/health`]: (req) => { asked.push(req.path); return new Promise((r) => setTimeout(() => r({ status: 'ok', subtitles: { languages: ['en'], forced: [], unknown: 0, pictures: 0 } }), 2000)); },
+    [`/api/media/${MEDIA.id}/playback-info`]: (req) => { asked.push(req.path); return new Promise((r) => setTimeout(() => r(PROBE_OK), 1200)); },
+    [`/api/media/${MEDIA.id}/subtitles`]: (req) => { asked.push(req.path); return new Promise((r) => setTimeout(() => r([{ id: 's0', language: 'en', label: 'English' }]), 1200)); },
     '/api/entertainment/catalog': (req) => ({ items: /kind=movie/.test(req.query) ? [{ ...FILM, runtime: undefined }] : [], has_more: false,
       total: /kind=movie/.test(req.query) ? 1 : 0, total_exact: true, errors: [], corrected: null }),
     '/api/entertainment/suggest': { movie: [], series: [], library: [], ready: true },
@@ -83,28 +93,29 @@ test('area 2 fact line: subtitles asked once by the preview and answered after t
   try {
     await b.open('#/search?q=sandbox');
     await b.click('#search-results .search-group .card:not(.is-skeleton)');
-    await b.waitFor(() => /English subtitles/.test(document.querySelector('#title-dialog[open] .play-hint')?.textContent ?? ''),
-      { what: 'the subtitles words with the details (before: "1 h 52 min" alone, the answer had redrawn the preview\'s dead line)' });
-    assert.match(await b.evaluate(line), /^English subtitles$/);
-    assert.deepEqual(asked, [`/api/media/${MEDIA.id}/health`], 'asked exactly once');
+    await b.waitFor(() => /CC \(EN\)/.test([...document.querySelectorAll('#title-dialog[open] .media-caps:not([hidden]) .cap-chip')].map((n) => n.textContent.trim()).join(' · ')),
+      { what: 'probed capability strip after details arrive' });
+    assert.match(await b.evaluate(caps), /1080p · Stereo · CC \(EN\)/);
+    assert.deepEqual(asked.sort(), [`/api/media/${MEDIA.id}/playback-info`, `/api/media/${MEDIA.id}/subtitles`], 'each probe endpoint asked once');
   } finally {
     await b.close();
   }
 });
 
-test('area 2 fact line: a late subtitles answer redraws the line only, never Play\'s button (a tap across it was lost)', { skip }, async () => {
+test('area 2 fact line: a late capability answer redraws the strip only, never Play\'s button (a tap across it was lost)', { skip }, async () => {
   const later = (ms, body) => () => new Promise((r) => setTimeout(() => r(body), ms));
   const b = await launch({ answers: {
     [`/api/entertainment/title/movie/${FILM.id}`]: FILM,
     [`/api/entertainment/availability/movie/${FILM.id}`]: OWNED,
-    [`/api/media/${MEDIA.id}/health`]: later(2000, { status: 'ok', subtitles: { languages: ['en'], forced: [], unknown: 0, pictures: 0 } }),
+    [`/api/media/${MEDIA.id}/playback-info`]: later(1500, PROBE_OK),
+    [`/api/media/${MEDIA.id}/subtitles`]: later(1500, [{ id: 's0', language: 'en', label: 'English' }]),
   } });
   try {
     await b.open(`#/title/movie/${FILM.id}`);
-    await b.waitFor(() => /1 h 52 min/.test(document.querySelector('#title-dialog[open] .title-headline .meta-row')?.textContent)
-      && document.querySelector('#title-dialog[open] .play-hint')?.hidden, { what: 'the details, the line before the subtitles answer (empty)' });
+    await b.waitFor(() => /1h 52m/.test(document.querySelector('#title-dialog[open] .title-headline .meta-row')?.textContent)
+      && document.querySelector('#title-dialog[open] .media-caps')?.hidden, { what: 'the details, before the probe answer' });
     await b.evaluate(() => { window.playBtn = document.querySelector('#title-dialog .hero-actions .btn-primary'); });
-    await b.waitFor(() => /English subtitles/.test(document.querySelector('#title-dialog[open] .play-hint')?.textContent ?? ''), { what: 'the subtitles words' });
+    await b.waitFor(() => /CC \(EN\)/.test([...document.querySelectorAll('#title-dialog[open] .media-caps:not([hidden]) .cap-chip')].map((n) => n.textContent.trim()).join(' · ')), { what: 'the capability strip' });
     assert.equal(await b.evaluate(() => document.querySelector('#title-dialog .hero-actions .btn-primary') === window.playBtn || 'rebuilt'), true,
       'before: renderPrimary() rebuilt Play (and its warm-ups) a round trip after the library answered');
   } finally {
@@ -112,9 +123,9 @@ test('area 2 fact line: a late subtitles answer redraws the line only, never Pla
   }
 });
 
-test('area 2 / round 12: the running time from "112 min", "1h 50min", "2h" or "PT1H50M", in the meta row only; out of range or unknown says nothing', { skip }, async () => {
-  for (const [runtime, want] of [['1h 50min', '20241 h 50 minMovie'], ['PT1H50M', '20241 h 50 minMovie'], ['2h', '20242 hMovie'],
-    ['112 min', '20241 h 52 minMovie'], ['5 min', '2024Movie'], ['about two hours', '2024Movie']]) {
+test('area 2 / round 12 / Batch B2: compact running time from "112 min", "1h 50min", "2h" or "PT1H50M", in the meta row only; out of range or unknown says nothing', { skip }, async () => {
+  for (const [runtime, want] of [['1h 50min', '20241h 50mMovie'], ['PT1H50M', '20241h 50mMovie'], ['2h', '20242hMovie'],
+    ['112 min', '20241h 52mMovie'], ['5 min', '2024Movie'], ['about two hours', '2024Movie']]) {
     const b = await launch({ answers: {
       [`/api/entertainment/title/movie/${FILM.id}`]: { ...FILM, runtime },
       [`/api/entertainment/availability/movie/${FILM.id}`]: NOT_OWNED,
@@ -130,23 +141,22 @@ test('area 2 / round 12: the running time from "112 min", "1h 50min", "2h" or "P
   }
 });
 
-// The lead: a press begun before the subtitles answer and ended after it is one press, and keyboard focus stays on Play.
-test('area 2 fact line: a press across the subtitles answer plays once; focus stays on Play', { skip }, async () => {
+// The lead: a press begun before the probe answer and ended after it is one press, and keyboard focus stays on Play.
+test('area 2 fact line: a press across the capability answer plays once; focus stays on Play', { skip }, async () => {
   const later = (ms, body) => () => new Promise((r) => setTimeout(() => r(body), ms));
   const b = await launch({ answers: {
     [`/api/entertainment/title/movie/${FILM.id}`]: FILM,
     [`/api/entertainment/availability/movie/${FILM.id}`]: OWNED,
-    [`/api/media/${MEDIA.id}/health`]: later(2000, { status: 'ok', subtitles: { languages: ['en'], forced: [], unknown: 0, pictures: 0 } }),
+    [`/api/media/${MEDIA.id}/playback-info`]: later(1500, PROBE_OK),
+    [`/api/media/${MEDIA.id}/subtitles`]: later(1500, [{ id: 's0', language: 'en', label: 'English' }]),
   } });
   try {
     await b.open(`#/title/movie/${FILM.id}`);
-    // Round 12 (the desk): pressed once the library has answered (Play's final words) and the sheet's opening has ended,
-    // as before round 12, when the line's "1 h 52 min" said so; a press across the words' change is d31_r12_ui.cjs's.
     await b.waitFor(() => {
       const play = document.querySelector('#title-dialog[open] .hero-actions .btn-primary');
-      return play && !play.matches('.is-pending') && play.textContent.trim() === 'Play' && document.querySelector('#title-dialog .play-hint').hidden
+      return play && !play.matches('.is-pending') && play.textContent.trim() === 'Play' && document.querySelector('#title-dialog .media-caps').hidden
         && !document.querySelector('#title-dialog').getAnimations({ subtree: true }).some((a) => a.playState === 'running' && a.effect.getComputedTiming().iterations !== Infinity);
-    }, { what: 'Play, before the subtitles answer' });
+    }, { what: 'Play, before the capability answer' });
     // Its layout box: the slot that holds it (a held press scales the button itself, `:active`).
     const box = () => JSON.stringify(document.querySelector('#title-dialog .hero-actions .btn-primary').parentElement.getBoundingClientRect());
     const before = await b.evaluate(box);
@@ -160,10 +170,10 @@ test('area 2 fact line: a press across the subtitles answer plays once; focus st
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     });
     await b.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', clickCount: 1 });
-    await b.waitFor(() => /English subtitles/.test(document.querySelector('#title-dialog[open] .play-hint')?.textContent ?? ''), { what: 'the subtitles answer' });
+    await b.waitFor(() => /CC \(EN\)/.test([...document.querySelectorAll('#title-dialog[open] .media-caps:not([hidden]) .cap-chip')].map((n) => n.textContent.trim()).join(' · ')), { what: 'the capability answer' });
     assert.equal(await b.evaluate(() => document.activeElement === document.querySelector('#title-dialog .hero-actions .btn-primary')), true,
       'focus still on Play (before: the button was rebuilt and focus fell to the page)');
-    assert.equal(await b.evaluate(box), before, 'Play\'s box doesn\'t move across the subtitles answer');
+    assert.equal(await b.evaluate(box), before, 'Play\'s box doesn\'t move across the capability answer');
     await b.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
     await b.waitFor(() => window.playerOpens > 0, { what: 'the player (before: down on the old button, up on the new one: no press)' });
     await new Promise((r) => setTimeout(r, 1500));

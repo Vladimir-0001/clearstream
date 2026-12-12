@@ -17,6 +17,7 @@ from typing import Any
 
 from app import partial, watch
 from app.partial import HAVE
+from tests.helpers import wait_until
 from tests.test_watch_member_view import AVAILABILITY, family  # noqa: F401 - fixture
 
 DIGEST = "a" * 40
@@ -65,31 +66,37 @@ def _streaming(state: Any, calls: list[float]) -> Any:
 
 def test_one_account_holds_at_most_three_and_150_holds_cost_a_bounded_number_of_answers() -> None:
     # The pentest's 150 concurrent holds from one member, on an answer that doesn't change (2 s instead of 10 s).
+    # Day 35 (CI 4538, #479): "answered at once" used to check `waited < 0.2`, which CFS throttling on a loaded CI host
+    # crossed on unheld asks. Now it reads structure: at most ACCOUNT_HOLDS open at once, all 147 refused asks finish
+    # while all 3 holds are still open (before any held ask re-polls), and the 3 held asks stay open for the wait.
     state = SimpleNamespace(qbit=_Qbit())
     calls: list[float] = []
-    answer = _stable(calls)
+    peak = 0
+    stable = _stable(calls)
     wait = 2.0
 
-    async def run() -> list[dict[str, Any]]:
+    async def answer() -> dict[str, Any]:
+        nonlocal peak
+        peak = max(peak, sum(watch._holds(state).values()))
+        return await stable()
+
+    async def run() -> list[tuple[dict[str, Any], int, int]]:
         version = (await watch.held_availability(state, answer, 0, ""))["version"]
         calls.clear()
-        peak: list[int] = []
 
-        async def watch_holds() -> None:
-            while True:
-                peak.append(sum(watch._holds(state).values()))
-                await asyncio.sleep(0.05)
+        async def ask() -> tuple[dict[str, Any], int, int]:
+            got = await watch.held_availability(state, answer, wait, version, (), account="rowan")
+            return got, sum(watch._holds(state).values()), len(calls)
 
-        watcher = asyncio.ensure_future(watch_holds())
-        got = await asyncio.gather(*(watch.held_availability(state, answer, wait, version, (), account="rowan")
-                                     for _ in range(150)))
-        watcher.cancel()
-        assert max(peak) == watch.ACCOUNT_HOLDS == 3
-        return got
+        return await asyncio.gather(*(ask() for _ in range(150)))
 
-    got = asyncio.run(run())
-    held = [g for g in got if g["waited"] >= wait - 0.05]
-    assert len(held) == 3 and all(g["waited"] < 0.2 for g in got if g not in held)  # the rest answered at once
+    results = asyncio.run(run())
+    assert peak == watch.ACCOUNT_HOLDS == 3
+    refused = [(g, seen_calls) for g, open_holds, seen_calls in results if open_holds == watch.ACCOUNT_HOLDS]
+    held = [g for g, open_holds, _ in results if open_holds < watch.ACCOUNT_HOLDS]
+    assert len(held) == 3 and len(refused) == 147
+    assert all(g["waited"] >= wait - 0.05 for g in held)
+    assert all(seen_calls == 150 for _, seen_calls in refused)  # answered once, before any held ask re-polled
     # Before: every hold looked 4 times a second, 150 * (2 / 0.25 + 1) = 1,350 whole answers. Now 147 answered
     # once, and each of the 3 held ones about once a second plus its deadline.
     per_hold = wait / watch.FULL_LOOK_EVERY + 2
@@ -176,21 +183,26 @@ def test_a_failing_answer_gives_its_place_back() -> None:
 
 
 def test_route_one_members_extra_holds_are_answered_at_once(authed, family) -> None:  # noqa: F811
+    # Day 33 (CI runs 4457, 4459 and 4461, waited [0.02, 0.02, 0.6, 1.5, 1.5, 1.5]): this used to tell an ask answered at
+    # once from a held one by the clock (`waited < 0.5` after a 0.4 s sleep), and on a loaded worker one unheld answer
+    # (it computes the whole title answer itself) took 0.6 s. The cap is now read where it lives, the open holds, and the
+    # held asks wait so long that only the cap, never the clock, separates the two groups.
+    state = authed.app.state.cs  # type: ignore[attr-defined]
+    wait = 3  # s: far longer than an answer takes on a loaded worker
     version = family.get(AVAILABILITY).json()["version"]
     out: list[Any] = []
-    asks = [threading.Thread(target=lambda: out.append(family.get(AVAILABILITY, params={"wait": 1.5,
-                                                                                         "since": version})))
+    asks = [threading.Thread(target=lambda: out.append(family.get(AVAILABILITY, params={"wait": wait, "since": version})))
             for _ in range(6)]
     for t in asks:
         t.start()
-    time.sleep(0.4)
+    # The three past the member's cap come back while the three under it are still held.
+    assert wait_until(lambda: len(out) >= 3, 15) and sum(watch._holds(state).values()) == watch.ACCOUNT_HOLDS
     admin = authed.get(AVAILABILITY).json()["version"]
-    started = time.monotonic()
-    held_admin = authed.get(AVAILABILITY, params={"wait": 0.5, "since": admin}).json()  # another account: held
-    assert held_admin["waited"] >= 0.45 and time.monotonic() - started >= 0.45
+    held_admin = authed.get(AVAILABILITY, params={"wait": 1, "since": admin}).json()  # another account: held
+    assert held_admin["waited"] >= 1
     for t in asks:
-        t.join(10)
-    waited = sorted(r.json()["waited"] for r in out)
-    assert all(r.status_code == 200 for r in out)
-    assert sum(w >= 1.45 for w in waited) == 3 and sum(w < 0.5 for w in waited) == 3, waited
-    assert watch._holds(authed.app.state.cs) == {}  # type: ignore[attr-defined]
+        t.join(30)
+    assert all(r.status_code == 200 for r in out) and len(out) == 6
+    ms = sorted(round(r.json()["waited"] * 1000) for r in out)
+    assert all(m < wait * 500 for m in ms[:3]) and all(m >= wait * 1000 for m in ms[3:]), ms  # 3 at once, 3 held
+    assert watch._holds(state) == {}

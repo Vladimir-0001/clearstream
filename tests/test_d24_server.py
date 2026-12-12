@@ -24,7 +24,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import saves
-from tests.test_d23_server import _emptied, _journal, _timed, held_saves  # noqa: F401 - fixture
+from tests.helpers import wait_until
+from tests.test_d23_server import _Hold, _emptied, _journal, held_saves  # noqa: F401 - fixture
 
 
 def _old_journal(settings: Any) -> Path:
@@ -33,10 +34,7 @@ def _old_journal(settings: Any) -> Path:
 
 
 def _until(check: Any, wait: float = 2.0) -> bool:
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline and not check():
-        time.sleep(0.02)
-    return bool(check())
+    return wait_until(check, wait)
 
 
 @pytest.fixture
@@ -45,7 +43,8 @@ def held_downloads_drive(monkeypatch: pytest.MonkeyPatch, settings: Any):
     the downloads' drive, under qBittorrent's writeback (07:10-07:13 and 07:35 UTC on 11-26). Other writes go
     through, so the database (DATA_DIR) answers at once."""
     folder = str(_old_journal(settings).parent)
-    hold = threading.Event()
+    hold = _Hold()
+    hold.blocked: list[str] = []  # type: ignore[attr-defined]
     real = os.write
 
     def write(fd: int, data: bytes, /) -> int:  # os.write's signature
@@ -53,8 +52,9 @@ def held_downloads_drive(monkeypatch: pytest.MonkeyPatch, settings: Any):
             target = os.readlink(f"/proc/self/fd/{fd}")
         except OSError:
             target = ""
-        while target.startswith(folder + os.sep) and hold.is_set():
-            time.sleep(0.02)
+        if target.startswith(folder + os.sep) and hold.is_set():
+            hold.blocked.append(target)  # type: ignore[attr-defined]
+            hold.wait_clear()
         return real(fd, data)
 
     monkeypatch.setattr(os, "write", write)
@@ -110,8 +110,10 @@ def test_a_save_answers_at_once_while_the_downloads_drive_holds_its_writes(authe
 
     path, mid = _video(authed)
     for position in (10, 15, 20):
-        answer, took = _timed(lambda p=position: authed.put(path, json={"position": p, "duration": 3600}))
-        assert answer.status_code == 204 and took < 0.2, took
+        answer = authed.put(path, json={"position": position, "duration": 3600})
+        assert answer.status_code == 204
+    assert held_downloads_drive.is_set() and not held_downloads_drive.blocked, "no save ever wrote to the held drive"
+    assert authed.app.state.cs._saves._appending == 0, "journal appends finished cleanly on DATA_DIR (no late stall)"
     assert _stored(authed, mid)["position"] == 20
 
 
@@ -130,14 +132,30 @@ def test_a_folder_whose_chmod_doesnt_stick_gets_no_line_and_saves_wait_for_the_d
     writer = authed.app.state.cs._saves
     writer.journal = chmod_doesnt_stick / saves.JOURNAL_NAME
     held_saves.set()
-    threading.Timer(1.0, held_saves.clear).start()
+    done = threading.Event()
+    result: list[Any] = []
+
+    def save_first() -> None:
+        result.append(authed.put(path, json={"position": 300, "duration": 3600}))
+        done.set()
+
     with caplog.at_level(logging.WARNING, logger="app.saves"):
-        answer, took = _timed(lambda: authed.put(path, json={"position": 300, "duration": 3600}))
-        assert answer.status_code == 204 and took >= 0.9, took
+        t = threading.Thread(target=save_first, daemon=True)
+        t.start()
+        try:
+            # Past saves.ANSWER_WAIT (0.5 s): with the journal refused, the save must still wait on the held DB write.
+            assert not done.wait(1.0), "answered early despite refused journal"
+        finally:
+            held_saves.clear()
+        assert done.wait(10.0), "save never completed after stall ended"
+        assert result[0].status_code == 204
         assert _stored(authed, mid)["position"] == 300
         assert writer.journal.read_bytes() == b""  # no line ever reached the wide file
-        answer, took = _timed(lambda: authed.put(path, json={"position": 305, "duration": 3600}))
-        assert answer.status_code == 204 and took < 0.2, took  # the database is quick: no 0.5 s wait on the journal
+        appends_before = writer._appended
+        answer = authed.put(path, json={"position": 305, "duration": 3600})
+        assert answer.status_code == 204
+        assert writer._refused and writer._appended == appends_before, "refused journal is skipped (no journal wait)"
+        assert _stored(authed, mid)["position"] == 305
     refused = [r for r in caplog.records if r.getMessage().startswith("resume point journal refused")]
     assert len(refused) == 1, [r.getMessage() for r in caplog.records]
     assert "777" in refused[0].why  # type: ignore[attr-defined]

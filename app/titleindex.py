@@ -35,7 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.entertainment import Title, artwork, fold, is_adult, match, same_name, text, typo_of, words
+from app.entertainment import Title, artwork, fold, is_adult, match, name_has, same_name, text, typo_of, words
+from app.family import adult_name
 
 log = logging.getLogger(__name__)
 MAX_TITLES = 4000
@@ -128,6 +129,9 @@ class TitleIndex:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.entries: dict[str, Entry] = {}
+        # Day 34: library titles the catalog doesn't name (a film its search can't find: no id), by the Library's key
+        # ("<kind>:<media id>"). Taught by every Library read, in memory only, the household's like the library flag.
+        self.unmatched: dict[str, Entry] = {}
         self.accounts: OrderedDict[str, Own] = OrderedDict()  # never written
         self._accounts_lock = threading.Lock()  # forget() runs in sign-out's worker thread
         self.ready = False  # the file (or the seed) is in
@@ -192,8 +196,15 @@ class TitleIndex:
             else:
                 self.accounts.pop(username, None)
 
-    def library(self, titles: Iterable[Any]) -> None:
-        """The library's titles now (each with a finished file): the flag moves to exactly these."""
+    def library(self, titles: Iterable[Any], unmatched: Iterable[tuple[str, str, str, str]] = ()) -> None:
+        """The library's titles now (each with a finished file): the flag moves to exactly these. ``unmatched``: those
+        the catalog has no title for, as (key, kind, name, year), which suggestions list and the respell never
+        overrides (day 34, docs/PLAY-NOW.md "Day 34: find what you own"), but never a name family.adult_name flags."""
+        self.unmatched = {key: Entry(id=key, kind=kind, title=name[:300], year=str(year or "")[:30], library=True,
+                                     forms=_forms(name), plain=same_name(name))
+                          for key, kind, name, year in unmatched
+                          # no catalog entry, so no is_adult: the name rule keeps an adult name out (review of #473)
+                          if kind in ("movie", "series") and name.strip() and not adult_name(name)}
         wanted, changed = set(), False
         for title in titles:
             if (fields := _fields(title)) is not None:
@@ -241,16 +252,20 @@ class TitleIndex:
 
     # ----- answering
 
-    def suggest(self, query: str, own: Own | None = None, per_group: int = PER_GROUP) -> dict[str, list[Entry]]:
+    def suggest(self, query: str, own: Own | None = None, per_group: int = PER_GROUP,
+                keep: Callable[[str], bool] | None = None) -> dict[str, list[Entry]]:
         """``{"library", "movie", "series"}``: names with a word starting with what is typed (the whole phrase), from
-        the shared titles and ``own``, the asking account's own (a shared one wins: its library flag and place)."""
+        the shared titles and ``own``, the asking account's own (a shared one wins: its library flag and place).
+        ``keep`` (day 36): only titles it allows (a person's ratings level) count, before the typo fallback and group
+        caps, so hidden or unmatched titles neither suppress typo fallback nor crowd out allowed titles."""
         typed = {f for f in _forms(query) if f.strip()}
         found: dict[str, list[Entry]] = {"library": [], "movie": [], "series": []}
         if not typed:
             return found
         wanted = same_name(query)
         mine = [e for e in (own.entries.values() if own else ()) if e.id not in self.entries]
-        hits = [e for e in (*self.entries.values(), *mine) if any(t in f for f in e.forms for t in typed)]
+        hits = [e for e in (*self.entries.values(), *mine, *self.unmatched.values())
+                if (keep is None or keep(e.id)) and any(t in f for f in e.forms for t in typed)]
 
         def rank(e: Entry) -> tuple[bool, float, int, bool, int, str]:
             starts = any(f.startswith(t) for f in e.forms for t in typed)
@@ -260,23 +275,36 @@ class TitleIndex:
         # Round 13 (docs/PLAY-NOW.md "Round 13"): no library title starts as typed: the library's titles a typo away
         # (entertainment.typo_of), so "the matirx" still offers your own copy, as the catalog's search does.
         if not any(e.library for e in hits):
-            hits += sorted((e for e in self.entries.values() if e.library and typo_of(query, e.title)), key=rank)
+            hits += sorted((e for e in (*self.entries.values(), *self.unmatched.values())
+                            if e.library and (keep is None or keep(e.id)) and typo_of(query, e.title)), key=rank)
         for e in hits:
-            for group in ("library", e.kind) if e.library else (e.kind,):
+            # An unmatched title has no catalog page to open: only the library lists it.
+            for group in ("library",) if e.id in self.unmatched else ("library", e.kind) if e.library else (e.kind,):
                 if len(found[group]) < per_group:
                     found[group].append(e)
         return found
 
-    def nearest(self, query: str, own: Own | None = None, kind: str | None = None, n: int = NEAR_TITLES) -> list[str]:
+    def owns(self, query: str, keep: Callable[[str], bool] | None = None) -> bool:
+        """Day 34: a library title (matched or not) whose name holds what was typed, the way the Library's own search
+        reads it. The catalog never respells a query that names one: "Sintel" is not a typo of "Intel". ``keep`` (day
+        36, a person with a ratings level): only the titles it allows count, so an unmatched or hidden file's name
+        changes nothing that person sees (an unmatched key has no rating: never kept)."""
+        return len(same_name(query)) >= 3 and any(
+            name_has(query, e.title) for e in (*self.entries.values(), *self.unmatched.values())
+            if e.library and (keep is None or keep(e.id)))
+
+    def nearest(self, query: str, own: Own | None = None, kind: str | None = None, n: int = NEAR_TITLES,
+                keep: Callable[[str], bool] | None = None) -> list[str]:
         """Day 30 (docs/PLAY-NOW.md "Day 30: clean suggestions"): "Did you mean" names for a search that found
         nothing, of that kind, from the shared titles and ``own`` (the asking account's, never another's): the
-        closest to what was typed, at least NEAR_CUTOFF alike (difflib). None close: none, a name is never made up."""
+        closest to what was typed, at least NEAR_CUTOFF alike (difflib). None close: none, a name is never made up.
+        ``keep`` (day 36 review M3): only titles it allows (a person's ratings level) are named."""
         wanted = same_name(query)
         if len(wanted) < 3:
             return []
         names: dict[str, str] = {}
         for e in (*self.entries.values(), *(own.entries.values() if own else ())):
-            if kind in (None, e.kind) and e.plain:
+            if kind in (None, e.kind) and e.plain and (keep is None or keep(e.id)):
                 names.setdefault(e.plain, e.title)
         return [names[p] for p in difflib.get_close_matches(wanted, list(names), n, NEAR_CUTOFF)]
 

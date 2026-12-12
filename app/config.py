@@ -33,6 +33,16 @@ class Settings(BaseSettings):
     saves_journal_dir: Path | None = None
     # Additional read-only media roots to index (comma separated in env).
     media_dirs: Annotated[list[Path], NoDecode] = Field(default_factory=list)
+    # Day 32 (docs/FREE-FILMS.md): public-domain and open-licence films that play straight from the Internet Archive
+    # over HTTPS, so a fresh install with no library and no VPN has something to watch. Off by default (production
+    # runs with the public-domain source off); Compose turns it on. They are fetched into ``free_dir`` (default
+    # DATA_DIR/free-films), a library root of their own: the downloads folder is mounted read-only in the app.
+    free_films: bool = False
+    # Legal hold (docs/SECURITY.md "Legal hold mode", app/legalhold.py): on, the app deletes no log or record on a
+    # timer. app/legalhold.active() reads the same variable on each call (code without the settings at hand); this
+    # field documents it and keeps the two parsings equal (tests/test_legal_hold.py).
+    legal_hold: bool = False
+    free_dir: Path | None = None
     # Day 28 (app/language.py): the language an account starts in until its member picks one in Settings (a code).
     household_language: str = Field("en", pattern=r"^[a-z]{2}$")
     # Day 28 (app/subfinder.py, docs/PLAY-NOW.md "Day 28: finding subtitles"): an OpenSubtitles.com API key, and an
@@ -43,6 +53,11 @@ class Settings(BaseSettings):
     opensubtitles_username: str = ""
     opensubtitles_password: SecretStr | None = None
     opensubtitles_password_file: Path | None = None
+    # Day 35 (app/charts.py, docs/IDLE.md "The chart"): the country whose Apple TV movie chart the idle screen names.
+    chart_country: str = Field("us", pattern=r"^[a-zA-Z]{2}$")
+    # Day 36 (app/ratings.py, docs/PARENTAL.md): the country whose age ratings (US: PG-13, TV-MA) the server keeps and a
+    # person's "Ratings allowed" is read against. US, GB, CA, AU, DE or FR; another code falls back to US, logged.
+    ratings_country: str = Field("US", pattern=r"^[a-zA-Z]{2}$")
     # Day 29 (app/connectors.py, docs/CATALOG.md "Day 29: artwork connectors"): artwork services' keys. They only seed
     # the administrator's Settings → Connectors store on its first start; from then on the store is the truth.
     tmdb_api_key: SecretStr | None = None
@@ -69,6 +84,11 @@ class Settings(BaseSettings):
     # Hard cap on any session, however often it is used: app and TV sessions sign in again this long after
     # signing in (audit 2026-11-17: sliding sessions had no absolute lifetime).
     session_max_days: int = Field(180, ge=1, le=800)
+    # Day 32 (docs/SECURITY.md "Day 32: remembered accounts"): a device remembers the accounts signed in on it, and
+    # switching to one is a tap. The administrator's account is the exception: switching INTO it asks for its password
+    # (as signing in always did), so a member's tap on a shared device never reaches administration. Off only for a
+    # home where every device is trusted.
+    switch_admin_asks_password: bool = True
     # Ask for the password again (within 10 min) before destructive administrator actions (app/stepup.py).
     # On since the web app's password prompt shipped (api() retries after reauthPrompt, web 08:57). Turn off only
     # with an older web client, where these actions would just fail for a session more than 10 minutes old.
@@ -111,6 +131,11 @@ class Settings(BaseSettings):
     # Accounts named with this prefix (beta: "beta-", the agents' throwaway accounts) get that refusal for every change;
     # their reads, and everyone else's changes, work. Empty: nobody (production).
     qbit_readonly_accounts: str = ""
+    # Beta's public-domain downloader (day 32, docs/BETA-DOWNLOADS.md): path of app/public_domain_list/list.json.
+    # Set, every qBittorrent change from ANY account is refused unless it names a listed info-hash
+    # (app/public_domain.py), the local index is replaced by that list, and the deadline engine is off. Beta's
+    # overlay sets it; production never.
+    public_domain_list: Path | None = None
     # false (beta): no qBittorrent change the app makes on its own (dead-magnet expiry, PT-60's removal, the kept-copy
     # sweep, ready-ahead, Follow, the stuck-piece restart). Beta's database is a nightly copy, so only production may.
     qbit_automation: bool = True
@@ -128,18 +153,13 @@ class Settings(BaseSettings):
     host_helper_token_file: Path | None = None
     # The greedy layer (app/greedy.py, docs/GET-AND-PLAY.md "Day 27: the greedy layer"): true fetches the top copy's
     # opening when a title's Play lookup answers, and the next episode's while one plays, hidden until the press.
-    # false (the default): nothing of app/greedy.py runs. greedy_warm_bytes caps each warm's download (0: peers only).
+    # false (the default): nothing of app/greedy.py runs. greedy_warm_bytes caps each warm's opening download
+    # (default 8 MiB = partial.MIN_START_BYTES; engine warms also fetch the 2-piece tail/moov guess and stop at 0 B/s).
     greedy: bool = False
-    greedy_warm_bytes: int = Field(64 * 1024 * 1024, ge=0, le=512 * 1024 * 1024)
+    greedy_warm_bytes: int = Field(8 * 1024 * 1024, ge=0, le=512 * 1024 * 1024)
     # Day 27 (docs/GET-AND-PLAY.md "Day 27: racing copies from the press"): CLEARSTREAM_RACE=true lets a Get & play
     # race up to 2 more copies from the press (app/race.py). Off by default: off, nothing of the race runs at all.
     race: bool = False
-    # Day 32 (mobile/README.md "Native player"; the merge desk's review of #418, N2): CLEARSTREAM_APP_PLAYER=true lets
-    # the iPhone app (builds 6-7 only; 1.0.3 has no native player, docs/IPHONE-APP.md "The player") play films in its
-    # own player. Off by default since day 31 (native-UI changes ship off and are switched on only after the owner
-    # checks them on TestFlight): every identity answer carries it (app_player), signed out too, and app.js reads it
-    # before handing a film to the app.
-    app_player: bool = False
     # The library probe-ahead (app/warmup.py: probes, keyframe indexes, credits). Beta: false, it would read the NAS
     # drive while the family streams, for a copy that is replaced every night.
     warmup_enabled: bool = True
@@ -361,8 +381,12 @@ class Settings(BaseSettings):
         return self.config_dir / "bootstrap-token"
 
     @property
+    def free_root(self) -> Path:
+        return self.free_dir or self.data_dir / "free-films"
+
+    @property
     def media_roots(self) -> list[Path]:
-        roots = [self.downloads_dir, *self.media_dirs]
+        roots = [self.downloads_dir, *self.media_dirs, *([self.free_root] if self.free_films else [])]
         seen: list[Path] = []
         for root in roots:
             if root not in seen:

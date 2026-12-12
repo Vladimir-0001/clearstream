@@ -234,14 +234,20 @@ def retire(state: Path, q: handover.Qbit, *, wait: float = 600.0,
                 elif local.torrent is not None:
                     how = str(local.meta.get("handover") or "recheck")
                     job = handover.Job(key, local.torrent, local.save_path or "/downloads",
-                                       str(local.meta.get("category") or ""), local.unwanted, how)
+                                       str(local.meta.get("category") or ""), local.unwanted, how,
+                                       sequential=bool(local.meta.get("play")))
                     kwargs: dict[str, Any] = {"wait": wait, "until_done": False}
                     if sleep is not None:
                         kwargs["sleep"] = sleep
                     entry.update(handover.hand_over(q, job, **kwargs))
                 else:
-                    q.form("/api/v2/torrents/add", {"urls": magnet(local), "category": str(local.meta.get("category")
-                                                    or ""), "savepath": local.save_path or "/downloads"})
+                    fields = {"urls": magnet(local), "category": str(local.meta.get("category") or ""),
+                              "savepath": local.save_path or "/downloads", "autoTMM": "false",
+                              "useDownloadPath": "false"}
+                    if local.meta.get("play"):
+                        fields["sequentialDownload"] = "true"
+                        fields["firstLastPiecePrio"] = "true"
+                    q.form("/api/v2/torrents/add", fields)
                     entry["outcome"] = "added_as_magnet"
                 forget(state, key)
             except handover.QbitError as exc:

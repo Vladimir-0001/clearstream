@@ -13,7 +13,7 @@ const skip = !chrome() && 'no Chrome or Chromium';
 const SIGNED_OUT = { authenticated: false, setup_required: false, username: null, csrf_token: null, admin: false };
 const SIGNED_IN = { authenticated: true, setup_required: false, username: 'rowan', csrf_token: 'csrf-b', admin: false };
 // The server's words (app/routers/auth.py DISK_BUSY).
-const DISK_BUSY = 'Your NAS is busy writing to its disk. Try again in a moment.';
+const DISK_BUSY = 'Your library is busy writing to its disk. Try again in a moment.';
 
 async function signInForm(answer) {
   const b = await launch({ answers: { '/api/auth/session': SIGNED_OUT, '/api/auth/login': answer } });

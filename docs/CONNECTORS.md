@@ -37,6 +37,13 @@ Each card's state is measured, never assumed:
 - Test and Switch appear only where the helper can act, the key isn't the live one, and (for Switch) the running VPN
   was created from the helper's own Compose file.
 - The server refuses the same presses with 409, whatever the page shows.
+- **The helper's VPN switch (day 37).** Switch, and the live-key check a WireGuard test needs, run only where
+  `~/.config/clearstream/host-helper/helper.env` has the line `CLEARSTREAM_HELPER_VPN_FIXES=1` (OPERATIONS.md "The
+  VPN stack's buttons"). Without it the card says "Switching the VPN from here is turned off on this server…" and
+  offers no Switch, and a WireGuard set-up isn't tested; an OpenVPN set-up still is. To turn it on, run
+  `deployment/host-helper/install.sh --vpn-fixes=yes` (or add that line),
+  and for Switch also `CLEARSTREAM_COMPOSE_FILE=` the path of the Compose file Clearstream's VPN was created from
+  (SECURITY.md: no Switch without both), then run `systemctl --user restart clearstream-helper`.
 
 How a set-up made outside Clearstream is seen (the owner's production install is one):
 - **From the host helper's snapshots** (when the helper is installed): the cloudflared user unit and its connection

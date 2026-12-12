@@ -157,7 +157,7 @@ test('I2. a seek after the first frame that gets nothing: 10 s, then a counted r
   assert.equal(t.events('seek_stuck')[0].reason, 'seek');
   // Every new load's seek waits for good too: the count ends it on a card, never a loop.
   for (let i = 0; i < 40 && !t.card(); i++) { v.seeking = true; await t.advance(5000); }
-  assert.equal(t.card()?.title, 'Lost the connection to your NAS');
+  assert.equal(t.card()?.title, 'Lost the connection');
   assert.ok(t.requests.length <= 8, `bounded (${t.requests.length} sessions)`);
   assert.equal(t.events('seek_stuck').length, 3, 'reported at most DIAG_MAX times');
 });

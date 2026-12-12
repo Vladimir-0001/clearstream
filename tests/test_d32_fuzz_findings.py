@@ -38,7 +38,7 @@ def test_the_magnet_route_answers_422_in_plain_words(authed: TestClient) -> None
     """Fail-before: a 500 ("Internal Server Error"): the route catches only InvalidTorrentError."""
     resp = authed.post("/api/torrents/magnet", json={"magnet": f"magnet:?xt=urn:btih:{HEX}%0A", "attest_rights": True})
     assert resp.status_code == 422
-    assert "info-hash" in resp.json()["detail"]
+    assert resp.json()["detail"] == "That magnet link is missing its download code."  # day 32: plain words
 
 
 URL = "http://index.example/api/torznab"

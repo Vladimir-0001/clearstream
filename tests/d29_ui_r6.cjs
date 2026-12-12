@@ -83,10 +83,10 @@ function hero(title, then = null) {
   const node = h('section', { id: 'home-hero' });
   const ctx = vm.createContext({ h, icon, $: () => node, openTitle() {}, URLSearchParams,
     ownedTitles: async () => new Set(), savedKey: (t) => `${t.kind}/${t.id}`,
-    artAttrs: (src) => ({ src }), dismissPick() {}, toast() {}, watchButton: () => h('button', {}, 'My List') });
+    artAttrs: (u) => ({ src: `/api/entertainment/art?${new URLSearchParams({ u, w: 1280 })}` }), dismissPick() {}, toast() {}, watchButton: () => h('button', {}, 'My List') });
   vm.runInContext(`${between('function rating(', '\n}\n')}${between('function runLength(', '\n}\n')}${between('function metaLine(', '\n}\n')}
     ${source.includes('const glow = ') ? between('const glow = ', ');\n') : ''}
-    ${source.includes('const logoArt = ') ? between('const logoArt = ', ' });\n') : ''}
+    ${source.includes('const logoArt = ') ? between('const logoArt = ', '\n};\n') : ''}
     ${between('function renderFeature(', '\n}\n')}this.renderFeature = renderFeature;`, ctx);
   ctx.renderFeature(title);
   if (then) {
@@ -104,14 +104,18 @@ test('L. the hero shows the title\'s logo through our own origin, named for scre
   const h1 = node.all((e) => e.tag === 'h1')[0];
   const img = h1.all((e) => e.tag === 'img')[0];
   assert.ok(img, 'before: the name in type even when a logo was found');
-  assert.ok(img.classes.has('hero-logo'));
-  assert.equal(img.getAttribute('alt'), 'Dune: Part Two', 'the heading is still the title for a screen reader');
+  const box = h1.all((e) => e.classes.has('hero-logo'))[0];
+  assert.ok(box && box.tag === 'span' && box.all((e) => e === img).length === 1, 'day 33: the logo lies in a box that holds the name');
+  assert.equal(img.getAttribute('alt'), '', 'the name is the heading\'s text for a screen reader; the logo is its picture');
   const src = new URL(img.getAttribute('src'), 'https://nas.example');
   assert.equal(src.origin + src.pathname, 'https://nas.example/api/entertainment/art', 'our origin, never the art site');
   assert.equal(src.searchParams.get('u'), logo);
-  assert.equal(src.searchParams.get('w'), '800', 'a width the art route makes logos at (400, 800)');
-  img.fire('error');
-  assert.equal(h1.textContent, 'Dune: Part Two', 'a failed logo leaves the name');
+  assert.equal(src.searchParams.get('w'), '1280', 'the sheet\'s own URL (one download): the route makes a logo at 400/800 and serves this as 800');
+  assert.equal(h1.textContent, 'Dune: Part Two', 'the name from the first frame');
+  assert.ok(!box.classes.has('is-loaded'), 'the name is shown until the logo has loaded');
+  img.onload();
+  assert.ok(box.classes.has('is-loaded'), 'the logo has loaded: the name fades out');
+  assert.equal(h1.textContent, 'Dune: Part Two', 'still the heading\'s text'); 
   // Guard: no logo, the name as before.
   const plain = hero({ kind: 'movie', id: 'tt2', title: 'Kilnfire' });
   assert.equal(plain.all((e) => e.tag === 'h1')[0].textContent, 'Kilnfire');
@@ -166,17 +170,17 @@ function identity(storage) {
   const $ = (sel) => (el[sel] ??= h('div', { id: sel }));
   // day 30: setIdentity puts the account's subtitle look on <html data-sub>
   const ctx = vm.createContext({ h, $, $$: () => [], icon, state: {}, JSON, localStorage: storage, document: { documentElement: { dataset: {} } },
+    switchAccount() {}, addAccount() {},
     api: () => { throw new Error('a picture asks the server nothing'); } });
   // (the code before had no avatar(): the test then fails on what the sheet shows, not on a missing function)
-  vm.runInContext(`${between('function hueFor(', '\n}\n')}${source.includes('function picks(') ? between('function picks(', '\n}\n') : ''}${source.includes('function avatar(') ? between('function avatar(', '\n}\n') : ''}
-    ${between('function setIdentity(', '\n}\n')}${between('function deviceAccounts(', '\n}\n')}this.setIdentity = setIdentity;`, ctx);
+  vm.runInContext(`${between('function hueFor(', '\n}\n')}${source.includes('function avatar(') ? between('function avatar(', '\n}\n') : ''}
+    ${between('function setIdentity(', '\n}\n')}${between('function accountTiles(', '\n}\n')}this.setIdentity = setIdentity;`, ctx);
   return { ctx, el };
 }
 
 test('A. each account has a generated picture from its name: no letter, the same on every screen, no request', () => {
-  const storage = { 'clearstream.accounts': JSON.stringify(['maya', 'leo']) };
-  const { ctx, el } = identity(storage);
-  ctx.setIdentity({ username: 'sam', csrf_token: 'x', admin: false });
+  const { ctx, el } = identity({});
+  ctx.setIdentity({ username: 'sam', csrf_token: 'x', admin: false, accounts: [{ username: 'maya', avatar: null }, { username: 'leo', avatar: null }] });
   const mine = el['#menu-avatar'].kids[0];
   assert.ok(mine?.classes?.has('av'), 'before: the first letter of the name');
   assert.equal(el['#menu-avatar'].textContent, '', 'no letter');
@@ -190,15 +194,15 @@ test('A. each account has a generated picture from its name: no letter, the same
   assert.deepEqual(rows.map((r) => r.textContent), ['maya', 'leo', 'Someone else…'], 'names only, as round 4 (and round 10 area 8\'s Someone else)');
   assert.ok(rows.every((r) => r.kids[0].classes.has('av')), 'each other account has its picture');
   // The same name always gets the same picture; different names get different colours here.
-  const again = identity({ 'clearstream.accounts': '[]' });
+  const again = identity({});
   again.ctx.setIdentity({ username: 'maya', csrf_token: 'y', admin: false });
   assert.equal(again.el['#menu-avatar'].kids[0].props['--hue'], rows[0].kids[0].props['--hue']);
   assert.notEqual(rows[0].kids[0].props['--hue'], rows[1].kids[0].props['--hue']);
   for (let n = 0; n < 4; n++) assert.ok(html.includes(`<symbol id="i-face${n}"`), `face ${n}`);
   // The desk's review: four or more names wrap (a phone can't scroll back to an overflow on the left), and a long name
   // breaks inside its 76 px tile.
-  assert.match(css, /\n#menu-switch:not\(:empty\) \{\n\s+display:flex;\n\s+flex-wrap:wrap;/, 'before: one row, past the edges');
-  assert.match(css, /\n#menu-switch \.menu-item \{[^}]*overflow-wrap:anywhere;/);
+  assert.match(css, /\n#menu-switch:not\(:empty\),\n#login-accounts:not\(\[hidden\]\) \{\n\s+display:flex;\n\s+flex-wrap:wrap;/, 'before: one row, past the edges');
+  assert.match(css, /\n#menu-switch \.menu-item,\n#login-accounts \.menu-item \{[^}]*overflow-wrap:anywhere;/);
 });
 
 test('F. the phone hero is one fixed height under the chips; an empty one takes no room', () => {

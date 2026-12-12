@@ -375,7 +375,8 @@ def test_b_never_sees_or_changes_a_s_follows_or_ready_ahead(make_client: Any, se
 
     def seen(client: TestClient) -> tuple[Any, ...]:
         return (client.get("/api/follows").json(), client.get(f"/api/follows/{SHOW}").json(),
-                client.get("/api/follows/new").json(), client.get("/api/ready-ahead").json())
+                client.get("/api/follows/new").json(), client.get("/api/ready-ahead").json(),
+                client.get("/api/follows/new?group=show").json())  # day 32: Home's one-card-per-show answer
 
     before = seen(kid)
     assert net.client.put(f"/api/follows/{SHOW}", json={"quality": "720", "attest_rights": True}).status_code == 200

@@ -98,7 +98,7 @@ async function world({ position = 100, edge = 134, rate = 0.6, native = false, d
   return w;
 }
 
-const UNKNOWN = 'Waiting for the download · your NAS is slow to answer right now';
+const UNKNOWN = 'Held at what has downloaded · your library is slow to answer right now';
 
 // ---------- Q1: the hold through a qBittorrent freeze
 

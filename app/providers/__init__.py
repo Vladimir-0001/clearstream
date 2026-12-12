@@ -19,6 +19,7 @@ from app.providers.base import (
 )
 from app.providers.declarative import DeclarativeProvider, LoadReport, bundled_source_files, load_sources
 from app.providers.linux_distros import LinuxDistroProvider
+from app.public_domain import PublicDomainList
 
 __all__ = [
     "LoadReport",
@@ -56,7 +57,9 @@ def source_files(settings: Settings) -> list[Path]:
     return [*bundled_source_files(), settings.sources_file]
 
 
-def build_registry(settings: Settings, http: httpx.AsyncClient) -> ProviderRegistry:
+def build_registry(
+    settings: Settings, http: httpx.AsyncClient, public_domain: PublicDomainList | None = None
+) -> ProviderRegistry:
     allowlist = settings.providers_enabled
     providers: list[Provider] = []
     builtin_ids = {LinuxDistroProvider.id}
@@ -77,7 +80,14 @@ def build_registry(settings: Settings, http: httpx.AsyncClient) -> ProviderRegis
 
     catalogs = [c for c in load_catalogs(settings.config_dir / "catalogs.json") if c.id != LOCAL_INDEX_ID]
     local: list[str] = []
-    if settings.local_index_url:
+    if public_domain is not None:
+        # Beta's downloader (docs/BETA-DOWNLOADS.md): the list answers in the local index's place, nothing else does
+        from app.providers.public_domain import PublicDomainIndex
+
+        providers.append(PublicDomainIndex(http, public_domain, name=settings.local_index_name,
+                                           budget=settings.local_index_budget_seconds))
+        local.append(LOCAL_INDEX_ID)
+    elif settings.local_index_url:
         # The NAS's own index, asked before every other source (docs/LOCAL-INDEX.md). Settings-only: not in
         # catalogs.json, so a saved source can never replace it.
         providers.append(

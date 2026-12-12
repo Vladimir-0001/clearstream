@@ -127,8 +127,13 @@ test('member copy names no torrent internals; the episode button says what it do
     assert.ok(!source.includes(phrase), phrase);
   }
   assert.match(source, /"Get & play"/);
-  assert.match(source, /state\.admin \? s\.legal_notice : MEMBER_NOTICE/);
-  const notice = vm.runInContext(`${slice('const MEMBER_NOTICE', 'async function loadSystem(')}; MEMBER_NOTICE`, vm.createContext({}));
+  const system = fs.readFileSync('app/static/system.js', 'utf8'); // day 37 lean: Settings' page's own file
+  const completion = fs.readFileSync('app/static/completion.js', 'utf8'); // and Get missing episodes' dialog's
+  for (const phrase of ['download and share', 'In the app, not in a browser tab', 'Nobody is sharing', 'until someone shares it']) {
+    assert.ok(!system.includes(phrase) && !completion.includes(phrase), phrase);
+  }
+  assert.match(system, /state\.admin \? s\.legal_notice : MEMBER_NOTICE/);
+  const notice = vm.runInContext(`${system.slice(system.indexOf('const MEMBER_NOTICE'), system.indexOf('export default function draw('))}; MEMBER_NOTICE`, vm.createContext({}));
   assert.doesNotMatch(notice, /seed|index|torrent|Cinemeta/i);
 });
 
@@ -336,7 +341,7 @@ test('a search result already downloading offers no second Download', () => {
 
 test('Connections names a source\'s health in words; one slow answer is not an outage', () => {
   const ctx = vm.createContext({});
-  vm.runInContext(`${slice('const healthStatus', 'const MEMBER_NOTICE')}\nObject.assign(this, { healthStatus });`, ctx);
+  vm.runInContext(`${slice('const healthStatus', 'async function loadSystem(')}\nObject.assign(this, { healthStatus });`, ctx);
   assert.equal(ctx.sourceHealthText({ status: 'unknown' }), 'Not checked since restart');
   assert.equal(ctx.sourceHealthText({}), 'Not checked since restart');
   assert.equal(ctx.sourceHealthText({ status: 'ok' }), 'Working');
@@ -352,8 +357,17 @@ test('the sheet\'s Availability block never prints "null", and hides its chooser
   // Seen in the round-2 check: append(…, null) printed the word "null" under "Not in your library yet."
   const local = slice('const renderLocal = () => {', 'const update = () => {');
   // Day 21 (U21-4, tests/d21_polish.cjs): and only while nothing is on its way (`coming`).
+  // Day 32 (docs/FREE-FILMS.md): and not beside a free copy, which is the only way to this film (`sheet.avail.free`).
   // Round 10 area 2: and only with something to choose (not "no sources" or "no copy").
-  assert.match(local, /\.\.\.\(section\.hidden(?: && !coming\.length)?(?: && \(!found \|\| others > 0 \|\| none\?\.choose\))? \? \[h\("button"/);
+  // Not one regex over the whole expression: each rule is its own check, so a new condition or a comment line between
+  // them can't break this (CI 4380), while the chooser link still has to be gated by every rule above.
+  const from = local.indexOf('...(section.hidden');
+  const link = local.slice(from, local.indexOf('"Choose a version"', from));
+  assert.ok(link.startsWith('...(section.hidden'), 'the link is spread in only while the chooser is closed');
+  assert.match(link, /&& !coming\.length/, 'only while nothing is on its way');
+  assert.match(link, /\(!found \|\| others > 0 \|\| none\?\.choose\)/, 'only with something to choose');
+  assert.match(link, /&& !sheet\.avail\.free/, 'not beside a free copy, the only way to the film');
+  assert.match(link, /\? \[h\("button"/);
   assert.doesNotMatch(local, /section\.hidden \? h\(/);
   assert.match(slice('const openChooser = (target) => {', 'const renderStatus'), /renderLocal\(\)/);
 });

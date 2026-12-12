@@ -30,8 +30,10 @@ from typing import Any
 # qBittorrent's states for a torrent it holds complete and verified. Not "checkingUP" or "checkingResumeData": while
 # qBittorrent checks, its piece map is not the file's yet, so the engine keeps its own copy listed.
 DONE_STATES = {"uploading", "stalledUP", "stoppedUP", "queuedUP", "forcedUP"}
+DATA_CHECKING_STATES = {"checkingDL", "checkingUP"}  # active hash-check states (never checkingResumeData)
 PLAYING_STALE = 120.0  # a focus saying "playing" this old (no read since) no longer holds a hand-over back
 PAUSED_GRACE = 60.0  # after the last read closed, wait this long: a paused film often resumes
+RECHECK_START_WAIT = 5.0  # s to poll for qBittorrent's async transition into checking* after /torrents/recheck
 
 
 def due(*, completed: bool, playing: bool, idle_s: float | None, retry_ok: bool) -> bool:
@@ -195,6 +197,8 @@ class Job:
     # Round 6: per libtorrent file index, whether it is a pad file, as libtorrent decided (``qbit_ids``); None: read
     # from the .torrent (the retire command, without libtorrent)
     pads: list[bool] | None = None
+    # Preserve sequentialDownload + firstLastPiecePrio when handing unfinished Play copies over (e.g. retire).
+    sequential: bool = False
 
 
 BITCOMET_PAD = b"_____padding_file_"  # BitComet's pad files: named, with no BEP 47 ``attr``
@@ -271,34 +275,79 @@ def hand_over(q: Qbit, job: Job, *, wait: float = 600.0, poll: float = 0.5,
     ``until_done=False`` (retiring the engine, ``adopt.retire``): done once qBittorrent has checked and started it;
     an unfinished torrent then downloads the rest there."""
     started = time.monotonic()
-    if q.info(job.key) is None:
+    row = q.info(job.key)
+    fresh_add = row is None
+    if fresh_add:
         skip = job.how == "skip"
         # A recheck add starts stopped: qBittorrent 5 reads "stopped", older versions "paused".
+        # Pass useDownloadPath=false so Session\TempPath=/downloads/temp never hides existing files in savepath.
         fields = {"savepath": job.save_path, "category": job.category, "autoTMM": "false",
-                  "contentLayout": "Original", "skip_checking": str(skip).lower(),
+                  "useDownloadPath": "false", "contentLayout": "Original", "skip_checking": str(skip).lower(),
                   "stopped": str(not skip).lower(), "paused": str(not skip).lower()}
+        if job.sequential:
+            fields["sequentialDownload"] = "true"
+            fields["firstLastPiecePrio"] = "true"
         q.add(job.torrent, fields)
-        while q.info(job.key) is None:
+        while (row := q.info(job.key)) is None:
             if time.monotonic() - started > 30:
                 raise QbitError("qBittorrent never listed the added torrent")
             sleep(0.2)
+    assert row is not None
     if job.cancelled and job.delete_files:  # a member deleted it while we added it: out of qBittorrent too
         q.form("/api/v2/torrents/delete", {"hashes": job.key, "deleteFiles": "true"})
         return {"outcome": "cancelled"}
     if job.cancelled:  # only the engine's copy was dropped: qBittorrent keeps the hash and downloads on
         until_done = False
-    if job.how == "recheck":
-        if unwanted := qbit_ids(job.torrent, job.unwanted, job.pads):
-            q.form("/api/v2/torrents/filePrio", {"hash": job.key, "id": "|".join(map(str, unwanted)),
-                                                "priority": "0"})
-        q.form("/api/v2/torrents/recheck", {"hashes": job.key})
-        sleep(1.0)
-        while str((q.info(job.key) or {}).get("state", "")).startswith("checking"):
+    state = str(row.get("state") or "")
+    already_done = (not fresh_add) and float(row.get("progress") or 0) >= 1.0 and state in DONE_STATES
+    if job.how == "recheck" and not already_done:
+        max_polls = max(1, int(RECHECK_START_WAIT / max(poll, 0.01)))
+        if state == "checkingResumeData":
+            # qBittorrent often reports checkingResumeData right after add/restart; wait briefly for it to clear
+            # before applying filePrio + recheck (never mistake checkingResumeData for an active data recheck).
+            resume_by = min(started + wait, time.monotonic() + RECHECK_START_WAIT)
+            for _ in range(max_polls):
+                if job.cancelled and job.delete_files:
+                    return {"outcome": "cancelled"}
+                if time.monotonic() >= resume_by:
+                    break
+                sleep(poll)
+                row = q.info(job.key) or {}
+                state = str(row.get("state") or "")
+                if state != "checkingResumeData":
+                    break
+        # On a fresh add, never skip filePrio + /recheck. On a retry, skip re-issuing /recheck only if qBittorrent
+        # is already actively hashing data (checkingDL / checkingUP).
+        checking = (not fresh_add) and state in DATA_CHECKING_STATES
+        if not checking:
+            if unwanted := qbit_ids(job.torrent, job.unwanted, job.pads):
+                q.form("/api/v2/torrents/filePrio", {"hash": job.key, "id": "|".join(map(str, unwanted)),
+                                                    "priority": "0"})
+            q.form("/api/v2/torrents/recheck", {"hashes": job.key})
+            # Poll for qBittorrent's async transition into checkingDL/checkingUP (bounded by both wall time and
+            # poll count so fast checks and injected no-op sleep() never spin).
+            enter_by = min(started + wait, time.monotonic() + RECHECK_START_WAIT)
+            for _ in range(max_polls):
+                row = q.info(job.key) or {}
+                state = str(row.get("state") or "")
+                if state in DATA_CHECKING_STATES:
+                    checking = True
+                    break
+                if float(row.get("progress") or 0) >= 1.0 or state in DONE_STATES:
+                    break
+                if job.cancelled and job.delete_files:
+                    return {"outcome": "cancelled"}
+                if time.monotonic() >= enter_by:
+                    break
+                sleep(poll)
+        while checking and state in DATA_CHECKING_STATES:
             if job.cancelled and job.delete_files:  # round 10: a member's delete meanwhile (the app deletes it there)
                 return {"outcome": "cancelled"}
             if time.monotonic() - started > wait:
                 raise QbitError("qBittorrent's recheck took too long")
             sleep(poll)
+            row = q.info(job.key) or {}
+            state = str(row.get("state") or "")
         q.form("/api/v2/torrents/start", {"hashes": job.key})
     if not until_done:
         row = q.info(job.key) or {}

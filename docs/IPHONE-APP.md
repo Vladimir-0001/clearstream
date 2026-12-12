@@ -51,6 +51,21 @@ presentation overrides" below).
   tabs, icons, order, labels or any dock measurement drift from them, if `presentation.ts`, `insertRule`, a `<style` or a
   native header/segment comes back, or if the shell's overscroll settings change.
 
+### Glass top bar (default off)
+
+Day 34. On phones in portrait the web's top bar is glass over the hero art (docs/UI.md "Day 34: the glass top bar"). The app
+shows it with the page, but the shell's `SafeAreaView` pads the top with a native solid band, so the art stops under it. A
+build with `EXPO_PUBLIC_GLASS_TOPBAR=1` drops the `"top"` edge and the bridge tells the page the inset
+(`window.__clearView.top(n)` sets `--app-safe-top`, which the web's bar pads itself by). Flag off (the default, and every build
+so far): the shell is as it was (native top band), but the page inside it still draws the new tint-gradient bar and Home's
+collapsing chips, because the app wraps the web: the hero art stops at the band and the bar sits under it, not over the art.
+The flag also applies only to a portrait phone (width under 768, taller than wide); on an iPad or in landscape the web keeps
+its solid bar, so the shell keeps the native band there too. **Not seen on a phone**: there was no Mac or simulator, so it is checked in jsdom
+(`test/navigation.test.ts`: off sets nothing, a bad value clears it) and `tsc`, and by `test/dock.test.ts`'s edges guard. To
+try it: build with the flag, open Home, scroll; the status bar's clock and battery sit over the glass, light text on the
+bar's dark gradient. The app's WKWebView is the one place the real blur is drawn (the web gates it to iOS/WebKit with
+`@supports (-webkit-touch-callout: none)`, over the bar strip only), so check that the bar frosts once the page scrolls.
+
 ### Overscroll
 
 Cause: the WebView had no `bounces={false}`, so WKWebView rubber-banded and the `position: fixed` header rode the
@@ -133,15 +148,14 @@ rubber-banding is gone; and in the web player, Picture in Picture, AirPlay, the 
 `expo-glass-effect` and `react-native-svg` are native modules, and `expo-video` is removed, so this needs a new build:
 `app.json` `version` is 1.0.3 and `runtimeVersion` follows it, so **1.0.2 binaries never receive this JavaScript and show
 none of it until 1.0.3 is built and uploaded** (`npm run ios:build`, then `scripts/asc-upload.mjs`; mobile README). It is
-prepared and **not uploaded**: that waits for the lead's go-ahead. Until then production's app plays in the web player
-through the server's `CLEARSTREAM_APP_PLAYER` switch, so builds 6-7 stop reaching Apple's player.
+prepared and **not uploaded**: that waits for the lead's go-ahead. Until then production's app plays in the web player:
+the page no longer hands a film to the app at all (day 32: `handOff` and the old server switch are deleted), so builds
+6-7 stop reaching Apple's player.
 
-**The server switch is off in code now** (`app/config.py` `app_player` and the identity answer's `app_player`, signed out
-too: both `false`; `tests/test_d32_app_player.py`), so no deploy can turn Apple's player back on by forgetting an
-environment line, and nothing shows a native player before sign-in. **The desk can delete the compose line
-`CLEARSTREAM_APP_PLAYER=false` once this PR is deployed**: the default is the same value. The page side stays as an
-unreachable fallback (1.0.3's bridge has no `__clearView.play`, so even `true` hands no film to the new app, only to
-builds 6-7).
+**The server switch and the page's hand-off are gone (day 32, lean).** `app_player` (the setting and the identity
+answer's field), `handOff` and `native.js` are deleted: 1.0.3's bridge (`mobile/src/bridge.ts`) has no `play`, so none of
+it could run, and `tests/test_d32_app_player.py` and `tests/native_player.cjs` went with it. `CLEARSTREAM_APP_PLAYER` in a
+compose file is ignored (the settings read ignores unknown variables), so the desk can delete the line any time.
 
 ## `GET /api/app/hello`: "is this a Clearstream?"
 
@@ -211,9 +225,9 @@ finder-like penalty slightly differently); every mask is a valid code, and the t
 
 ## The app's own player: the page's side (day 32)
 
-> **Superseded on day 31 by "The player" above: the app no longer has a native player.** `app.js`'s hand-off stays in
-> the site (it only fires when `__clearView.play` exists, and the app's bridge no longer defines it), so the website
-> plays every film itself. Kept below as history.
+> **Superseded on day 31 by "The player" above: the app no longer has a native player, and on day 32 the page's side
+> was deleted** (`handOff`, `native.js`, the `app_player` switch; FRONTEND-PERFORMANCE.md "Day 32: lean"). This section,
+> and the review rounds after it, are kept as history: the file names and line numbers below point at code that is gone.
 
 From the app's build 6 (1.0.2) a film plays in Apple's player inside the app, with Picture in Picture by itself, the
 lock screen and AirPlay. The app's side and the whole message flow are in the mobile README, "Native player". The
@@ -314,21 +328,20 @@ first frame.
   its floor read from app.js in the test).
 - **N1** holds already: react-native-webview gives `onMessage` the posting frame's own URL
   (`message.frameInfo.request.URL`), so a trailer frame fails the page check (a guard test pins it). **N2:**
-  `CLEARSTREAM_APP_PLAYER` (above). **N3:** no save before the first frame. **N4:** a failed save goes again at the
+  the server's switch (deleted on day 32). **N3:** no save before the first frame. **N4:** a failed save goes again at the
   next tick. **N5:** a `/stats` 404 hands the film back to the page. **N6:** `errorWords` strips addresses and tokens.
   **N7** doesn't hold: openPlayer's first line already routes outside artwork through `/api/entertainment/art` (a
   guard test pins it).
 
-**The server's switch for the app's player:** `CLEARSTREAM_APP_PLAYER` (`app/config.py`; on by default until day 31, off by default since). Off, every
-identity answer says `app_player: false`, app.js hands no film to the app and greedy comes back for build 6; nothing
-in the app needs to change.
+**The server's switch for the app's player (history; deleted on day 32):** it was `CLEARSTREAM_APP_PLAYER`
+(`app/config.py`), on until day 31, off by default after. There is no switch now: the page never hands a film to the app.
 
 ### The merge desk's re-check of round 2 (on ac1a4b83): fixed on the desk's carrier
 
 Round 2 holds:
 - All of round 1's S1–S6 hold, and N2–N7 are done or partly done.
-- **The kill switch covers every way into playback:** `config.app_player` goes into every identity answer, then to
-  `setIdentity`, then to `handOff`. Production's `.env` doesn't set it, so it is on.
+- **The kill switch covered every way into playback** (deleted on day 32, with `handOff`): `config.app_player` went into
+  every identity answer, then to `setIdentity`, then to `handOff`.
 - **The app's server calls:** the origin is fixed per film, the paths are fixed, the ids are validated, and the
   cookie is the web view's own. `PUT /api/playback/{id}` and `DELETE /api/media/hls/{id}` need CSRF.
 - **Tests:** `native_player.cjs` 15/15 (13 fail on 6eb18315 for real reasons), the harness 1,106/1,106, and mobile
@@ -353,11 +366,66 @@ Fixed by the desk:
   row.
 
 Left as notes:
-- **N-a:** a page left loaded keeps the kill switch's old value until it reloads or someone signs in again. Reload the
-  app after flipping `CLEARSTREAM_APP_PLAYER`.
+- **N-a** (moot since day 32, the switch is gone): a page left loaded kept the kill switch's old value until it reloaded.
 - **N-b:** a Close before the app's sign-in check answers leaves the session to the idle reaper.
 - **N-c:** a `/stats` 404 from another screen's take-over counts as a native failure and pins the file to the web
   player.
 - **N-d:** `toPage(t)` can save the refused save's older position.
 - **N-e:** the native player saves nothing on unmount, for example when switching servers from Picture in Picture.
 - **N-f:** in page mode, the paused keepalive isn't sent.
+
+## Day 32: remembered accounts in the app's page
+
+The web page's account sheet now keeps several accounts signed in on one device (SECURITY.md "Day 32: remembered
+accounts"). The app needs nothing of its own: the page is the same, and the two cookies it uses (the active session and
+the `__Host-cs_accounts` container, both `HttpOnly`, `Secure`, `Path=/`) are ordinary cookies of the server's host in
+the web view's cookie store, exactly as the session cookie always was. A tap on a tile is one `POST /api/auth/switch`;
+the page does not reload, and goes through the same `showAuth(); setIdentity(); enterApp()` path as a sign-in (the
+native hand-off S1 was about is deleted). **Still to try on a real phone:** that the container cookie survives the web view being killed and relaunched (the session cookie
+does; the container has the same `Max-Age` rule). Each saved server (the Servers sheet) has its own cookies, so its own
+remembered accounts.
+
+## Ungraceful close & reopen lifecycle (Slice 4)
+
+To recover cleanly from iOS WKWebView Jetsam kills, background audio interruptions, and transient Tailscale/cellular
+wake drops without dropping the user onto a false error screen or leaving landscape locked on Home (`P0-1`, `P0-2`,
+`P1-2`, `P2-1`, `P2-2`):
+
+- **Crash-loop-bounded silent recovery (`App.tsx`, `src/navigation.ts`):** `onContentProcessDidTerminate` and
+  `onRenderProcessGone` no longer jump straight to `"Can’t reach <server>"`. Instead, the shell resets `page` to
+  `INITIAL` immediately and recovers silently (remounting a clean `WebView` at the last trusted in-origin URL via
+  `recoveryUrl`, falling back to `origin + "/#/home"`), bounded by `recordRecoveryAttempt` (at most 3 automatic
+  recoveries within 30 s; a 4th crash in the window falls back cleanly to the error screen so a crash loop never spins).
+  If termination fires while backgrounded (`appState !== "active"`), the shell sets `pendingRecover` and defers the
+  reload until `AppState` returns to `"active"`.
+- **Auth & privacy hygiene on `lastTrustedUrl` (`src/navigation.ts`, `App.tsx`):** `nextLastTrustedUrl` and
+  `nextLastTrustedUrlFromNav` reset `lastTrustedUrl` back to `origin + "/#/home"` on sign-out (`!authenticated` or
+  `signIn`), account switch / empty hash (`""`, `"#"`, `"#/"`), or any `#/setup` / `token=` hash, and never cache hashes
+  while signed out or on sign-in/setup. One account's private route or a setup token can never leak into another account
+  or survive crash recovery.
+- **Stale `page` state & orientation unlock (`App.tsx`):** `page` is reset to `INITIAL` on process termination, manual
+  retry/recovery, top-level `onLoadStart` (ignoring trailer subframes), `onError`, and `onHttpError`, so a killed,
+  errored, or reloading WebView never re-locks `ScreenOrientation.LANDSCAPE` or hides native chrome on Home. An unmount
+  cleanup on `Shell` always calls `ScreenOrientation.unlockAsync()` so switching or removing servers can never leave
+  landscape stuck.
+- **`AppState` lifecycle & audio session restoration (`App.tsx`, `src/bridge.ts`):**
+  - `clearstream:app-suspend` and `clearstream:app-resume` are shell-emitted CustomEvent hooks for the upcoming web slices
+    (Slices 2+3).
+  - On `active → inactive / background`: clears any pending heartbeat timer and injects `window.__clearView?.onSuspend?.()`
+    (origin- and path-guarded), dispatching `clearstream:app-suspend` on `window` so web listeners can synchronously flush
+    last-screen state and progress checkpoints before iOS freezes the WebView. Because iOS also fires `active → inactive`
+    for transient overlays (Control Center, Face ID, AirPlay picker), web listeners on `clearstream:app-suspend` should
+    flush state safely without parking or tearing down active playback (which belongs on `visibilitychange`/`pagehide` or
+    true backgrounding).
+  - On `inactive / background → active`: re-applies `setAudioModeAsync(AUDIO_MODE)` so phone calls, Siri, or other audio
+    apps never leave playback muted; immediately runs a deferred `pendingRecover` reload if Jetsam fired while
+    backgrounded; auto-retries a transient `error` screen once cleanly (e.g. Tailscale waking up); and for a live page,
+    injects `window.__clearView?.onResume?.()` (dispatching `clearstream:app-resume` on `window`). Only after a real
+    background return (`background → [inactive →] active`, tracked via `wasBackgrounded`, never on transient
+    `active → inactive → active` overlays) and only on the root app document or `about:blank` (`canWatchdogPing`), the
+    shell arms a 2 s ping/pong heartbeat (`window.__clearView?.ping(id)` → `{ type: "pong", id }`, verified by
+    `parsePong` against `trustedPage`) that recovers a silently blank/frozen WebView under the same 3-in-30 s crash-loop
+    bound.
+- **Deployment note:** Pure JS/TS changes inside `mobile/` with no new native modules — eligible for EAS OTA updates on
+  `1.0.3` and future TestFlight builds. No presentation overrides or `<style>` injections were added (`dock.test.ts` and
+  `test/webkit_parity.py` remain untouched in layout/style parity).

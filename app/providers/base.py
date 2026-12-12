@@ -176,6 +176,10 @@ _INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa",
 
 
 _NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+# Cycle 32 (PT-99): the IPv4-compatible ::/96 ("::127.0.0.1", "::a9fe:a9fe") and SIIT ::ffff:0:0:0/96
+# ("::ffff:0:a9fe:a9fe") carry an IPv4 address too, but Python's ``is_global`` is True for them and no real host is
+# reached that way (RFC 4291 deprecated the first; RFC 6145 keeps the second for translators), so they are refused.
+_V4_CARRIERS = (ipaddress.ip_network("::/96"), ipaddress.ip_network("::ffff:0:0:0/96"))
 
 
 def _global(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -184,6 +188,8 @@ def _global(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if address.is_multicast or not address.is_global:
         return False
     if isinstance(address, ipaddress.IPv6Address):
+        if any(address in net for net in _V4_CARRIERS):
+            return False
         inner = address.ipv4_mapped or address.sixtofour or (address.teredo[1] if address.teredo else None)
         if inner is None and any(address in net for net in _NAT64):
             inner = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)

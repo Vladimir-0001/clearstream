@@ -26,6 +26,14 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        // Day 34: the TV's own "Continue watching" row is built with -PhomeRow=true (README "Day 34"); off, the page's
+        // publish/clear calls are ignored and nothing is written to the TV provider.
+        buildConfigField("boolean", "HOME_ROW", (project.findProperty("homeRow") == "true").toString())
+    }
+    // ... and the row's clearstream://tv/play link comes with it, not in a build without the row
+    if (project.findProperty("homeRow") == "true") {
+        sourceSets.getByName("debug").manifest.srcFile("src/homeRow/AndroidManifest.xml")
+        sourceSets.getByName("release").manifest.srcFile("src/homeRow/AndroidManifest.xml")
     }
 
     signingConfigs {

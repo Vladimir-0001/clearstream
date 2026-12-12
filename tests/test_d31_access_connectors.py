@@ -66,6 +66,13 @@ class FakeHelper:
 
 
 @pytest.fixture(autouse=True)
+def _vpn_fixes_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are of an install whose helper.env turns the VPN fixes on (#528 round 2 m1: the key check's
+    `docker exec` into Gluetun and Switch need it; test_d37_host_helper_safety covers it off)."""
+    monkeypatch.setenv("CLEARSTREAM_HELPER_VPN_FIXES", "1")
+
+
+@pytest.fixture(autouse=True)
 def fresh_doors() -> Any:
     access._seen.clear()
     yield
@@ -737,17 +744,24 @@ def test_the_helper_refuses_unknown_actions_and_acts_only_with_a_compose_file(tm
 
 def test_each_helper_action_is_one_fixed_command(tmp_path: Path) -> None:
     label = "docker inspect --format {{index .Config.Labels"
-    runner = FakeRunner({label: (0, "/srv/cs/dc.yml\nVPN=1\nMOUNT=1\nrunning|0\n")})  # made here, reads gluetun.env
+    ts_status = "docker exec clearstream-tailscale tailscale status --json"
+    runner = FakeRunner({
+        label: (0, "/srv/cs/dc.yml\nVPN=1\nMOUNT=1\nrunning|0\n"),  # made here, reads gluetun.env
+        ts_status: (0, '{"Self": {"DNSName": "nas.tail1234.ts.net."}}'),  # avoids 30 s NAME_WAIT real sleep
+    })
     compose = ["docker", "compose", "-f", "/srv/cs/dc.yml", "-p", "clearstream"]
-    for action, tail in [("connect-cloudflare", ["--profile", "cloudflare", "up", "-d", "--force-recreate",
-                                                 "cloudflared"]),  # B1: a replaced token is the one it runs with
-                         ("disconnect-cloudflare", ["--profile", "cloudflare", "rm", "-sf", "cloudflared"]),
-                         ("connect-tailscale", ["--profile", "tailscale", "up", "-d", "--force-recreate", "tailscale"]),
-                         ("disconnect-tailscale", ["--profile", "tailscale", "rm", "-sf", "tailscale"]),
-                         ("apply-vpn", ["up", "-d", "--force-recreate", "gluetun", "qbittorrent"])]:
+    for action, tail, expected in [
+        ("connect-cloudflare", ["--profile", "cloudflare", "up", "-d", "--force-recreate",
+                                "cloudflared"], "done"),  # B1: a replaced token is the one it runs with
+        ("disconnect-cloudflare", ["--profile", "cloudflare", "rm", "-sf", "cloudflared"], "done"),
+        ("connect-tailscale", ["--profile", "tailscale", "up", "-d", "--force-recreate",
+                               "tailscale"], "nas.tail1234.ts.net"),
+        ("disconnect-tailscale", ["--profile", "tailscale", "rm", "-sf", "tailscale"], "done"),
+        ("apply-vpn", ["up", "-d", "--force-recreate", "gluetun", "qbittorrent"], "done"),
+    ]:
         runner.argvs.clear()
         assert connector_actions.run(action, runner, compose_file="/srv/cs/dc.yml", state_dir=tmp_path,
-                                     background=False) == (True, "done")
+                                     background=False) == (True, expected)
         assert [a for a in runner.argvs if a[:2] == ["docker", "compose"]] == [compose + tail]
     failing = FakeRunner({"docker compose": (1, "boom")})
     assert connector_actions.run("connect-cloudflare", failing, compose_file="/srv/cs/dc.yml", state_dir=tmp_path,
@@ -1046,7 +1060,9 @@ def test_access_status_reads_containers_the_sidecar_s_name_and_production_s_own_
                      "tailscale_name": "clearstream.tail1234.ts.net",
                      "outside_serve": "https://box.tail1234.ts.net:8451", "vpn_test": None, "last_action": None,
                      "live_vpn": {"provider": "mullvad", "type": "wireguard", "forwarding": False},
-                     "gluetun_created": None, "live_key_hash": access.key_hash(WG_B), "vpn_managed": False}
+                     "gluetun_created": None, "live_key_hash": "", "vpn_managed": False}
+    # day 37 M3: no Compose file (production) means no `docker exec` into gluetun, so no key hash
+    assert not [a for a in runner.argvs if a[:3] == ["docker", "exec", "clearstream-gluetun"]]
     # gluetun's environment is read through a template that prints only the four VPN_KEYS, never a key or password.
     template = next(a for a in runner.argvs if a[:3] == ["docker", "inspect", "--format"] and a[-1] == "clearstream-gluetun")
     assert template[3] == connector_actions.VPN_FORMAT and "WIREGUARD" not in template[3] and "OPENVPN" not in template[3]

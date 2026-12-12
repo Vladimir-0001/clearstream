@@ -16,7 +16,7 @@ const source = fs.readFileSync('app/static/app.js', 'utf8');
 // Round 11 area 12 (tests/d30_r11_area12.cjs): no longer a link to Settings, which closed the player mid-episode; the
 // look opens in the player. Still only with subtitles, and a menu item.
 test('the look is in the Subtitles menu only when there are subtitles, a menu item', () => {
-  assert.match(source, /h\("button", \{ class: "player-menu-item", role: "menuitem", async onclick\(e\) \{[^]*?\} \}, "Subtitle look…"\)\] : \[\]\),/,
+  assert.match(source, /h\("button", \{ class: "player-menu-item[^"]*", role: "menuitem", async onclick\(e\) \{[^]*?\} \}, "Subtitle look…"\)/,
     'before: no link');
 });
 
@@ -71,7 +71,7 @@ test('the Subtitles menu by keyboard: ↓ reaches "Subtitle look…", Space does
     await b.evaluate(menuButton, 'Subtitles');
     await b.key('Enter');
     await b.waitFor(() => document.activeElement?.textContent.trim() === 'Off', { what: 'the focus on Off' });
-    for (const want of ['English', 'Earlier', 'Later', 'Reset', 'Subtitle look…']) {
+    for (const want of ['English', 'Subtitle look…']) {
       await b.key('ArrowDown');
       assert.equal(await b.evaluate(focused), want, `↓ to ${want}`);
     }

@@ -38,7 +38,7 @@ test('1. hls.js network errors before the first frame of a library file end on t
   await failingStarts(t, { details: 'fragLoadError', response: { code: 0, text: '' } });
   assert.ok(t.alert(), `no error card after ${t.requests.length} starts; the note said “${t.note()}”`);
   assert.deepEqual(t.card(), { title: 'Couldn’t start playing',
-    text: 'This device couldn’t load the stream from your NAS. Check your connection (a VPN or a content filter can block it), then try again.',
+    text: 'This device couldn’t load the stream from your library. Check your connection (a VPN or a content filter can block it), then try again.',
     buttons: ['Try again', 'Close'] });
   assert.equal(t.requests.length, 3, 'three starts in all');
   assert.ok(!t.requests.some((r) => /force=true/.test(r.path)), 'converting can’t fix a stream that doesn’t load');
@@ -48,10 +48,10 @@ test('1. hls.js network errors before the first frame of a library file end on t
 test('1. the card says what the NAS answered, or that it was too slow, as hls.js reported it', async () => {
   const gone = player({});
   await failingStarts(gone, { details: 'fragLoadError', response: { code: 404, text: 'Not Found' } });
-  assert.equal(gone.card()?.text, 'Your NAS answered with an error (404) when this device asked for the film. Try again, or come back to it later.');
+  assert.equal(gone.card()?.text, 'Your library answered with an error (404) when this device asked for the film. Try again, or come back to it later.');
   const slow = player({});
   await failingStarts(slow, { details: 'fragLoadTimeOut' });
-  assert.equal(slow.card()?.text, 'Your NAS took too long to send the start of the film. Try again, or come back to it later.');
+  assert.equal(slow.card()?.text, 'Your library took too long to send the start of the film. Try again, or come back to it later.');
 });
 
 test('1. a still-downloading file keeps the day-2 rule: it keeps trying and says it is stuck, and why', async () => {
@@ -59,10 +59,10 @@ test('1. a still-downloading file keeps the day-2 rule: it keeps trying and says
   await failingStarts(t, { details: 'fragLoadTimeOut' }, 8);
   assert.equal(t.alert(), undefined, 'no dead end while the download is still coming');
   assert.ok(t.requests.length >= 5, `${t.requests.length} starts`);
-  assert.match(t.note(), /^Stuck: your NAS is taking too long to send the stream \(\d+ tries\)\. Still trying…$/);
+  assert.match(t.note(), /^Stuck: your library is taking too long to send the stream \(\d+ tries\)\. Still trying…$/);
   const gone = player({ downloading: { playable_seconds: 600, fraction: 0.1 } });
   await failingStarts(gone, { details: 'fragLoadError', response: { code: 404 } }, 4);
-  assert.match(gone.note(), /^Stuck: your NAS answers with error 404 \(\d+ tries\)\. Still trying…$/);
+  assert.match(gone.note(), /^Stuck: your library answers with error 404 \(\d+ tries\)\. Still trying…$/);
 });
 
 test('1. one start counts once, however many fatal errors its hls.js reports', async () => {
@@ -98,7 +98,7 @@ test('2. a library file whose playlist stays “still starting” ends on the ca
   for (let i = 0; i < 600 && !t.alert(); i++) await t.step();
   assert.ok(t.alert(), `no card after ${Math.round(t.elapsed() / 1000)} s and ${t.requests.length} sessions`);
   assert.deepEqual(t.card(), { title: 'Couldn’t start playing',
-    text: 'Your NAS spent over 4 minutes getting this film ready without sending its start. It may be busy; try again, or come back to it later.',
+    text: 'Your library spent over 4 minutes getting this film ready without sending its start. It may be busy; try again, or come back to it later.',
     buttons: ['Try again', 'Close'] });
   assert.equal(t.requests.length, 3, 'started over twice, the same mode');
   assert.ok(!t.requests.some((r) => /force=true/.test(r.path)));
@@ -111,5 +111,5 @@ test('2. a still-downloading file keeps waiting through the deadlines, as before
   for (let i = 0; i < 600; i++) await t.step();
   assert.equal(t.alert(), undefined);
   assert.ok(t.requests.length >= 5, `${t.requests.length} sessions in ${Math.round(t.elapsed() / 1000)} s`);
-  assert.equal(t.note(), 'The NAS is busy. Still getting it ready…');
+  assert.equal(t.note(), 'Your library is busy. Still getting it ready…');
 });

@@ -7,7 +7,8 @@ const source = fs.readFileSync('app/static/app.js', 'utf8');
 const slice = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
 const ctx = vm.createContext({ Intl, Date });
 vm.runInContext(slice('const ERROR_COPY = {', 'class ApiError'), ctx);
-vm.runInContext(slice('const FOLDER_NAMES =', '// Settings are grouped'), ctx);
+const system = fs.readFileSync('app/static/system.js', 'utf8'); // day 37 lean: Settings' page's own file
+vm.runInContext(system.slice(system.indexOf('const FOLDER_NAMES ='), system.indexOf('// Settings are grouped')), ctx);
 vm.runInContext(slice('const DATE_FORMAT =', 'function timeEl('), ctx);
 vm.runInContext('this.api = { friendlyError, storageDisks, fmtAgo };', ctx);
 const { friendlyError, storageDisks, fmtAgo } = ctx.api;
@@ -23,7 +24,7 @@ test('session, access and rate limits read the same everywhere', () => {
   assert.equal(friendlyError(401, 'Authentication required', '/api/library'), 'Your session expired — sign in again.');
   assert.equal(friendlyError(403, 'Missing or invalid CSRF token', '/api/catalogs'), 'You don’t have access to that.');
   assert.equal(friendlyError(429, 'Rate limit exceeded; retry in 12 s', '/api/auth/login'), 'Too many requests — try again in a moment.');
-  assert.equal(friendlyError(507, 'Not enough free space'), 'The NAS is full. Free some space in Downloads and try again.');
+  assert.equal(friendlyError(507, 'Not enough free space'), 'Your library is full. Free some space in Downloads and try again.');
 });
 test('messages written for people are kept', () => {
   assert.equal(friendlyError(422, 'That username is taken'), 'That username is taken');

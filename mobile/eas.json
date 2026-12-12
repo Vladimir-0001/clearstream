@@ -11,6 +11,14 @@
       "ios": {
         "image": "latest"
       }
+    },
+    "review": {
+      "extends": "production",
+      "environment": "preview",
+      "channel": "review",
+      "env": {
+        "EXPO_PUBLIC_DEFAULT_SERVERS": "[]"
+      }
     }
   },
   "submit": {

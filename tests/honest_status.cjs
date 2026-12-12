@@ -45,7 +45,10 @@ function setup({ releases = choices(1, 2, 3), server, admin = false, dl = null }
   const shown = () => {
     const caption = made.find(n => n.props?.role === 'status');
     const detail = made.find(n => n.props?.class === 'prep-detail');
-    return { at: clock, step: caption?.textContent ?? '', detail: detail && !detail.hidden ? detail.textContent : '' };
+    const way = made.find(n => n.tag === 'button' && /version/.test(n.textContent));
+    const fold = made.find(n => n.props?.class === 'prep-more');
+    return { at: clock, step: caption?.textContent ?? '', detail: detail && !detail.hidden ? detail.textContent : '', action: way?.textContent ?? '',
+      fold: fold ? { hidden: fold.hidden, summary: fold.children[0]?.children?.[0], holdsDetail: fold.children.includes(detail) } : null };
   };
   const context = vm.createContext({
     URLSearchParams, URL, console: { warn() {} }, navigator: {}, state: { username: 'ana', admin, sheet }, responses: new Map(),
@@ -79,9 +82,9 @@ function setup({ releases = choices(1, 2, 3), server, admin = false, dl = null }
     },
   });
   vm.runInContext(block, context);
-  const play = async (ms = 200000) => {
+  const play = async (ms = 200000, onChoose = null) => {
     limit = ms;
-    await context.pressPlay(sheet, null, null);
+    await context.pressPlay(sheet, null, null, onChoose);
     timeline.push(shown());
   };
   const failed = () => {
@@ -128,6 +131,56 @@ test('connected but slow: the administrator reads the people, the speed and the 
   const m = setup({ server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => ({ ...slow(d, age(d)), wait: { stage: 'downloading', connected: true, age: age(d) } })) }) });
   await m.play(10000);
   assert.match(m.timeline.at(-2).detail, /^Full HD 1080p · 0\.1 MB\/s · \d+% of the opening, the rest in about \d+ (?:s|min)$/);
+});
+
+test('day 32: the numbers sit behind "Details"; after about 45 s the one clear action says why', async () => {
+  const slow = (d, age) => row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 20 * 1024, stream: opening(Math.min(age, 80) * 20 * 1024),
+    wait: { stage: 'downloading', metadata: true, connected: true, peers: 3, seeds: 1, age } });
+  const t = setup({ releases: choices(1), server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => slow(d, age(d))) }) });
+  await t.play(70000, () => {});
+  const early = t.timeline.find(x => x.at >= 10000 && x.detail);
+  assert.deepEqual(early.fold, { hidden: false, summary: 'Details', holdsDetail: true }, 'the line is inside a closed "Details" disclosure');
+  assert.equal(early.action, 'Choose a different version', 'quiet and plain while the wait is young');
+  assert.equal(t.timeline.filter(x => x.at < 44000).map(x => x.action).filter(a => a && a !== 'Choose a different version').length, 0);
+  assert.equal(t.timeline.filter(x => x.at > 50000).at(-1).action, 'Taking a while — try another version');
+});
+
+test('day 32 round 2: past 45 s the way out stays quiet while the copy is coming along (moving, fast enough, its opening seconds away)', async () => {
+  const MB = 1024 * 1024;
+  const along = (d, age) => row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 0.5 * MB, stream: opening(Math.min(age * 0.5 * MB, 20 * MB)),
+    wait: { stage: 'downloading', metadata: true, connected: true, peers: 6, seeds: 2, age } });
+  const t = setup({ releases: choices(1), server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => along(d, age(d))) }) });
+  await t.play(70000, () => {});
+  const late = t.timeline.filter(x => x.at > 50000 && x.detail);
+  assert.ok(late.length > 3, 'the wait was still on');
+  assert.match(late.at(-1).detail, /the rest in about \d+ s$/, 'the line says it is nearly there');
+  assert.ok(late.every(x => x.action === 'Choose a different version'), late.map(x => x.action).join(' | '));
+});
+
+test('day 32 round 3: the way out turns quiet again when the copy comes along, and a speed hovering at the threshold does not flicker it', async () => {
+  const MB = 1024 * 1024;
+  // Slow (20 kB/s) until 50 s, then a copy with its opening seconds away.
+  const comes = (d, age) => age < 50
+    ? row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 20 * 1024, stream: opening(age * 20 * 1024), wait: { stage: 'downloading', metadata: true, connected: true, peers: 3, age } })
+    : row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 1 * MB, stream: opening(20 * MB), wait: { stage: 'downloading', metadata: true, connected: true, peers: 9, age } });
+  const t = setup({ releases: choices(1), server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => comes(d, age(d))) }) });
+  await t.play(100000, () => {});
+  const loud = 'Taking a while — try another version', quiet = 'Choose a different version';
+  const at = (from, to) => t.timeline.filter(x => x.at >= from && x.at < to).map(x => x.action).filter(Boolean);
+  const turned = t.timeline.find(x => x.action === loud)?.at;
+  assert.ok(turned >= 45000 && turned < 52000, `loud once the wait is old and the copy slow (at ${turned})`);
+  assert.ok(t.timeline.filter(x => x.at >= 50000 && x.at < turned + 10000).every(x => x.action === loud),
+    'the copy came along at 50 s, but it stays loud until 10 s after it turned loud (no flicker)');
+  assert.equal(at(80000, 100000).at(-1), quiet, 'and returns to quiet when the copy is coming along');
+  // A rate hovering at the threshold (0.3 and 0.6 MB/s on alternate polls) never turns it quiet inside 10 s of turning loud.
+  let n = 0;
+  const hover = (d, age) => row(d, { phase: 'downloading', label: 'Downloading', dlspeed: (++n % 2 ? 0.3 : 0.6) * MB, stream: opening(Math.min(age * 0.3 * MB, 20 * MB)), wait: { stage: 'downloading', metadata: true, connected: true, peers: 5, age } });
+  const h = setup({ releases: choices(1), server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => hover(d, age(d))) }) });
+  await h.play(75000, () => {});
+  const acts = h.timeline.filter(x => x.at >= 46000).map(x => [x.at, x.action]).filter(([, a]) => a);
+  const firstLoud = acts.find(([, a]) => a === loud)?.[0];
+  assert.ok(firstLoud != null, 'it turned loud');
+  assert.ok(acts.filter(([at]) => at >= firstLoud && at < firstLoud + 10000).every(([, a]) => a === loud), 'loud for at least 10 s: ' + JSON.stringify(acts));
 });
 
 test('queued: it says it waits for a download slot, not that it is connecting', async () => {
@@ -177,14 +230,14 @@ test('the NAS’s download client off the network (0 DHT nodes): it says so, not
   const t = setup({ releases: choices(1), server: ({ added, age }) => ({
     downloads: [...added.keys()].map(d => row(d, { wait: { age: age(d) } })), network: { status: 'firewalled', dht_nodes: 0 } }) });
   await t.play(10000);
-  assert.ok(t.timeline.some(x => x.step === 'The NAS can’t reach anyone sharing files right now'));
+  assert.ok(t.timeline.some(x => x.step === 'Your library can’t reach anyone sharing files right now'));
   assert.ok(!t.timeline.some(x => x.step === 'Looking for people sharing this…'));
   // Its dead-start copies are not blamed on the copies: the end names the NAS's own outage.
   const dead = setup({ releases: choices(1), server: ({ added, age }) => ({ network: { status: 'firewalled', dht_nodes: 0 },
     downloads: [...added.keys()].map(d => age(d) >= 20 ? row(d, { phase: 'error', label: 'Nobody is sharing this copy right now', wait: { age: age(d), dead: 'no_peers' } })
       : row(d, { wait: { age: age(d) } })) }) });
   await dead.play();
-  assert.match(dead.failed().text, /^No working copy found\. Copy 1: the NAS couldn’t reach anyone sharing it \(its download client is offline\)\./);
+  assert.match(dead.failed().text, /^No working copy found\. Copy 1: your library couldn’t reach anyone sharing it \(its download client is offline\)\./);
   // Firewalled with DHT nodes is this NAS's normal state behind the VPN: not offline.
   const ok = setup({ releases: choices(1), server: ({ added, age }) => ({
     downloads: [...added.keys()].map(d => row(d, { wait: { age: age(d) } })), network: { status: 'firewalled', dht_nodes: 150 } }) });
@@ -194,7 +247,7 @@ test('the NAS’s download client off the network (0 DHT nodes): it says so, not
   const member = setup({ releases: choices(1), server: ({ added, age }) => ({
     downloads: [...added.keys()].map(d => row(d, { wait: { age: age(d) } })), network: { status: 'firewalled', reachable: false } }) });
   await member.play(10000);
-  assert.ok(member.timeline.some(x => x.step === 'The NAS can’t reach anyone sharing files right now'));
+  assert.ok(member.timeline.some(x => x.step === 'Your library can’t reach anyone sharing files right now'));
 });
 
 test('stuck with nothing else to try: it says it is stuck and what to do, and keeps waiting', async () => {

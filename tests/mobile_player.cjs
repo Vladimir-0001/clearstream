@@ -316,16 +316,17 @@ test('a new remote watch point beats an old local checkpoint and accounts stay i
   await other.open(); assert.match(other.requests[0].path, /start=40/); await other.respond(0);
 });
 
-test('a forced final checkpoint queues behind an in-flight save and keeps the latest local point', async () => {
+test('a forced final checkpoint fires keepalive immediately even while a periodic save is in flight', async () => {
   const t = setup({ slowSave: true }); await t.open(); await t.respond(0);
   t.media().currentTime = 100; t.media().emit('timeupdate');
-  t.media().currentTime = 155; t.dispatch('pagehide');
   assert.equal(t.writes.length, 1);
-  assert.equal(JSON.parse([...t.storage.values()][0]).position, 155);
-  t.writes[0].resolve(); await t.flush();
-  assert.equal(t.writes.length, 2);
+  t.media().currentTime = 155; t.dispatch('pagehide');
+  assert.equal(t.writes.length, 2, 'pagehide fires keepalive PUT immediately instead of waiting for slowSave');
   assert.equal(t.writes[1].json.position, 155);
   assert.equal(t.writes[1].keepalive, true);
+  assert.equal(JSON.parse([...t.storage.values()][0]).position, 155);
+  t.writes[0].resolve(); await t.flush();
+  assert.equal(JSON.parse([...t.storage.values()][0]).position, 155, 'older save completing does not erase newer checkpoint');
   t.writes[1].resolve(); await t.flush();
   assert.equal(t.storage.size, 0, 'acknowledged journal is removed');
 });
@@ -499,7 +500,7 @@ const panelTitle = (t) => (t.find(el => el.tag === 'h3')?.kids || []).join('');
 test('a server error on playback-info shows an error panel with Try again, not a direct-stream guess', async () => {
   const t = setup({ infoError: 500 }); await t.open(); await t.flush();
   assert.ok(t.find(el => el.attrs.class === 'player-error'), 'error panel shown');
-  assert.match(panelTitle(t), /went wrong on your NAS/);
+  assert.match(panelTitle(t), /went wrong with your library/);
   assert.equal(t.requests.length, 0, 'no stream was started');
   assert.equal(t.media(), undefined, 'no media element was built');
   const again = t.find(el => el.attrs.class === 'btn btn-primary');
@@ -510,7 +511,7 @@ test('a server error on playback-info shows an error panel with Try again, not a
 
 test('an unreachable NAS and a missing file get their own honest copy', async () => {
   const offline = setup({ infoError: 0 }); await offline.open(); await offline.flush();
-  assert.match(panelTitle(offline), /reach your NAS/);
+  assert.match(panelTitle(offline), /Lost the connection/);
   const gone = setup({ infoError: 404 }); await gone.open(); await gone.flush();
   assert.match(panelTitle(gone), /isn’t in your library/);
   assert.equal(gone.find(el => el.attrs.class === 'btn btn-primary'), undefined, 'nothing to retry');
@@ -521,7 +522,7 @@ test('server errors that exhaust the fallbacks blame the server, and the control
   await t.fail(0, 500);
   assert.match(t.requests[1].path, /force=true/);
   await t.fail(1, 500);
-  assert.match(panelTitle(t), /went wrong on your NAS/);
+  assert.match(panelTitle(t), /went wrong with your library/);
   assert.equal(t.find(el => el.attrs.class === 'player-controls').inert, true);
   const before = t.requests.length;
   t.key('ArrowRight'); t.key('5');

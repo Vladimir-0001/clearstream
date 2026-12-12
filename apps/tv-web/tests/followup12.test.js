@@ -16,7 +16,7 @@ const VOD = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:4\n" + Arr
 }).join("") + "#EXT-X-ENDLIST\n";
 const FILM_BITS = 2.2e6;
 // transcode.LOW_NO_GPU, LOW_GPU_OFF, LOW_GPU_BUSY (day 12).
-const NO_GPU = "A lower quality of this film needs a graphics card, and this NAS has none it can use. This one keeps the original quality.";
+const NO_GPU = "A lower quality of this film needs a graphics card, and your library has none it can use. This one keeps the original quality.";
 const GPU_OFF = "A lower quality of this film needs the graphics card, which isn't available right now. This one keeps the original quality.";
 const GPU_BUSY = "A lower quality of this film needs the graphics card, and it's in use for other films right now. This one keeps the original quality.";
 

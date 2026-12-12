@@ -33,8 +33,8 @@ async function film(mode) {
 }
 // Every status line the player showed (setStatus writes #player-note).
 function notes(t) {
-  const seen = [], note = t.$('#player-note'), replace = note.replaceChildren.bind(note);
-  note.replaceChildren = (...kids) => { replace(...kids); const s = kids.map(t.text).join(''); if (s && seen.at(-1) !== s) seen.push(s); };
+  const seen = [];
+  t.watchNote(() => { const s = t.note(); if (s && seen.at(-1) !== s) seen.push(s); }); // the facts after the calm sentence, as the tests read them
   return seen;
 }
 
@@ -50,7 +50,7 @@ test('U1. a converted film on a 350 kbit/s link: no step down, and the slow word
   // Day 16, player 3: the second stop is now held (its first measured slow counts), so the reason may come with the
   // hold's words (docs/IOS-PLAYBACK.md "Day 16: player 3").
   // Day 19, player 3 (U19-4): the hold says the part on its way too ("The next part is N % in.").
-  assert.match(why[0], /^Your connection is slower than this film needs \(3\d0.kbit\/.s of 2\.2.Mbit\/.s\)\. (Waiting for more…|Building up \d+ s so it stops less often: \d+ s ready\.(?: The next part is \d+ % in\.)?) A lower quality/);
+  assert.match(why[0], /^Your connection is slower than this film needs \(3\d0.kbit\/.s of 2\.2.Mbit\/.s\)\. (?:Waiting for more… |The next part is \d+ % in\. )?A lower quality/);
   assert.ok(!said.slice(0, said.indexOf(why[0])).some((s) => s.includes(NO_HELP)) && said.some((s) => !s.includes(NO_HELP) && /slower than this film/.test(s)),
     'the first stops have the plain words: the reason comes when the step would have');
 });

@@ -660,6 +660,17 @@ was 1.9-2.1).
   now rests on tv-web's held-key gate (`tests/held24.test.js`) plus each forwarded key's release (`TvShellTest
   backGoesToThePageFirstAsEscape`).
 
+## Day 34: the TV's "Continue watching" row (built, off by default)
+
+The web TV app can mirror this person's Continue list into the Android TV Watch Next row through two bridge calls,
+`ClearstreamShell.publishContinue(json)` and `clearContinue()`; a press opens `clearstream://tv/play/<id>` in the TV
+shell. Build with `./gradlew -PhomeRow=true assembleDebug` to turn it on (`BuildConfig.HOME_ROW`, default false; the
+`clearstream://tv/play` link is in `app/src/homeRow/AndroidManifest.xml`, merged only with the flag). The row is
+device-wide and is not cleared on exit (docs/SECURITY.md "Day 34").
+Logic: `shell/HomeRow.kt`, `tv/WatchNext.sync`, tests `shell/HomeRowTest`. The Hisense (Google TV) showed no row
+from an uncertified app in the probe, so it stays off. Design, probe results and next steps:
+[docs/TV-HOME-ROW-PROBES.md](../../docs/TV-HOME-ROW-PROBES.md).
+
 ## Server requests
 
 None were needed for this version. Useful later (for the lead to schedule):

@@ -64,7 +64,6 @@ echo "$*" >> {log}
 case "$1 $2" in
   "inspect -f") echo true ;;
   "exec -i") echo '{json.dumps({"conn": "firewalled", "dht": 0, "wanting": 1})}' ;;
-  "exec clearstream-gluetun") echo 7 ;;
   "exec clearstream-qbittorrent")
     case "$*" in *mullvad*) echo '{{"mullvad_exit_ip": false}}' ;; *) echo {egress} ;; esac ;;
 esac

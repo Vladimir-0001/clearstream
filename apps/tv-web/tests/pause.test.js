@@ -91,7 +91,7 @@ test("U6-1: its encoder stopped while paused: a new start there, still paused, a
   t.client().raise({ fatal: true, type: t.Hls.ErrorTypes.NETWORK_ERROR, details: "levelLoadError", networkDetails: ended });
   await t.flush();
   assert.equal(t.sessions.length, 2);
-  assert.equal(t.note(), "Your NAS stopped preparing the film at 0:41. Starting it again…");
+  assert.equal(t.note(), "Your library stopped preparing the film at 0:41. Starting it again…");
   await t.answer();
   v.currentTime = 0;
   v.ranges = [];

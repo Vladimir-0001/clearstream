@@ -21,7 +21,7 @@ const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
 const HOLD = /Building up (\d+) s so it stops less often: (\d+) s ready\./;
 const SLOW = /slower than this film needs/;
 const PAUSED = /^Loading ahead while paused(?:…|: (\d+) s ready)$/;
-const QUIET = 'Nothing is arriving from your NAS. Waiting for the connection…';
+const QUIET = 'Nothing is arriving. Waiting for the connection…';
 // What the element has buffered past its clock: a second t.slowLink() run starts from it (its model starts afresh).
 const inHand = (v) => (v.buffered.length ? Math.max(0, v.buffered.end(v.buffered.length - 1) - v.currentTime) : 0);
 const playButton = (t) => t.elements.find((e) => e.tag === 'button' && /player-touch-hide/.test(e.attrs.class ?? ''));

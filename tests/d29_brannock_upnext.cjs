@@ -56,12 +56,21 @@ for (const [name, catalog] of [
   t.ctx.state.player?.destroy();
 });
 
-test('healthy catalog retains its normal next-episode path', async () => {
-  const { t, played } = await episode();
+test('healthy catalog fast-paths ready displayNext.media with series preserved, and falls back to pressPlay without displayNext', async () => {
+  const { t, opened, played } = await episode();
   await t.at(credits); await t.at(credits + 17);
-  assert.equal(played.length, 1);
-  assert.deepEqual({ ...played[0][1] }, { season: 1, episode: 2 });
+  assert.equal(opened.length, 1, 'ready displayNext.media fast-paths openPlayer without refreshAvailability stall');
+  assert.equal(opened[0][0].id, 2);
+  assert.equal(opened[0][2]?.season, 1);
+  assert.equal(opened[0][2]?.episode, 2);
+  assert.equal(played.length, 0);
   t.ctx.state.player?.destroy();
+
+  const u = await episode({ display: { ...named, next: null } });
+  await u.t.at(credits); await u.t.at(credits + 17);
+  assert.equal(u.played.length, 1, 'without displayNext.media, healthy catalog uses pressPlay');
+  assert.deepEqual({ ...u.played[0][1] }, { season: 1, episode: 2 });
+  u.t.ctx.state.player?.destroy();
 });
 
 test('an unavailable immediate episode takes precedence over a later ready file', async () => {
@@ -69,7 +78,7 @@ test('an unavailable immediate episode takes precedence over a later ready file'
     display: { ...named, next: { ...named.next, media_id: 3, episode: 3, last: 3 },
       next_status: { ...named.next_status, state: 'missing', media_id: null } } });
   await t.at(credits); await t.at(credits + 17);
-  assert.deepEqual(t.up(), { shown: true, title: 'S1 E2 isn’t on your NAS yet', go: false });
+  assert.deepEqual(t.up(), { shown: true, title: 'S1 E2 isn’t in your library yet', go: false });
   assert.equal(opened.length, 0, 'never skips the unavailable S1 E2 for S1 E3');
   t.ctx.state.player?.destroy();
 });

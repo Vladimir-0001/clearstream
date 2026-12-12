@@ -28,6 +28,20 @@ HEALTHY = {
 }
 
 
+@pytest.fixture(autouse=True)
+def roomy_volumes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 37 (the lead): the app's own volumes, faked roomy, so these tests never read the host's real disk (the
+    desktop at 90 % full turned three of them red). The storage row's own cases are in test_d37_storage_row_*.py."""
+    from app.routers import hosthealth as router
+    from app.storage import VolumeUsage
+
+    def volumes(state: Any) -> list[VolumeUsage]:
+        return [VolumeUsage(name=n, path=f"/{n}", total_bytes=1000 * 1024**3, used_bytes=100 * 1024**3,
+                            free_bytes=900 * 1024**3) for n in ("downloads", "data", "config")]
+
+    monkeypatch.setattr(router, "volume_usage", volumes)
+
+
 class FakeHelper:
     """The host helper, scripted. ``snapshot`` None: not installed (every call raises HelperUnavailable)."""
 

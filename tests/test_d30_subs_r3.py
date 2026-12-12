@@ -56,6 +56,7 @@ def _search(answers: list[dict[str, Any]], wanted: subfinder.Wanted) -> list[sub
 
 
 def _wanted() -> subfinder.Wanted:
+    # pragma: allowlist nextline secret
     return subfinder.Wanted("5f3c1a9e7b2d4c60", 5_811_223_344, "tt0017136", None, None, ("en",), fps=FPS,
                             duration=7083.6, name=FILE_NAME)
 
@@ -260,7 +261,7 @@ def test_the_administrator_s_menu_finds_subtitles_and_plays_them(authed: TestCli
     find = [t for t in listed if t["id"] == "find"]
     # round 4: an action with no language, so no player rule takes it for an English track
     assert find == [{"id": "find", "language": "", "forced": False, "default": False, "action": "find",
-                     "label": "Find English subtitles"}]
+                     "label": "Get English subtitles"}]
     answer = authed.get(f"/api/media/{media_id}/subtitles/find.vtt?at=0", headers={"Sec-Fetch-Site": "same-origin"})
     assert answer.status_code == 200 and b"A found line." in answer.content, answer.text
     assert served == ["fen"] and answer.headers["cache-control"] == "no-store"
@@ -271,23 +272,8 @@ def test_the_administrator_s_menu_finds_subtitles_and_plays_them(authed: TestCli
                                                                                    "forced": False}
 
 
-def test_a_member_s_menu_says_the_sweep_looks_and_can_t_spend_downloads(authed: TestClient, media_root: Path,
-                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Privacy (SECURITY.md "Day 30"): a member's press would tell the others what they opened."""
-    state, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
-    monkeypatch.setattr(transcode, "_run_ffprobe", lambda path, *a, **k: {"streams": VOBSUB})
-    create(authed, "kid")
-    kid = member(authed, "kid")
-    from app.routers import media as media_router
-
-    monkeypatch.setattr(media_router, "_member_may", lambda *a, **k: True, raising=False)
-    listed = kid.get(f"/api/media/{ids['Film.mkv']}/subtitles")
-    if listed.status_code == 200:
-        entries = listed.json()
-        assert "find" not in [t["id"] for t in entries]
-        assert [t["label"] for t in entries if t["id"] == "i-find"] == ["No English subtitles yet"]
-    assert kid.get(f"/api/media/{ids['Film.mkv']}/subtitles/find.vtt").status_code in (403, 404)
-    assert subfinder.remaining(state.db) == subfinder.DAILY_DOWNLOADS
+# Day 38 (owner P0): a member's menu has the press too: tests/test_d38_get_subtitles.py (was a greyed
+# "No English subtitles yet", SECURITY.md "Day 38: a member's Get subtitles").
 
 
 def test_another_site_can_t_find_through_the_administrator_s_browser(authed: TestClient, media_root: Path,

@@ -172,7 +172,7 @@ def test_the_player_shows_the_reason_instead_of_converting_or_retrying():
     source = (Path(__file__).parents[1] / "app" / "static" / "app.js").read_text()
     # Day 11: a lower-quality answer asked for ahead (`pre`) is used instead of a second ask.
     # Day 19: the ask gives up after 20 s and asks again (askInTime, tests/d19_player.cjs).
-    start = source.index("session = pre ?? await askInTime(`/api/media/${item.id}/hls?${query}`);")
+    start = source.index("session = pre ?? await askInTime(`/api/media/${item.id}/hls?${query}`")
     handler = source[start:source.index("fallback();", start)]
     assert "ex?.status === 409" in handler and "text: ex.message })" in handler  # day 7: d7_screens.cjs for the card
     assert '"Playing on too many screens"' in handler  # day 3: or "The NAS is converting other films" (d3_sessions.cjs)

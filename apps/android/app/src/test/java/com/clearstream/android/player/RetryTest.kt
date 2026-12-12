@@ -8,7 +8,7 @@ import org.junit.Test
 /** Day 9 (docs/PLAY-NOW.md "Day 9: apps"): Try again after a refused first start starts at the refused load's point. */
 class RetryTest {
     private val film = PlayRequest(MediaItem(7, "Film", "video"), "Film")
-    private val busy = "The NAS is busy. Try again in a minute."
+    private val busy = "Your library is busy. Try again in a minute."
 
     @Test fun aRefusedFirstStartTriesAgainWhereItAsked() {
         // The viewing resumed at 1:10:00; its first /hls ask was refused, so the player never moved (position 0).

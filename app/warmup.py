@@ -179,7 +179,7 @@ async def credits_library(state: Any) -> int:
     rows = await asyncio.to_thread(_video_rows, state, "id, rel_path, kind, mime, size, mtime")
     done = 0
     for row in rows:
-        if file_identity(row)[0] != "series":
+        if int(row["size"]) <= 0 or file_identity(row)[0] != "series":
             continue
         stamp = (int(row["size"]), float(row["mtime"]))
         with contextlib.suppress(Exception):

@@ -4,7 +4,7 @@
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d9_close.cjs
 // G1  leaving the page with the film paused parks its native-VOD session at once: POST …/park, keepalive, once a leave
 // G2  iOS pauses a hidden page's video itself (after visibilitychange): parked then; PiP and a film playing out of
-//     sight are never parked, nor an event-HLS session (the NAS can't revive one)
+//     sight are never parked (day 34: an event-HLS session is, kept 10 min by the NAS)
 // G3  closing the page (pagehide, not kept) still ends it (DELETE, keepalive), with no park first; a page kept for Back
 //     (pagehide persisted) is parked
 // G4  while parked, the paused player's 30 s probe doesn't revive it out of sight; coming back asks once (revives it)
@@ -64,7 +64,7 @@ test('G1. leaving with the film paused parks its native-VOD session at once, kee
   assert.deepEqual(t.deletes(), [], 'never ended: the viewer may come back to it');
 });
 
-test('G2. iOS pauses the hidden page\'s film itself: parked then; never in PiP, playing out of sight, or event HLS', async () => {
+test('G2. iOS pauses the hidden page\'s film itself: parked then; never in PiP or playing out of sight (event HLS too since day 34)', async () => {
   const t = iphone();
   await playing(t);
   await hide(t); // still playing: a desktop tab, or iOS about to pause it
@@ -83,7 +83,9 @@ test('G2. iOS pauses the hidden page\'s film itself: parked then; never in PiP, 
   await playing(desk);
   await pauses(desk);
   await hide(desk);
-  assert.equal(desk.parks().length, 0, 'event HLS: the NAS can\'t revive it, and its own rule ends it');
+  // Day 34 P0: event HLS is parked too (the NAS keeps it 10 min: app/transcode.py park_hls), where it was left to the
+  // 75 s rule that ended it under a frozen phone (tests/d34_reopen.cjs).
+  assert.equal(desk.parks().length, 1, 'event HLS: the NAS can\'t revive it, but keeps it for its page\'s return');
 });
 
 test('G3. closing the page still ends the session (DELETE, keepalive) with no park; a page kept for Back is parked', async () => {

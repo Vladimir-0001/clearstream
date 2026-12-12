@@ -179,7 +179,7 @@ class Day18TvTest {
     @Test fun aFrozenNasMidFilmSaysNothingIsArriving() {
         val said = wait(15, handover = false)
         assertNull(said[9])
-        assertEquals("the web's words", "Nothing is arriving from your NAS. Waiting for the connection…", said[12])
+        assertEquals("the web's words", "Nothing is arriving from your library. Waiting for the connection…", said[12])
     }
 
     @Test fun bytesArrivingNeverClaimNothingIsArriving() {

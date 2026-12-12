@@ -89,7 +89,7 @@ async def test_a_phone_and_a_tv_of_one_account_both_convert_and_another_member_s
     # rowan's phone asks again: the true reason, not "busy" (and not a war: marlo is within its share)
     with pytest.raises(transcode.AccountLimit) as refused:
         await _convert(tmp_path, "rowan", "phone")
-    assert str(refused.value) == ("The NAS converts 2 films at once, and another account needed one, so the film "
+    assert str(refused.value) == ("Your library converts 2 films at once, and another account needed one, so the film "
                                   "converting here was stopped. Your account keeps the one on its other screen. Stop "
                                   "that to watch here, or try again when another film stops converting.")
     assert set(transcode._hls) == {tv.id, other.id}

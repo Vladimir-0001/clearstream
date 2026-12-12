@@ -24,7 +24,7 @@ const onlyLow = (r) => /[?&]only_low=true(&|$)/.test(r.path);
 // transcode.LOW_GPU_BUSY, LOW_GPU_OFF, LOW_NO_GPU (day 12).
 const GPU_BUSY = "A lower quality of this film needs the graphics card, and it's in use for other films right now. This one keeps the original quality.";
 const GPU_OFF = "A lower quality of this film needs the graphics card, which isn't available right now. This one keeps the original quality.";
-const NO_GPU = 'A lower quality of this film needs a graphics card, and this NAS has none it can use. This one keeps the original quality.';
+const NO_GPU = 'A lower quality of this film needs a graphics card, and your library has none it can use. This one keeps the original quality.';
 const lowerItem = (t) => t.elements.find((e) => e.attrs?.role === 'menuitemradio' && e._value === 'low');
 const qualityNote = (t) => t.elements.find((e) => e.attrs?.id === 'player-quality-note');
 const checked = (t) => t.menu('Quality').items.find((i) => i.checked)?.label;

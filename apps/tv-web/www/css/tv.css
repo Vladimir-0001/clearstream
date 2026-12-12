@@ -68,6 +68,9 @@ img { display: block; }
 .meta .sep { margin: 0 4px 0 12px; color: var(--faint); }
 /* Day 11 (U11-9): the title page's line wrapped inside "7 episodes" ("· 7" / "episodes"); a part breaks only between parts. */
 .meta .part { white-space: nowrap; }
+/* Day 36 (docs/PARENTAL.md): the board's rating by the year and runtime: one quiet outlined word, readable from the sofa. */
+.meta .cert { display: inline-block; padding: 0 14px; border: 2px solid var(--dim); border-radius: 8px; margin-right: 14px; color: var(--text);
+  font-size: 28px; font-weight: 700; letter-spacing: .02em; }
 .meta .good { color: var(--aqua); }
 .meta .coming { color: var(--sky); }
 .desc { color: #d6d6de; font-size: 30px; line-height: 1.4; max-height: 168px; overflow: hidden; }
@@ -268,7 +271,7 @@ img { display: block; }
 .osd-top h1 { font-size: 52px; font-weight: 800; }
 .osd-top .sub { color: var(--dim); font-size: 32px; margin-top: 6px; }
 .osd-bottom { bottom: 0; height: 330px; padding: 60px 96px 0; background: linear-gradient(0deg, rgba(0, 0, 0, .92) 40%, rgba(0, 0, 0, 0)); }
-.player.osd-peek:not(.osd-on) .osd-buttons { visibility: hidden; }
+.player.osd-peek:not(.osd-on) .osd-buttons, .player.osd-peek:not(.osd-on) .osd-status { visibility: hidden; }
 .scrub { position: relative; height: 70px; margin-bottom: 18px; }
 .scrub .track { position: absolute; left: 0; right: 0; top: 30px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, .22); }
 .scrub.f.is-focus { box-shadow: none; }
@@ -281,14 +284,25 @@ img { display: block; }
   background: rgba(22, 22, 29, .96); box-shadow: 0 0 0 3px #fff; font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .scrub-bubble span { display: block; font-size: 22px; font-weight: 600; color: var(--dim); margin-top: 2px; }
 .scrub-bubble span.instant { color: var(--aqua); }
-.times { position: absolute; right: 96px; top: 20px; font-size: 30px; color: var(--dim); font-variant-numeric: tabular-nums; }
+/* Day 39 (docs/TV-FINDING-AND-PLAYER.md): the clock and the download's words share one line above the bar; the row
+   below is only buttons. */
+.osd-meta { position: absolute; right: 96px; top: 20px; display: flex; align-items: baseline; }
+.times { font-size: 30px; color: var(--dim); font-variant-numeric: tabular-nums; }
 .osd-buttons { display: flex; align-items: center; }
 .osd-btn { height: 80px; min-width: 80px; padding: 0 26px; margin-right: 18px; border-radius: 40px; display: flex; align-items: center;
   justify-content: center; font-size: 28px; font-weight: 600; background: rgba(255, 255, 255, .12); white-space: nowrap; }
 .osd-btn .ico { width: 44px; height: 44px; }
 .osd-btn .ico + span { margin-left: 12px; }
+.osd-btn:last-child { margin-right: 0; }
+.osd-gap { flex: 1 1 auto; }
+/* Day 39: a round icon's name shows under it while it has the focus, outside the row, so nothing shifts. It switches
+   with display, not visibility: a visible child would show through the row's hidden state while the bar peeks. */
+.osd-btn.round { width: 80px; padding: 0; position: relative; }
+.osd-btn .ico + .cap { position: absolute; left: -90px; right: -90px; top: 96px; margin-left: 0; text-align: center; font-size: 26px;
+  color: var(--text); text-shadow: 0 1px 4px #000; display: none; }
+.osd-btn.round.is-focus .cap { display: block; }
 .osd-btn.on { box-shadow: inset 0 0 0 3px var(--aqua); } /* day 9: Quality (Lower) */
-.osd-status { margin-left: auto; color: var(--dim); font-size: 24px; text-align: right; line-height: 1.35; }
+.osd-status { margin-right: 28px; color: var(--dim); font-size: 26px; }
 .osd-status b { color: var(--aqua); font-weight: 600; }
 .menu { position: absolute; right: 96px; bottom: 300px; width: 560px; max-height: 640px; padding: 18px; border-radius: 18px;
   background: rgba(22, 22, 29, .97); box-shadow: 0 10px 40px #000; overflow: hidden; }
@@ -312,8 +326,24 @@ img { display: block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .player-note { position: absolute; left: 96px; top: 220px; max-width: 1100px; padding: 18px 28px; border-radius: 14px; background: rgba(22, 22, 29, .92);
   font-size: 30px; }
+/* Day 36: the rating at the start of a viewing, top left under the heading (the OSD's title and episode end at about 172 px;
+   the first picture shows it with the OSD). Not focusable; it never touches the controls at the bottom. A note that
+   would sit there waits below it. It fades out (no animation for reduced motion). */
+.rating-card { position: absolute; left: 96px; top: 184px; display: flex; align-items: center; max-width: 1100px; padding: 10px 24px; border-radius: 14px;
+  background: rgba(22, 22, 29, .92); transition: opacity .5s; }
+.rating-card.out { opacity: 0; }
+.rating-card .cert { font-size: 44px; font-weight: 800; letter-spacing: .02em; flex: none; }
+.rating-card .words { margin-left: 22px; color: var(--dim); font-size: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rating-card:not(.hidden) ~ .player-note { top: 290px; }
+@media (prefers-reduced-motion: reduce) { .rating-card { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .upnext { transition: none; } }
 .upnext { position: absolute; right: 96px; bottom: 120px; width: 620px; padding: 28px; border-radius: 18px; background: rgba(22, 22, 29, .96);
-  box-shadow: 0 10px 40px #000; }
+  box-shadow: 0 10px 40px #000; transition: bottom .25s; }
+/* Day 39: with the controls up the card stands above them, not over their row, and the row's own Next episode steps
+   aside (the card's is the same button); the subtitles keep clear of the card while it shows. */
+.player.osd-on .upnext { bottom: 340px; }
+.player.upnext-on .osd-btn.next { display: none; }
+.player.upnext-on .subs { right: 760px; }
 .upnext .label { color: var(--dim); font-size: 26px; }
 .upnext h3 { font-size: 36px; margin: 6px 0 22px; }
 .upnext .btn { height: 76px; padding: 0 30px; font-size: 30px; position: relative; overflow: hidden; }

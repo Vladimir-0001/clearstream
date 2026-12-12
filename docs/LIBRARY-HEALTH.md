@@ -205,7 +205,7 @@ administrator's checks always run. A member's `GET /api/health` leaves out, from
   check and refreshes the list.
 - **Title page**: a damaged local copy carries a warning under "In your library" with **Find another
   copy**, which opens the version chooser for that film or episode. In the chooser, "Already in your
-  library" becomes "Your copy has a problem … choose a version below to replace it".
+  library" becomes "This copy … Choose a version below to replace it." (day 32: `damagedWords`, said once).
 - **Player**: opening a copy known to be damaged or unreadable shows "This copy has a problem: …" in the
   status pill.
 - The summary is cached for 2 minutes in the page (`libraryHealth()` in `app/static/app.js`).
@@ -233,7 +233,7 @@ the next Play.
   `{"code": "played_damage", "severity": "warning", "message": "This copy may glitch around 47:09 (a player couldn’t
   play through it)", "at_seconds": 2829}`. An ok file becomes `warning` (and counts as one in `counts`); a worse
   verdict stays; a file never checked is `warning` with `"unchecked": true`, still counted as unchecked, and listed in
-  `items` with `checked_at: null`. The title page's health note and the chooser's "Your copy has a problem" show it
+  `items` with `checked_at: null`. The title page's episode row and the chooser's strip show it
   through the existing `healthProblem`/`healthLine` path; the Settings list shows it as "Possible problem".
 - **Why a warning**: one device's report is real evidence (its repair failed or it skipped), but the copy may play on
   another device; "may glitch" is what is known. The player's own timeline marks (`healthMarks`) read only bad and

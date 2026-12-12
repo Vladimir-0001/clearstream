@@ -46,6 +46,17 @@ REFS_MEMBER = 5000
 # Longest wait for a typed search (/api/search). A source's own longer budget (up to 180 s, for challenge
 # solving) still applies to release lookups, which answer in stages; nobody waits 130 s at a search box.
 SEARCH_SECONDS = 20.0
+# Day 34 (docs/STREAMING.md "Day 34: search in 2 s"): a typed search answers this long after the first indexer with
+# results, instead of waiting for the slowest one (1337x took 9-20 s of every 14-20 s search). An indexer still
+# answering then runs on, up to SEARCH_SECONDS, and its answer is kept LATE_SECONDS for the same search again.
+SEARCH_GRACE = 2.0
+LATE_SECONDS = 300.0
+LATE_KEPT = 64  # the server's own typed searches' member answers
+LATE_MEMBER = 16  # each member's own (PT-88b)
+# At most this many answers outlive their search per indexer, server-wide: a burst of different searches must not
+# leave one slow indexer's fetches queued at the aggregate, where each holds a permit every source needs (the lead,
+# day 34, from the review of Rackett #22). One more is stopped at the grace instead, as before day 34.
+LATE_PER_INDEXER = 1
 
 
 class SourceTimeout(ProviderError):
@@ -157,6 +168,9 @@ class CatalogProvider(Provider):
 
     def __init__(self, http: httpx.AsyncClient, config: CatalogConfig) -> None:
         super().__init__(http)
+        # Day 34: typed searches' member queries by (ASKING, indexer, query, share) -> [asked at, job, kept]: kept, it
+        # outlived its search's grace and answers the same search again (LATE_SECONDS). Per member (PT-88b).
+        self._typed: OrderedDict[tuple[Any, ...], list[Any]] = OrderedDict()
         # Whose (the ASKING member; None: the server's) -> its tokens -> their indexer links, oldest first (day 27).
         self.download_refs: dict[str | None, OrderedDict[str, str]] = {}
         # Resolved downloads, so pressing Play does not wait on the indexer: whose -> token -> (fetched at, task).
@@ -487,7 +501,10 @@ class CatalogProvider(Provider):
         except httpx.TimeoutException as exc:
             # Not "results found so far are shown": a typed search showed that over zero results (round-2 audit).
             raise SourceTimeout(TIMED_OUT) from exc
-        except (httpx.HTTPError, ET.ParseError, LookupError) as exc:  # day 31: an unknown encoding is LookupError
+        # Day 31: an unknown encoding is LookupError. Day 32 cycle 32 (PT-97): a multi-byte one the feed declares (big5,
+        # shift_jis, gb18030, euc-kr, utf-7) is ValueError from expat, which this skipped: every search of that indexer
+        # logged "provider crashed" with a traceback and its whole answer was lost.
+        except (httpx.HTTPError, ET.ParseError, ValueError, LookupError) as exc:
             raise ProviderError("Could not read indexer; check endpoint, API key and connectivity") from exc
         if root.tag == "error" or root.find("error") is not None:
             raise ProviderError("Indexer rejected search; check endpoint and API key")
@@ -568,21 +585,78 @@ class CatalogProvider(Provider):
     ) -> tuple[list[tuple[SearchResult, str | None]], int, list[str]]:
         """A typed search across the indexers behind an aggregate, each queried on its own like release lookups.
         The aggregate waits for its slowest member, so one slow indexer returned nothing at the 20 s cap (round-2
-        audit); here whatever answered by SEARCH_SECONDS is merged, most seeded first, and the rest are noted."""
+        audit); here whatever answered is merged, most seeded first, and the rest are noted.
+
+        Day 34 (docs/STREAMING.md "Day 34: search in 2 s"): the answer comes SEARCH_GRACE after the first indexer
+        with results (or when all have answered), never later than SEARCH_SECONDS. An indexer still answering then
+        runs on in the background (at most LATE_PER_INDEXER per indexer) and the same search again within
+        LATE_SECONDS takes its answer at once, so nothing it finds is lost and nothing changes under the person's
+        finger. One typed search per person (the lead): a new one stops that person's previous one's queries."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = started + SEARCH_SECONDS
+        asking = ASKING.get()
         per = max(1, -(-page_size // len(members)))  # each member's share of the page, so pages stay consistent
         request = {**params, "offset": str((page - 1) * per)}
-        jobs = {
-            asyncio.ensure_future(self._torznab(request, per, timeout=SEARCH_SECONDS, indexer=i.id)): i
-            for i in members
-        }
-        done, pending = await asyncio.wait(jobs, timeout=SEARCH_SECONDS)
-        for job in pending:  # a trickling answer can outlast the per-read timeout: stop waiting at the cap
-            job.cancel()
-            self.record(jobs[job].id, "slow", TIMED_OUT)
-        await asyncio.gather(*pending, return_exceptions=True)
+        asked = tuple(sorted(request.items()))
+        keys = {i.id: (asking, i.id, asked, per) for i in members}
+        for key, entry in list(self._typed.items()):  # this person's previous search, still answering: stop it
+            if key[0] == asking and key not in keys.values() and not entry[1].done():
+                entry[1].cancel()
+                del self._typed[key]
+        jobs: dict[asyncio.Future[Any], SubIndexer] = {}
+        for i in members:
+            key = keys[i.id]
+            entry = self._typed.get(key)
+            fresh = entry is not None and time.monotonic() - entry[0] <= LATE_SECONDS
+            if not fresh or (entry[1].done() and (entry[1].cancelled() or entry[1].exception() is not None)):
+                task = asyncio.ensure_future(self._member_answer(request, per, i.id))
+                task.add_done_callback(_consume)
+                entry = [time.monotonic(), task, False]
+                self._typed[key] = entry
+                self._trim_typed(asking)
+            self._typed.move_to_end(key)
+            jobs[entry[1]] = i
+        pending = set(jobs)
+        until = deadline
+        try:
+            while pending:
+                wait = until - loop.time()
+                if wait <= 0:
+                    break
+                done_now, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                if until == deadline and any(_answered(j) and j.result()[0] for j in done_now):
+                    until = min(deadline, loop.time() + SEARCH_GRACE)
+        except asyncio.CancelledError:
+            for job in pending:
+                key = keys[jobs[job].id]
+                entry = self._typed.get(key)
+                if entry is not None and entry[1] is job and not entry[2]:
+                    job.cancel()
+                    del self._typed[key]
+            raise
+        done = set(jobs) - pending
+        graced = bool(pending) and loop.time() < deadline
+        late: list[SubIndexer] = []
+        for job in pending:
+            member = jobs[job]
+            running = sum(1 for k, e in self._typed.items() if k[1] == member.id and e[2] and not e[1].done())
+            entry = self._typed.get(keys[member.id])
+            if graced and entry is not None and entry[1] is job and (entry[2] or running < LATE_PER_INDEXER):
+                entry[2] = True  # runs on, for the same search again
+                late.append(member)
+                continue
+            job.cancel()  # a trickling answer can outlast the per-read timeout: stop waiting at the cap
+            self._typed.pop(keys[member.id], None)
+            if not graced:
+                self.record(member.id, "slow", TIMED_OUT)
+        await asyncio.gather(*(j for j in pending if jobs[j] not in late), return_exceptions=True)
         found: list[tuple[SearchResult, str | None]] = []
         total, failures = 0, []
         for job in done:
+            if job.cancelled():  # a newer search by this person stopped it
+                failures.append(SourceTimeout(TIMED_OUT))
+                continue
             if job.exception() is not None:
                 failures.append(job.exception())
                 continue
@@ -598,9 +672,10 @@ class CatalogProvider(Provider):
             if key not in seen:
                 seen.add(key)
                 merged.append((result, url))
-        slow = len(pending) + sum(isinstance(e, SourceTimeout) for e in failures)
-        unanswered = len(pending) + len(failures)
-        if not merged and unanswered == len(members):
+        stopped = len(pending) - len(late)
+        slow = stopped + sum(isinstance(e, SourceTimeout) for e in failures)
+        unanswered = stopped + len(failures)
+        if not merged and unanswered + len(late) == len(members):
             if slow == unanswered:
                 raise SourceTimeout(f"No indexer answered within {SEARCH_SECONDS:.0f} s. Try again shortly.")
             raise ProviderError(str(next(e for e in failures if not isinstance(e, SourceTimeout))))
@@ -609,7 +684,55 @@ class CatalogProvider(Provider):
             notes.append(
                 f"{unanswered} of {len(members)} indexers didn’t answer in time; results from the others are shown."
             )
+        if late:
+            # Calm and true (docs/PRODUCT.md): no spinner, no "loading more"; what it finds waits for the next search.
+            names = ", ".join(sorted(m.name for m in late))
+            notes.append(f"{names} {'is' if len(late) == 1 else 'are'} slower to answer; searching again in a minute "
+                         "includes what it finds.")
         return merged, total, notes
+
+    async def _member_answer(
+        self, request: dict[str, str], per: int, indexer: str
+    ) -> tuple[list[tuple[SearchResult, str | None]], int]:
+        """One indexer's answer to a typed search, within SEARCH_SECONDS however it trickles in."""
+        try:
+            return await asyncio.wait_for(self._torznab(request, per, timeout=SEARCH_SECONDS, indexer=indexer),
+                                          SEARCH_SECONDS)
+        except asyncio.TimeoutError:  # TimeoutError has its own class before 3.11
+            self.record(indexer, "slow", TIMED_OUT)
+            raise SourceTimeout(TIMED_OUT) from None
+
+    def _trim_typed(self, asking: str | None) -> None:
+        """Each member's kept member answers in its own budget (PT-88b): the oldest finished ones go first.
+        Never evicts a still-running task (even when an aggregate has more than LATE_MEMBER indexers)."""
+        mine = [k for k, e in self._typed.items() if k[0] == asking and e[1].done()]
+        for old in mine[:max(0, len(mine) - (LATE_KEPT if asking is None else LATE_MEMBER))]:
+            del self._typed[old]
+
+    def cancel_typed(self) -> list[asyncio.Future[Any]]:
+        """Cancel all running typed-search member tasks and clear the cache (safe from any thread)."""
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        cancelled: list[asyncio.Future[Any]] = []
+        for _, entry in list(self._typed.items()):
+            task = entry[1]
+            if not task.done():
+                cancelled.append(task)
+                loop = task.get_loop()
+                if loop is running_loop:
+                    task.cancel()
+                elif not loop.is_closed():
+                    loop.call_soon_threadsafe(task.cancel)
+        self._typed.clear()
+        return cancelled
+
+    async def close(self) -> None:
+        """Cancel and drain all running typed-search member tasks before the shared HTTP client closes."""
+        cancelled = self.cancel_typed()
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
 
     async def search(
         self, query: str, *, media_type: str | None, page: int, page_size: int,
@@ -759,6 +882,16 @@ class LocalIndexProvider(CatalogProvider):
                 del self._answers[key]  # the next lookup asks again
             raise
         return list(results), total
+
+
+def _answered(job: asyncio.Future[Any]) -> bool:
+    return job.done() and not job.cancelled() and job.exception() is None
+
+
+def _consume(job: asyncio.Future[Any]) -> None:
+    """Marks a detached late task's exception retrieved so asyncio never warns if nobody re-runs that search."""
+    if not job.cancelled():
+        job.exception()
 
 
 def _categories(item: ET.Element) -> list[str]:

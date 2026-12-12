@@ -1,0 +1,29 @@
+{
+  "default_limit_seconds": 25.0,
+  "allowlist": {
+    "tests/test_d26_security.py::test_pt87_sweep_every_route_answers_brackets_nul_and_fullwidth_hash_without_a_500": {
+      "max_seconds": 60.0,
+      "reason": "Exhaustive PT-87 sweep sending 693+ sequential HTTP requests across every API route (15-38 s on Jetson arm64)."
+    },
+    "tests/test_d36_neon_v2_slice1.py::test_real_engine_fast_3mib_target_lifts_cleanly_and_streams_without_stalls": {
+      "max_seconds": 60.0,
+      "reason": "Real libtorrent 2.0.11 24 MiB uneven throttled loopback swarm (3 slow + 2 fast seeders; ~19-22 s on Jetson arm64, 21.85 s in full-tier CI run 4662)."
+    },
+    "tests/test_d36_neon_v2_slice2.py::test_capped_warm_end_to_end_fresh_fallback_downloads_whole_when_in_place_stalls": {
+      "max_seconds": 60.0,
+      "reason": "Real libtorrent 2.0.11 loopback swarm: capped warm adopts in place, stalls, then the fresh-handle fallback re-dials a 256 KiB/s seeder and downloads the whole 1.5 MiB file (23.10 s in full-tier CI run 4662, 2 s under the 25 s ceiling). Allowlisted rather than raising the ceiling to 30 s, so a 30 s unstubbed hang elsewhere still fails."
+    },
+    "tests/test_opening_engine_neon_speed.py::test_opening_focus_gate_concentrates_uneven_swarm_and_continues_after_lift": {
+      "max_seconds": 60.0,
+      "reason": "Real libtorrent 2.0.11 16 MiB uneven throttled loopback swarm (4 slow + 2 fast seeders; ~17-20 s on Jetson arm64)."
+    },
+    "tests/test_riptide_neon_s2_s4.py::test_opening_only_warm_stops_at_opening_cap_and_adopts_zero_loss": {
+      "max_seconds": 60.0,
+      "reason": "Real libtorrent 2.0.11 24 MiB opening-only warm + adopt full-download lifecycle (~14-34 s on Jetson arm64)."
+    },
+    "tests/test_security_fuzz.py::test_fuzz_ci": {
+      "max_seconds": 90.0,
+      "reason": "Fixed-budget CI fuzzing harnesses ([http-api], [qbit-answers]); 23-48 s on Jetson arm64."
+    }
+  }
+}

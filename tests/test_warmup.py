@@ -18,12 +18,13 @@ def test_library_is_probed_once_and_plans_persist(authed, monkeypatch):
     monkeypatch.setattr(transcode, "_run_ffprobe", fake_ffprobe)
     monkeypatch.setattr(warmup, "PROBE_PAUSE", 0)
     videos = authed.portal.call(warmup.probe_library, state)
-    assert videos == 2 and len(runs) == 2  # one video, both codec answers
+    assert videos == 1 and len(runs) == 1  # one video, one ffprobe populates both codec answers
     transcode._probe_cache.clear()
     assert authed.portal.call(warmup.probe_library, state) == 0  # stored plans are not probed again
     item = next(i for i in authed.get("/api/media").json()["items"] if i["kind"] == "video")
     authed.get(f"/api/media/{item['id']}/playback-info")
-    assert len(runs) == 2  # Play is answered from the stored plan
+    authed.get(f"/api/media/{item['id']}/playback-info?hevc=true")
+    assert len(runs) == 1  # Play (both hevc=False and hevc=True) is answered from the stored plans
 
 
 def test_copyable_films_are_indexed_ahead_only_while_nobody_watches(authed, monkeypatch):

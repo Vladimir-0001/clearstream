@@ -73,7 +73,7 @@ class Day19FixTest {
         assertNull("the file gone: no endless asks", NextFetch.again(ApiException(404, "Not Found")))
         assertNull(NextFetch.again(IllegalStateException("bad answer")))
         // The words say what is true: no answer is no answer; an error answer is a busy NAS.
-        assertEquals("Waiting for the next episode. Your NAS hasn’t answered yet…", NextFetch.after(ApiException(0, "x")))
+        assertEquals("Waiting for the next episode. Your library hasn’t answered yet…", NextFetch.after(ApiException(0, "x")))
         assertEquals(NextFetch.BUSY, NextFetch.after(ApiException(503, "x")))
         assertEquals("Waiting for the next episode…", NextFetch.WAITING)
     }

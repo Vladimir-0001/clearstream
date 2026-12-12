@@ -112,11 +112,13 @@ wanted files, as qBittorrent counts it), `dlspeed`, `upspeed`, `size` (wanted), 
 | Field | Meaning |
 |---|---|
 | `file` | The file index in the torrent that Play streams (`PartialFile.index`). |
-| `index` | Byte ranges *within that file* that ffmpeg needs before it can open the file: `partial.index_ranges(pf, pieces)`. Before the app has parsed them, send `[]`; the engine then guesses the file's last 8 MiB (at least its last piece; day 28 round 4, it was the last 2 pieces). For an MP4 whose `moov` header isn't on disk yet, the app sends the tail past `mdat` instead (`partial.focus_ranges`). |
-| `need` | The opening's byte count, `partial.start_bytes(pf, speed)`. |
+| `index` | Tier-1 byte ranges *within that file* that ffmpeg needs before it can open the file: `partial.focus_ranges(pf, pieces)`. Send `null` (or omit) when unknown so the engine guesses the file's last 2 pieces (`TAIL_GUESS_PIECES`); send `[]` when known no tail index is needed (e.g. `.ts` or a clean MKV — no tail guess). For an MP4 whose `moov` header isn't on disk yet, or an MKV whose `SeekHead` points to missing tail `Tags`/`Attachments`, the app sends `moov_hint`/`mkv_hint` instead. |
+| `seek_index` | Optional (v1-additive) Tier-2 byte ranges needed for seeking (MKV `Cues`): excluded from `opening()` and `gate_pieces()` so initial `0:00` Play pays zero slowdown, then prioritized immediately after the opening completes (or during mid-file seeks). |
+| `positions` | Optional (v1-additive) sorted list of active sequential reader byte offsets when multiple viewers watch the same growing file concurrently; merged without resetting either viewer's lookahead window. |
+| `need` | The opening's byte count (`partial.MIN_START_BYTES` while unprobed so the opening gate stays focused on probe + first frame; `partial.start_bytes(pf, speed)` once probed or if probe fails). |
 | `position` | The byte offset in the file that is read now. That is the gate's read position (`Gate._stream`), not the picture: ffmpeg reads ahead of it, and that read is what blocks. |
 | `bitrate` | Bytes per second, `partial.byte_rate`. If it isn't known, leave it out; the engine assumes 600 KB/s. |
-| `playing` | True while the gate serves reads. The engine then moves the position forward at `bitrate` between calls. |
+| `playing` | True while the gate serves reads. The engine then moves the position forward at `bitrate` between calls, capped at `MAX_DRIFT_SECONDS` (`10 s`) past the last reported read so paused/`SIGSTOP`ped readers never drift past missing lookahead pieces. |
 
 What the engine does with it:
 1. It gives deadlines in this order: the index pieces, then the opening `[0, need)`, staggered 40 ms apart so they
@@ -294,9 +296,9 @@ The prototype engine used 25 MiB RAM and under 1 % CPU of one Jetson core at abo
 leave room for production's 5 MB/s. libtorrent's memory-mapped storage is file cache within the cgroup, so phase 3
 checks it on the NAS ("Risks", 2).
 
-## The greedy layer ("ever so slightly faster than Popcorn Time")
+## The greedy layer ("ever so slightly faster than a sequential streaming engine")
 
-The owner's bar (2026-11-27) is "ever so slightly faster than Popcorn Time". Popcorn Time's engine (peerflix /
+The bar (2026-11-27) is to start slightly faster than a plain sequential engine. That engine (peerflix /
 torrent-stream) fetches in order, with a critical window at the playhead, and starts after a few MB. The deadlines
 above are that technique, so they are the parity base. The greedy layer adds four things on top. Each can be
 switched on its own, and each is measured on against off below.
@@ -1451,7 +1453,7 @@ warm; the app then keeps warms on qBittorrent.
 | Call | What it does |
 |---|---|
 | `torrents/add` + `clearstream_warm=<lease s>` (≤ 600) and `clearstream_warm_bytes=<n>` (≤ 512 MiB), optionally `clearstream_warm_file=pick` (round 4) | a warm: sequential and the guessed window, as a Play add, but only the largest file's first n bytes and its last 2 pieces wanted (every other piece at priority 0). A magnet waits in libtorrent's upload mode until its metadata, so it asks for no piece before it is shaped. 400 when the engine holds the torrent, or when the add is over a warm |
-| `POST clearstream/warm` `hashes=a\|b&lease=<s>` | renews each that is still a warm; answers `{"held": [...]}` |
+| `POST clearstream/warm` `hashes=a\|b&lease=<s>` | renews each that is still a warm; answers `{"held": [...]}` (day 37 round 3 added a `"names"` field; round 4 removed it, unreleased: the app no longer counts warms at rest, GET-AND-PLAY.md "Day 37", round 4) |
 | `POST clearstream/adopt` `hash=&savepath=` | the warm becomes an ordinary Play copy: storage moved to `savepath` (`move_storage` with `fail_if_exist`), every piece wanted again, listed, kept and handed over like any Play copy. Answers `{"ok": true, "moved": bool}` once the move is done or after 1 s (round 2). 404 if it isn't a warm (any more: its lease ended under the same lock); **409 `conflict`** if any of its files already exists in `savepath`, and then nothing changed (round 2) |
 
 - **In no list:** `torrents/info` skips a warm with or without `hashes`, and health's `torrents` doesn't count it. Its
@@ -2468,3 +2470,351 @@ deadlines already place the opening and the window ahead of playback.
   has already failed, so a broken helper would hide the evidence).
 - Validation: Jetson, `test_opening_engine_riptide_r6.py` and `test_engine_contract.py`: 67 passed, 20 xfailed,
   0 failed. ruff is clean.
+
+### Riptide Neon Slice 1 (2026-12-07): opening focus gate, fast-opening defaults, pre-probe staging, and `priority=0` recovery
+
+**What production data showed (`getplay-3e9e680`, 36 presses + live `clearstream-engine` `held opening piece` logs):**
+- **89% of Get & play wait** was the opening download itself (`bytes_s → ready_s`: median 17.35 s, movies 16.1 s,
+  pack episodes 23.1 s, p90 41.5 s), while lookup (0.14 s), add (0.04 s), metadata (2.10 s), and HLS start (0.41 s)
+  were already fast.
+- **6.02× median bandwidth waste** (`got_bytes / need_bytes` at `ready_s`; p75 9.11×, p90 29.3×, max 31.8×): fast
+  swarms at 7–19 MB/s downloaded 50–763 MB of later pieces before finishing an 8–24 MB opening.
+- **Root causes in libtorrent 2.0.11:**
+  1. **No end-game mode on opening pieces while priority-4 pieces exist:** fast peers refill their request queue
+     (`request_queue_time=3`) with priority-4 pieces on every `incoming_piece`, so slow peers (3–24 kB/s) hold the
+     last blocks of piece 0 for 10–45 s (`a325d0f3`: 253/256 blocks finished, `holders_kBps=[3]`, `copy_kBps=2819`;
+     `1f3ba2fe`: `none:171, requested:1`, `holders_kBps=[8]`, `copy_kBps=1984`). Enabling `CLEARSTREAM_ENGINE_GREEDY=1`
+     alone does not trigger end-game while priority-4 pieces remain.
+  2. **Why Day 28's `gate0` stalled continuation:** libtorrent's default `close_redundant_connections=True` +
+     `min_reconnect_time=60` disconnected all seeders on `torrent_finished_alert` and waited 60 s to re-dial them.
+     Setting `close_redundant_connections=False` + `min_reconnect_time=5` and lifting the gate immediately on
+     `torrent_finished_alert` preserves all peers with zero post-lift stall.
+  3. **`priority=0` held-piece race (`7e460ea6`):** `_refresh` read lagging `get_file_priorities()` instead of
+     `priority_intent`, and `_raise` skipped `prios[p] == 0` even when `p` belonged to a wanted file whose async
+     recompute had zeroed `p` and dropped its deadline.
+  4. **Pre-probe 24 MiB over-focus:** 14/36 presses stayed at `need=24 MiB` before `ffprobe` completed (`probe_ready`
+     needs only 6 MiB + index).
+
+**Changed (`opening_engine/plan.py`, `opening_engine/engine.py`; API v1 unchanged):**
+1. **Opening focus gate (`plan.gate_pieces`, `Engine._refresh`, `_ungate`, `_alert`):** while a Play copy (`entry.play`,
+   not a warm, not yet playing, not paused, not in handover) still needs opening/index pieces and has wanted pieces
+   beyond them, hold non-opening pieces at priority 0 so libtorrent enters true end-game mode on the opening.
+   - `TICK_GATED = 0.1 s` while gated (returns to 0.5 s once ungated); safety cap `GATE_MAX_S = 25.0 s` prevents
+     starvation on incomplete swarms.
+   - Immediate lift on `torrent_finished_alert` without setting `completion_on` or saving gated resume data;
+     `pause(stop=True)`, `_readd()`, `release()`, and `shutdown()` all ungate first.
+   - Preserves intended pack file selections via `priority_intent` / `gate_file_prios` snapshot across `_ungate()`,
+     `info()` (never reports false `progress=1.0` or `stalledUP` while gated), and `files()`.
+2. **Always-on `FAST_OPENING` session defaults (`Engine._settings`):** `close_redundant_connections=False`,
+   `strict_end_game_mode=False`, `prioritize_partial_pieces=True`, `whole_pieces_threshold=2`, `request_queue_time=1`,
+   `request_timeout=10`, `piece_timeout=5`, `min_reconnect_time=5`, `connection_speed=100`, `torrent_connect_boost=100`,
+   `smooth_connects=False`, `max_out_request_queue=1500`, `max_queued_disk_bytes=4 MiB`. `GREEDY` extends `FAST_OPENING`
+   with `peer_timeout=30`.
+3. **Two-stage pre-probe gating (`plan.Focus.bitrate_known`, `plan.gate_pieces`):** before the app sends a positive
+   probed `bitrate`, focuses `min(need, 8 MiB) + index` first so `ffprobe` completes 3× sooner without spray, then
+   widens seamlessly to full `need` (or lifts immediately once `ffprobe` drops `need` to 8 MiB).
+4. **`priority=0` recovery (`Engine._refresh`, `Engine._raise`):** uses accepted `priority_intent` / `gate_file_prios`
+   for `unwanted`, and re-issues `set_piece_deadline(p, 0)` when a missing deadline piece in a wanted file (`allowed`)
+   drops to priority 0.
+
+**Before vs. after on the real `opening_engine.Engine` (libtorrent 2.0.11, `--network=none`, 4×1 MiB/s + 12×8 KiB/s):**
+
+| Scenario | Baseline (`339b57d7`) | Neon Slice 1 | Speedup | Waste (Base → Neon) | Post-lift continuation |
+|---|---:|---:|---:|---:|---|
+| 4 MiB film (128 MiB, end-moov) | 19.54 / 28.34 s (avg **23.94 s**) | 5.53 / 5.01 s (avg **5.27 s**) | **4.5×** | 4.00–4.67× → **1.00×** | 16/16 peers, 0 false done |
+| 8 MiB film (256 MiB, end-moov) | 19.05 / 26.03 s (avg **22.54 s**) | 7.12 / 7.41 s (avg **7.27 s**) | **3.1×** | 2.50–4.50× → **1.00×** | 16/16 peers, **3.38 MiB/s** (+33.8 MiB/10 s) |
+| 8 MiB straddled pack (E02 only) | 19.43 / 12.53 s (avg **15.98 s**) | 8.04 / 9.54 s (avg **8.79 s**) | **1.8×** | 1.33–2.33× → **1.00×** | 16→17 peers, **4.01 MiB/s** (+40.1 MiB/10 s), **0 unselected leak** |
+| Pre-probe 24 MiB → 8 MiB (4 MiB) | 20.76 / 16.35 s (avg **18.56 s**) | 6.82 / 5.33 s (avg **6.08 s**) | **3.1×** | 3.33–4.00× → **1.00×** | 16/16 peers, probe at 5.0–6.5 s (vs 16.1–20.5 s) |
+
+**Tests & validation:**
+- `tests/test_opening_engine_neon_speed.py` (12 tests: 5 pure unit/regression tests including `7e460ea6` and
+  staggered-deadline preservation, 7 real libtorrent 2.0.11 loopback tests covering uneven-swarm gating + full
+  continuation, straddled pack preservation, `GATE_MAX_S` safety cap, ungate-before-pause, stale
+  `torrent_finished_alert` after gate lift, resume-data `piece_priorities` stripping & corrupted-resume recovery,
+  transient post-ungate `info()` guard + pack progress isolation, and in-place pre-probe Stage 1 → Stage 2 transition).
+- **Round 2 review hardening:**
+  - `torrent_finished_alert`: verifies all wanted non-pad pieces (`_wanted_pieces`) are present under `entry.lock`
+    even when `not entry.gated` (ignoring stale alerts queued before a gate lift), and transitions pre-probe Stage 1
+    → Stage 2 in place without bouncing through `_ungate()`.
+  - Resume-data safety: `save_resume_data_alert` strips `piece_priorities` for non-warm copies while keeping intended
+    `file_priorities`; `_adopt()` and `_swap()` clear `atp.piece_priorities = []`; `_refresh()` skips gating while
+    `entry.fresh` is pending and `_fresh()` ungates defensively.
+  - `info()` & `files()` atomicity: snapshots `gated`, `completion_on`, `status()`, and `_intended_file_prios()` under
+    `entry.lock`; keeps `done=False` and `size=intended_wanted` across any transient post-ungate `total_wanted` lag;
+    computes wanted progress from wanted non-pad files (`file_progress`, skipping BEP-47 `flag_pad_file`) so an
+    already-downloaded pack episode cannot inflate another episode's progress.
+  - `_raise()` skips pieces just given a deadline in `sets` and re-issues remaining ms (`max(0, int((when-now)*1000))`)
+    so staggered read-ahead deadlines are never clobbered to `0 ms`.
+- **Round 3 (CI 4552 & review nits):**
+  - Kept `files()` lock-free so a handle swap's dead-handle retry (`test_opening_engine_r6.py`) never blocks on
+    `entry.lock`, while `_intended_file_prios()` snapshots local refs; `set_file_priority()` builds on
+    `_intended_file_prios()` when metadata is present.
+  - Single-bound `params = alert.params` in `save_resume_data_alert`, moved `entry.completion_on` assignment inside
+    `with entry.lock:` in `torrent_finished_alert`, and returned the snapshotted `completion_on` in `info()`.
+  - Hardened `test_info_never_reports_false_done_across_ungate_or_inflates_pack_progress` to close the file-0 seeder
+    and wait for `[0, 4]` disk-thread application before focusing with `quiet_tick`.
+- Jetson CI runner (`scripts/ci/jetson-pytest.sh`):
+  - `--repeat 10` on both CI 4552 tests (`test_opening_engine_r6.py::test_the_press_s_calls_never_answer_500_while_its_copy_s_handle_is_swapped`
+    and `test_opening_engine_neon_speed.py::test_info_never_reports_false_done_across_ungate_or_inflates_pack_progress`):
+    **10/10 rounds passed, 0 failed**.
+  - Full 22-file engine + router + policy suite (`test_opening_engine*.py`, `test_engine_contract.py`,
+    `test_engine_router.py`, `test_d28_greedy_engine.py`, `test_d28_race_engine.py`, `test_platform_timing.py`,
+    `test_platform_privacy_caches.py`, `test_ci_testmap.py`): **355 passed, 20 xfailed, 0 failed**. `ruff check`: **0 errors**.
+
+### Streaming Slice C (2026-12-07): Handover, Lookahead, Warm-Adoption & Two-Tier MKV Seeking Hardening
+
+Hardens the opening engine handover state machine, lookahead scheduler, warm adoption, and growing-file MKV seeking (`P0-3`–`P0-6`, `P1-1`–`P1-4`; API v1 backwards-compatible, strict lock order `_alerts_lock` → `self.lock` → `entry.lock`, `files()` kept lock-free):
+
+- **Handover loop & `recheck` hardening (`P0-3`, `P0-5`, `opening_engine/engine.py`, `handover.py`, `adopt.py`):**
+  - Clear `entry.completion_on = 0` when `set_file_priority()` turns on an incomplete file (`>0`), when `adopt_warm()` clears `entry.warm`, and when `release()` reports `wanted_done=False` (`how is None`); guard `torrent_finished_alert` with `has_metadata`, non-empty `wanted_pcs`, `not missing_wanted`, and `total_wanted > 0 and total_wanted_done >= total_wanted`.
+  - Pass `useDownloadPath=false` on handover/retire `q.add()` calls (preventing `Session\TempPath=/downloads/temp` from hiding existing files); poll for `checking*` transition instead of blind `sleep(1.0)` and skip re-issuing `/recheck` on retries already `checking*` or done; preserve `sequentialDownload` + `firstLastPiecePrio` on `adopt.retire()`.
+  - Record concurrent `set_file_priority()` updates arriving during an in-flight handover (`entry.handover_prios`) and forward them to qBittorrent (with `handover.qbit_ids` pad-file mapping + `start`) atomically before dropping the engine entry.
+  - Check `event.wait(10)` in `release()` (deferring handover on flush timeout instead of proceeding to `skip_checking=true`), guard `all([]) == True` / `0 >= 0`, and hold `self.lock` around `_forget(key)` on cancel.
+- **Post-handover 404 fallback (`P0-4`, `app/engine.py`):**
+  - `EngineRouter._read()` and `set_file_priority()` catch 404 from `opening_engine` (during the gap before `torrents()` refreshes `_held`), invalidate `_held`, and fall back seamlessly to qBittorrent without killing active `Gate._stream` readers.
+- **Engine-side warm-adoption P0s (`P0-6`, `opening_engine/engine.py`):**
+  - Adopting a season-pack `pick` warm before `warm.file` is named zeros piece priorities (`prioritize_pieces([0]*n)`) and file priorities (`[0]*n`) before unsetting `upload_mode` so unselected episodes never leak.
+  - `_fresh()` and `_swap()` clear `atp.piece_priorities = []` so warm `[4..0]` maps in resume data never freeze an adopted copy past its opening; `_fresh()` redials remembered `_dialled` peers via `_announce()`.
+- **Lookahead, paused-reader heartbeat & multi-viewer isolation (`P1-1`, `P1-2`, `P1-3`, `opening_engine/plan.py`, `engine.py`, `app/partial.py`):**
+  - `in_opening()` evaluates actual `focus.position < focus.need` (eliminating 40 Mbps 4K dead-reckoning thrash at `t = 1.68 s`); `index=None` appends the 2-piece tail guess while `index=[]` means known no tail needed; unprobed `partial.opening()` focuses `MIN_START_BYTES` (`8 MiB`) instead of `READY_BYTES` (`24 MiB`).
+  - `Focus.at(now)` caps dead-reckoning at `MAX_DRIFT_SECONDS = 10.0 s`, and `Gate._serve` runs a `HEARTBEAT_EVERY = 30.0 s` keepalive while blocked in `writer.drain()` (`SIGSTOP`ped `ffmpeg`) so lookahead deadlines stay anchored and `PLAYING_STALE = 120 s` never fires mid-session.
+  - `_refresh()` reverts `piece_priority` from `7 → 4` on wanted pieces whose deadlines are reset; mid-file seeks (`position >= need`) no longer schedule `[0, need)` at `0 ms`; `Gate` tracks per-connection cursors (`_readers`), ignores short probe/EOF Range requests (`< 256 KiB`) beside an active sequential reader, and passes merged `positions` for concurrent viewers.
+- **Two-tier MKV `Cues` & `SeekHead` seeking (`P1-4`, `app/partial.py`, `opening_engine/plan.py`):**
+  - `_mkv_walk()` returns `None` (not `[]`) on `OSError` (same in `avi_ranges`), adds `mkv_hint()` for missing tail required elements beyond 2 pieces, keeps `_CUES` out of `required_index` / `opening()` / `gate_pieces()` (zero `0:00` Play slowdown), and sends `_CUES` via `seek_index` so `opening_engine` fetches `Cues` immediately after the opening completes.
+- **Validation (`scripts/ci/jetson-pytest.sh`, real `libtorrent 2.0.11.0`):**
+  - **Round 2 review hardening:** restrict active data-recheck matching to `DATA_CHECKING_STATES` (`checkingDL`/`checkingUP`), wait out `checkingResumeData` and never skip `filePrio` + `/recheck` on fresh adds; atomically re-check `completion_on`, snapshot `prios`, clear stale `handover_prios`, attach `claim`, and bind `entry.job` under `entry.lock`; drop engine handle/entry even if post-`handed_over` `filePrio` forwarding hits a transient `QbitError` (no dual-client split-brain); offload unprobed `first_segment_bytes` in `partial.opening()` to `asyncio.to_thread()`; track `save_resume_data_failed_alert` as `flushed=False` with identity-checked waiter pop; suppress concurrent-remove `RuntimeError` on `_fresh()` `_announce()`; check `len(buf) < min(4, pf.size)` and prioritize `(hints + ranges)[:64]` in `_mkv_walk()`; clear `Gate._readers` in `close()`; use O(N) `seen` set in `opening_engine/plan.py`.
+  - 27-file suite (`tests/test_streaming_slice_c.py`, `tests/test_opening_engine*.py`, `tests/test_engine_contract.py`, `tests/test_engine_router.py`, `tests/test_partial*.py`, `tests/test_d28_moov_focus.py`, `tests/test_d28_fast_start_trailer.py`, `tests/test_playnow_stream_*.py`, `tests/test_platform_event_loop.py`, `tests/test_platform_timing.py`, `tests/test_platform_privacy_caches.py`): **368 passed, 0 failed** (4 skipped for absent ffmpeg, 20 xfailed). `ruff check`: **0 errors**.
+
+### Riptide Neon v2 Slice 1 (2026-12-08): Rate-Adaptive Fast Opening + Pre-Probe Unblocking
+
+Production waterfall audits (`getplay-neon-full` + `getplay-neon-dwell`) showed real swarms download at a median **8.65×** video bitrate COLD (`33/34 ≥ 2×`, `31/34 ≥ 3×`) and **9.22×** WARM while median bitrate is `1.98 Mbps` (~0.24 MiB/s), yet three fixed thresholds held back startup:
+- `start_bytes()` pinned `need = READY_BYTES` (`24 MiB`) until `ffprobe` returned, and `PROBE_START_BYTES = 6 MiB` delayed `ffprobe` until 6 MiB landed (`7/36` COLD and `3/10` WARM presses waited `>0.5 s` after `8 MiB` for `ffprobe`).
+- Fixed `MIN_START_BYTES = 8 MiB` + `START_SECONDS = 15.0` forced ~33 s of pre-roll runway even on 8–9× engine-held swarms.
+- Freshly-adopted capped engine warms reading `dlspeed == 0` on tick 1 snapped `need` from `8 MiB` up to `24 MiB` even when `≥ 8 MiB` + index were already contiguous on disk (Dwell #3: `3.84 s` wait at `10.0 MiB` on disk).
+
+**Changed (`app/partial.py`, `opening_engine/plan.py`, `app/privacy_manifest.py`; API v1 unchanged):**
+1. **Instant Container Bitrate Reader (`app/partial.py:container_byte_rate`, `_mp4_duration`, `_mkv_info_duration`, `<2 ms`, zero subprocess):**
+   - Walks MP4 `moov` → `mvhd` (v0 & v1, header-only reads, no full-`moov` allocation, works even when only piece 0 of a fast-start `moov` has landed) and MKV `Info` (`TimestampScale` + 4/8-byte IEEE float `Duration`, inline in the 64 KiB header scan or via `SeekHead`).
+   - Strictly bounded (`_MIN_CONTAINER_DURATION = 1.0 s`, `_MAX_CONTAINER_DURATION = 24 h`, `1 kB/s <= rate <= 250 MB/s`, NaN/inf/zero/ISO sentinel/unverified-piece rejection, capped child-box walks). Populated off-loop in `readiness()` / `_focus_plan()` and cached in `_container_rates`; `byte_rate()` remains pure in-memory and always prefers `ffprobe` once present.
+2. **Earlier Background Probe (`app/partial.py:PROBE_START_BYTES`):**
+   - Lowered `PROBE_START_BYTES` from `6 MiB` → `2 MiB` so `gate.warm(pf)` overlaps `ffprobe` with megabytes `2 → 4`.
+3. **3-Tier Rate-Adaptive Fast-Start Floor (`app/partial.py:start_bytes`, `opening_bytes`, `opening`):**
+   - **Fast engine swarm** (`engine_holds`, `peers >= 2`, `steady_speed >= 2.5 * rate`): `min(moderate, max(FAST_MIN_START_BYTES (3 MiB), int(rate * FAST_START_SECONDS (6.0)), 1 piece))` (never exceeds `moderate` even on 16 MiB pieces), always clamped `>= first_segment_bytes(pf, pieces)`. Peer & seed counts are read from the torrent row in `stream_option()` and from `EngineRouter._rows` in `opening()` (covering pack episodes without changing `app/watch.py`).
+   - **Moderate / thin / qBittorrent** (`1.15 * rate <= steady_speed < 2.5 * rate`, `< 2` peers, or qBit): conservative `max(8 MiB, 15 s * rate)`.
+   - **Slow / unknown** (`steady_speed < 1.15 * rate` or `rate is None`): full `24 MiB` (`READY_BYTES`).
+   - **Capped-warm grace:** strictly narrowed to the first `opening()` poll of an engine-held copy with zero prior speed history, `seeds >= 1`, `peers >= 2`, `speed == 0`, and `head_bytes >= moderate` (`warm_grace=True`). Stalled 0-seed copies, previously-degraded copies that stall to `0 B/s`, slow trickles (`0 < speed < 1.15 * rate`), `< 2` peers, unwarmed heads (`< moderate`), and qBit all stay strictly at `24 MiB`.
+   - **`playback-info` agreement & thread safety:** `_fast_keys` (pruned by `FAST_HOLD_SECONDS = 30 s`, no shared cap, cleared on slowdown and `forget()`) and `_container_rates` are guarded by `_state_lock` (`threading.Lock`) across worker threads and the event loop, cleared in `tests/conftest.py:opening_speeds`, and registered in `app/privacy_manifest.py`. `readiness()` / `_focus_plan()` skip `container_byte_rate()` once `ffprobe` answers, and `_mkv_walk()` caps SeekHead `_INFO` parse attempts at `_MKV_INFO_CHECKS_MAX = 4`.
+4. **Stage 1 Gate Alignment (`opening_engine/plan.py:FAST_NEED`, `gate_pieces`):**
+   - Whenever `w.need` exceeds a tighter stage (`FAST_NEED` `3 MiB`, then `DEFAULT_NEED` `8 MiB`) — whether `guessed=True`, pre-probe, or cold-start Piece-0 ramping with container bitrate already known — `gate_pieces()` stages `3 MiB` + index first, then widens in place to `8 MiB` and finally full `need`, lifting immediately once an adaptive fast focus is satisfied.
+
+**Measured on real `opening_engine.Engine` (`libtorrent 2.0.11.0`, `--network=none`, synthetic 64 MiB 2 Mbps end-`moov` MP4, 1 MiB pieces):**
+
+| Scenario | Mode | `need` | `press → ready` | `got` at ready | Rate source | Playback | Stalls |
+|---|---|---:|---:|---:|---|---:|---:|
+| Fast uneven swarm (3×512 KiB/s + 4×8 KiB/s) | Baseline (`8 MiB` + probe @ 6 MiB) | 8.0 MiB | 12.63 s | 10.0 MiB | `ffprobe` @ 6 MiB (`244.1 kB/s`) | — | — |
+| Fast uneven swarm (identical) | **Slice 1** | **3.0 MiB** | **10.88 s (−1.75 s)** | **6.0 MiB (−40%)** | instant `mvhd` (`244.5 kB/s`) | **120.1 s** | **0 (0.0%)** |
+| Fast start → mid-film thinning (2 fast seeders drop @ t+10 s) | **Slice 1** | **3.0 MiB** | **10.87 s** | **5.0 MiB** | instant `mvhd` (`244.5 kB/s`) | **120.2 s** | **0 (0.0%)** |
+| Thin 1-peer fallback (1×1 MiB/s) | **Slice 1 (`peers < 2`)** | **8.0 MiB** | **13.12 s** | **10.0 MiB** | instant `mvhd` (`244.5 kB/s`) | **120.1 s** | **0 (0.0%)** |
+| Slow swarm fallback (2×120 KiB/s `< 1.15×`) | **Slice 1 (slow guard)** | **24.0 MiB** | **113.18 s** | **25.0 MiB** | instant `mvhd` (`243.8 kB/s`) | — | — |
+
+**Tests & validation:**
+- `tests/test_d36_neon_v2_slice1.py` (12 tests: MP4 `mvhd` v0/v1 + partial fast-start `moov` + `largesize`/`size==0`, MKV `Info` 4/8-byte float + custom `TimestampScale` + `SeekHead` tail + `0x00` VINT + `_INFO` cap + skip-once-probed, malformed/NaN/zero/sentinel/missing-piece rejection, `PROBE_START_BYTES = 2 MiB`, 3-tier `start_bytes` + 4/16 MiB piece-size `fast <= moderate` & `first_segment_bytes` clamps, `playback-info` agreement + cross-file isolation, strictly monotonic `warm_grace` vs stalled 0-seed & trickling→stalled fallback, Piece-0 cold-start MKV `3 MiB` staging, concurrent multi-thread cache safety, `plan.gate_pieces` 3-stage & `guessed` alignment, and real `libtorrent 2.0.11.0` 3 MiB fast-start lift & completion).
+- Updated `tests/test_opening_engine_neon_speed.py` pre-probe staging assertions for `3 MiB → 8 MiB → full need`, and cleared `_fast_keys`/`_container_rates` in `tests/conftest.py:opening_speeds`.
+- Jetson CI (`scripts/ci/jetson-pytest.sh`, 17-file suite including `test_platform_timing.py`, `test_platform_event_loop.py`, `test_platform_privacy_caches.py`, `test_streaming_slice_c.py`, `test_partial*.py`, `test_playnow_stream_threshold.py`, `test_d28_wait_share.py`, `test_opening_engine*.py`, `test_engine_router.py`): **237 passed, 0 failed** (6 skipped for absent ffmpeg). `ruff check`: **0 errors**.
+
+### Riptide Neon v2 audit (2026-12-09): `dlspeed_carried`
+
+`info()` still reports a capped warm's carried rate (`warm_speed_grace`) as `dlspeed` while peers stay connected, and
+now also sets `"dlspeed_carried": True` whenever the carried value is above the real `download_rate`.
+`EngineRouter`'s outage fallback rows set it to False. Round 2 (historical; r4 replaced this rule and its constant with
+`carry.Ticks`, below): the flag needed evidence that the swarm isn't sending: every connected peer remote_choked, or no
+`total_payload_download` since the adopt for 1 s. libtorrent's smoothed `download_rate` lags a fresh swarm by
+seconds, so "below the warm's peak" alone would mark healthy adopts carried (now `test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_three_seconds`). The app uses carried readings for the moderate tier only. The
+fast (3 MiB) tier needs a current reading (`partial.current_speed`), because peers that stay connected but choked keep
+the grace alive with no data flowing. Swarm test: `tests/test_riptide_neon_audit.py::test_a_capped_warm_adopted_over_choked_peers_marks_its_carried_speed`
+(the seeder has `unchoke_slots_limit=0` and its local peer class's `ignore_unchoke_slots` cleared; loopback peers are
+otherwise always unchoked). The choke check runs for the whole grace window, not only while no payload has moved: a choked
+peer still serves its allowed-fast pieces (160 KiB in that test), which must not clear the flag. r4 (the #511 follow-up): a carried peak stays flagged from the first poll until the
+payload counter's clusters give the swarm's own rate (`carry.Ticks`: one cluster per 0.5 s libtorrent tick, noted from
+the engine's tick and from `info()`; the adopt's burst cluster and the first sending cluster's bytes never count), and
+always while every peer chokes us. A rate under `CARRY_SHARE` (0.5) of the peak stays carried, from `CARRY_MATCH` (0.8)
+the peak is reported as current, and in between that rate. The formula is `opening_engine/carry.py` (no libtorrent;
+tested deterministically in `tests/test_riptide_neon_audit.py`). Details: GET-AND-PLAY.md, "Riptide Neon v2 audit fixes".
+
+r5 (2026-12-09, GET-AND-PLAY.md "Riptide r5"): the swarm's own rate needs four sending clusters (`CARRY_SPANS` + 1),
+not three, and leaves out the newest cluster while it is under `CARRY_YOUNG` (0.1 s) old; a counter that hasn't moved
+for `CARRY_STALL` (0.7 s) reads 0. In between `CARRY_SHARE` and `CARRY_MATCH` the reading is that rate alone, no longer
+raised to libtorrent's. For `CARRY_TRACK` (10 s) after the adopt the engine keeps noting the counter after the grace,
+and `carry.after_grace` keeps libtorrent's lagging rate between the last spans (0 once the counter stalls). The engine
+loop ticks at `TICK_GATED` (0.1 s) while any copy is gated or tracked (`Engine._tracking`), and logs one line per adopt
+at the end of tracking: `carry <hash8>: clusters start:KiB ...` (the first 24 clusters, no names or titles).
+
+**Known, no change (day 38, the lead's #517 (b)).** Most adopts in the #517 re-press logged one or two clusters
+(`carry 5578f21f: clusters 0.21:63484`), never r5's four. Clusters are split by a gap in the payload counter, and a fast
+continuous transfer never leaves one, so it stays one cluster. The grace then ends on libtorrent's own rate reaching
+the peak, or on the `WARM_SPEED_GRACE` timer (4 s). That is the intended way out for a fast swarm: the rate the carry
+would measure is not needed when libtorrent already reads at least the peak. Of the 9 adopts, 5 ended on the timer
+and 4 on libtorrent's rate (one of them, at 4.14 s, also past the timer); three of those four were ready within
+2.5 s of the press. The fourth swarm slowed later
+(582964ae, the report's job 31: the grace ended at 2.86 s on 2.64 MB/s, the swarm fell to 0.35-0.75 MB/s from 28 s).
+Its 47 s wait came from a different cause, though: the app published no need for that copy at all, because the
+library had no MPEG-TS (GET-AND-PLAY.md "Day 38: an MPEG-TS copy had no stream"). Evidence:
+`~/.local/state/clearstream/getplay-517-repress/REPORT.md` section 3 (not in the repository).
+
+## Day 37: the folders a delete leaves (`leftover.py`)
+
+On production's NTFS disk (ntfs-3g FUSE), a file deleted while a reader still has it open becomes `.fuse_hidden<hex>`
+in its folder. libtorrent's delete with files then fails its last step (`torrent_delete_failed_alert`, "Directory not
+empty"), and the folder stays, empty once the reader closes. The engine now notes the copy's own folder at each delete
+with files (`_note_folder`; `remove`, `_remove_parked`, `_drop_warm`). It moves the folder to a waiting list on the
+failed alert, and the tick (`_sweep_leftovers`, every `leftover.RETRY_EVERY` = 30 s) removes it with `os.rmdir` once
+its tree holds only real folders, through open folder descriptors (`os.fwalk`, the top opened `O_NOFOLLOW` and
+checked by device and inode, its parent reached from the downloads folder element by element with `O_NOFOLLOW`, round
+3). It waits while a regular `.fuse_hidden` file or a live copy (`_live_folder`, asked under `self.lock` right before
+the rmdirs; a copy moving to or from the folder counts, and `adopt_warm` takes `self.lock` too, round 3) is there.
+Round 3 also refuses an adoption whose top name another engine copy holds (round 4: `_name_held`, a copy listed in
+or moving to that save path; never a warm at rest in its own `.cs-warm/<n>` folder; round 3's `warm_names` is gone). It leaves the folder on anything else, or after 6 h. It never unlinks a file, and the list is not kept over a
+restart. Rules, limits and tests: GET-AND-PLAY.md "Day 37: the engine clears the folders its deletes leave".
+
+### Riptide (2026-12-09): "had" before written? Measured at the download edge, no fix
+
+**The question.** A throwaway probe for the CI 4707 warm flake read a piece from disk at the first poll that showed it
+had. In 1 of 36 presses it found piece 30 with 20,480 of its 32,768 bytes still zero (the press the CI 4707 KNOWN-FLAKES
+row cites; the row and the test's fix came from the flake team's day-37 branch, since merged). A direct tight-loop read
+at the exact poll caught it once more, in 1 of 24 runs (piece 0, 16,384 bytes zero: one libtorrent block). Both used
+16-32 KiB pieces. libtorrent 2.0 hashes a finished piece from its store buffer on its own hashing threads (the engine
+runs `hashing_threads` 2 beside `aio_threads` 4). So the hash can pass, and the piece read as had, while the disk thread
+is still copying a block into the file. Does that reach what a player is served?
+
+**Where the risk is.** A downloading film reaches ffmpeg and the players only through the gate (`partial.Gate`, the
+loopback Range server) and the index walks behind `readiness`. Both read the file after the shared piece map
+(`Pieces.get`) shows `HAVE` (2). `PIECES_TTL` (1 s) and `WAIT_POLL` (0.25 s) are the *longest* a map is reused, not
+a margin. A reader waiting at the download edge (`Gate._stream`) sleeps `WAIT_POLL`, fetches a fresh map, and reads
+the new pieces at once. The only margin is the round trip of that ask (the engine's HTTP API in production;
+qBittorrent's pieceStates). The race needs a piece to turn had within that margin, and a read right after.
+
+**The probe (r2, measured at the edge).** A real download through a real `Gate`, reading `Range: bytes=0-` from the
+moment the file existed, so the reads chased the pieces as they turned had. Every served byte was compared with the
+source as it arrived. Piece sizes were real ones (1, 4 and 16 MiB, 20-40 pieces a press) at film rates (2, 8 and
+16 MiB/s), so a press took 20-30 s at the edge. Bytes are unique across the file. Counted separately:
+- an *edge cycle*: a map answer whose new had pieces were read within 100 ms of it (fetch, then read at once);
+- an *edge piece*: a piece read within 100 ms of the answer that first showed it had (the at-risk read).
+
+`tight` sets `WAIT_POLL` to 0.01 s: harsher than production, the reader re-asks 25 times as often.
+
+Two paths:
+- **Engine:** the real `Engine` behind the map, read in-process with no HTTP margin (harsher than production). CI image,
+  `jetson-pytest.sh` targeted runs on arm64-runner.
+- **qBittorrent:** production's `qbittorrent-nox:5.1.0-1` downloading from a loopback seeder, the gate asking its
+  pieceStates through the app's own `QbitClient` over HTTP, as in production. Its binary is built on libtorrent 1.2.20
+  (its peer id `-LT12K0-`, string `libtorrent/1.2.20`), not 2.0: the hash-before-write race above is libtorrent 2.0's,
+  so this path tests production's real stack, not that mechanism. The desktop, in Docker with no route out (the probe
+  container is `--network none`; qBittorrent shares its namespace).
+
+"Presses compared" counts every press whose served bytes were compared, including those cut short (in brackets); the
+presses that broke before the probe kept counts are listed after the slash and excluded from every other column.
+
+| path | piece | rate | WAIT_POLL | presses compared (cut) / broke | edge cycles | edge pieces | read <= 5 ms / <= 20 ms of the answer | served | wrong bytes | load |
+|---|---|---|---|---|---|---|---|---|---|---|
+| engine (Jetson) | 1 MiB | 2 MiB/s | 0.25 s | 60 (0 / 0) | 960 | 1,087 | 987 / 1,056 | 2.3 GiB | 0 | 3.4-7.8 |
+| engine (Jetson) | 1 MiB | 2 MiB/s | 0.01 s (tight) | 20 (0 / 0) | 348 | 364 | 347 / 358 | 0.8 GiB | 0 | 3.0-7.5 |
+| engine (Jetson) | 4 MiB | 8 MiB/s | 0.25 s | 60 (0 / 0) | 1,462 | 2,094 | 1,457 / 1,690 | 9.4 GiB | 0 | 2.7-7.7 |
+| engine (Jetson) | 4 MiB | 8 MiB/s | 0.01 s (tight) | 20 (0 / 0) | 696 | 703 | 667 / 693 | 3.1 GiB | 0 | 3.8-17.2 |
+| engine (Jetson) | 16 MiB | 16 MiB/s | 0.25 s | 80 (0 / 0) | 1,414 | 1,419 | 1,395 / 1,411 | 25.0 GiB | 0 | 3.9-18.2 |
+| engine (Jetson) | 16 MiB | 16 MiB/s | 0.01 s (tight) | 20 (0 / 0) | 353 | 353 | 350 / 352 | 6.2 GiB | 0 | 4.3-8.9 |
+| qBittorrent (desktop) | 1 MiB | 2 MiB/s | 0.25 s | 68 (3 / 2) | 824 | 2,474 | 1,976 / 2,382 | 2.6 GiB | 0 | 5.0-51.5 |
+| qBittorrent (desktop) | 1 MiB | 2 MiB/s | 0.01 s (tight) | 10 (3 / 0) | 104 | 281 | 226 / 280 | 0.3 GiB | 0 | 28.5-56.8 |
+| qBittorrent (desktop) | 4 MiB | 8 MiB/s | 0.25 s | 68 (2 / 2) | 810 | 2,222 | 870 / 1,781 | 10.5 GiB | 0 | 5.5-56.6 |
+| qBittorrent (desktop) | 4 MiB | 8 MiB/s | 0.01 s (tight) | 9 (2 / 1) | 88 | 254 | 92 / 187 | 1.3 GiB | 0 | 27.4-58.9 |
+| qBittorrent (desktop) | 16 MiB | 16 MiB/s | 0.25 s | 67 (1 / 3) | 695 | 1,011 | 695 / 696 | 20.7 GiB | 0 | 5.5-58.7 |
+| qBittorrent (desktop) | 16 MiB | 16 MiB/s | 0.01 s (tight) | 10 (2 / 0) | 89 | 114 | 89 / 89 | 2.8 GiB | 0 | 29.5-55.6 |
+
+**Result: 0 wrong bytes.** Across 492 presses (85 GiB served) there were 7,843 edge cycles and 12,376 edge pieces:
+- **engine:** 260 presses, 5,233 cycles, 6,020 pieces;
+- **qBittorrent:** 232 compared presses (240 run, 8 broke), 2,610 cycles, 6,356 pieces.
+
+74% of edge pieces overall were read within 5 ms of the answer that showed them had (engine 86%, qBittorrent 62%; only
+36-39% on qBittorrent's 4 MiB rows). The fastest was 0.05-0.11 ms.
+
+**What the qBittorrent path adds.** Its piece map moves in steps about every 1.5-3 s (0.3-0.6 edge cycles a second
+against the engine's 0.6-1.0), so several pieces turn had in one answer. The reads after an answer were just as
+immediate (first read 0.05 ms after it). What the step does not show is how long after its hash a piece reaches
+qBittorrent's map: the probe can time the read against the answer, not against libtorrent's hash.
+
+**Cut presses.** Under the desktop's load (27-59 while other teams ran), qBittorrent's download sometimes stalled long
+enough for the gate to give up or the client to time out:
+- 13 presses were cut short and still compared every byte they received;
+- 8 broke before the probe kept partial counts, and are left out of the table.
+
+None of it was a wrong byte. One Jetson round was stopped by `jetson-pytest`'s CI yield at 128 of 130 presses and
+rerun whole (`jp-engine-edge-r2-yielded.log`).
+
+**Decision: no product change** (the lead's rule for r2: a product PR only if a wrong byte shows at the edge). No
+path showed it. With zero events in N trials the 95% upper bound is about 3/N, and only roughly here, because the edge
+cycles inside one press are not independent. Per edge cycle, per path:
+- **qBittorrent (production's path, libtorrent 1.2.20): at most about 1 in 870 edge cycles** (2,610 cycles);
+- **engine (libtorrent 2.0.11, the mechanism in question):** at most about 1 in 1,700 (5,233 cycles).
+
+Per press directly: 0 in 492 compared presses is at most about 0.6% a press overall, and 0 in 232 is about 1.3% on
+qBittorrent. A press averaged 16-35 edge cycles by row on the engine and 9-12 on qBittorrent. A "press" here is 20-30 s
+at the download edge, not a whole watch: a viewer keeping pace with a download meets the edge far more over a film, so
+a per-film figure would be higher than either. The candidate fixes would each cost something on every press:
+- `read_piece` for recently had pieces would add an engine round trip per piece and a second read path;
+- a flush or release fence is a disk-thread fence job;
+- a delay before reporting a piece as had would delay the first frame.
+
+**Not covered.** The measurement says nothing about:
+- other qBittorrent or libtorrent versions: only `qbittorrent-nox:5.1.0-1` (libtorrent 1.2.20) and the engine's
+  libtorrent 2.0.11; a qBittorrent built on libtorrent 2.0 is not covered;
+- the NAS, spinning or network disks, and an overlay vs a bind mount (the probe ran on the Jetson's and the
+  desktop's local disks);
+- page-cache or memory pressure, and fsync or writeback stalls;
+- real multi-peer swarms (one loopback seeder delivers in order);
+- the engine on amd64, or qBittorrent on arm64;
+- whether wrong bytes would persist downstream (HLS segments, caches).
+
+**If it is ever seen.** Corruption would not always be loud. Zeros inside an `mdat` usually decode silently as a
+visual glitch, and ffmpeg's "invalid data" covers only damaged headers. So "never seen live" proves little, and the
+measurement above is the evidence. The cheapest fix: a verify-and-retry in `Gate._stream` that re-reads a 16 KiB-aligned
+all-zero block of a piece that turned had under 1 s ago, after ~50 ms. It costs nothing when no such block shows up.
+If a wrong byte ever shows at the edge, that becomes a product PR with its press cost measured.
+
+**The MP4 index walk.** `moov_range` reads 16-byte box headers from pieces the map shows had. A header still zero
+reads as size 0 ("to the end of the file"), with type `\0\0\0\0`, so the walk steps past the end and returns None.
+That is "the index isn't found yet": the next poll walks again. Transient, never a wrong index.
+
+**Piece-state readers (`== 2` vs truthiness).** `piece_states` reports 1 for a piece that is only queued. Every app
+reader compares with `HAVE`/`2`:
+- `contiguous`, which every index walk, readiness check, gate read and race progress goes through;
+- `Pieces._unstick`, `Pieces.landed`, and the `media.py` landed count;
+- the `greedy.py` warm run and disk bytes.
+
+The engine reads libtorrent's own `status().pieces` bits (`have`, `all_pieces`). None treats a queued piece as in.
+Only the old warm test did. Its fix, from the flake team's branch `feature-branch`
+(988887fc, merged since), waits for state 2 plus the bytes matching.
+
+**#512 and the same assumption (as of #512 r7, head 4864cdb3; #512 has since merged as 290cf8bf).** Adopt does not rest
+on had-means-on-disk:
+- `adopt_warm` moves storage with `move_storage`, a libtorrent fence job that waits for outstanding writes;
+- `remove` (with files) and the fresh re-add from resume data release the files the same way.
+
+The day-37 leftover sweep in that head only `rmdir`s folders that are empty when checked, and `_live_folder` keeps
+any folder a live copy writes in. Its name check (`_name_held`) keys on names, not on files present.
+
+**Reproduce.** The probe is kept out of the repository, at `~/.local/state/clearstream/riptide-have-disk/`:
+- `edge_core.py`: the press and its counts;
+- `test_zz_probe_edge.py`: the engine path, copied into `tests/` for a `jetson-pytest.sh` run;
+- `qbit_edge.py` and `run_qbit.sh`: the qBittorrent path;
+- `agg.py`: the table.
+
+The raw logs are kept beside them: `jp-engine-edge-r1.log`, `jp-engine-edge-r2.log` and `qbit-{1,4,16}.jsonl`.
+`agg.py` finds no rows in the engine `.log` files (their lines start `E   Failed: EDGE`), so its engine rows are
+`engine-edge-r{1,2}.jsonl`, taken from those logs with:
+
+```
+grep -o '{"served.*' jp-engine-edge-rN.log > engine-edge-rN.jsonl
+python3 agg.py engine-edge-r*.jsonl qbit-*.jsonl
+```
+
+Each press shows twice in a log (its failure and the `-rf` summary); `agg.py` keys rows by path, piece size, tight and
+press number, so a repeat counts once.

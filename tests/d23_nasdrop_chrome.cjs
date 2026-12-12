@@ -121,11 +121,11 @@ test('D1. a finished film on a desktop: up to 180 s ahead (before: 30 s, a 90 s 
   assert.equal(c.backBufferLength, 30, 'behind: as before');
   await loaded(t, 4); // a 1080p remux: 0.5 MB a second
   assert.equal(c.maxBufferLength, 180, '4 Mbit/s: the 3 minutes (90 MB)');
-  await loaded(t, 10, 2); // a richer stretch: the rate only goes up
-  assert.equal(Math.round(c.maxBufferLength), 80, '10 Mbit/s: 80 s (100 MB)');
-  await loaded(t, 2, 3);
-  assert.equal(Math.round(c.maxBufferLength), 80, 'a quieter stretch after it doesn\'t raise it again');
-  await loaded(t, 60, 4); // 4K
+  for (let sn = 2; sn <= 11; sn++) await loaded(t, 10, sn); // sustained 10 Mbit/s fills the 10-frag rolling window
+  assert.equal(Math.round(c.maxBufferLength), 80, '10 Mbit/s sustained: 80 s (100 MB)');
+  for (let sn = 12; sn <= 21; sn++) await loaded(t, 2, sn); // quieter stretch recovers (Slice B P1-14 rolling window)
+  assert.equal(c.maxBufferLength, 180, 'a sustained quieter stretch recovers toward 180 s');
+  for (let sn = 22; sn <= 31; sn++) await loaded(t, 60, sn); // 4K
   assert.equal(c.maxBufferLength, 30, '60 Mbit/s: never under the old 30 s');
 });
 
@@ -196,14 +196,14 @@ test('E1. a start whose ask goes unanswered, the device offline: "You seem to be
 
 test('E2. the NAS\'s /healthz fails too (asked 2 s before the limit): "Can\'t reach your NAS right now" (before: "Your NAS didn\'t answer within 20 s")', async () => {
   const { first, second } = await lateStart({ healthz: false });
-  assert.equal(first, 'Can’t reach your NAS right now. Asking again…');
-  assert.equal(second, 'Can’t reach your NAS right now. Asking again…');
+  assert.equal(first, 'Can’t reach your library right now. Asking again…');
+  assert.equal(second, 'Can’t reach your library right now. Asking again…');
 });
 
 // Day 23 review (N2): askLateWords reads the probe's answer as whose() does (before: only a failed one counted).
 test('E3. online, /healthz answering: the link and the NAS\'s web side are fine, so the wait is the NAS\'s work, at either late ask', async () => {
   const { first, second } = await lateStart();
-  for (const words of [first, second]) assert.equal(words, 'Your NAS is taking a while to answer. Still loading…');
+  for (const words of [first, second]) assert.equal(words, 'Your library is slow to answer. Still loading…');
 });
 
 test('E5. a session ask that fails at once leaves no /healthz probe due at 18 s (before: askProbe ran for a settled ask)', async () => {
@@ -218,5 +218,5 @@ test('E5. a session ask that fails at once leaves no /healthz probe due at 18 s 
 
 test('E4. /healthz answers with an error (the proxy\'s 502 while the app is down): the NAS isn\'t answering (before: "No answer for 20 s…")', async () => {
   const { first, second } = await lateStart({ healthz: 502 });
-  for (const words of [first, second]) assert.equal(words, 'Your NAS isn\'t answering right now. Waiting for it…');
+  for (const words of [first, second]) assert.equal(words, 'Your library isn\'t answering right now. Waiting for it…');
 });

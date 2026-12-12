@@ -100,9 +100,19 @@ test('D. the phone tab bar is a floating dock: inset, rounded, translucent with 
   assert.match(css, /#main \{[^}]*padding-bottom:calc\(var\(--tabbar-h\) \+ env\(safe-area-inset-bottom\)\);/, 'the last row clears it');
   // A soft pill on the active tab: since day 30's P0 one pill that glides (tests/d30_p0_season_dock.cjs G).
   assert.match(rule(phone, '.tabbar::before'), /background:rgb\(255 255 255 \/ 0\.12\);/, 'a soft pill on the active tab');
-  // Guard: the app bar stays without blur (the full-width bar's 2.6x compositor cost, FRONTEND-PERFORMANCE.md).
+  // Guard: the app bar itself stays without blur (the full-width bar's 2.6x compositor cost, FRONTEND-PERFORMANCE.md).
+  // Day 34 (the owner's glass top bar, UI.md "Day 34: the glass top bar"): exactly one exception, the `.appbar::before`
+  // layer, the bar strip only (no mask, not the chips), inside the iOS-only @supports block (round 2: a taller blur everywhere
+  // cost 2.5x compositor time), shown only once the page has scrolled (opacity 0 and hidden at rest).
   for (const [, sel, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g))
-    if (/\.appbar\b/.test(sel)) assert.doesNotMatch(body, /^\s*(-webkit-)?backdrop-filter:/m, sel);
+    if (/\.appbar\b/.test(sel) && sel.replace(/\/\*[\s\S]*?\*\//g, '').trim() !== '.appbar::before') assert.doesNotMatch(body, /^\s*(-webkit-)?backdrop-filter:/m, sel);
+  const glass = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel, body]) => /\.appbar\b/.test(sel) && /^\s*backdrop-filter:/m.test(body));
+  assert.equal(glass.length, 1, 'one blurred app-bar layer');
+  const layers = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel]) => sel.replace(/\/\*[\s\S]*?\*\//g, '').trim() === '.appbar::before');
+  assert.ok(layers.some(([, , body]) => /visibility:hidden;/.test(body)), 'hidden at rest: no filter is drawn until the page scrolls');
+  assert.match(css, /@supports \(\(-webkit-backdrop-filter: blur\(1px\)\) and \(-webkit-touch-callout: none\)\) \{\n\s+@media \(max-width: 767px\) and \(orientation: portrait\) \{/, 'only on iOS/WebKit, phones in portrait');
+  assert.match(glass[0][2], /height:var\(--appbar-h\);/, 'the bar strip only');
+  assert.doesNotMatch(glass[0][2], /mask/, 'no mask on the blur');
 });
 
 test('P. a poster\'s ⋯ sits by its caption, off the poster\'s own title art; a Continue card keeps its own place', () => {
@@ -120,7 +130,10 @@ test('F. the title sheet takes focus itself on open: no ring on Close until the 
 });
 
 test('T. the title page: pickers side by side at their own width; an empty toolbar takes no room; desktop is bigger', () => {
-  assert.match(css, /\.episode-toolbar \{ display:grid; grid-template-columns:repeat\(2,max-content\); gap:10px; \}/, 'before: two halves, the filter floating mid-row');
+  // Day 37 (#537 r4): both columns may shrink by default (a long count line wraps on a phone, d37 E7); while the
+  // Season picker shows its column is max-content again, so day 33's "Season keeps its words" still holds there.
+  assert.match(css, /\.episode-toolbar \{ display:grid; grid-template-columns:repeat\(2,minmax\(0,max-content\)\); gap:10px; \}/, 'before: two halves, the filter floating mid-row (tests/d37_episode_sheet_browser.cjs E7 measures the wrap)');
+  assert.match(css, /\.episode-toolbar:has\(> \.select-wrap:first-child:not\(\[hidden\]\)\) \{ grid-template-columns:max-content minmax\(0,max-content\); \}/, 'day 33: Season keeps its words, the status picker gives way (tests/d33_sheet_polish_browser.cjs measures it)');
   assert.match(css, /\.season-completion:empty, \.collection-episodes \.episode-toolbar:not\(:has\(> :not\(\[hidden\], :empty\)\)\) \{ display:none; \}/);
   assert.match(css, /\.collection-series-summary \{ font-size:var\(--fs-sm\); margin:0; \}/, 'before: 20 px under the count line');
   assert.match(css, /@media \(min-width:901px\) \{\n\s+\.title-headline \.btn \{ min-height:46px; padding-inline:20px; font-size:var\(--fs-base\); \}/);

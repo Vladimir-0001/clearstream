@@ -22,7 +22,7 @@ const harness = require('./player_harness.js');
 const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'app.js'), 'utf8');
 const audioOf = (r) => +/[?&]audio=(\d+)/.exec(r.path)[1];
 const low = (r) => /[?&]quality=low(&|$)/.test(r.path);
-const LOW_STOPPED = /^Your NAS stopped preparing the lower quality at (\d+:\d\d)\. Going on at the film’s own quality…$/;
+const LOW_STOPPED = /^Your library stopped preparing the lower quality at (\d+:\d\d)\. Going on at the film’s own quality…$/;
 const headersOf = (map) => ({ get: (k) => map[k.toLowerCase()] ?? null });
 
 // ---------- R1: the kept soundtrack on a file that plays directly
@@ -58,7 +58,7 @@ test('R1. a file the NAS can\'t convert plays its own English, the menu says Eng
   assert.equal(t.video().src, '/api/media/1/stream', 'the file itself');
   assert.equal(audioLabel(t), 'Audio track: English · Stereo', 'before: "Spanish" over English');
   await t.plays(0);
-  assert.equal(t.note(), 'Your NAS can’t switch this episode to Spanish. Playing English.');
+  assert.equal(t.note(), 'Your library can’t switch this episode to Spanish. Playing English.');
   assert.ok(JSON.parse(t.storage.get(KEY)).language === 'spa', 'the pick stays for the show');
 });
 
@@ -404,8 +404,8 @@ test('R4. a kept soundtrack: a commentary in other languages is never the neares
 test('R4. sign-out forgets this account\'s kept soundtracks on this device, and only them', () => {
   const at = SOURCE.indexOf('function forgetAudioPicks(');
   assert.ok(at > 0, 'app.js has forgetAudioPicks');
-  const fn = SOURCE.slice(at, SOURCE.indexOf('\nasync function signOut()', at));
-  const signOut = SOURCE.slice(SOURCE.indexOf('async function signOut()'), SOURCE.indexOf('$("#logout-btn")'));
+  const fn = SOURCE.slice(at, SOURCE.indexOf('\nasync function signOut(', at));
+  const signOut = SOURCE.slice(SOURCE.indexOf('async function signOut('), SOURCE.indexOf('$("#logout-btn")'));
   assert.match(signOut, /forgetAudioPicks\(state\.username\)/, 'signOut calls it');
   const keys = new Map([[KEY, '1'], ['clearstream.player.audio:viewer:other', '1'], ['clearstream.player.audio:someone:mrhalfway', '1'], ['clearstream.cache.budgetGb', '2']]);
   const localStorage = { get length() { return keys.size; }, key: (i) => [...keys.keys()][i] ?? null, removeItem: (k) => keys.delete(k) };

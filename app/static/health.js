@@ -10,7 +10,7 @@ try {
 .hp-head strong{display:block;font-size:var(--fs-md)}.hp-head p{margin:2px 0 0}
 .hp-parts{margin:8px 0 0;padding:0;list-style:none}
 .hp-part{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 12px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
-.hp-part>.status-dot{align-self:start;margin-top:7px}.hp-part>div{display:grid;gap:2px;min-width:0}.hp-part small{color:var(--text-3)}
+.hp-part>.status-dot{align-self:start;margin-top:7px}.hp-part>div{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}.hp-part small{color:var(--text-3)}
 .hp-part.is-broken>div>span{color:var(--danger)}.hp-part .btn{min-height:40px}
 .hp-fixes{margin:12px 0 0}.hp-fixes ol{display:grid;gap:6px;margin:8px 0 0;padding:0;list-style:none;font-size:var(--fs-sm)}
 .hp-foot{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-top:14px}
@@ -56,7 +56,7 @@ export default function healthPanel({ h, api, panel, toast, timeEl, formDialog }
 
   const row = (p, events) => {
     const healed = events.find((e) => e.automatic && e.part === p.id && Date.now() / 1000 - e.at < 86400);
-    // Day 31 (disk tier 2): "Can free 4.2 GB · Clean up", the helper's dry run
+    // Day 31 (disk tier 2): "Can free up to 4.2 GB · Clean up", the helper’s dry run (day 37: an upper bound)
     const label = p.fix === "clean-up" ? "Clean up" : p.fix === "prune-build-cache" ? "Free up space" : p.state === "ok" ? "Restart" : "Fix it";
     const btn = p.fix ? h("button", { class: `btn btn-sm ${p.state === "ok" ? "btn-quiet" : "btn-primary"}`, type: "button",
       "aria-label": `${label}: ${p.name}` }, label) : null;
@@ -64,7 +64,7 @@ export default function healthPanel({ h, api, panel, toast, timeEl, formDialog }
     return h("li", { class: `hp-part is-${p.state}` }, h("span", { class: `status-dot ${DOT[p.state] ?? ""}` }),
       h("div", {}, h("strong", {}, p.name), h("small", {}, p.what), h("span", {}, p.words),
         p.since && p.state === "ok" ? h("small", {}, "Since ", timeEl(p.since)) : null,
-        p.frees ? h("small", {}, `Can free ${(p.frees / 2 ** 30).toFixed(1)} GB`) : null,
+        p.frees ? h("small", {}, `Can free up to ${(p.frees / 2 ** 30).toFixed(1)} GB`) : null,
         healed ? h("small", {}, `Fixed itself at ${clock(healed.at)}: ${healed.words}`) : null),
       btn);
   };

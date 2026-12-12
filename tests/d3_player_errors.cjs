@@ -6,7 +6,7 @@
 // U2  a decode error after the first frame: re-encode at the spot, then skip past it twice, then "This copy is damaged"
 //     (it sat paused with no word); a repair that plays ends the repair.
 // U4  network failures never end in a re-encode: the stall watchdog's "nothing arriving" before the first frame is a
-//     failed start, and after it a bounded reconnect ending on "Lost the connection to your NAS" (it reconnected for
+//     failed start, and after it a bounded reconnect ending on "Lost the connection" (it reconnected for
 //     96 s, re-encoded, and blamed the conversion).
 // U5  an unreadable finished file: "Can’t play this file" with Choose another version, no Try again.
 // U8  a saved point under 10 s starts at the beginning, with no "Resumed at 0:00".
@@ -231,13 +231,13 @@ test('U4. segments that never arrive before the first frame end on “Couldn’t
   }
   assert.ok(!t.requests.some((r) => /force=true/.test(r.path)), `re-encoded: ${t.requests.map((r) => r.path).join(' ')}`);
   assert.deepEqual(t.card(), { title: 'Couldn’t start playing',
-    text: 'This device couldn’t load the stream from your NAS. Check your connection (a VPN or a content filter can block it), then try again.',
+    text: 'This device couldn’t load the stream from your library. Check your connection (a VPN or a content filter can block it), then try again.',
     buttons: ['Try again', 'Close'] });
   assert.equal(t.requests.length, 3, 'three starts in all');
   assert.ok(t.elapsed() < 80000, `${t.elapsed()} ms`);
 });
 
-test('U4. after the first frame: bounded reconnects, then “Lost the connection to your NAS” with where it stopped', async () => {
+test('U4. after the first frame: bounded reconnects, then “Lost the connection” with where it stopped', async () => {
   const t = player({ watchdog: true });
   await t.open();
   await t.answer();
@@ -250,8 +250,8 @@ test('U4. after the first frame: bounded reconnects, then “Lost the connection
     await t.advance(2000);
   }
   assert.ok(!t.requests.some((r) => /force=true/.test(r.path)), 'converting can’t bring the network back');
-  assert.deepEqual(t.card(), { title: 'Lost the connection to your NAS',
-    text: 'This device couldn’t reach your NAS. The film stopped at 0:20. Check your connection, then try again.', buttons: ['Try again', 'Close'] });
+  assert.deepEqual(t.card(), { title: 'Lost the connection',
+    text: 'This device couldn’t reach your library. The film stopped at 0:20. Check your connection, then try again.', buttons: ['Try again', 'Close'] });
   assert.ok(t.requests.length >= 5, `${t.requests.length} sessions: it reconnected first`);
   assert.ok(t.elapsed() >= 45000 && t.elapsed() < 200000, `${t.elapsed()} ms`);
 });
@@ -266,7 +266,7 @@ test('U4. after the first frame, a NAS that stops answering (/hls fails) and an 
     for (const r of gone.requests) if (!r.answered) { r.answered = true; r.reject(Object.assign(new Error('offline'), { status: 0 })); }
     await gone.advance(5000, { answer: false });
   }
-  assert.equal(gone.card()?.title, 'Lost the connection to your NAS');
+  assert.equal(gone.card()?.title, 'Lost the connection');
   assert.match(gone.card().text, /stopped at 1:15/);
   const refused = player({ playlist: statsAre({ ok: false, status: 404 }) });
   await refused.open();
@@ -277,7 +277,7 @@ test('U4. after the first frame, a NAS that stops answering (/hls fails) and an 
     if (c && !c.raised) { c.raised = true; c.raise({ fatal: true, type: 'networkError', details: 'fragLoadError', response: { code: 404 } }); }
     await refused.advance(5000);
   }
-  assert.deepEqual(refused.card(), { title: 'Your NAS stopped sending the film',
+  assert.deepEqual(refused.card(), { title: 'Your library stopped sending the film',
     text: 'It answered with an error (404) each time this device asked for more. The film stopped at 0:05. Try again, or come back to it later.',
     buttons: ['Try again', 'Close'] });
 });
@@ -301,7 +301,7 @@ test('U4. a reconnect that plays starts the count afresh; a downloading file kee
     await dl.advance(16000);
   }
   assert.equal(dl.alert(), undefined, 'no dead end while the download is still coming');
-  assert.match(dl.note(), /^Stuck: your NAS is taking too long to send the stream \(\d+ tries\)\. Still trying…/);
+  assert.match(dl.note(), /^Stuck: your library is taking too long to send the stream \(\d+ tries\)\. Still trying…/);
   assert.ok(!dl.requests.some((r) => /force=true/.test(r.path)));
 });
 
@@ -573,7 +573,7 @@ test('R7. the wait’s live region is in the page, empty, before its first words
   tell('HD · 1.2 MB/s · 12% of the opening');
   assert.equal(tell.region.textContent, 'HD · 1.2 MB/s · 12% of the opening');
   // pressPlay puts the region into the wait's body with the detail line, not later (when the words are already there).
-  assert.match(between('const tell = prepAnnouncer(', 'preloadPlayerEngine();'), /caption, meter, detail, tell\.region, other\]/);
+  assert.match(between('const tell = prepAnnouncer(', 'preloadPlayerEngine();'), /caption, meter, fold, tell\.region, other\]/);
   const key = (s) => vm.runInContext(`prepNewsKey(${JSON.stringify(s)})`, ctx);
   // Day 27 (F4, review n3): the line no longer says "copy 1 is slow, 150 KB/s" / "was slow; 800 KB/s now" (its replace
   // went with those words). Two copies racing read "2 copies at once", whatever their speeds.

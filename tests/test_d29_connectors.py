@@ -503,7 +503,7 @@ def test_a_logo_asked_at_800_gets_200_and_any_picture_its_nearest_made_width(aut
             await task
 
     first = authed.get("/api/entertainment/art", params={"u": logo, "w": 800}, follow_redirects=False)
-    assert first.status_code == 307 and first.headers["location"] == logo  # before this change: 422
+    assert first.status_code == 307 and first.headers["location"] == f"{IMG}w500/logo.png"  # was 422; day 33: not the original
     authed.portal.call(settled)
     made = authed.get("/api/entertainment/art", params={"u": logo, "w": 800})
     assert made.status_code == 200 and made.headers["content-type"] == "image/webp" and made.content.endswith(b"800")

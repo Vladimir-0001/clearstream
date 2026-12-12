@@ -24,6 +24,7 @@ from tests.test_d27_race import (  # noqa: F401 - _quick (autouse): the day-27 r
     _quick,
     _releases,
     _until,
+    install_race_clock,
 )
 from tests.test_local_index import net  # noqa: F401 - the local-index fixture
 
@@ -66,12 +67,13 @@ def _offered(client, own: str) -> dict[str, Any] | None:
     return row if (row or {}).get("stream") and row["stream"]["ready"] else None
 
 
-def test_a_press_s_own_copy_listed_late_is_never_hidden(net, fake_qbit) -> None:  # noqa: F811
+def test_a_press_s_own_copy_listed_late_is_never_hidden(net, fake_qbit, monkeypatch) -> None:  # noqa: F811
     """The desk's MAJOR. The press's own copy is listed nowhere for 11 s after its add (the engine lists it late); an
     unwoken race then had no copy left to judge, and once the copy came back ready its row still had no ``stream``
     ("Downloading…") until the page's own 45 s swap. Round 5: the press's own copy is never dropped from its race, so
     it is judged when it comes back and plays at its opening. (This test's lazy rule waits 30 s; production's 8 s
     wake is in tests/test_d28_race_r5.py, the desk's BLOCKER.)"""
+    clock = install_race_clock(monkeypatch, fake_qbit)
     fake_qbit.busy(1)  # the list isn't empty meanwhile (a family download)
     releases = _releases(net.client)
     by_tier = {r["tier"]: _hash(r) for r in releases}
@@ -79,11 +81,15 @@ def test_a_press_s_own_copy_listed_late_is_never_hidden(net, fake_qbit) -> None:
     for t in by_tier.values():
         fake_qbit.speed[t], fake_qbit.peers[t] = 8 * MB, 3
     own = _press(net.client, fake_qbit, releases[0])
-    deadline = time.monotonic() + 11.0  # past the 10 s an unlisted race copy is taken for removed (UNLISTED_SECONDS)
-    while time.monotonic() < deadline:  # the page's wait, asking as Play does, while the copy is listed nowhere
+    # Past UNLISTED_SECONDS (and round 4's 10 s), asking as Play does while the copy is listed nowhere.
+    steps = int(max(11.0, race.UNLISTED_SECONDS + 1.0) / 0.5) + 1
+    for _ in range(steps):
         _ask(net.client, own)
+        clock.advance(0.5)
     fake_qbit.hide.clear()  # the engine lists it now
-    row = _until(lambda: _offered(net.client, own))
+    assert _until(lambda: fake_qbit.torrents.get(own, {}).get("state") in {"downloading", "forcedDL"},
+                  step=0.02, then=fake_qbit._settle)
+    row = _until(lambda: (clock.advance(0.5), _offered(net.client, own))[1], step=0.02)
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{own}.mkv"), "its own copy plays at its opening"
     assert len(fake_qbit.added_links) == 1, "and nothing was raced for it"
 
@@ -153,15 +159,18 @@ def test_guard_a_weak_warm_at_the_press_wakes_the_race_at_once(net, fake_qbit, m
     assert woke and woke[0].why == "held" and round(woke[0].after_s * 1000) < 5000, woke
 
 
-def test_guard_an_ordinary_press_is_not_weak(net, fake_qbit, caplog) -> None:  # noqa: F811
+def test_guard_an_ordinary_press_is_not_weak(net, fake_qbit, monkeypatch, caplog) -> None:  # noqa: F811
     """Guard (passes before): without the greedy layer's signal, the same press doesn't wake the race."""
+    clock = install_race_clock(monkeypatch, fake_qbit)
     caplog.set_level(logging.INFO, logger="app.race")
     releases = _releases(net.client)
     for r in releases:
         fake_qbit.speed[_hash(r)], fake_qbit.peers[_hash(r)] = 0.5 * MB, 3
     own = _press(net.client, fake_qbit, releases[0])
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
+    assert _until(lambda: fake_qbit.torrents.get(own, {}).get("state") in {"downloading", "forcedDL"},
+                  step=0.02, then=fake_qbit._settle)
+    for _ in range(7):
         _ask(net.client, own)
+        clock.advance(0.5)
     assert len(fake_qbit.added_links) == 1
     assert not [r for r in caplog.records if r.getMessage() == "race woken"]

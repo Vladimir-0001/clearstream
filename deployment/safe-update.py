@@ -59,7 +59,18 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-KEEP = 2  # rollback tags and database snapshots kept
+KEEP = 2  # rollback tags and database snapshots kept (snapshots: all of them under the legal hold)
+
+# Legal hold (docs/SECURITY.md "Legal hold mode"): on the host the hold is on while this marker file exists (or
+# CLEARSTREAM_LEGAL_HOLD is set, as in the app). Lifting it renames the marker; nothing is deleted to lift it.
+LEGAL_HOLD_MARKER = Path(os.environ.get("CLEARSTREAM_LEGAL_HOLD_MARKER",
+                                        Path.home() / ".local/state/clearstream/legal-hold/ACTIVE"))
+
+
+def legal_hold() -> bool:
+    if os.environ.get("CLEARSTREAM_LEGAL_HOLD", "").strip().lower() in {"1", "true", "yes", "on", "y", "t"}:
+        return True
+    return LEGAL_HOLD_MARKER.is_file()
 HEALTH_WAIT = 180.0  # seconds for the new container's healthcheck to say healthy
 SMOKE_WINDOW = 60.0  # seconds after it started that its log must stay free of tracebacks ("the first minute")
 POLL = 3.0
@@ -135,7 +146,8 @@ finally:
 os.chmod(part, 0o600)
 os.replace(part, dest)
 shape = re.compile(r"clearstream\.sqlite3\.before-update-\d{8}T\d{6}Z")
-for old in sorted(f for f in os.listdir(DATA) if shape.fullmatch(f) and f not in needed)[:-keep]:
+olds = sorted(f for f in os.listdir(DATA) if shape.fullmatch(f) and f not in needed)
+for old in olds[:-keep] if keep > 0 else []:  # keep 0: the legal hold (every snapshot stays)
     for f in (old, old + "-wal", old + "-shm", old + "-journal"):
         if os.path.exists(os.path.join(DATA, f)):
             os.remove(os.path.join(DATA, f))
@@ -486,7 +498,8 @@ class Install:
         """The database copied beside it; the newest KEEP stay, and (S7) the copy an undo still needs."""
         name = f"{SNAPSHOT}{time.strftime(STAMP, time.gmtime(now))}"
         needed = [s for s in [(keep or {}).get("snapshot", "")] if SNAPSHOT_RE.fullmatch(s)]
-        out = self.run(["docker", "exec", cid, "python", "-c", SNAPSHOT_SCRIPT, name, str(KEEP), *needed], "exec")
+        keep = 0 if legal_hold() else KEEP  # the legal hold keeps every snapshot
+        out = self.run(["docker", "exec", cid, "python", "-c", SNAPSHOT_SCRIPT, name, str(keep), *needed], "exec")
         try:
             return {**json.loads(out.strip().splitlines()[-1]), "at": now}  # type: ignore[no-any-return]
         except (ValueError, IndexError):

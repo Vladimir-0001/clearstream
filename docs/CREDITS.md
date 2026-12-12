@@ -104,6 +104,17 @@ white bar, and finds 60 s ± 2 s.
 - **Over-picture credits** aren't detected; those shows keep the 20 s card.
 - **Post-credits scenes** after black credits are still offered as "Up next" at the credits; **Keep
   watching** keeps the episode going.
+  - **Version 4 (2026-12-08):** `find_card` now groups adjacent black-with-text runs separated by up to `GAP` (6 s)
+    while requiring actual credits-frame duration (`credits_s >= CARD_RUN` for short cards, `>= MIN_RUN / 2` for full
+    blocks) so multi-card credits ahead of a post-credits scene start at the first card without false-triggering on
+    isolated dark frames. When a long post-credits scene pushes a full credits block (`>= MIN_RUN`, `>= CARD_RUN` of
+    lettering frames) past `DENSE` (100 s), `find_post_credits` reuses the already-decoded keyframe pass frames (up to
+    `POST_CREDITS_LEFT` = 150 s before the end, never before 85% of runtime, zero extra ffmpeg I/O) without overwriting
+    an earlier dense `find_card` match. `GET /api/media/{id}/credits` checks `_still_downloading` first (clearing
+    `state._partial_known` immediately on completion), fails closed on qBittorrent timeout/error unless cleared as
+    finished, and uses live `path.stat()` when size or `mtime` changed since indexing so in-progress downloads never
+    poison `probe_cache`; the web player retries an inconclusive `/credits` answer near the end (`end - t < 300 s`, at
+    most every 60 s) and stops once a verdict (`start` or `"guess" in r`) arrives.
 - **Shows that are consistent but not black:** a per-show fallback could use the median credits length of the
   show's other episodes when one episode isn't detected. It isn't built: the files would have to be grouped by
   show first.

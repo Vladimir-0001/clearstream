@@ -18,8 +18,8 @@ const vm = require('node:vm');
 const harness = require('./player_harness.js');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'app.js'), 'utf8');
-const SLOW_ANSWER = 'Your NAS is taking a while to answer. Still loading…';
-const QUIET = 'Nothing is arriving from your NAS. Waiting for the connection…';
+const SLOW_ANSWER = 'Your library is slow to answer. Still loading…';
+const QUIET = 'Nothing is arriving. Waiting for the connection…';
 const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '').split(/\s+/).includes(name));
 
 // ---------- R1: the refill wait counts media fragments only
@@ -131,13 +131,13 @@ test('N2. S1 E4 still downloading (playable now): the Up next card says so with 
   assert.equal(t.played.length, 1, 'the end moves on to S1 E4 (pressPlay streams the download), as before day 15');
 });
 
-test('N2. S1 E4 not on the NAS: "S1 E4 isn’t on your NAS yet", on the card and at the end; only a tap fetches it', async () => {
+test('N2. S1 E4 not on the NAS: "S1 E4 isn’t in your library yet", on the card and at the end; only a tap fetches it', async () => {
   const t = await episode({ status: () => missing });
   await t.credits();
-  assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 isn’t on your NAS yet', go: true }, 'day 15: no tap at all');
+  assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 isn’t in your library yet', go: true }, 'day 15: no tap at all');
   await t.toEnd();
   assert.equal(t.played.length, 0, 'nothing is fetched by itself');
-  assert.equal(t.endNext(), 'S1 E4 isn’t on your NAS yet');
+  assert.equal(t.endNext(), 'S1 E4 isn’t in your library yet');
   // Keep watching still hides the card (the viewer's tap), and the words stay true at the end.
   const stay = byClass(t, 'upnext-stay');
   assert.equal(t.text(stay), 'Keep watching');
@@ -237,9 +237,10 @@ function cards() {
 
 test('L3. New episodes and Continue watching cards say "S1 E3", as the TV and Android apps do', () => {
   const { ctx, meta } = cards();
-  const fresh = ctx.newEpisodeCard({ title: 'Larkspur', season: 1, episode: 3, episode_title: 'Make the Unwilling Willing', media: { id: 3, mtime: 1 } });
+  // Day 32: the server words a New episodes card (one per show, FollowService.new_shows): "S1 E3 · title" for one episode.
+  const fresh = ctx.newEpisodeCard({ title: 'Larkspur', title_id: 'tt1', season: 1, episode: 3, episode_title: 'Make the Unwilling Willing', words: 'S1 E3 · Make the Unwilling Willing', media: { id: 3, mtime: 1 } });
   assert.equal(meta(fresh), 'S1 E3 · Make the Unwilling Willing', 'before: "S1 · E3 · Make the Unwilling Willing"');
-  assert.equal(fresh.attrs['aria-label'], 'Play Larkspur, S1 E3 · Make the Unwilling Willing');
+  assert.equal(fresh.attrs['aria-label'], 'Open Larkspur, S1 E3 · Make the Unwilling Willing');
   const resume = { position: 600, duration: 1800, display: { title: 'Larkspur', subtitle: 'S1 · E3 · Make the Unwilling Willing', kind: 'series' } };
   const going = ctx.libraryCard({ id: 3, kind: 'video', mtime: 1, title: 'Larkspur.S01E03.mkv' }, resume);
   assert.equal(meta(going), 'S1 E3 · Make the Unwilling Willing · 20 min left', 'before: the server\'s "S1 · E3 · …"');
@@ -290,12 +291,14 @@ test('G4. feed.asking(): the age of a fetch with no answer yet while a loader wa
   const got = f.feed.get(0, 'init'); await f.flush();
   assert.equal(f.feed.asking(), 5000, 'the picture waits: the fetch has had no answer for 5 s');
   f.answer(); await f.flush();
+  assert.equal((await got).byteLength, 10, 'init waiter resolves immediately on init arrival (Slice B P1-16)');
   assert.ok(f.asks[0] && /seg00000/.test(f.asks[0].url), 'then the fragment\'s media, its own fresh fetch');
+  const media = f.feed.get(0, 'media'); await f.flush();
   assert.equal(f.feed.asking(), 0, 'its headers came; the media was asked for just now');
   f.move(1000);
-  assert.equal(f.feed.asking(), 1000, 'the loader still waits (the feed hands over both halves together)');
+  assert.equal(f.feed.asking(), 1000, 'the media loader waits on the in-flight segment');
   f.answer(1000); await f.flush();
-  assert.equal((await got).byteLength, 10);
+  assert.equal((await media).byteLength, 1000);
   assert.equal(f.feed.asking(), 0, 'delivered: nobody waits, and the next fetch ahead says nothing');
   f.move(9000);
   assert.equal(f.feed.asking(), 0);
@@ -379,7 +382,7 @@ test('G4. a seek inside the feed\'s timeline that waits on a held fetch says so 
   assert.equal(t.note(), '', 'landed and playing: the words go');
 });
 
-test('G4. a dropped link (the fetch rejects): "Nothing is arriving from your NAS. Waiting for the connection…", gone at the next answer', async () => {
+test('G4. a dropped link (the fetch rejects): "Nothing is arriving. Waiting for the connection…", gone at the next answer', async () => {
   const t = await greedyPlayer();
   t.down(true);
   await t.fetchFrag(102).catch(() => {});

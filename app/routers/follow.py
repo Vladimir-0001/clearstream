@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Path, Response, status
 from pydantic import BaseModel, Field
 
+from app import ratings
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.follow import QUALITIES, follow_day, service
 
@@ -47,17 +48,25 @@ def _grab(g: dict[str, Any]) -> dict[str, Any]:
 def list_follows(state: StateDep, session: SessionDep) -> list[dict[str, Any]]:
     svc = service(state)
     grabs = svc.grabs()
-    return [_public(f, grabs) for f in svc.follows(session.username)]
+    # Day 36 review M3 (docs/PARENTAL.md): a person with a level sees no followed show above it (paused: app/follow.py)
+    mine = ratings.only(state, session.username, svc.follows(session.username), lambda f: f["title_id"])
+    return [_public(f, grabs) for f in mine]
 
 
 @router.get("/new")
-async def new_episodes(state: StateDep, session: SessionDep) -> list[dict[str, Any]]:
-    """Downloaded episodes of followed shows this account hasn't started (Home's "New episodes")."""
-    return await service(state).new_episodes(session.username)
+async def new_episodes(
+    state: StateDep, session: SessionDep, group: Literal["show"] | None = None,
+) -> list[dict[str, Any]]:
+    """Downloaded episodes of followed shows this account hasn't started. ``?group=show`` (Home's "New episodes"):
+    one entry per show instead, with the count and the first of them (``FollowService.new_shows``)."""
+    svc = service(state)
+    found = await (svc.new_episodes(session.username) if group is None else svc.new_shows(session.username))
+    return ratings.only(state, session.username, found, lambda e: e.get("title_id"))  # day 36 review M3
 
 
 @router.get("/{identity}")
 async def show(identity: TitleId, state: StateDep, session: SessionDep) -> dict[str, Any]:
+    ratings.require(state, session.username, identity)  # day 36 review M3: names the show and its episodes
     svc = service(state)
     row = await asyncio.to_thread(svc.get, session.username, identity)
     if row is None:
@@ -77,12 +86,14 @@ async def follow(identity: TitleId, body: FollowUpdate, state: StateDep, session
     if await asyncio.to_thread(svc.get, session.username, identity) is None and not body.attest_rights:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Confirm you have the right to download and share this show's episodes")
+    ratings.require(state, session.username, identity)  # day 36: no following (so no fetching) above the level
     title = await state.entertainment.detail("series", identity, account=session.username)  # PT-88
     return _public(await asyncio.to_thread(svc.follow, session.username, title, body.quality, body.max_bytes))
 
 
 @router.post("/{identity}/missing")
 def get_missing(identity: TitleId, state: StateDep, session: CsrfDep) -> dict[str, Any]:
+    ratings.require(state, session.username, identity)  # day 36 review M4: no back-catalog above the level
     svc = service(state)
     if not svc.get_missing(session.username, identity):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "You don't follow this show")

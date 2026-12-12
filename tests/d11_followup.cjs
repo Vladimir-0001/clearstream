@@ -18,7 +18,7 @@ const answering = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}
   start: +/start=([\d.]+)/.exec(r.path)[1], timeline: 'event' });
 const low = (r) => /[?&]quality=low(&|$)/.test(r.path);
 const NO_GPU = 'A lower quality of this film needs the graphics card, which isn’t available right now. This one keeps the original quality.';
-const ASKING = /^Your connection is slow\. Asking your NAS for a lower quality…$/;
+const ASKING = /^Slow connection — it’ll keep going in a moment\. Asking your library for a lower quality…$/; // day 32: the calm sentence first
 const SLOW = /^Your connection is slower than this film needs/;
 
 // Every api call the page makes (the harness answers them; this only records method and url).

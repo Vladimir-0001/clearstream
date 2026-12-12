@@ -1,7 +1,7 @@
 # GPU encoding (NVENC)
 
-Status: implemented and measured 2026-11-16. The deployment change is **prepared, not applied**:
-production keeps encoding on the CPU until the steps in [Deploy](#deploy) are run.
+Status: **live in production** (NVENC/CUDA enabled since Day 9, measured 2026-11-16 on the host's RTX 2080 SUPER).
+See [Deploy](#deploy) for the Compose and NVIDIA library copy setup used in production.
 
 ## Why
 
@@ -24,8 +24,8 @@ Code: `app/gpu.py` (detection, slots, fallback), `app/transcode.py` (`_video_arg
 
 | Encoder | Decode | Scale / 10→8-bit | Encode | Used for |
 | --- | --- | --- | --- | --- |
-| `cuda` | NVDEC (`-hwaccel cuda`, frames stay on the GPU) | `scale_cuda …:format=nv12` | `h264_nvenc` | HEVC 8/10-bit, H.264 8-bit, VP9, MPEG-2 |
-| `nvenc` | CPU | CPU (`scale`, `-pix_fmt yuv420p`) | `h264_nvenc` | sources NVDEC cannot decode: AV1 (Turing), 10-bit/4:2:2 H.264, MPEG-4 Part 2, … |
+| `cuda` | NVDEC (`-hwaccel cuda`, frames stay on the GPU) | `scale_cuda …:format=nv12` | `h264_nvenc` | HEVC 8/10-bit, H.264 8-bit, VP9, AV1 (when `detect()` proves hardware AV1 NVDEC), MPEG-2 |
+| `nvenc` | CPU | CPU (`scale`, `-pix_fmt yuv420p`) | `h264_nvenc` | sources NVDEC cannot decode on the host card (e.g., AV1 on Turing / Debian FFmpeg 5.1, 10-bit/4:2:2 H.264, MPEG-4 Part 2) |
 | `cpu` | CPU | CPU | `libx264` | no GPU, GPU busy or failed, `CLEARSTREAM_GPU=off` |
 
 Copied video (remux, HEVC to Apple clients, the keyframe-joined VOD path) never touches the GPU;
@@ -39,9 +39,11 @@ device or driver is present. It:
 1. skips everything if `CLEARSTREAM_GPU=off`, ffmpeg is missing or `/dev/nvidiactl` does not exist;
 2. encodes 0.5 s of video with `h264_nvenc` and the **session options** (`-preset p6 -tune hq -rc vbr -cq …
    -bf 0 -forced-idr 1`), so a driver too old for them fails here and not at Play;
-3. encodes a 10-bit HEVC sample with `hevc_nvenc`, then decodes it with NVDEC and converts it with
-   `scale_cuda` back into `h264_nvenc`. That proves the whole `cuda` path, and it also compiles
-   `scale_cuda`'s kernels into `CUDA_CACHE_PATH` before the first viewer needs them.
+3. encodes a 10-bit HEVC sample with `hevc_nvenc` (falling back to an 8-bit `h264_nvenc` sample on cards without
+   10-bit HEVC encode so NVDEC detection is not gated on `hevc_nvenc`), then decodes it with NVDEC and converts it
+   with `scale_cuda` back into `h264_nvenc`, and probes a tiny 1-frame AV1 IVF sample to gate `decode_av1` on actual
+   hardware AV1 NVDEC support. That proves the whole `cuda` path, and it also compiles `scale_cuda`'s kernels into
+   `CUDA_CACHE_PATH` before the first viewer needs them.
 
 Detection starts in the background on the first `transcode.probe` (the library warm-up probes files at
 startup), so in practice it has finished before anyone presses Play. A conversion that arrives while it is
@@ -121,7 +123,7 @@ Both: High profile, level 4.1, 8-bit 4:2:0, forced keyframes as above, audio unc
 | `CLEARSTREAM_GPU` | `auto` | `auto`: use the GPU when the startup test encode passes. `off`: always libx264. |
 | `CLEARSTREAM_GPU_DECODE` | `auto` | `off`: decode on the CPU, encode on the GPU (skips the `cuda` encoder). |
 | `CLEARSTREAM_GPU_MAX_SESSIONS` | `4` | Concurrent GPU encodes; more sessions use the CPU. |
-| `CUDA_CACHE_PATH` | `$TMPDIR/clearstream-cuda-cache` | Compiled CUDA kernels. Compose sets `/cache/cuda` so they survive restarts. |
+| `CUDA_CACHE_PATH` | `<data_dir>/cuda-cache` (fallback `$TMPDIR/clearstream-cuda-cache`) | Compiled CUDA kernels. Persists across container recreates in `data_dir` (or Compose's `/cache/cuda`), avoiding a ~3.5 s JIT recompile that can push startup past `READY_TIMEOUT` (5 s). |
 
 They are read from the environment in `app/gpu.py` (not `app/config.py`), so tests and tools can switch
 them without building a `Settings`. The test suite forces `CLEARSTREAM_GPU=off` (`tests/conftest.py`).
@@ -442,7 +444,7 @@ HDR film were clean at 4 with P1); it needs the 44-file sweep before it changes.
 
 ## Limitations and next steps
 
-- **Not deployed yet.** The production behaviour change waits for the integrator (steps above).
+- **Live in production since Day 9.** Production runs with the GPU Compose override and host driver copy from [Deploy](#deploy).
 - **HDR** sources are converted to 8-bit SDR without tone mapping, as on the CPU path before (washed-out
   colours on HDR10/Dolby Vision films). A GPU tone-mapping filter (`tonemap_opencl` or libplacebo) is a
   possible follow-up; Dolby Vision profile 5 needs its own handling either way.

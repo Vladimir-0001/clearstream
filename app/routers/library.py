@@ -15,7 +15,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app import grab, titleindex
+from app import family, freefilms, grab, ratings, titleindex
 from app.attribution import REMOVED_ACCOUNT, Attribution
 from app.deps import AdminCsrfDep, SessionDep, StateDep
 from app.entertainment import Title, name_has, near_name
@@ -64,7 +64,7 @@ def _now() -> float:  # the retry clock (a test's injected one)
 def _split_year(name: str) -> tuple[str, str]:
     """Title and release year. The year is the last plausible year before the release tags, so a
     number that belongs to the title stays in it: "Glass Meridian 2049 2017" → ("Glass Meridian 2049",
-    "2017"), "2001 A Space Odyssey 1968", "1917 2019", and "Glass Meridian 2049 1080p" (2049 is no
+    "2017"), "Silver Harbour 1968", "1917 2019", and "Glass Meridian 2049 1080p" (2049 is no
     release year yet)."""
     tags = QUALITY.search(name)
     head = name[: tags.start()] if tags else name
@@ -74,6 +74,14 @@ def _split_year(name: str) -> tuple[str, str]:
         return head[: years[-1].start()], years[-1].group()
     later = next((m for m in YEAR.finditer(name, len(head)) if int(m.group()) <= latest), None)
     return head, later.group() if later else ""
+
+
+def adult_files(rows: Collection[dict[str, Any]]) -> bool:
+    """Does any file's own name (its stem, or a folder holding it) mark itself adult? The cleaned name ends at the year,
+    so "Name.2010.XXX.1080p" reads "Name"; the rule reads each part whole (round 3 of #473). Part by part, so a
+    folder's name never stands before a file's "XXX" (the *xXx* films' rule reads a leading one as the title)."""
+    return any(family.adult_name(part) for r in rows
+               for part in (*PurePosixPath(r["rel_path"]).parts[:-1], PurePosixPath(r["rel_path"]).stem))
 
 
 def file_identity(row: dict[str, Any]) -> tuple[str, str, str]:
@@ -233,6 +241,9 @@ def split_unmatched(groups: dict[Any, dict[str, Any]]) -> dict[Any, dict[str, An
     return split
 
 
+OWNED_NAMES_FOR = 30.0  # day 34: owns_name's file names are read again after this many seconds
+
+
 def cached_titles(state: Any, account: str | None = None) -> list[Title]:
     """Every title in the metadata cache, from the catalog's in-memory index (blocking: call from a thread): the
     shared rows, and ``account``'s own for an answer that is only that member's (PT-88b). The Library listing, which
@@ -251,6 +262,22 @@ def cached_match(kind: str, name: str, year: str, cached: list[Title]) -> Title 
     return exact[0] if len(exact) == 1 else None
 
 
+def owns_name(state: Any, query: str) -> bool:
+    """Day 34 (blocking: call from a thread): whether a file on the NAS is named what was typed (3 letters or more, as
+    ``TitleIndex.owns``), read as the Library's own search reads a name (``name_has``), from the files alone, so a film
+    the catalog can't match counts and a read before the index has learnt the library does too. The catalog's respell
+    asks it (never respell a title you own). The names are read once per OWNED_NAMES_FOR seconds, not per group."""
+    if len(normalize(query).replace(" ", "")) < 3:
+        return False
+    cached = getattr(state, "_owned_names", None)
+    if cached is None or cached[0] <= time.monotonic():
+        with state.db.connect() as conn:
+            rows = conn.execute("SELECT rel_path, kind FROM media WHERE kind != 'audio'").fetchall()
+        cached = state._owned_names = (time.monotonic() + OWNED_NAMES_FOR,
+                                       tuple({file_identity({"rel_path": r[0], "kind": r[1]})[1] for r in rows}))
+    return any(name_has(query, name) for name in cached[1])
+
+
 async def resolve_title(state: Any, kind: str, name: str, year: str, cached: list[Title]) -> Title | None:
     if kind == "audio":
         return None
@@ -260,6 +287,20 @@ async def resolve_title(state: Any, kind: str, name: str, year: str, cached: lis
     retry = _retries(state)
     if key in retry and retry[key][0] > _now():
         return None  # the catalog failed this lookup moments ago: not asked again yet
+    if year and (film := freefilms.named(kind, name, year)) is not None:
+        # Day 34: a film on the free list is known by its id, though the catalog's search can't find a short film
+        # ("Sintel"): its title sheet, poster and plot are one detail lookup away, as the shelf's card already opens.
+        # Only with the year on the file (review of #473): "Night of the Living Dead.mkv" may be the remake, and a
+        # wrong title is stored for good; a yearless name keeps its named tile. Unanswered: the same backoff.
+        try:
+            title = await asyncio.wait_for(state.entertainment.detail(kind, film.imdb), LOOKUP_WAIT)
+        except (ProviderError, asyncio.TimeoutError):
+            failures = retry[key][1] + 1 if key in retry else 1
+            retry[key] = (_now() + min(RETRY_MAX, RETRY_FIRST * 2 ** (failures - 1)), failures)
+            return None
+        await asyncio.to_thread(state.db.set_setting, key, title.id)
+        retry.pop(key, None)
+        return title
     previous = await asyncio.to_thread(state.db.get_setting, key)
     if previous and previous.startswith("miss:") and float(previous[5:]) > time.time() - 3600:
         return None
@@ -478,6 +519,12 @@ def _took_part(username: str, digest: str, view: Any) -> bool:
 # the lookup (app.js LIBRARY_NEXTS_MS, day-16 review), so a slow catalog costs the Library at most this; past it a
 # show's ``resume`` is None after a finish, as before day 17, and the shelf still adds the card from /api/playback.
 LIBRARY_NEXT_WAIT_SECONDS = 1.0
+# #507 review m4 (docs/UI.md "Batch C", C1): Quick Play asks ``?q=`` on every typed pause, and each read was the whole
+# library build (a qBittorrent read, the grouping, the naming): production answered /api/library at p50 290 ms. Its
+# ``?typing=1&q=`` read reuses this account's own build for LIBRARY_Q_SECONDS, keyed by account, level and admin (never
+# shared: a member's titles, played marks and level filter are in it). Every other read builds afresh and refreshes it.
+LIBRARY_Q_SECONDS = 20.0
+LIBRARY_BUILDS = "_library_builds"  # state attribute: account -> (when, level, admin, build) (privacy_manifest.py)
 
 
 def finished_lately(local: list[dict[str, Any]]) -> bool:
@@ -605,6 +652,7 @@ async def collection(
     added_by: str = Query("", max_length=128, description="Only items downloaded by this account"),
     page: int = Query(1, ge=1, le=10000),
     page_size: int = Query(24, ge=1, le=100),
+    typing: bool = Query(False, description="Quick Play's typed search: may reuse a build LIBRARY_Q_SECONDS old"),
 ) -> dict[str, Any]:
     def read_rows() -> list[dict[str, Any]]:  # off the event loop (platform's event-loop lint)
         with state.db.connect() as conn:
@@ -618,6 +666,16 @@ async def collection(
                 )
             ]
 
+    admin = state.auth.is_admin(session.username)
+    level = ratings.level_of(state, session.username)
+    builds: dict[str, tuple[float, str, bool, tuple[Any, ...]]] | None = getattr(state, LIBRARY_BUILDS, None)
+    if builds is None:
+        builds = {}
+        setattr(state, LIBRARY_BUILDS, builds)
+    prior = builds.get(session.username)
+    if typing and q and prior and time.monotonic() - prior[0] < LIBRARY_Q_SECONDS and prior[1:3] == (level, admin):
+        return _answer(*prior[3], q=q, kind=kind, status=status, added_by=added_by, sort=sort, page=page,
+                       page_size=page_size)
     rows = await asyncio.to_thread(read_rows)
     cached = await asyncio.to_thread(cached_titles, state)
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -648,7 +706,6 @@ async def collection(
     # PT-71: the downloads, read once for every title, off the event loop (a path parse each: 1,200 took ~10 ms)
     fetching = await asyncio.to_thread(Fetching, torrents, state.settings.qbit_save_path)
     owners = await asyncio.to_thread(Attribution.load, state.db, fetching.known, state.settings.qbit_save_path)
-    admin = state.auth.is_admin(session.username)
 
     def shown(owner: str | None) -> str | None:
         # A member sees "you" for their own files and no other account's name (pentest PT-7, as member_view): this
@@ -765,13 +822,27 @@ async def collection(
                 "resume": resume,
                 "added_by": contributors,
                 "downloading": downloading,
+                # Day 34 (review of #473): a name the catalog has no title for passes no catalog adult rule; the name
+                # rule (family.adult_name), on the name and on every file's own name, marks it: the search index and
+                # Home's row leave it out, and a member never gets it at all (below).
+                "adult": not title and (family.adult_name(g["name"]) or adult_files(g["rows"])),
             }
         )
     if not torrents_error and named:
         # Day 24: the search box's local index learns the library: titles with a finished file, the same for every
         # account (a stalled qBittorrent lists files still coming as finished: not learnt from). Day 28: nor a read
         # whose lookups were still out, which would unflag the titles it couldn't name yet.
-        titleindex.of(state).library([g["title"] for g in items if g["title"] and g["files"]])
+        # Day 34: nor the ones the catalog has no title for, which the box lists and the respell never overrides.
+        titleindex.of(state).library([g["title"] for g in items if g["title"] and g["files"]],
+                                     [(g["key"], g["kind"], g["name"], g["year"]) for g in items
+                                      if not g["title"] and g["files"] and g["kind"] != "audio" and not g["adult"]])
+    if not admin:  # round 3 of #473: a member gets no flagged name, on any page (FAMILY-SAFE.md: never a member)
+        items = [g for g in items if not g["adult"]]
+    if ratings.restricted(state, session.username):
+        # Day 36 (docs/PARENTAL.md): a file whose title isn't matched has no rating: fail closed, like an unrated one
+        kept = [g for g in items if g["title"] and ratings.allowed(state, session.username, g["title"]["id"])]
+        ratings.counted("library", len(items) - len(kept))
+        items = kept
     if cleared:
         # Day-17 review (docs/SECURITY.md "PT-57"): the downloads folder's files qBittorrent just found in no unfinished
         # download, kept for a later stall (``media._keep_finished``: at most once a day a file, in the background)
@@ -795,6 +866,19 @@ async def collection(
         "contributors": sorted(u for u in {u for g in items for u in g["added_by"]} - {REMOVED_ACCOUNT}
                                if not PROBE_ACCOUNT.match(u)),
     }
+    build = (items, stats, errors, torrents_error, named)
+    now = time.monotonic()  # one entry an account, each gone LIBRARY_Q_SECONDS on: no cap, so none evicts another's
+    for name in [n for n, b in builds.items() if now - b[0] >= LIBRARY_Q_SECONDS]:
+        builds.pop(name, None)
+    builds[session.username] = (now, level, admin, build)
+    return _answer(*build, q=q, kind=kind, status=status, added_by=added_by, sort=sort, page=page,
+                   page_size=page_size)
+
+
+def _answer(items: list[dict[str, Any]], stats: dict[str, Any], errors: list[str], torrents_error: bool, named: bool,
+            *, q: str, kind: str | None, status: str, added_by: str, sort: str, page: int,
+            page_size: int) -> dict[str, Any]:
+    """One page of a library build, filtered and sorted (never changes the build, which a ``q`` read reuses)."""
     def wanted(g: dict[str, Any], named: Callable[[str, str], bool]) -> bool:
         return (
             (not kind or g["kind"] == kind)
@@ -832,6 +916,7 @@ async def collection(
 async def inventory(identity: str, state: StateDep, session: SessionDep) -> dict[str, Any]:
     if not re.fullmatch(r"tt\d{5,12}", identity):
         raise HTTPException(422, "Invalid series ID")
+    ratings.require(state, session.username, identity)  # day 36
     title = await state.entertainment.detail("series", identity, account=session.username)  # PT-88
     avail = await availability(state, title, set(), session.username)
     episodes = episode_inventory(title, avail["local"], avail["downloads"])

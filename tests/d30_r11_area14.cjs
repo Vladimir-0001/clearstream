@@ -22,6 +22,7 @@ const ANSWERS = {
   '/api/playback/next-up': [],
   '/api/entertainment/recommendations': { hero: null, for_you: [1, 2, 3, 4].map(pick), explore: [] },
   '/api/media/42/hls': () => new Promise(() => {}),
+  '/api/media/43/hls': () => new Promise(() => {}),
 };
 for (const id of [41, 42, 43, 44]) {
   ANSWERS[`/api/playback/${id}`] = (req) => { if (req.method !== 'GET') saved += 1; return { position: 600, duration: 6000, updated_at: now }; };
@@ -44,7 +45,9 @@ test('area 14: Escape from the player puts the focus back on the tile that opene
   const b = await launch({ answers: ANSWERS, viewport: { width: 1920, height: 1080 } });
   try {
     await home(b);
-    await b.waitFor((r) => document.querySelectorAll(`section.shelf[aria-label="${r}"] .card`).length === 4, { what: 'Continue watching' }, 'Continue watching');
+    // Batch C2 promotes Film 1 into .continuity-surface; Films 2..4 stay in Continue watching shelf (4 total).
+    await b.waitFor((r) => document.querySelectorAll('#continue-shelf .continuity-surface').length === 1
+      && document.querySelectorAll(`section.shelf[aria-label="${r}"] .card`).length === 3, { what: 'Continue watching' }, 'Continue watching');
     const tile = (await b.evaluate(cards, 'Continue watching'))[1];
     await b.evaluate((t) => { window.__tile = document.querySelector(`.card[aria-label="${t}"]`); window.__tile.focus(); }, tile);
     await b.key('Enter');
@@ -99,7 +102,9 @@ test('area 14: ↓ from Continue watching\'s second tile goes to For you\'s seco
   try {
     await home(b);
     await b.waitFor((r) => document.querySelectorAll(`section.shelf[aria-label="${r}"] .card`).length === 4, { what: 'For you' }, 'For you');
-    await b.waitFor((r) => document.querySelectorAll(`section.shelf[aria-label="${r}"] .card`).length === 4, { what: 'Continue watching' }, 'Continue watching');
+    // Batch C2 promotes Film 1 into .continuity-surface; Films 2..4 stay in Continue watching shelf (4 total).
+    await b.waitFor((r) => document.querySelectorAll('#continue-shelf .continuity-surface').length === 1
+      && document.querySelectorAll(`section.shelf[aria-label="${r}"] .card`).length === 3, { what: 'Continue watching' }, 'Continue watching');
     const [cw, fy] = [await b.evaluate(cards, 'Continue watching'), await b.evaluate(cards, 'For you')];
     await b.evaluate((t) => document.querySelector(`.card[aria-label="${t}"]`).focus(), cw[1]);
     await b.key('ArrowDown');
@@ -111,7 +116,7 @@ test('area 14: ↓ from Continue watching\'s second tile goes to For you\'s seco
   }
 });
 
-test('area 14: the avatar picker is one Tab stop, a radio group the arrows move through', { skip }, async () => {
+test('area 14: the 2-part avatar picker has one Tab stop per radio group and arrows move through icons and colors', { skip }, async () => {
   const b = await launch({ answers: ANSWERS, viewport: { width: 1920, height: 1080 } });
   try {
     await home(b);
@@ -119,15 +124,22 @@ test('area 14: the avatar picker is one Tab stop, a radio group the arrows move 
     await b.waitFor(() => document.querySelector('#account-menu').matches(':popover-open'), { what: 'the menu' });
     await b.click('#menu-avatar');
     await b.waitFor(() => document.querySelector('#avatar-pick').contains(document.activeElement), { what: 'the picker, focused' });
-    const group = await b.evaluate(() => ({ role: document.querySelector('#avatar-pick').getAttribute('role'),
-      radios: document.querySelectorAll('#avatar-pick [role=radio]').length, checked: document.querySelectorAll('#avatar-pick [aria-checked=true]').length,
-      stops: [...document.querySelectorAll('#avatar-pick button')].filter((n) => n.tabIndex >= 0).length }));
-    // Round 12: never picked, the face nearest the name's picture is the checked one (it was none).
-    assert.deepEqual(group, { role: 'radiogroup', radios: 32, checked: 1, stops: 1 }, 'before: a group of 32 buttons, 32 Tab stops');
+    const group = await b.evaluate(() => ({
+      role: document.querySelector('#avatar-pick').getAttribute('role'),
+      groups: document.querySelectorAll('#avatar-pick [role=radiogroup]').length,
+      faces: document.querySelectorAll('#avatar-pick .avatar-faces [role=radio]').length,
+      colors: document.querySelectorAll('#avatar-pick .avatar-colors [role=radio]').length,
+      checked: document.querySelectorAll('#avatar-pick [aria-checked=true]').length,
+      stops: [...document.querySelectorAll('#avatar-pick button')].filter((n) => n.tabIndex >= 0).length,
+    }));
+    assert.deepEqual(group, { role: 'group', groups: 2, faces: 12, colors: 8, checked: 2, stops: 2 }, '2 radiogroups (12 icons + 8 colors), 1 Tab stop each');
+    const before = await b.evaluate(focus);
     await b.key('ArrowRight');
-    assert.match(await b.evaluate(focus), /face 2|, /, 'the arrow moves to the next face');
+    assert.notEqual(await b.evaluate(focus), before, 'the arrow moves to the next icon');
     await b.key('Tab');
-    assert.equal(await b.evaluate(() => document.querySelector('#avatar-pick').contains(document.activeElement)), false, 'one Tab leaves the picker');
+    assert.equal(await b.evaluate(() => document.activeElement.closest('.avatar-colors') !== null), true, 'Tab moves to color swatches');
+    await b.key('Tab');
+    assert.equal(await b.evaluate(() => document.querySelector('#avatar-pick').contains(document.activeElement)), false, 'next Tab leaves the picker');
   } finally {
     await b.close();
   }

@@ -39,7 +39,7 @@ def downloading(mkv_client, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     pf = partial.PartialFile(HASH, 0, Path("/x.mkv"), 1 << 30, 0, 1 << 20)
     look: dict[str, Any] = {"pieces": [2] * 10 + [0] * 10, "torrents": [{"hash": HASH.upper(), "dlspeed": 850_000}]}
 
-    async def source(_state: Any, _path: Path, _row: Any) -> tuple[str, str, partial.PartialFile]:
+    async def source(_state: Any, _path: Path, _row: Any, *, playing: bool = True) -> tuple[str, str, partial.PartialFile]:
         return "http://127.0.0.1:1/gate", "gate-key-d21", pf
 
     class Pieces:
@@ -55,7 +55,9 @@ def downloading(mkv_client, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
             raise look["torrents"]
         return look["torrents"]
 
-    def readiness(pf: partial.PartialFile, pieces: list[int], speed: float | None = None) -> dict[str, Any]:
+    def readiness(pf: partial.PartialFile, pieces: list[int], speed: float | None = None, *, engine: bool = False,
+                  peers: int | None = None, seeds: int | None = None, warm_grace: bool = False,
+                  fast_speed: float | None = partial.SAME_SPEED) -> dict[str, Any]:
         return {"ready": True, "head_bytes": pf.size // 2, "head_fraction": 0.5, "index_ready": True,
                 "need_bytes": 1, "probe_ready": True}
 
@@ -223,15 +225,39 @@ def test_a_held_availability_ask_says_how_long_it_was_held(authed, upstream, acc
     upstream.routes["v3-cinemeta.strem.io/meta/movie/tt1375666.json"] = lambda r: httpx.Response(
         200, json=_meta("tt1375666", "Inception", "movie", "2010"))
     monkeypatch.setattr(watch, "HOLD_POLL", 0.1)
+    # Day 37 (flake team; CI 5389): "the work is the small part" compared wall times, and a stalled worker's 3.3 s
+    # outside the hold made the work the big part (4358 ms, 1091 held). Now the held time is checked against the
+    # holds themselves (what note_held was given), and the work against a known 1 s look inside the hold, which
+    # must never be counted as held: a stall anywhere only adds to the side it falls on.
+    noted: list[float] = []
+    real_note, real_hashes = watch.note_held, watch._real_hashes
+
+    def note(seconds: float) -> None:
+        noted.append(seconds)
+        real_note(seconds)
+
+    async def a_slow_look(*args: Any) -> Any:
+        if not looked:
+            looked.append(True)
+            await asyncio.sleep(1.0)  # work inside the hold, not held
+        return await real_hashes(*args)
+
+    looked: list[bool] = []
+    monkeypatch.setattr(watch, "note_held", note)
+    monkeypatch.setattr(watch, "_real_hashes", a_slow_look)
     first = authed.get(MOVIE).json()
     began = time.monotonic()
-    held = authed.get(MOVIE, params={"wait": 1.1, "since": first["version"]})
+    held = authed.get(MOVIE, params={"wait": 2.5, "since": first["version"]})
     took = time.monotonic() - began
-    assert held.status_code == 200 and held.json()["waited"] >= 1.0
+    assert held.status_code == 200 and held.json()["waited"] >= 2.4 and looked
     [quick, line] = _lines(access.records, MOVIE)[-2:]
     assert not hasattr(quick, "held_ms"), "an ask answered at once says nothing new"
-    assert 900 <= line.held_ms <= line.duration_ms <= took * 1000 + 50, (line.held_ms, line.duration_ms)
-    assert line.duration_ms - line.held_ms < line.duration_ms / 2, "the work is the small part"
+    assert noted and abs(line.held_ms - sum(noted) * 1000) <= 0.2, (line.held_ms, noted)
+    # #533 review: and what note_held gets is real sleep time. A sleep never returns early, so a stall can't break
+    # this; only the last may be shorter (min(HOLD_POLL, left)).
+    assert sum(noted) >= watch.HOLD_POLL * (len(noted) - 1), ("each hold is a whole sleep", noted)
+    assert line.held_ms <= line.duration_ms <= took * 1000 + 50, (line.held_ms, line.duration_ms)
+    assert line.duration_ms - line.held_ms >= 1000, "the look is work, never held"
     # The JSON line carries it next to duration_ms, for every reader (scripts/sandbox/gpugate.py reads neither).
     from app.logging_setup import JsonFormatter
 

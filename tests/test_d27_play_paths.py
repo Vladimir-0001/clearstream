@@ -244,7 +244,9 @@ def test_playback_info_resumes_only_for_a_player_whose_start_is_not_here(authed,
     async def pieces(info_hash: str, first_piece: int = 0, max_age: float = partial.PIECES_TTL) -> list[int]:
         return [partial.HAVE]
 
-    def readiness(pf: partial.PartialFile, got: list[int], speed: float | None = None) -> dict[str, Any]:
+    def readiness(pf: partial.PartialFile, got: list[int], speed: float | None = None, *, engine: bool = False,
+                  peers: int | None = None, seeds: int | None = None, warm_grace: bool = False,
+                  fast_speed: float | None = partial.SAME_SPEED) -> dict[str, Any]:
         return {"ready": head["ready"], "head_fraction": 0.4}
 
     monkeypatch.setattr(gate.pieces, "get", pieces)

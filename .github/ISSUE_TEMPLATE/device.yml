@@ -1,0 +1,61 @@
+name: A TV or device problem
+description: Something goes wrong on one TV, phone, streaming stick or app, but not elsewhere
+labels: ["device"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Device problems usually need the exact model to reproduce. Please don't post addresses, account names, tokens
+        or titles from your own library.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Which app or screen
+      options:
+        - Web browser
+        - iPhone or iPad
+        - Android phone or tablet
+        - Android TV, Google TV or Fire TV
+        - LG TV (webOS)
+        - Samsung TV (Tizen)
+        - Roku
+        - Windows, macOS or Linux desktop app
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Make, model and system version
+      placeholder: e.g. Samsung QN90B, Tizen 7.0 / iPhone 15, iOS 18.2 / Chrome 131 on Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and whether the same thing works on another screen.
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: How the device reaches your server
+      options:
+        - Same home network
+        - From outside the home (Cloudflare Tunnel, Tailscale)
+        - Not sure
+  - type: input
+    id: version
+    attributes:
+      label: Clearstream release or commit
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        On newer versions, Settings → About → **Report a problem**, pressed on the device that has the problem if it has a browser. It
+        adds the screen size and browser to the report (no titles, names or addresses). Optional.
+      render: text

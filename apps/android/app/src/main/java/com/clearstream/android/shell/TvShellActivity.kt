@@ -63,6 +63,17 @@ class TvShellActivity : Activity() {
     private lateinit var failureLine: TextView
     private lateinit var retry: Button
 
+    /** Day 34: every write to the TV provider on one thread, in the order the page asked (and after the one-time clear). */
+    private val provider = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** Queue a provider write; after onDestroy shut the executor down it is dropped, never thrown. */
+    private fun write(block: () -> Unit) {
+        try { provider.execute(block) } catch (_: java.util.concurrent.RejectedExecutionException) { /* the shell is gone */ }
+    }
+
+    /** The film a home-row press asked for, until the page is opened with it. */
+    private var pendingPlay: Long? = null
+
     private var custom: View? = null
     private var customDone: WebChromeClient.CustomViewCallback? = null
 
@@ -81,8 +92,9 @@ class TvShellActivity : Activity() {
         // native app: removed once.
         if (!prefs.getBoolean("watch_next_cleared", false)) {
             val app = applicationContext
-            Thread { WatchNext.clear(app); prefs.edit().putBoolean("watch_next_cleared", true).apply() }.start()
+            write { WatchNext.clear(app); prefs.edit().putBoolean("watch_next_cleared", true).apply() }
         }
+        pendingPlay = playIdOf(intent)
         val saved = prefs.getString("server", "") ?: ""
         if (saved.isEmpty()) showPrompt(ShellAddress.SUGGESTION, null) else open(saved)
     }
@@ -124,8 +136,31 @@ class TvShellActivity : Activity() {
         load.start(SystemClock.elapsedRealtime())
         main.removeCallbacks(watchdog)
         main.postDelayed(watchdog, ShellLoad.TIMEOUT_MS)
-        w.loadUrl(ShellAddress.appUrl(address))
+        w.loadUrl(ShellAddress.appUrl(address, pendingPlay))
+        pendingPlay = null
         w.requestFocus()
+    }
+
+    private fun playIdOf(intent: android.content.Intent?): Long? {
+        val uri = intent?.takeIf { it.action == android.content.Intent.ACTION_VIEW }?.data ?: return null
+        return HomeRow.playId(uri.scheme, uri.host, uri.pathSegments)
+    }
+
+    /** A press on the TV's home row while the shell is already open: the open page plays it, or loads with it. */
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val id = playIdOf(intent) ?: return
+        val w = web
+        if (server.isEmpty() || prompt.visibility == View.VISIBLE) return // the address is asked first; the row is pressed again
+        if (w != null && failure.visibility != View.VISIBLE && ShellAddress.onServer(w.url, server)) {
+            w.evaluateJavascript("(window.ClearstreamTv&&window.ClearstreamTv.play('$id'))===true") { answer ->
+                if (answer != "true") { pendingPlay = id; open(server) } // no TV page ready to take it: a page opened on it
+            }
+        } else {
+            pendingPlay = id
+            open(server)
+        }
     }
 
     private val watchdog = Runnable { if (load.overdue(SystemClock.elapsedRealtime())) fail(ShellAddress.notAnswering(server)) }
@@ -216,6 +251,29 @@ class TvShellActivity : Activity() {
             main.post { if (ShellAddress.onServer(web?.url, server)) finish() }
         }
 
+        /** Day 34: this person's Continue list (tv-web core.js watchNextJson) for the TV's home row; ignored unless built in. */
+        @JavascriptInterface
+        fun publishContinue(json: String?) {
+            if (!BuildConfig.HOME_ROW) return
+            main.post {
+                if (!ShellAddress.onServer(web?.url, server)) return@post
+                val entries = HomeRow.parse(json) ?: return@post
+                val app = applicationContext
+                write { WatchNext.sync(app, entries) }
+            }
+        }
+
+        /** Who's watching? is asked (or someone signed out): the last person's films leave the TV's home screen. */
+        @JavascriptInterface
+        fun clearContinue() {
+            if (!BuildConfig.HOME_ROW) return
+            main.post {
+                if (!ShellAddress.onServer(web?.url, server)) return@post
+                val app = applicationContext
+                write { WatchNext.sync(app, emptyList()) }
+            }
+        }
+
         @JavascriptInterface
         fun changeServer() {
             main.post { if (ShellAddress.onServer(web?.url, server)) askAgain() }
@@ -277,6 +335,7 @@ class TvShellActivity : Activity() {
         main.removeCallbacksAndMessages(null)
         web?.apply { root.removeView(this); destroy() }
         web = null
+        provider.shutdown() // writes already asked for still finish
         super.onDestroy()
     }
 

@@ -85,6 +85,13 @@ def episode_name(subtitle: str) -> str:
     return found.group(1) if found else ""
 
 
+def described_at(row: Any) -> float | None:
+    """When ``describe``'s kept answer for this row was made (time.monotonic), or None: none kept. Day 36 round 4: a
+    copy of it kept elsewhere ages from then, not from when it was copied."""
+    hit = _cache.get((int(row["id"]), str(row["rel_path"])))
+    return hit[0] if hit else None
+
+
 async def describe(state: Any, row: Any, cached: list[Title] | None = None) -> dict[str, Any]:
     """Display title, subtitle (year, or "S1 E2 · Episode title"; day 15, ``episode_short``) and catalog artwork for a
     media row."""
@@ -304,11 +311,11 @@ def catalog_names(state: Any, account: str | None = None) -> dict[str, list[Titl
     return names
 
 
-def download_title(name: str, catalog: dict[str, list[Title]] | None = None) -> str:
-    """display_title, with the catalog's own title when the cache knows exactly one title by that name (and year):
-    a member's "the -matrix 1999 1080p" download reads "The Matrix (1999)", as its title sheet does (day 1)."""
+def download_match(name: str, catalog: dict[str, list[Title]] | None = None) -> Title | None:
+    """The one catalog title a download's name (and year) names, else None (``download_title``; day 36: whose
+    rating a person with a level is checked against)."""
     if not name or not catalog:
-        return display_title(name)
+        return None
     head, year, label = _name_parts(name)
     candidates = [t for t in catalog.get(normalize(head), []) if not label or t.kind == "series"]
     target = _year(year)
@@ -317,13 +324,33 @@ def download_title(name: str, catalog: dict[str, list[Title]] | None = None) -> 
                  and abs(y - target) <= YEAR_SLACK]
         best = min((d for d, _ in dated), default=None)
         candidates = [t for d, t in dated if d == best]
-    if len({t.id for t in candidates}) != 1:
+    return candidates[0] if len({t.id for t in candidates}) == 1 else None
+
+
+def download_title(name: str, catalog: dict[str, list[Title]] | None = None) -> str:
+    """display_title, with the catalog's own title when the cache knows exactly one title by that name (and year):
+    a member's "the -matrix 1999 1080p" download reads "The Matrix (1999)", as its title sheet does (day 1)."""
+    title = download_match(name, catalog)
+    if title is None:
         return display_title(name)
-    title = candidates[0]
+    label = _name_parts(name)[2]
     if label:
         return f"{title.title} · {label}"
     shown = title.year[:4] if title.kind == "movie" else ""
     return f"{title.title} ({shown})" if shown else title.title
+
+
+def download_poster(name: str, catalog: dict[str, list[Title]] | None = None) -> str | None:
+    """Cached catalog poster URL for a download row, when uniquely matched, non-adult, and allowlisted."""
+    from app import family
+    from app.entertainment import artwork
+
+    if not name or family.adult(name):
+        return None
+    title = download_match(name, catalog)
+    if not title or title.adult:
+        return None
+    return artwork(title.poster)
 
 
 def library_files(db: Any, paths: set[str]) -> dict[str, list[int]]:

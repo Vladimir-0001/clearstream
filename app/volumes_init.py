@@ -43,6 +43,8 @@ FOLDERS: tuple[tuple[str, bool], ...] = (
     ("cache/clearstream", False),
     ("cache/jellyfin", False),
     # The connectors' secrets (docs/CONNECTORS.md "The files"): the app writes them, gluetun and the sidecars read.
+    # Day 32 (docs/FREE-FILMS.md): where the public-domain films fetched from the Internet Archive are kept.
+    ("data/free-films", False),
     ("data/secrets", True),
     ("data/secrets/access", True),
     ("data/secrets/access/vpn", True),

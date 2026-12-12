@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   BackHandler,
   Keyboard,
   KeyboardAvoidingView,
@@ -28,12 +29,25 @@ import { WebView } from "react-native-webview";
 import {
   backScript,
   canReload,
+  canWatchdogPing,
+  decideAppStateChange,
+  nextLastTrustedUrl,
+  nextLastTrustedUrlFromNav,
+  normalizeAppState,
   PageState,
-  Route,
-  navigationPolicy,
+  parsePong,
   parseServersAsk,
   parseState,
+  PING_WATCHDOG_MS,
+  pingScript,
+  recordRecoveryAttempt,
+  recoveryUrl,
+  resumeScript,
+  Route,
   routeScript,
+  ShellAppState,
+  suspendScript,
+  navigationPolicy,
   trailerFrame,
   trustedPage,
   unreachable,
@@ -77,6 +91,9 @@ const fileStore = (name: string): TextStore => ({
 const listStore = fileStore("clearstream-servers.json");
 const legacyStore = fileStore("clearstream-server.txt");
 // The build's own servers, if any (README "Connect the app to your server"): never in Git.
+// Day 34: the glass top bar runs under the status bar. Default off: a build sets EXPO_PUBLIC_GLASS_TOPBAR=1 to try it (not
+// yet seen on a phone; docs/IPHONE-APP.md "Glass top bar"). Off (and on iPad or in landscape), the shell pads the top with a native band, as before.
+const GLASS_TOPBAR = process.env.EXPO_PUBLIC_GLASS_TOPBAR === "1";
 const PRESETS = parsePresets(process.env.EXPO_PUBLIC_DEFAULT_SERVERS);
 
 const INITIAL = {
@@ -110,30 +127,137 @@ function Shell({
   const [keyboard, setKeyboard] = useState(false);
   const [documentBack, setDocumentBack] = useState(false);
   const origin = server.origin;
-  const { bottom } = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const [sourceUri, setSourceUri] = useState<string>(origin + "/#/home");
+  const webSource = useMemo(() => ({ uri: sourceUri }), [sourceUri]);
+  const [webKey, setWebKey] = useState(0);
+  const { bottom, top } = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  // The web draws the glass bar on a portrait phone only (width <= 767, taller than wide); iPad and landscape keep the native band.
+  const glass = GLASS_TOPBAR && width < 768 && height > width;
+  const glassTop = glass ? top : 0;
   // The page runs to the bottom edge, under the floating dock; the bridge tells it the phone's home-indicator inset.
   const bridge = useMemo(
-    () => bridgeScript(origin, bottom, badge),
-    [origin, bottom, badge],
+    () => bridgeScript(origin, bottom, badge, glassTop),
+    [origin, bottom, badge, glassTop],
   );
   useEffect(() => {
     web.current?.injectJavaScript(
       `window.__clearView?.inset(${Number(bottom) || 0});true;`,
     );
   }, [bottom]);
+  useEffect(() => {
+    web.current?.injectJavaScript(
+      `window.__clearView?.top(${Number(glassTop) || 0});true;`,
+    );
+  }, [glassTop]);
   // The account menu's Servers label follows the saved servers (a badge added or removed) without reloading the page.
   useEffect(() => {
     web.current?.injectJavaScript(
       `window.__clearView?.servers(${JSON.stringify(serversLabel(badge))});true;`,
     );
   }, [badge]);
-  const currentUrl = useRef<string>(origin + "/");
+  const currentUrl = useRef<string>(origin + "/#/home");
+  const lastTrustedUrl = useRef<string>(origin + "/#/home");
+  const appState = useRef<ShellAppState>(
+    normalizeAppState(AppState.currentState),
+  );
+  const wasBackgrounded = useRef(appState.current === "background");
+  const pendingRecover = useRef(false);
+  const recoveryAttempts = useRef<number[]>([]);
+  const errorAutoRetried = useRef(false);
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const errorRef = useRef(error);
+  errorRef.current = error;
+  const authenticatedRef = useRef(page.authenticated);
+  authenticatedRef.current = page.authenticated;
+  const signInRef = useRef(page.signIn);
+  signInRef.current = page.signIn;
+  const pingSeq = useRef(0);
+  const pendingPingId = useRef<string | null>(null);
+  const pingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const resetPageState = () => {
+    authenticatedRef.current = false;
+    signInRef.current = false;
+    setPage(INITIAL);
+  };
+  const clearPingWatchdog = () => {
+    if (pingTimer.current) {
+      clearTimeout(pingTimer.current);
+      pingTimer.current = null;
+    }
+    pendingPingId.current = null;
+  };
+  const reloadAtLastUrl = () => {
+    clearPingWatchdog();
+    const target = recoveryUrl(lastTrustedUrl.current, origin);
+    currentUrl.current = target;
+    loadingRef.current = true;
+    errorRef.current = false;
+    resetPageState();
+    setDocumentBack(false);
+    setError(false);
+    setLoading(true);
+    setSourceUri(target);
+    setWebKey((k) => k + 1);
+    setAudioModeAsync(AUDIO_MODE).catch(() => {});
+  };
+  const recoverWebView = () => {
+    clearPingWatchdog();
+    pendingRecover.current = false;
+    const decision = recordRecoveryAttempt(
+      recoveryAttempts.current,
+      Date.now(),
+    );
+    recoveryAttempts.current = decision.next;
+    if (!decision.allow) {
+      errorAutoRetried.current = true;
+      loadingRef.current = false;
+      errorRef.current = true;
+      resetPageState();
+      setLoading(false);
+      setError(true);
+      return;
+    }
+    reloadAtLastUrl();
+  };
+  const startPingWatchdog = () => {
+    clearPingWatchdog();
+    if (!web.current || !canWatchdogPing(currentUrl.current, origin)) return;
+    const id = `p${++pingSeq.current}`;
+    pendingPingId.current = id;
+    web.current.injectJavaScript(pingScript(origin, id));
+    pingTimer.current = setTimeout(() => {
+      if (pendingPingId.current !== id) return;
+      pendingPingId.current = null;
+      pingTimer.current = null;
+      if (
+        appState.current !== "active" ||
+        loadingRef.current ||
+        errorRef.current
+      )
+        return;
+      recoverWebView();
+    }, PING_WATCHDOG_MS);
+  };
+  const handleProcessTerminated = () => {
+    clearPingWatchdog();
+    resetPageState();
+    if (appState.current !== "active") {
+      pendingRecover.current = true;
+      loadingRef.current = false;
+      setLoading(false);
+      return;
+    }
+    recoverWebView();
+  };
+
   // The website's player is full-bleed; native header, tabs and status bar step aside for it.
   // There is no native player (docs/IPHONE-APP.md "The player"): the site's own player plays every film, so the only
   // controls on screen are the site's, never iOS's.
   const immersive = page.player && !error;
-  // Films play in landscape, as in native streaming apps; rotation is free again after closing.
+  // Films play in landscape, as in native streaming apps; rotation is free again after closing or unmount.
   const landscape = immersive && page.landscape;
   useEffect(() => {
     const change = landscape
@@ -141,6 +265,60 @@ function Shell({
       : ScreenOrientation.unlockAsync();
     change.catch(() => {});
   }, [landscape]);
+  useEffect(() => {
+    return () => {
+      ScreenOrientation.unlockAsync().catch(() => {});
+    };
+  }, []);
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (rawNext) => {
+      const prev = appState.current;
+      const next = normalizeAppState(rawNext);
+      appState.current = next;
+      const decision = decideAppStateChange(prev, next, {
+        pendingRecover: pendingRecover.current,
+        error: errorRef.current,
+        errorAutoRetried: errorAutoRetried.current,
+        loading: loadingRef.current,
+        wasBackgrounded: wasBackgrounded.current,
+      });
+      if (next === "background") wasBackgrounded.current = true;
+      else if (next === "active") wasBackgrounded.current = false;
+      if (decision.action === "suspend") {
+        clearPingWatchdog();
+        if (decision.resetErrorRetry) errorAutoRetried.current = false;
+        if (!errorRef.current) {
+          web.current?.injectJavaScript(suspendScript(origin));
+        }
+        return;
+      }
+      if (decision.action === "none") {
+        if (decision.resetErrorRetry) errorAutoRetried.current = false;
+        return;
+      }
+      // Returning to active: re-apply AVAudioSession mode so phone calls/Siri/lock never leave playback silent.
+      setAudioModeAsync(AUDIO_MODE).catch(() => {});
+      if (decision.recoverPending) {
+        recoverWebView();
+        return;
+      }
+      if (decision.retryError) {
+        errorAutoRetried.current = true;
+        reloadAtLastUrl();
+        return;
+      }
+      if (decision.notifyWeb) {
+        web.current?.injectJavaScript(resumeScript(origin));
+      }
+      if (decision.startWatchdog) {
+        startPingWatchdog();
+      }
+    });
+    return () => {
+      sub.remove();
+      clearPingWatchdog();
+    };
+  }, [origin]);
   const canBack =
     page.canBack || (!trustedPage(currentUrl.current, origin) && documentBack);
   const goBack = () => {
@@ -171,20 +349,23 @@ function Shell({
   useEffect(() => {
     if (!loading) return;
     const timer = setTimeout(() => {
+      loadingRef.current = false;
+      errorRef.current = true;
       setError(true);
       setLoading(false);
     }, 25000);
     return () => clearTimeout(timer);
-  }, [loading]);
+  }, [loading, webKey]);
   useEffect(() => {
     if (splashDone(loading, error)) SplashScreen.hideAsync().catch(() => {});
   }, [loading, error]);
   const reloadEnabled = canReload(page.modal, error);
   const retry = () => {
     if (!reloadEnabled) return;
-    setError(false);
-    setLoading(true);
-    web.current?.reload();
+    pendingRecover.current = false;
+    errorAutoRetried.current = false;
+    recoveryAttempts.current = [];
+    reloadAtLastUrl();
   };
   const down = unreachable(server, other);
   const external = (url: string) => {
@@ -208,7 +389,9 @@ function Shell({
   return (
     <SafeAreaView
       style={[s.root, immersive && s.immersive]}
-      edges={immersive ? [] : ["top", "left", "right"]}
+      edges={
+        immersive ? [] : glass ? ["left", "right"] : ["top", "left", "right"]
+      }
     >
       <StatusBar style="light" hidden={immersive} animated />
       <KeyboardAvoidingView
@@ -216,9 +399,10 @@ function Shell({
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <WebView<{}>
+          key={webKey}
           ref={web}
           style={s.web}
-          source={{ uri: origin + "/#/home" }}
+          source={webSource}
           originWhitelist={["*"]}
           onShouldStartLoadWithRequest={(request) => {
             const policy = navigationPolicy(request.url, origin);
@@ -238,21 +422,57 @@ function Shell({
           injectedJavaScript={bridge}
           injectedJavaScriptForMainFrameOnly
           onMessage={({ nativeEvent }) => {
+            const pong = parsePong(nativeEvent.data, nativeEvent.url, origin);
+            if (pong && pong === pendingPingId.current) {
+              clearPingWatchdog();
+              return;
+            }
             const next = parseState(nativeEvent.data, nativeEvent.url, origin);
-            if (next) return setPage(next);
+            if (next) {
+              authenticatedRef.current = next.authenticated;
+              signInRef.current = next.signIn;
+              lastTrustedUrl.current = nextLastTrustedUrl(
+                lastTrustedUrl.current,
+                next,
+                origin,
+              );
+              return setPage(next);
+            }
             if (parseServersAsk(nativeEvent.data, nativeEvent.url, origin))
               return onServers();
           }}
           onNavigationStateChange={(state) => {
             currentUrl.current = state.url;
+            lastTrustedUrl.current = nextLastTrustedUrlFromNav(
+              lastTrustedUrl.current,
+              state.url,
+              {
+                authenticated: authenticatedRef.current,
+                signIn: signInRef.current,
+              },
+              origin,
+            );
             setDocumentBack(state.canGoBack);
           }}
-          onLoadStart={() => {
+          onLoadStart={({ nativeEvent }) => {
+            if (nativeEvent?.url && trailerFrame(nativeEvent.url)) return;
+            clearPingWatchdog();
+            loadingRef.current = true;
+            errorRef.current = false;
+            resetPageState();
             setLoading(true);
             setError(false);
           }}
-          onLoadEnd={() => setLoading(false)}
+          onLoadEnd={() => {
+            loadingRef.current = false;
+            setLoading(false);
+            if (!errorRef.current) errorAutoRetried.current = false;
+          }}
           onError={() => {
+            clearPingWatchdog();
+            loadingRef.current = false;
+            errorRef.current = true;
+            resetPageState();
             setLoading(false);
             setError(true);
           }}
@@ -261,18 +481,16 @@ function Shell({
               nativeEvent.statusCode >= 400 &&
               trustedPage(nativeEvent.url, origin)
             ) {
+              clearPingWatchdog();
+              loadingRef.current = false;
+              errorRef.current = true;
+              resetPageState();
               setLoading(false);
               setError(true);
             }
           }}
-          onContentProcessDidTerminate={() => {
-            setLoading(false);
-            setError(true);
-          }}
-          onRenderProcessGone={() => {
-            setLoading(false);
-            setError(true);
-          }}
+          onContentProcessDidTerminate={handleProcessTerminated}
+          onRenderProcessGone={handleProcessTerminated}
           allowsInlineMediaPlayback
           allowsAirPlayForMediaPlayback
           allowsPictureInPictureMediaPlayback

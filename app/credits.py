@@ -31,9 +31,10 @@ from app import jobs
 
 log = logging.getLogger(__name__)
 
-VERSION = 3  # bump to detect every file again after a rule change
+VERSION = 4  # bump to detect every file again after a rule change
 # Day 24: found starts of these versions still stand (the new rule only answers where the keyframe pass found none).
 # Day 29: not version 2's: a start found after a studio logo is looked at again (``find_start``).
+# Day 36: not version 3's: multi-card credits before post-credits scenes were found late or missed (``find_card``).
 KEEP_FOUND = (1,)
 TAIL = 420.0  # seconds of the file's end that are sampled
 STEP = 2  # seconds between samples
@@ -50,6 +51,8 @@ DENSE_STEP = 1
 TEXT = 48  # a pixel this bright in a black frame is lettering: credits cards 68-89 at 64x36, a fade to black 0-2
 CARD_RUN = 5.0  # an opening card on black lasts this long at least (Mr Halfway: 6-22 s)...
 CARD_LEFT = 90.0  # ...and starts at most this long before the end (Mr Halfway: 56-70 s)
+POST_CREDITS_LEFT = 150.0  # a full (>= MIN_RUN) credits block may sit ahead of a post-credits scene up to here
+POST_CREDITS_FLOOR = 0.85  # ...never before 85% of runtime (app.js UP_NEXT_FLOOR / playback.py FINISH_FLOOR)
 GUESS = 78.0  # no credits found: the card is offered this long before the end, the median of 62 found (IQR 72-90 s)
 TIMEOUT = 600.0
 
@@ -70,22 +73,58 @@ def has_text(frame: bytes) -> bool:
     return any(v >= TEXT for v in frame)
 
 
-def find_card(flags: list[bool], texts: list[bool], first: float, duration: float,
-              step: float = DENSE_STEP) -> float | None:
-    """Where an opening card starts: the last run of credits frames, CARD_RUN or longer with lettering in it, that
-    starts within CARD_LEFT and at least END_LOGO before the end (credits over a picture follow it)."""
-    found, i = None, 0
-    while i < len(flags):
+def _blocks(flags: list[bool], texts: list[bool], first: float, step: float) -> list[tuple[float, float, float, float]]:
+    """Contiguous credits blocks ``(start_at, span_s, credits_s, text_s)`` joining runs separated by at most ``GAP``."""
+    out: list[tuple[float, float, float, float]] = []
+    i, n = 0, len(flags)
+    while i < n:
         if not flags[i]:
             i += 1
             continue
-        j = i
-        while j < len(flags) and flags[j]:
+        begin = end = i
+        gap, j = 0.0, i + 1
+        while j < n:
+            if flags[j]:
+                end, gap = j, 0.0
+            else:
+                gap += step
+                if gap > GAP:
+                    break
             j += 1
-        at = first + i * step
-        if (j - i) * step >= CARD_RUN and any(texts[i:j]) and END_LOGO <= duration - at <= CARD_LEFT:
+        credits_s = sum(1 for f in flags[begin:end + 1] if f) * step
+        text_s = sum(1 for f, t in zip(flags[begin:end + 1], texts[begin:end + 1], strict=True) if f and t) * step
+        out.append((first + begin * step, (end - begin + 1) * step, credits_s, text_s))
+        i = end + 1
+    return out
+
+
+def find_card(flags: list[bool], texts: list[bool], first: float, duration: float,
+              step: float = DENSE_STEP) -> float | None:
+    """Where an opening card or multi-card credits block starts: the last credits block with lettering (adjacent runs
+    within GAP joined so a 1-2 s transition between cards keeps the block's start), starting at least END_LOGO before
+    the end and within CARD_LEFT (or POST_CREDITS_LEFT / POST_CREDITS_FLOOR for a full >= MIN_RUN block)."""
+    max_full = min(POST_CREDITS_LEFT, duration * (1.0 - POST_CREDITS_FLOOR))
+    found = None
+    for at, span, credits_s, text_s in _blocks(flags, texts, first, step):
+        left = duration - at
+        if left < END_LOGO or text_s <= 0:
+            continue
+        if ((credits_s >= CARD_RUN and left <= CARD_LEFT)
+                or (span >= MIN_RUN and credits_s >= MIN_RUN / 2 and text_s >= CARD_RUN and left <= max_full)):
             found = at
-        i = j
+    return found
+
+
+def find_post_credits(flags: list[bool], texts: list[bool], first: float, duration: float,
+                      step: float = STEP) -> float | None:
+    """A full black-with-text credits block (>= MIN_RUN, >= MIN_RUN/2 credits frames, >= CARD_RUN of text frames)
+    ahead of a post-credits scene."""
+    max_full = min(POST_CREDITS_LEFT, duration * (1.0 - POST_CREDITS_FLOOR))
+    found = None
+    for at, span, credits_s, text_s in _blocks(flags, texts, first, step):
+        if (span >= MIN_RUN and credits_s >= MIN_RUN / 2 and text_s >= CARD_RUN
+                and END_LOGO <= duration - at <= max_full):
+            found = at
     return found
 
 
@@ -140,15 +179,24 @@ def _frames(path: Path, start: float, step: int, dense: bool, prefix: tuple[str,
 
 def detect(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> float | None:
     """Run the sampler (blocking). Raises on an ffmpeg failure or timeout: that is not a verdict."""
-    first = max(0.0, duration - TAIL)
-    start = find_start([is_credits_frame(f) for f in _frames(path, first, STEP, False, prefix)], first, duration)
+    kf_first = max(0.0, duration - TAIL)
+    kf_frames = _frames(path, kf_first, STEP, False, prefix)
+    kf_flags = [is_credits_frame(f) for f in kf_frames]
+    start = find_start(kf_flags, kf_first, duration)
     if start is not None:
         return start
     first = max(0.0, duration - DENSE)
     frames = _frames(path, first, DENSE_STEP, True, prefix)
     flags = [is_credits_frame(f) for f in frames]
     start = find_start(flags, first, duration, DENSE_STEP)
-    return start if start is not None else find_card(flags, [has_text(f) for f in frames], first, duration)
+    if start is not None:
+        return start
+    card = find_card(flags, [has_text(f) for f in frames], first, duration)
+    if card is None or card <= first + GAP:
+        post = find_post_credits(kf_flags, [has_text(f) for f in kf_frames], kf_first, duration)
+        if post is not None and (card is None or post < card):
+            return post
+    return card
 
 
 def _key(path: Path, stamp: tuple[int, float], version: int = VERSION) -> str:
@@ -181,7 +229,7 @@ def looked_at(db: Any, path: Path, stamp: tuple[int, float]) -> bool:
     if cached(db, path, stamp)[0]:
         return True
     with contextlib.suppress(Exception), db.connect() as conn:
-        keys = [_key(path, stamp, old) for old in KEEP_FOUND]
+        keys = [_key(path, stamp, old) for old in range(1, VERSION)]
         return conn.execute(f"SELECT 1 FROM probe_cache WHERE cache_key IN ({','.join('?' * len(keys))})",  # noqa: S608
                             keys).fetchone() is not None
     return False

@@ -189,6 +189,8 @@ class ArtSources:
         self.calls = {"tmdb": 0, "fanarttv": 0, "looks": 0}  # upstream calls made, for tests and logs
         self._tmdb_gap, self._fanart_gap = Gap(TMDB_GAP), Gap(FANART_GAP)
         self.changed: Callable[[str], None] | None = None  # identity -> drop parsed copies (``attach``)
+        # Day 36: (kind, id, TMDB's details, TMDB's id) -> keep the age rating they carry (``ratings.Ratings.take``)
+        self.rated: Callable[[str, str, dict[str, Any], int], Any] | None = None
         self.loaded = False
 
     # --- reading ------------------------------------------------------------------------------------------------
@@ -230,20 +232,38 @@ class ArtSources:
         body = answer.json()
         return body if isinstance(body, dict) else None
 
-    async def _tmdb(self, kind: str, identity: str) -> dict[str, Any] | None:
+    async def find(self, kind: str, identity: str) -> int | None:
+        """TMDB's id of this IMDb title, or None when it has none (404, or no result of the kind)."""
         key = self.store.value("tmdb", "api_key")
         found = await self._json("tmdb", f"{TMDB_API}/find/{identity}", {"api_key": key, "external_source": "imdb_id"})
         results = (found or {}).get("movie_results" if kind == "movie" else "tv_results") or []
         if not results or not isinstance(results[0], dict) or not isinstance(results[0].get("id"), int):
             return None
-        tmdb_id = results[0]["id"]
-        languages = ",".join(dict.fromkeys((self.language, "en", "null")))
+        return int(results[0]["id"])
+
+    async def details(self, kind: str, tmdb_id: int, extra: str,
+                      params: dict[str, str] | None = None) -> dict[str, Any] | None:
+        """One TMDB title with ``extra`` appended (``append_to_response``); None on 404."""
+        key = self.store.value("tmdb", "api_key")
         path = "movie" if kind == "movie" else "tv"
-        extra = "images" if kind == "movie" else "images,external_ids"
-        details = await self._json("tmdb", f"{TMDB_API}/{path}/{tmdb_id}",
-                                   {"api_key": key, "append_to_response": extra, "include_image_language": languages})
+        return await self._json("tmdb", f"{TMDB_API}/{path}/{tmdb_id}",
+                                {"api_key": key, "append_to_response": extra, **(params or {})})
+
+    async def _tmdb(self, kind: str, identity: str) -> dict[str, Any] | None:
+        key = self.store.value("tmdb", "api_key")
+        tmdb_id = await self.find(kind, identity)
+        if tmdb_id is None:
+            return None
+        languages = ",".join(dict.fromkeys((self.language, "en", "null")))
+        # Day 36 (docs/PARENTAL.md): the age rating rides on this call (``release_dates`` for a film,
+        # ``content_ratings``
+        # for a show), so a new title's rating costs no request of its own.
+        extra = "images,release_dates" if kind == "movie" else "images,external_ids,content_ratings"
+        details = await self.details(kind, tmdb_id, extra, {"include_image_language": languages})
         if details is None:
             return None
+        if self.rated is not None:
+            self.rated(kind, identity, details, tmdb_id)
         details["stills"] = {}
         if kind == "series":
             seasons = sorted({s.get("season_number") for s in details.get("seasons") or []
@@ -405,6 +425,9 @@ def of(state: Any) -> ArtSources:
         found.load()
         state._artsources = found
         attach(state, found)
+        from app import ratings
+
+        found.rated = ratings.of(state).take
     return found
 
 
@@ -476,7 +499,7 @@ async def sweep_titles(state: Any, sources: ArtSources) -> list[tuple[str, str]]
 async def run_forever(state: Any) -> None:
     """The sweep: a round every ROUND_EVERY seconds, while a connector is on. Then pre-encodes the picks it found
     into the household art folder (artwork.ArtCache.prewarm_household), so every member's first view is a hit."""
-    from app import artwork
+    from app import artwork, ratings
 
     await asyncio.sleep(FIRST_ROUND_AFTER)
     while True:
@@ -484,6 +507,7 @@ async def run_forever(state: Any) -> None:
             sources = await asyncio.to_thread(of, state) if getattr(state, "_artsources", None) is None else of(state)
             titles = await sweep_titles(state, sources)
             await sources.round(titles)
+            await ratings.of(state).round(sources, titles)  # day 36: the library's age ratings, a few a round
             artwork.prewarm_household(state, wanted_images(sources, titles[:PREWARM_TITLES]))
         except asyncio.CancelledError:
             raise

@@ -470,8 +470,8 @@ def test_a_pending_poll_in_a_stall_says_the_disk_is_busy_and_then_waits_on(authe
     # Was: 500 "database is locked" after the default lock wait.
     assert resp.status_code == 503, resp.text
     assert resp.headers["Retry-After"] == "5"
-    assert (resp.json()["detail"], resp.json()["reason"]) == ("Your NAS is busy writing to its disk. Try again in a "
-                                                             "moment.", "disk")
+    assert (resp.json()["detail"], resp.json()["reason"]) == (
+        "Your library is busy writing to its disk. Try again in a moment.", "disk")
     assert took < 1.2, took
     assert any(getattr(r, "kind", "") == "device-poll" for r in caplog.records)
     holder.join()

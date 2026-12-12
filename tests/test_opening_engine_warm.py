@@ -93,25 +93,46 @@ def _finished_warm(run: Any, film: Any) -> str:
 
 
 @needs_libtorrent
-def test_an_adopt_answers_at_once_and_the_tick_gives_the_finished_copy_a_fresh_handle(tmp_path: Path) -> None:
+def test_an_adopt_answers_at_once_and_the_tick_gives_the_finished_copy_a_fresh_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 5, the desk's M1: the adopt of a finished warm (its seeds dropped at "finished") answers without waiting
     for resume data, and the engine's own tick re-adds it from the first resume data naming the new save path, after
     which the one-seed swarm's seed is dialled again and the copy downloads whole. Before: the answer waited for resume
     data (0.5-1 s on top of the move wait) and swapped the handle inline, or gave up at 1 s with the old one."""
-    from opening_engine import engine as engine_mod
-
     with engine_swarm.swarm(tmp_path, [MiB, MiB // 2], rate=2 * MiB, name="Fresh.Film", piece=32 * KiB) as (
-            run, film, _seeder, _tracker):
+            run, film, seeder, _tracker):
         key = _finished_warm(run, film)
         entry = run.engine.entries[key]
         old = entry.handle
-        t0 = time.monotonic()
-        answer = run.engine.adopt_warm(key, str(run.downloads))
-        took = time.monotonic() - t0
-        assert answer["moved"] is True
-        assert entry.handle is old and took < engine_mod.ADOPT_MOVE_WAIT, \
-            f"answered in {took:.2f} s, before any fresh handle (the tick makes it)"
+        # Exercise the dropped-seeds fallback path (num_peers == 0 when adopt_warm runs, e.g. remote seeders
+        # disconnected at "finished"); the in-place keep-peers path is covered in tests/test_d36_neon_v2_slice2.py.
+        seeder.ses.pause()
+        until(lambda: entry.handle.status().num_peers == 0, 10, what="warm peers dropped")
+        # Day 35 (#479 CI 4538 attempt 3: "answered in 0.01 s, before any fresh handle"): the live tick thread could
+        # swap entry.handle right after adopt_warm requested resume data and before this thread read entry.handle.
+        # Gating _fresh proves both halves structurally: adopt_warm returns without calling or waiting on _fresh
+        # (entry.handle is still old), and once released the tick thread (not the caller) makes the fresh handle.
+        allow_fresh = threading.Event()
+        fresh_threads: list[threading.Thread] = []
+        orig_fresh = run.engine._fresh
+
+        def gated_fresh(*args: Any, **kwargs: Any) -> None:
+            fresh_threads.append(threading.current_thread())
+            assert allow_fresh.wait(30), "test never released _fresh"
+            orig_fresh(*args, **kwargs)
+
+        monkeypatch.setattr(run.engine, "_fresh", gated_fresh)
+        try:
+            answer = run.engine.adopt_warm(key, str(run.downloads))
+            assert answer["moved"] is True
+            assert entry.handle is old, "adopt_warm answered before any fresh handle (the tick makes it)"
+        finally:
+            seeder.ses.resume()
+            allow_fresh.set()
         until(lambda: entry.handle is not old, 10, what="the tick's fresh handle")
+        assert fresh_threads and all(t is not threading.current_thread() for t in fresh_threads), \
+            "the tick thread makes the fresh handle, not adopt_warm"
         assert not entry.fresh, "once"
         until(lambda: all(s == 2 for s in run.engine.piece_states(key)), 30, what="the adopted copy whole")
         assert len(run.engine.ses.get_torrents()) == 1, "one handle: the old one is gone"
@@ -300,8 +321,10 @@ def test_an_adopt_answered_too_late_leaves_the_press_s_copy_and_its_files_on_dis
                                          transport=httpx.MockTransport(fake.handler)),
                               DeadlineEngine(engine_swarm.TOKEN, socket=run.socket))
         router.opening.warms = True
+        # (day 37 round 3: the engine's adoption asks ``greedy._taken``, which reads the downloads folder, as
+        # production's settings carry it)
         settings = SimpleNamespace(greedy=True, qbit_automation=True, qbit_save_path=str(run.downloads),
-                                   qbit_category="c", greedy_warm_bytes=64 * KiB)
+                                   downloads_dir=run.downloads, qbit_category="c", greedy_warm_bytes=64 * KiB)
         layer = greedy.Greedy(SimpleNamespace(settings=settings, qbit=router))
         warm = greedy.Warm("member", ("movie", "tt1", None, None), "sheet", key, 0, time.monotonic(), time.monotonic(),
                            engine=True)
@@ -365,6 +388,48 @@ def test_an_adopt_never_replaces_a_file_already_in_the_save_path(tmp_path: Path)
         assert run.engine.entries[key].warm is not None and not run.engine.infos({key}, None), "still a warm"
 
 
+class _Copy:
+    """Day 37 round 4 (m3): another copy's handle as ``Engine._name_held`` reads it (its top name, its save path)."""
+
+    def __init__(self, name: str, save_path: str) -> None:
+        self.name, self.save_path = name, save_path
+
+    def torrent_file(self) -> Any:
+        return SimpleNamespace(files=lambda: SimpleNamespace(file_path=lambda _i: f"{self.name}/e01.mkv"))
+
+    def status(self) -> Any:
+        return SimpleNamespace(save_path=self.save_path, name=self.name)
+
+
+@needs_libtorrent
+@pytest.mark.parametrize("warm", [False, True])
+def test_an_adopt_is_refused_over_another_copy_of_its_name_and_never_over_a_warm_at_rest(tmp_path: Path,
+                                                                                       warm: bool) -> None:
+    """Day 37 round 4 (the desk's security review of #512 r3, m3): the engine's own same-name refusal, on real
+    libtorrent. Another copy of the warm's top name listed in the save path (its files maybe not written yet: none
+    are here, so the file check passes) refuses the adopt (409: the press adds afresh), the warm stays a warm. Another
+    warm of that name at rest in its own ``.cs-warm`` folder doesn't (r3 refused it: Major 1)."""
+    with engine_swarm.swarm(tmp_path, [MiB, MiB // 2], rate=512 * KiB, name="Named.Pack", piece=32 * KiB) as (
+            run, film, _seeder, _tracker):
+        key = _warm(run, film)
+        until(lambda: run.engine.files(key), 30, what="the metadata")
+        top = run.engine.files(key)[0]["name"].split("/")[0]
+        where = str(run.downloads / ".cs-warm" / "5") if warm else str(run.downloads)
+        other = SimpleNamespace(handle=_Copy(top, where), warm=object() if warm else None, save_path=where,
+                                adopted_to="", fresh="")
+        with run.engine.lock:  # (the stand-in is never seen by the engine's own ticks: the lock is held throughout)
+            run.engine.entries["f" * 40] = other
+            try:
+                if warm:
+                    run.engine.adopt_warm(key, str(run.downloads))
+                else:
+                    with pytest.raises(Conflict, match="same name"):
+                        run.engine.adopt_warm(key, str(run.downloads))
+            finally:
+                run.engine.entries.pop("f" * 40, None)
+        assert (run.engine.entries[key].warm is None) is warm, "adopted beside a warm at rest; else still a warm"
+
+
 @needs_libtorrent
 def test_a_warm_lives_only_in_the_warm_folder_and_only_so_many(tmp_path: Path, monkeypatch) -> None:
     """Round 2 (desk NITs): a warm saved anywhere but ``<downloads>/.cs-warm/`` is refused, and so is one past
@@ -389,8 +454,21 @@ def test_a_warm_is_never_a_completion_and_the_next_engine_start_removes_it_with_
         warm_dir = run.downloads / ".cs-warm" / "0"
         key = run.engine.add(torrent=None, magnet=film.magnet(), save_path=str(warm_dir), category="c", play=True,
                              warming=lease.Warm(until=1e12, bytes=64 * KiB))
-        until(lambda: (p := run.engine.piece_states(key)) and all(p[i] for i in (0, 1, 30, 31)), 30,
-              what="the warm's opening")
+        # Day 37 (flake team; CI 4707, 4711): the wait took a piece in libtorrent's download queue (1) as in, and
+        # libtorrent 2.0.11 reports a piece as had (2) once hashed from its store buffer, before the write reaches the
+        # file (Riptide's probe: piece 30 had, 20,480 of its bytes still zero). Either way Warm.Pack could be missing
+        # at the check below. The wait is now for the opening's own bytes in the file.
+        opening, pl = (0, 1, 30, 31), film.piece_length
+        source, first = film.files[0].read_bytes(), warm_dir / "Warm.Pack" / film.files[0].name
+
+        def opening_on_disk() -> bool:
+            p = run.engine.piece_states(key)
+            if not (p and all(p[i] == 2 for i in opening) and first.is_file()):
+                return False
+            with first.open("rb") as fh:
+                return all(fh.seek(i * pl) is not None and fh.read(pl) == source[i * pl:(i + 1) * pl] for i in opening)
+
+        until(opening_on_disk, 30, what="the warm's opening had and on disk")
         assert run.engine.entries[key].completion_on == 0, "its opening in is no completion: never handed over"
         assert (warm_dir / "Warm.Pack").is_dir() and run.engine.infos(set(), None) == []
         run.close()  # the engine stops (a redeploy); the swarm's own close later finds it closed

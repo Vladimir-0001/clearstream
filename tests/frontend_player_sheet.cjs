@@ -90,6 +90,7 @@ function context(dom, extra = {}) {
     closeSheet: () => calls.push(['closeSheet']),
     dropOverlay: (k) => calls.push(['drop', k]),
     loadContinue: () => calls.push(['loadContinue']),
+    loadNewEpisodes: () => calls.push(['loadNewEpisodes']),
     refreshAvailability: () => Promise.resolve(),
     setTimeout,
     ...extra,

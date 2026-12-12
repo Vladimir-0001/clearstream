@@ -8,6 +8,9 @@ ExecStart=/usr/bin/python3 -I %h/.config/clearstream/host-helper/clearstream_hel
 # The first-MB probe's doors (CLEARSTREAM_HELPER_PUBLIC_URL, CLEARSTREAM_HELPER_TAILNET_URL); install.sh makes a
 # template. Missing or empty: rule outside-access-slow measures nothing and never acts.
 EnvironmentFile=-%h/.config/clearstream/host-helper/doors.env
+# Day 37: the same settings file as the helper's unit (helper.env: kept by uninstall.sh; install.sh writes only the
+# VPN fixes' switch, on a yes; production has none), so the watchdog and the socket always see the same settings.
+EnvironmentFile=-%h/.config/clearstream/host-helper/helper.env
 # Above the longest action (the build-cache prune's 600 s) plus the measurements (desk review S1); the cool-down is
 # noted before acting anyway, so a run stopped here has still spent it.
 TimeoutStartSec=900

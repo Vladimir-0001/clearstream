@@ -357,12 +357,14 @@ function app({ inApp = true, hash = '', stored = {}, username = null, warm = tru
   const unlisten = (key) => (t, fn) => { listeners.all[key + t] = (listeners.all[key + t] || []).filter((f) => f !== fn); };
   const body = Object.assign(new El('body'), { dataset: {} });
   const ctx = vm.createContext({
+    AbortController, // #508: every boot check has its own
     state: { csrf: null, username, view: null, homeOwner: undefined },
     location: { hash }, localStorage: local, sessionStorage: session, Date: { now: () => NOW },
     history: { state: null, replaceState(state, _t, url) { this.state = state; ctx.location.hash = url; calls.replace.push(url); } },
     window: { scrollY: 0, addEventListener: listen('window:'), removeEventListener: unlisten('window:') },
     document: { hidden: false, body, addEventListener: listen(''), removeEventListener: unlisten(''),
       documentElement: { classList: { contains: (c) => c === 'warm' && warm } } },
+    hintContinue: () => {}, forgetNewEpisodes: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
     launchDone: () => { calls.launched = (calls.launched || 0) + 1; },
     navigator: { onLine: true },
     // The session check's surroundings (startApp): the real ones are tested in their own files.
@@ -525,7 +527,7 @@ test('a failed Home read takes the remembered row away; leaving Home keeps it ma
   assert.ok(!shelf.classList.contains('is-stale'));
   // loadHome: the server's hero and picks replace the remembered ones; a failure goes back to a cold start's states.
   const home = slice('async function loadHome(', '// "Ready to watch"');
-  assert.match(home, /shelves\.replaceChildren\(\.\.\.rows\);\n[^\n]*\n\s+\$\("#view-home"\)\.classList\.remove\("is-snapshot"\);\n\s+keepHomeSnapshot\(\{ hero: data\.hero \|\| null, picks: \{ for_you: data\.for_you\.slice\(0, SNAPSHOT_CARDS\)/);
+  assert.match(home, /shelves\.replaceChildren\(\.\.\.rows\);[\s\S]{0,600}?\$\("#view-home"\)\.classList\.remove\("is-snapshot"\);\s+keepHomeSnapshot\(\{ hero: data\.hero \|\| null, picks: \{ for_you: data\.for_you\.slice\(0, SNAPSHOT_CARDS\)/);
   assert.match(home, /if \(\$\("#view-home"\)\.classList\.contains\("is-snapshot"\)\) \{\n[^\n]*\n\s+\$\("#view-home"\)\.classList\.remove\("is-snapshot"\);\n\s+shelves\.replaceChildren\(\);\n\s+heroLoading\(\);/);
 });
 
@@ -690,7 +692,7 @@ test('a 502 while a deploy restarts the NAS: the splash says so, Try again asks 
   a.ctx.sessionAnswer = apiError(502);
   await a.ctx.startApp();
   assert.deepEqual(a.calls.auth, []);
-  assert.equal(reachNote(a).children[0].textContent, 'Can’t reach your NAS.');
+  assert.equal(reachNote(a).children[0].textContent, 'Can’t reach your library.');
   assert.equal(a.els['#boot'].querySelector('.boot-bar').hidden, true, 'no loading bar while nothing is loading');
   // Try again: the button says what is happening while the check is out.
   let answer;
@@ -718,9 +720,9 @@ test('a 502 while a deploy restarts the NAS: the splash says so, Try again asks 
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual([asked, a.calls.enter, reachNote(a)], [1, 1, null]);
   // The words follow the answer.
-  assert.equal(a.ctx.reachText(apiError(429)), 'Your NAS is busy.');
-  assert.equal(a.ctx.reachText(apiError(0), { onLine: true }), 'Can’t reach your NAS.');
-  assert.equal(a.ctx.reachText(apiError(500)), 'Your NAS couldn’t start the app.');
+  assert.equal(a.ctx.reachText(apiError(429)), 'Your library is busy.');
+  assert.equal(a.ctx.reachText(apiError(0), { onLine: true }), 'Can’t reach your library.');
+  assert.equal(a.ctx.reachText(apiError(500)), 'Your library couldn’t start the app.');
 });
 
 test('only a real "not signed in" answer shows sign-in and forgets the remembered Home', async () => {
@@ -770,10 +772,11 @@ test('day 18, PT-59: a Continue answer landing after a sign-out, or another sign
     const el = () => Object.assign(new El(), { value: '' });
     const own = a.ctx.$;
     Object.assign(a.ctx, { clearResponses: () => {}, stopDownloadsPolling: () => {}, closeMenu: () => {}, setChrome: () => {}, showLock: () => {},
+      accountTiles: () => {}, // day 32: the sign-in page's remembered-account tiles
       route: () => {}, // day 27 (PT-92): showAuth ends with route(), which, signed out, only clears the address
       typeaheadForget: new Set(), // day 23 review (B1): the search boxes' sign-out hook
       $: (sel, root) => own(sel, root) ?? el() });
-    Object.assign(a.ctx.state, { saved: new Map(), homeSeq: 0, browse: { seq: 0 } });
+    Object.assign(a.ctx.state, { saved: new Map(), homeSeq: 0, accounts: [], browse: { seq: 0 } });
     vm.runInContext(slice('function showAuth(', '// What the sign-in forms say'), a.ctx);
     a.ctx.showAuth();
   };

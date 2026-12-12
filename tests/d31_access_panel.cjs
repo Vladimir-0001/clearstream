@@ -79,3 +79,25 @@ test('an outside VPN: Test with another key, never Switch; Switch only for Clear
   const waiting = r.section('VPN for downloads').find((n) => n.tag === 'button' && n.textContent === 'Switch to Proton VPN');
   assert.ok(waiting && waiting.attrs.disabled !== undefined, 'disabled until this set-up passed');
 });
+
+test('#528 r2 follow-up 1: with the helper’s VPN switch off, the card says so, not “needs the host helper” or “couldn’t check”', async () => {
+  const off = 'Switching the VPN from here is turned off on this server, and so is the key check a WireGuard test needs. docs/CONNECTORS.md says how to turn them on.';
+  const doors = [card('cloudflare', { state: 'off', actions: ['connect'] }), card('tailscale', { state: 'off', actions: ['connect'] })];
+  let r = await render([...doors, card('vpn', { state: 'connected', candidate: { label: 'Proton VPN' }, test: null, key_unchecked: true,
+    can_test: false, can_switch: false, restarts: 'x', off })]);
+  let words = r.section('VPN for downloads').textContent;
+  assert.ok(words.includes(off));
+  assert.ok(!/need the host helper|Couldn’t check that this key/.test(words), words);
+  assert.ok(!r.buttons('VPN for downloads').some((b) => /Switch|Test/.test(b)));
+  // An OpenVPN set-up can still be tested (no key to check); Switch stays off and the card says why.
+  r = await render([...doors, card('vpn', { state: 'connected', candidate: { label: 'Proton VPN' }, test: null,
+    can_test: true, can_switch: false, restarts: 'x', off })]);
+  assert.deepEqual(r.buttons('VPN for downloads').filter((b) => /Switch|Test/.test(b)), ['Test connection']);
+  assert.ok(r.section('VPN for downloads').textContent.includes(off));
+  // A VPN set up outside keeps its own words.
+  r = await render([...doors, card('vpn', { state: 'outside', outside: true, candidate: { label: 'Proton VPN' }, test: null,
+    can_test: false, can_switch: false, restarts: 'x', off })]);
+  words = r.section('VPN for downloads').textContent;
+  assert.match(words, /won’t switch a VPN set up outside it/);
+  assert.ok(!words.includes(off));
+});

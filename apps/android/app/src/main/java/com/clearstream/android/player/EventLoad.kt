@@ -254,7 +254,7 @@ object EventEdge {
     fun motion(downloading: Downloading?, unknown: Boolean): String? {
         val speed = downloading?.speed
         return when {
-            unknown -> "Your NAS is slow to answer right now."
+            unknown -> "Your library is slow to answer right now."
             speed != null && speed > 0 || downloading?.arriving == true -> "The next part is still on its way."
             speed == 0.0 -> "Nothing is arriving right now."
             else -> null

@@ -103,7 +103,7 @@ class Day23GetPlayTest {
         assertEquals("Getting the last pieces the player needs…", GetPlay.status(row(fraction = 0.3, need = 16L * 1024 * 1024, opening = 99), null).step)
         assertEquals("Starting…", GetPlay.status(row(ready = true, fraction = 0.3), null).step)
         assertEquals("Nobody sharing this is connected right now…", GetPlay.status(row("stalled", connected = false, fraction = 0.01), null).step)
-        assertEquals("The NAS can’t reach anyone sharing files right now",
+        assertEquals("Your library can’t reach anyone sharing files right now",
             GetPlay.status(row("metadata", connected = false), null, GetPlay.Ctx(network = NetworkFacts(status = "firewalled", reachable = false))).step)
         assertEquals("Stuck: nobody sharing this copy can be reached",
             GetPlay.status(row("metadata", connected = false), null, GetPlay.Ctx(stuck = true)).step)
@@ -132,10 +132,10 @@ class Day23GetPlayTest {
     @Test fun whyACopyWasGivenUp() {
         assertEquals("nobody was sharing it (none found in 20 s)",
             GetPlay.swapReason(row("metadata", connected = false, phase = "error", dead = "no_peers", label = "Nobody is sharing this copy right now")))
-        assertEquals("the NAS couldn’t reach anyone sharing it (its download client is offline)",
+        assertEquals("your library couldn’t reach anyone sharing it (its download client is offline)",
             GetPlay.swapReason(row("metadata", connected = false, phase = "error", dead = "no_peers"), NetworkFacts(reachable = false)))
         assertEquals("its file details hadn’t arrived after 45 s", GetPlay.swapReason(row("metadata", phase = "preparing")))
-        assertEquals("it never showed up in the NAS’s downloads within 45 s", GetPlay.swapReason(null))
+        assertEquals("it never showed up in your library’s downloads within 45 s", GetPlay.swapReason(null))
         assertEquals("it was still too slow after 45 s (150 KB/s)", GetPlay.swapReason(row(speed = 150L * 1024)))
         assertEquals("12 s", GetPlay.age(12.4)); assertEquals("3 min", GetPlay.age(170.0)); assertEquals("2 h", GetPlay.age(7200.0))
     }
@@ -297,7 +297,7 @@ class Day23GetPlayTest {
     @Test fun aFullNasSaysSo() {
         val nas = FakeNas(rights = true)
         nas.addError = ApiException(507, "Not enough space")
-        assertEquals(GetPlayRun.Outcome.Fail("The NAS is full. Free some space in Downloads.", retry = false), press(nas))
+        assertEquals(GetPlayRun.Outcome.Fail("Your library is full. Free some space in Downloads.", retry = false), press(nas))
     }
 
     @Test fun nothingToGetSaysWhy() {

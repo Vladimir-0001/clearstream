@@ -209,7 +209,7 @@ test('R. U17-1: the lookup answers after askNext redrew the button: the newer bu
   await flush();
   // Round 11 area 11: drawn again, as the same button (its words and action change in place; it was a new one).
   assert.equal(p.main(), first, 'one button for the sheet');
-  assert.equal(p.hint(), 'S2 E5 isn’t on your NAS yet. Plays while it downloads.'); // day 28 words (docs/UI.md)
+  assert.equal(p.hint(), 'S2 E5 isn’t in your library yet. Plays while it downloads.'); // day 28 words (docs/UI.md)
   looked.resolve(nothing); // the first button's lookup: nothing to fetch
   await flush();
   console.log(`U17-1 order display→lookup: "${p.button()}" disabled=${p.main().disabled} / "${p.hint()}"`);
@@ -267,7 +267,7 @@ test('R. guard (favourite path): a copy on offer keeps Get & play, its wait unde
     if (order === 'lookup first') steps.reverse();
     for (const step of steps) { step(); await flush(); }
     assert.equal(p.button(), 'Get & play S2 E5', order);
-    assert.equal(p.hint(), 'S2 E5 isn’t on your NAS yet. Plays while it downloads.', order); // day 28 words
+    assert.equal(p.hint(), 'S2 E5 isn’t in your library yet. Plays while it downloads.', order); // day 28 words
     agree(p);
   }
 });

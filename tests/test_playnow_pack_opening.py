@@ -28,7 +28,7 @@ def test_a_pack_episode_streams_with_the_lowered_opening_and_says_how_much_it_ne
         show, fake_qbit, media_root, monkeypatch) -> None:  # noqa: F811
     asked: list[float | None] = []
 
-    async def opening(state, pf, speed=None, *, focus=False, username=None):
+    async def opening(state, pf, speed=None, *, focus=False, username=None, peers=None, seeds=None, carried=None):
         asked.append(speed)
         return {"ready": True, "head_fraction": 0.004, "head_bytes": 9 * 2**20, "need_bytes": 9 * 2**20,
                 "index_ready": True, "probe_ready": True}

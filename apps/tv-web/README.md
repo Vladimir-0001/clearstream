@@ -397,6 +397,17 @@ during runs). Screenshots are under
   cache (as in the web app); seeking there starts a new session.
 - Sign-in still means typing a password once (or every 12 hours without automatic sign-in).
 
+## Day 36: ratings on the TV
+
+The server now sends `certification` and `descriptors` on titles, idle slides and `/api/media/{id}/display`, `asks` on `GET /tv/people`, and takes `{id, password?}` on `POST /tv/switch`. The TV shows them with true words or no words: an unrated title shows nothing and no rating is ever invented.
+
+- **Title page**: a small rating badge sits by the year and runtime. The descriptors are in its `aria-label` only ("Rated PG-13: Violence, Language"). It is not focusable, so the D-pad order is unchanged.
+- **Rating card**: at the first `playing`, and again after a pause of more than 30 minutes, a card shows top-left under the film's heading (certification large, descriptors small) for about 4 s, then fades. It never pauses or delays playback, is not focusable and does not cover the controls (it sits below the heading; the player note moves down while it shows). Reduced motion: no fade. Skipped when unrated. If `/display` answers after playback has started, the card appears then.
+- **Who's watching? unlock**: a person with `asks` opens a "Enter the password or PIN to switch" screen that reuses the sign-in keyboard (PIN digits or the full administrator password, "Show what I type", Back erases first). The server's own `detail` is shown on 401, 403 and 429; a wrong key clears the field. People without `asks` switch as before.
+- **Refusals**: a 403 for a restricted person shows the server's plain-English words on opening a title, Play and Get & play.
+- **Tests**: `NODE_PATH=$HOME/.cache/clearstream-apps/tv-web/tools/node_modules node --test tests/ratings36.test.js` (22 render-style tests on the virtual clock). The whole suite and the ES2016 check run with the other tests in `tests/`.
+- **Not verified**: a real LG or Samsung TV (checked in desktop Chrome at 1920x1080 against a fake server only).
+
 ## Next steps
 
 1. Lead: schedule server request 1 (`/tv/` mount), then point a TV at the LAN address.

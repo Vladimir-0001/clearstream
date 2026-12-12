@@ -26,7 +26,10 @@ from app.routers import library, torrents
 from tests import test_local_index, test_watch_pack_episode
 from tests.test_d18_security import _magnet, _spy_deletes, _until, pack  # noqa: F401 - fixture
 from tests.test_d20_pt68 import _digest, _waiting
-from tests.test_library import seed_show
+try:
+    from tests.test_library import seed_show
+except ImportError:  # public export: private test tooling, see private_only.txt
+    seed_show = None
 from tests.test_library_pack_episode import E01, E02, _pack_fetching_episode_2, _show_item
 from tests.test_watch_member_view import _put
 

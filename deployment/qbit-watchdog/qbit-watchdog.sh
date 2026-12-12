@@ -23,12 +23,28 @@ TUNNEL_SETTLE=${TUNNEL_SETTLE:-60}
 TUNNEL_COOLDOWN=${TUNNEL_COOLDOWN:-300}
 # Any small page that answers over HTTPS from anywhere; fetched from inside qBittorrent's namespace (see below).
 EGRESS_URL=${EGRESS_URL:-https://1.1.1.1/cdn-cgi/trace}
+PROC_ROOT=${PROC_ROOT:-/proc}  # the host's /proc (tests point it at a fake one)
+VPN_INTERFACE=${VPN_INTERFACE:-tun0}  # Gluetun's VPN_INTERFACE, when an install renames it
 STATE=${STATE_DIR:-$HOME/.local/state/clearstream}/qbit-watchdog
 HERE=$(cd "$(dirname "$0")" && pwd)
 NODE=${NODE:-$HOME/.local/bin/node}
 mkdir -p "$STATE"
 log() { echo "qbit-watchdog: $*"; }
 alert() { "$NODE" "$HOME/<private checkout>" "$@" >/dev/null 2>&1 || true; }
+# Day 37 (b), one runner: where the host helper runs these rules itself (VPN fixes on), it touches helper-owns in
+# this folder every minute. Seeing it fresh, this timer marks deferred (so the helper knows it stood aside) and does
+# nothing else. Production's helper has the VPN fixes off, never writes helper-owns, and this timer runs as before.
+HELPER_FRESH=${HELPER_FRESH:-180}
+if [ -e "$STATE/helper-owns" ]; then
+  owned=$(stat -c %Y "$STATE/helper-owns" 2>/dev/null || echo 0)
+  age=$(( $(date +%s) - owned ))
+  if [ "$age" -ge 0 ] && [ "$age" -le "$HELPER_FRESH" ]; then
+    touch "$STATE/deferred"
+    echo 0 > "$STATE/bad"  # #541 review 4: no stale count when the helper hands back (Health reads it too)
+    log "the host helper runs this watchdog (helper-owns ${age}s old); standing aside"
+    exit 0
+  fi
+fi
 # #390 review S1: at most DAY_CAP restarts in any 24 h (a VPN flapping every few minutes would otherwise restart
 # qBittorrent hundreds of times a day); past it, one urgent alert and no more restarts until the count falls.
 DAY_CAP=${DAY_CAP:-6}
@@ -89,8 +105,21 @@ fi
 read -r conn dht wanting < <(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["conn"], d["dht"], d["wanting"])' "$probe")
 bad=$(cat "$STATE/bad" 2>/dev/null || echo 0)
 # Gluetun recreates tun0 on every reconnect, so its interface index identifies the tunnel (read-only, no Gluetun change).
+# Day 37: read from the host's /proc, never `docker exec` into Gluetun (#528 m1; the helper's vpn-storm signal does the
+# same): Gluetun's PID from docker inspect, /proc/PID/comm must be Gluetun's (a PID from another PID namespace, as under
+# Docker-in-Docker, reads as no tunnel), and /proc/PID/net/igmp lists its namespace's interfaces by index. The number is
+# the same one /sys/class/net/tun0/ifindex gave inside Gluetun (checked on production: 3), so the state files carry over.
 now=$(date +%s)
-tun=$(docker exec "$GLUETUN" cat /sys/class/net/tun0/ifindex 2>/dev/null || echo none)
+tun_index() {
+  local pid
+  pid=$(docker inspect -f '{{.State.Pid}}' "$GLUETUN" 2>/dev/null || true)
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || { echo none; return; }
+  case "$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null || true)" in gluetun*) ;; *) echo none; return ;; esac
+  [ -r "$PROC_ROOT/$pid/net/igmp" ] || { echo none; return; }
+  awk -v dev="$VPN_INTERFACE" '$2 == dev || $2 == dev ":" { print $1; found = 1; exit } END { if (!found) print "none" }' \
+    "$PROC_ROOT/$pid/net/igmp" 2>/dev/null || true  # #542 review 1: Gluetun gone mid-read must not fail the unit
+}
+tun=$(tun_index); tun=${tun:-none}
 # First run (a fresh install, or the state of an install before this rule): the tunnel already up is not new. The
 # install step seeds tun-handled the same way (docs/OPERATIONS.md "qBittorrent watchdog"); without it, the minute
 # after an install or deploy would count the current tunnel as a change and restart qBittorrent on one bad check.
@@ -130,5 +159,6 @@ if [ $((now - last)) -lt "$COOLDOWN" ]; then
 fi
 log "restarting $QBIT"
 if restart_qbit "The watchdog restarted qBittorrent: it had 0 DHT nodes and no connection while the VPN worked, so downloads were stuck. Gluetun untouched."; then
-  echo "$tun" > "$STATE/tun-handled"
+  # #542 review 2: never `none`, or the next real reading would count as a new tunnel
+  [ "$tun" = none ] || echo "$tun" > "$STATE/tun-handled"
 fi

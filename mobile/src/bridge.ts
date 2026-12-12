@@ -5,6 +5,7 @@ export function bridgeScript(
   origin: Origin,
   bottomInset = 0,
   badge: string | null = null,
+  topInset = 0,
 ): string {
   if (!isOrigin(origin)) throw new Error("Unknown server");
   return `(() => {
@@ -29,7 +30,8 @@ export function bridgeScript(
   const dialogs = () => [...document.querySelectorAll('dialog[open]')];
   const menuOpen = () => { try { return !!document.querySelector('[popover]:popover-open'); } catch (_) { return false; } };
   let lastMessage = '';
-  const send = () => { const message = JSON.stringify({type:'state',route:route(),canBack:index>0||dialogs().length>0,modal:dialogs().length>0,menu:menuOpen(),signIn:!!document.querySelector('.auth-view:not([hidden])'),player:!!document.querySelector('#player-dialog[open]'),landscape:!!document.querySelector('#player-dialog[open] .player-stage:not(.is-audio)'),authenticated:document.getElementById('appbar')?.hidden===false}); if(message!==lastMessage){lastMessage=message;window.ReactNativeWebView.postMessage(message);} };
+  const safeHash = () => { const h = location.hash || ''; return h.length <= 200 && JSON.stringify(h).length <= 240 ? h : '#/' + route(); };
+  const send = () => { const message = JSON.stringify({type:'state',route:route(),canBack:index>0||dialogs().length>0,modal:dialogs().length>0,menu:menuOpen(),signIn:!!document.querySelector('.auth-view:not([hidden])'),player:!!document.querySelector('#player-dialog[open]'),landscape:!!document.querySelector('#player-dialog[open] .player-stage:not(.is-audio)'),authenticated:document.getElementById('appbar')?.hidden===false,hash:safeHash()}); if(message!==lastMessage){lastMessage=message;window.ReactNativeWebView.postMessage(message);} };
   // The page is the site's own mobile web UI, untouched (docs/IPHONE-APP.md "No presentation overrides"): the app
   // changes no colour, size or spacing. It hides only the web's floating dock, which the shell replaces with the same
   // dock in native Liquid Glass (src/TabBar.tsx), and adds one item to the account menu. CSP style-src 'self' rejects
@@ -56,6 +58,14 @@ export function bridgeScript(
     if (missing > 0 && /^[0-9.]+px$/.test(base)) root.style.setProperty('--tabbar-h','calc('+base+' + '+missing+'px)');
   };
   window.addEventListener('resize',() => inset(nativeInset));
+  // Glass top bar (default off, EXPO_PUBLIC_GLASS_TOPBAR=1): the shell stops padding the status bar with a native band, so
+  // the web's glass bar and hero art run up to the top of the screen; the web pads its own bar by --app-safe-top instead
+  // (docs/UI.md "Day 34: the glass top bar"). Zero (the flag off) removes the property: the web is untouched.
+  const top = n => {
+    const root = document.documentElement;
+    if (Number.isFinite(n) && n > 0 && n < 100) root.style.setProperty('--app-safe-top', Math.round(n)+'px');
+    else root.style.removeProperty('--app-safe-top');
+  };
   // Servers: the saved servers live in the app, so the account menu (where the web keeps who you are) gets the item.
   const menu = document.getElementById('account-menu');
   if (menu && !document.getElementById('menu-servers')) {
@@ -69,9 +79,28 @@ export function bridgeScript(
   }
   // The label follows the saved servers without a reload (a server added or removed while the page stays open).
   const servers = text => { const t = document.getElementById('menu-servers')?.lastChild; if (t && t.nodeType === 3 && typeof text === 'string' && text.length < 64) t.nodeValue = text; };
+  const emit = name => {
+    try {
+      window.dispatchEvent(typeof CustomEvent === 'function' ? new CustomEvent(name) : new Event(name));
+    } catch (_) {}
+  };
   window.__clearView = {
     inset,
+    top,
     servers,
+    onResume() {
+      emit('clearstream:app-resume');
+      send();
+    },
+    onSuspend() {
+      emit('clearstream:app-suspend');
+    },
+    ping(id) {
+      if (typeof id !== 'string' || !id || id.length > 64) return;
+      try {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'pong', id }));
+      } catch (_) {}
+    },
     navigate(r) {
       if (!routes.includes(r) || dialogs().length) return;
       const browsing = v => v === 'movies' || v === 'series';
@@ -88,6 +117,7 @@ export function bridgeScript(
     }
   };
   inset(${JSON.stringify(Number(bottomInset) || 0)});
+  top(${JSON.stringify(Number(topInset) || 0)});
   window.addEventListener('popstate',syncHistory);
   window.addEventListener('hashchange',syncHistory);
   const observer = new MutationObserver(send);

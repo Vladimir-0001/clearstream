@@ -60,6 +60,12 @@ def test_a_hung_qbittorrent_does_not_hold_a_members_stream_of_a_finished_film(au
 
 
 def test_a_file_in_no_download_is_not_asked_about_again(authed, family, fake_qbit, monkeypatch) -> None:  # noqa: F811
+    from app.routers import media as media_router
+
+    # CI Turbo Slice 1: this test checks the ``_known_finished`` cache invariant, not the 0.5 s stall timeout
+    # (which the test above covers). Under parallel ARM load request #1 (login + torrents/info) could exceed
+    # 0.5 s, fall open via ``_hidden_in_stall`` without caching, and trigger a second qbit ask on request #2.
+    monkeypatch.setattr(media_router, "QBIT_WAIT_SECONDS", 5.0)
     state = authed.app.state.cs
     sita = _id(authed)
     calls = []

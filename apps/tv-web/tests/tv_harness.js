@@ -121,6 +121,7 @@ function fakeDocument() {
   document.createElementNS = (ns, tag) => new Node(document, tag, ns);
   document.createTextNode = (text) => new Text(document, text);
   document.documentElement = new Node(document, 'html');
+  document.head = document.documentElement.appendChild(new Node(document, 'head')); // day 34: the idle screen's files go here
   document.body = document.documentElement.appendChild(new Node(document, 'body'));
   const app = document.body.appendChild(new Node(document, 'div'));
   app.attrs.id = 'app';

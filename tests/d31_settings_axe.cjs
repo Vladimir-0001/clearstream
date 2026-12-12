@@ -2,8 +2,7 @@
 // Round 13, item 5 (docs/UI.md "Round 13: axe on Settings"): axe-core on every card Settings draws for the
 // administrator, settings.js's lazy cards (Language & subtitles, Devices, Services) and Connectors included, at a
 // laptop's and a phone's size. Serious and critical violations fail; the rest are listed in docs/UI.md. Colour contrast
-// is judged with the film grain and the page's glow off (axe can't read a colour through a background image; the
-// grain is an overlay that keeps black black). The caretaker card isn't on the default yet (its branch is open).
+// is judged with the page's glow and its grain off (axe can't read a colour through a background image). The caretaker card isn't on the default yet (its branch is open).
 // axe-core comes from AXE_CORE or a local npm/npx cache; without it the browser test is skipped (no new dependency).
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d31_settings_axe.cjs
 const { test } = require('node:test');
@@ -41,7 +40,7 @@ for (const [name, viewport, mobile] of [['a laptop', { width: 1280, height: 800 
       await b.waitFor(() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity), { what: 'the page settled' });
       await b.evaluate(fs.readFileSync(AXE, 'utf8'));
       const result = await b.evaluate(async () => {
-        document.documentElement.classList.remove('grain');
+        document.documentElement.style.setProperty('--grain', 'none');
         document.querySelector('#view-system').style.background = 'var(--bg)';
         const r = await axe.run(document.querySelector('#view-system'));
         return { passes: r.passes.length, bad: r.violations.filter((v) => ['serious', 'critical'].includes(v.impact))

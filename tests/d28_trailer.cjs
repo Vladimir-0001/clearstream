@@ -38,10 +38,11 @@ const gone = () => !document.querySelector('dialog.trailer') && !document.queryS
 test('the player address: YouTube’s privacy-enhanced embed of the server’s video, autoplaying inline', () => {
   const start = source.indexOf('const trailerSrc ='), end = source.indexOf('function openTrailer(', start);
   assert.ok(start >= 0 && end > start, 'trailerSrc (before day 28 the trailer was a plain link to youtube.com)');
-  const ctx = vm.createContext({});
+  const ctx = vm.createContext({ location: { origin: 'http://clearstream.test' }, encodeURIComponent });
   vm.runInContext(`${source.slice(start, end)}; this.trailerSrc = trailerSrc;`, ctx);
   assert.equal(ctx.trailerSrc(`https://www.youtube.com/watch?v=${YT}`),
-    `https://www.youtube-nocookie.com/embed/${YT}?autoplay=1&playsinline=1&rel=0&modestbranding=1`);
+    `https://www.youtube-nocookie.com/embed/${YT}?autoplay=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1` +
+    "&origin=http%3A%2F%2Fclearstream.test");
   // Anything else stays on its own host, which the page's CSP refuses to frame (tests/test_d28_trailers.py).
   assert.equal(new URL(ctx.trailerSrc('https://example.com/x')).host, 'example.com');
 });
@@ -60,7 +61,7 @@ test('Trailer plays in the app; ×, Esc, a tap outside and Back each remove the 
       };
       const got = await open();
       assert.deepEqual(got, {
-        src: `https://www.youtube-nocookie.com/embed/${YT}?autoplay=1&playsinline=1&rel=0&modestbranding=1`,
+        src: `https://www.youtube-nocookie.com/embed/${YT}?autoplay=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1&origin=http%3A%2F%2Fclearstream.test`,
         allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', referrer: 'strict-origin-when-cross-origin',
         sandbox: 'allow-scripts allow-same-origin allow-presentation allow-popups',
         link: TITLE.trailer, target: '_blank', // the fallback: YouTube itself, when the player is blocked or fails

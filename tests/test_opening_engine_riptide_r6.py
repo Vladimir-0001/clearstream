@@ -72,6 +72,7 @@ def test_the_blocks_are_counted_by_state_and_only_requested_ones_name_their_hold
 
 
 def test_the_line_has_numbers_and_a_hash_prefix_never_an_address_or_the_whole_hash():
+    # pragma: allowlist nextline secret
     key = "0d1e2f3a4b5c6d7e8f9011223344556677889900"
     counts, holders = held.blocks(_queue(), 12)
     peers = [(("203.0.113.9", 6881), 24_576), (("198.51.100.4", 51413), 4_194_304)]

@@ -40,7 +40,7 @@ test("the sign-in screen says why the approved code is slow, and signs in when t
   assert.equal(busy(), "", "pending: nothing more to say");
   await t.advance(3000);
   assert.equal(polls, 2);
-  assert.equal(busy(), "Your NAS is busy writing to its disk. This TV keeps checking…");
+  assert.equal(busy(), "Your library is busy writing to its disk. This TV keeps checking…");
   await t.advance(3000);
   assert.equal(polls, 3);
   assert.equal(t.screen(), "signin", "still waiting, still saying why");

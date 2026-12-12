@@ -24,12 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from app.db import Database
+from app.formats import MPEG_TS_SUFFIXES, VIDEO_MIME
 from app.paths import is_within
 
 log = logging.getLogger(__name__)
 
-VIDEO_EXT = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
-             ".mov": "video/quicktime", ".ogv": "video/ogg", ".avi": "video/x-msvideo"}
+VIDEO_EXT = VIDEO_MIME  # day 38: one list (app/formats.py); MPEG-TS was missing here only (#517 (a))
 AUDIO_EXT = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
              ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav"}
 POSTER_NAMES = ("poster", "folder", "cover")
@@ -39,6 +39,7 @@ MAX_DEPTH = 12
 # which most of the app and the tests import, never imports the caretaker (the CI test map counted every test as
 # reaching the caretaker, and every change ran the full tier).
 HOLD_FOLDER = ".clearstream-removed"
+WARM_FOLDER = ".cs-warm"  # greedy layer scratch folder (app/greedy.py FOLDER): never indexed into the library
 # Day 31 P0 (docs/LIBRARY-HEALTH.md "A missing drive never empties the library"): a scan never takes a root's rows
 # away because its drive is gone. Deleting a media row cascades to every account's resume point, track choice and
 # health row (db.py ON DELETE CASCADE), so a drive late at boot, whose mount point is an empty folder, would have
@@ -90,6 +91,87 @@ EXTRAS_FILE = re.compile(
     r"(?i)(?:^sample(?:$|-)|[ ._-]sample$|^outtakes?$|[ ._-]outtakes?$"
     r"|-(?:trailer|featurette|behindthescenes|deleted|deletedscene|interview|outtakes?|extra)$)"
 )
+
+
+# Day 38 follow-up to #543 (the desk review's Minor): .ts is TypeScript's extension too, so a .ts/.m2ts file is a video
+# only if its bytes are MPEG-TS: a run of TS_PACKETS_CHECKED sync bytes (0x47) 188 or 192 bytes apart (Blu-ray .m2ts;
+# either size under either extension, since renamed copies exist), starting anywhere in the first TS_BLOCK bytes the
+# way FFmpeg resyncs (a copy cut mid-packet still plays: the #548 review's Minor 1), and a film-sized file. Text can
+# line up a 'G' every 188 or 192 bytes too (a base64 trie, fixed-width lines: the ts-resync review's M1), so one of
+# the run's packet headers must look like TS: byte 1 (flags and the PID's high bits) a control byte (0x01-0x08,
+# 0x0E-0x1F: any PID of 0x100 and up, null packets' 0x1F) or byte 3 0x10-0x1F (payload only, not scrambled, as nearly
+# every video packet is). One raw ESC elsewhere in a bundle, or UTF-16 Cyrillic's 0x04 after each 'G\0', no longer
+# counts (#553 review, Minor 3). Byte 2 (the PID's low byte) can be anything, so it says nothing.
+TS_PACKET_SIZES = (188, 192)
+TS_SYNC = 0x47
+TS_PACKETS_CHECKED = 5
+TS_BLOCK = 4096  # disks and sparse files hold bytes in blocks: a download's missing bytes are whole zero blocks
+TS_MIN_BYTES = 64 * 1024  # a second of the smallest real TS is ~25 KB; every film is far past this
+TS_CONTROL = bytes([*range(0x01, 0x09), *range(0x0E, 0x20)])
+TS_PID_HIGH = frozenset(TS_CONTROL)  # header byte 1 of a PID 0x100 and up with no flags set, or a null packet
+TS_PAYLOAD_ONLY = range(0x10, 0x20)  # header byte 3 of a payload-only, unscrambled packet
+TS_ARRIVED_SYNCS = 2  # a run cut off by bytes still to come must already show this many syncs
+
+
+def _ts_run_pattern(packet: int) -> re.Pattern[bytes]:
+    """A run whose packet headers pass the rule above, as one regex, so the search returns the first run that passes,
+    not the first run: an M2TS's timestamps can line up 0x47 a packet apart, a false run 3 bytes before the real one
+    (#553 r4 review, Major). Nested, so each start walks its packets once: at each sync, either this header passes
+    and the rest only need syncs, or it doesn't and the next packet is asked the same."""
+    header = rb"(?:[\x01-\x08\x0e-\x1f]..|..[\x10-\x1f])"  # byte 1 or byte 3, see TS_PID_HIGH
+    last = TS_PACKETS_CHECKED - 1
+    rest = header  # the last packet: its header is the only one left to pass
+    for k in reversed(range(last)):
+        syncs = rb"(?:.{%d}G){%d}" % (packet - 1, last - k - 1)
+        rest = rb"(?:%s.{%d}G%s|.{%d}G%s)" % (header, packet - 4, syncs, packet - 1, rest)
+    return re.compile(b"G" + rest, re.S)
+
+
+# One regex per packet size finds the run in C: ~0.02 ms on typical files, ~1.6 ms on text with a 'G' at nearly every
+# offset (~2.6 ms with a zero tail, which also runs the arriving check). Loops in Python cost ~2.6 ms (every 'G', the
+# ts-resync review's m3) and ~6 ms (every failed run) on such text.
+TS_RUNS = tuple(_ts_run_pattern(packet) for packet in TS_PACKET_SIZES)
+
+
+def mpeg_ts(path: Path) -> bool | None:
+    """Whether a .ts/.m2ts file is MPEG-TS: True, False, or None when it can't tell yet. None is a download whose
+    opening hasn't arrived (its first block all zeros: a sparse or preallocated file, or an empty one), a run cut off
+    by bytes still to come (every missing place in the zero tail of what was read or past the end, with at least
+    TS_ARRIVED_SYNCS syncs already there: a first piece that ends a few hundred bytes in, #553 review's Minor 1), or a
+    whole run in a file still under the size rule. None is never cached as "not a video", so the file is looked at
+    again as it grows. A read that fails raises OSError: "unreadable" is not "still arriving" (#553 review, nit 1)."""
+    with path.open("rb") as f:
+        head = f.read(2 * TS_BLOCK)  # a run may start anywhere in the first block and reach into the second
+        size = os.fstat(f.fileno()).st_size
+    if not head[:TS_BLOCK].strip(b"\0"):
+        return None
+    if len(head.translate(None, TS_CONTROL)) == len(head):  # no control byte anywhere: text (a quick no)
+        return False
+    for packet, run in zip(TS_PACKET_SIZES, TS_RUNS, strict=True):
+        # starts that can finish a run, with room for the last packet's header
+        if run.search(head, 0, TS_BLOCK + packet * (TS_PACKETS_CHECKED - 1) + 4):
+            return size >= TS_MIN_BYTES or None
+    arrived = len(head.rstrip(b"\0"))  # past this, nothing was written yet (a zero tail) or there is no file yet
+    for packet in TS_PACKET_SIZES:
+        # starts whose run reaches past what arrived but has TS_ARRIVED_SYNCS places in it (a bounded few hundred)
+        lo = max(0, arrived - packet * (TS_PACKETS_CHECKED - 1))
+        hi = max(0, min(TS_BLOCK, arrived - packet * (TS_ARRIVED_SYNCS - 1)))  # >= 0: find counts back from the end
+        start = head.find(TS_SYNC, lo, hi)
+        while start >= 0:
+            seen = head[start:arrived:packet]
+            if not seen.strip(b"G") and _ts_headers(head, start, packet, len(seen)):
+                return None
+            start = head.find(TS_SYNC, start + 1, hi)
+    return False
+
+
+def _ts_headers(head: bytes, start: int, packet: int, count: int) -> bool:
+    """Whether any of a run's first ``count`` packet headers looks like TS (byte 1 or byte 3, see TS_PID_HIGH)."""
+    for i in range(start, start + packet * count, packet):
+        pid_high, flags = head[i + 1:i + 2], head[i + 3:i + 4]  # empty past what was read
+        if (pid_high and pid_high[0] in TS_PID_HIGH) or (flags and flags[0] in TS_PAYLOAD_ONLY):
+            return True
+    return False
 
 
 def classify(path: Path) -> tuple[str, str] | None:
@@ -160,6 +242,9 @@ class MediaIndexer:
         # be asked; app/main.py sets it. Unset (tests, a scan from the event loop): root 0 learns no new marker.
         self.marker_listed: Callable[[Path], bool | None] | None = None
         self.listeners: list[Callable[[], None]] = []  # called (from any thread) after files were added or changed
+        # A .ts/.m2ts file's verdict (``mpeg_ts``) by path, with the size and mtime it was read at: an unchanged file is
+        # not re-read every scan; a changed one (a download's bytes arriving) is. Only True/False are kept.
+        self._ts_verdicts: dict[Path, tuple[int, int, bool]] = {}
 
     def _changed(self) -> None:
         for listener in self.listeners:
@@ -183,6 +268,13 @@ class MediaIndexer:
         kind = classify(path)
         if kind is None or root_index >= len(self.roots):
             return False
+        if path.suffix.lower() in MPEG_TS_SUFFIXES:
+            try:
+                verdict = mpeg_ts(path)
+            except OSError:
+                verdict = None  # Play's own add: its stream reports a read error itself
+            if verdict is False:
+                return False  # "can't tell yet" is added: Play opening a download whose first bytes are still coming
         root_resolved = self.roots[root_index].resolve()
         if kind[0] == "video" and is_extra(path.resolve(), root_resolved):
             return False
@@ -191,15 +283,25 @@ class MediaIndexer:
             rel = path.resolve().relative_to(root_resolved).as_posix()
         except (OSError, ValueError):
             return False
-        if HOLD_FOLDER in rel.split("/"):
-            return False  # day 31: never a copy the caretaker set aside (round 4: only its folder; a download in
-            # a folder starting with a dot still plays while it downloads)
+        parts = rel.split("/")
+        if HOLD_FOLDER in parts or WARM_FOLDER in parts:
+            return False  # day 31: never caretaker's hold folder or greedy's .cs-warm scratch folder
         row = (root_index, rel, pretty_title(path), kind[0], kind[1], st.st_size, st.st_mtime,
                find_poster(path, root_resolved), time.time())
         with self.db.connect() as conn:
             conn.execute(UPSERT, row)
         self._changed()
         return True
+
+    def _ts_verdict(self, path: Path, st: os.stat_result, kept: dict[Path, tuple[int, int, bool]]) -> bool | None:
+        known = self._ts_verdicts.get(path)
+        if known is not None and known[:2] == (st.st_size, st.st_mtime_ns):
+            verdict: bool | None = known[2]
+        else:
+            verdict = mpeg_ts(path)
+        if verdict is not None:
+            kept[path] = (st.st_size, st.st_mtime_ns, verdict)
+        return verdict
 
     def scan(self) -> IndexStats:
         if not self._lock.acquire(blocking=False):
@@ -219,6 +321,8 @@ class MediaIndexer:
             unavailable: dict[int, str] = {}
             walk_failed: set[int] = set()
             unreadable: set[tuple[int, str]] = set()
+            ts_verdicts: dict[Path, tuple[int, int, bool]] = {}
+            arriving: set[int] = set()  # roots with a .ts the scan can't judge yet (still arriving)
             for root_index, root in enumerate(self.roots):
                 try:
                     there = root.is_dir()
@@ -251,15 +355,31 @@ class MediaIndexer:
                     kind = classify(path)
                     if kind is None or (kind[0] == "video" and is_extra(path, root_resolved)):
                         continue
-                    stats.scanned += 1
                     rel = path.relative_to(root_resolved).as_posix()
                     try:
                         st = path.stat()
                     except OSError:  # listed but unreadable (a bad sector): kept, not refreshed (the desk's review, S2)
+                        stats.scanned += 1
                         unreadable.add((root_index, rel))
                         continue
+                    if path.suffix.lower() in MPEG_TS_SUFFIXES:
+                        try:
+                            verdict = self._ts_verdict(path, st, ts_verdicts)
+                        except OSError:  # listed but its bytes can't be read: kept like a failed stat, not arriving
+                            stats.scanned += 1
+                            unreadable.add((root_index, rel))
+                            continue
+                        if verdict is False:
+                            continue  # TypeScript and the like: not a video (the #543 review's Minor)
+                        if verdict is None:  # can't tell yet: a row Play added is kept as it is, and none is added
+                            unreadable.add((root_index, rel))
+                            if st.st_size:  # an empty file is not a download on its way (#553 review, nit 1)
+                                arriving.add(root_index)
+                            continue
+                    stats.scanned += 1
                     rows.append((root_index, rel, pretty_title(path), kind[0], kind[1], st.st_size, st.st_mtime,
                                  find_poster(path, root_resolved), now))
+            self._ts_verdicts = ts_verdicts  # only this scan's files: a gone file's verdict goes with it
             # Write only what changed. Rewriting every row on each scan (scans run every minute or so while
             # downloads are being played) held the write lock long enough on a stalled disk to fail playback
             # saves and title checks with "database is locked" (seen in multi-viewer continuity tests).
@@ -271,7 +391,9 @@ class MediaIndexer:
                                           "poster_rel_path FROM media")
                 }
             seen = {(row[0], row[1]) for row in rows} | unreadable
-            found = {row[0] for row in rows}
+            # a root with a .ts still arriving is not empty (#548 review, Minor 3); files whose stat fails don't
+            # count, so a dying disk still says so (the ts-resync review's m2)
+            found = {row[0] for row in rows} | arriving
             had = {key[0] for key in existing}
             # #401 S6 (revised): a root with no files and no rows is just empty for now (a new downloads folder)
             self.empty_roots = {i for i in scanned_roots if i not in found and i not in had}

@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const { tv, film } = require("./tv_harness.js");
 const CS = require("../www/js/core.js");
 
-const SLOW = "Your NAS asked this screen to slow down. Going on in a moment…";
+const SLOW = "Your library asked this screen to slow down. Going on in a moment…";
 const startOf = (r) => +/start=([\d.]+)/.exec(r.query)[1];
 const limited = (after) => Object.assign(new Error("This screen started the film 20 times in a few seconds. Try again in " + after + " seconds."),
   { status: 429, headers: after == null ? {} : { "retry-after": String(after) } });

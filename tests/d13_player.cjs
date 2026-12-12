@@ -146,7 +146,7 @@ test('Q1. a lower quality the NAS refuses changes nothing: the film plays on, th
 });
 
 test('Q1. a lower quality that fails to start (422, or its playlist\'s 500) changes nothing either: the film plays on, said', async () => {
-  const FAILED = 'Your NAS couldn’t start the lower quality. Going on at the film’s own quality…';
+  const FAILED = 'Your library couldn’t start the lower quality. Going on at the film’s own quality…';
   const t = await converted({ refuse: Object.assign(new Error('This film couldn’t be converted at a lower quality.'), { status: 422 }) });
   await t.choose('Quality', 'Lower'); await t.answer();
   assert.equal(t.first.destroyed, false, 'before: the film\'s own quality loaded again at the same spot');
@@ -258,7 +258,8 @@ function apple({ gone = false } = {}) {
   t.reports = [];
   const api = t.ctx.api;
   t.ctx.api = (url, opts = {}) => { if (/\/diagnostic$/.test(url)) t.reports.push(opts.json); return api(url, opts); };
-  t.calls = fetches(t, (url) => (gone && /s0\/index\.m3u8/.test(url) && t.back ? { status: 404 } : null));
+  let statsAfterBack = 0;
+  t.calls = fetches(t, (url) => (gone && /s0\/stats/.test(url) && t.back && ++statsAfterBack >= 2 ? { status: 404 } : null));
   return t;
 }
 const fire = async (t, name) => { for (const fn of t.docListeners.get(name) || []) fn({}); await t.flush(); };
@@ -285,7 +286,7 @@ test('N2. Apple\'s own player back with a decode error: the same session\'s play
   await backWithDecodeError(t);
   assert.equal(t.requests.length, 1, `before: a new session ask (${t.requests.map((r) => t.start(r)).join(', ')})`);
   assert.deepEqual(t.srcs, ['/api/media/hls/s0/index.m3u8?playback_token=T0'], 'the same session\'s playlist, loaded again');
-  assert.ok(t.calls.some((c) => c.url === '/api/media/hls/s0/index.m3u8?playback_token=T0'), 'asked first: still there (a parked one revives)');
+  assert.ok(t.calls.some((c) => c.url === '/api/media/hls/s0/stats'), 'asked first: still there (a parked one revives via lightweight /stats)');
   assert.equal(t.note(), 'Loading this part again…');
   assert.ok(t.drawn.length >= 1, 'the frame on screen is held');
   const v = t.video();
@@ -306,14 +307,14 @@ test('N2. a session that is gone (its playlist 404): the load again at the spot,
   assert.ok(t.drawn.length >= 1);
 });
 
-test('N2. a paused viewer\'s re-attach stays paused; one that shows nothing in 4 s loads again', async () => {
+test('N2. a paused viewer\'s re-attach stays paused; one that shows nothing in 8 s loads again', async () => {
   const t = apple();
   await backWithDecodeError(t, { paused: true });
   assert.equal(t.srcs.length, 1);
   assert.equal(t.video().paused, true, 'nothing plays unasked');
   const u = apple();
   await backWithDecodeError(u);
-  await u.advance(4100);
+  await u.advance(8100);
   assert.equal(u.requests.length, 2, 'the load again');
   assert.equal(u.start(u.requests[1]), SPOT);
 });
@@ -437,16 +438,12 @@ test('U13-2. every seek of a quick burst waits for two fragments, the landing on
   assert.equal(v.paused, false);
 });
 
-test('U13-2. a film\'s first start on event HLS lists 4 s before hls.js starts (before: 2 s played, then a 1.2–3.2 s stop)', async () => {
+test('U13-2. a film\'s first start on event HLS attaches hls.js immediately on segment 0 (Riptide Neon v2 Slice 3 replaces the 4 s listFirst pre-attach delay with early startup playlist refresh)', async () => {
   const t = harness.player({ position: 600, info: { mode: 'transcode' } });
-  let written = 2;
-  const calls = fetches(t, (url) => (/\/s0\/index\.m3u8/.test(url) ? { text: eventList(written) } : null));
-  await t.open(); await t.answer(); await t.advance(900);
-  assert.equal(t.clients.length, 0, 'still listing');
-  assert.ok(calls.filter((c) => /\/s0\/index/.test(c.url)).length >= 3);
-  written = 6;
-  await t.advance(300);
-  assert.equal(t.clients.length, 1);
+  const calls = fetches(t, (url) => (/\/s0\/index\.m3u8/.test(url) ? { text: eventList(2) } : null));
+  await t.open(); await t.answer();
+  assert.equal(t.clients.length, 1, 'attaches hls.js immediately on segment 0 without listFirst loop');
+  assert.equal(calls.filter((c) => /\/s0\/index/.test(c.url)).length, 1, 'single playlist fetch handed off to hls.js');
   const u = harness.player({ position: 600, info: { mode: 'transcode' } });
   fetches(u, (url) => (/\/s0\/index\.m3u8/.test(url) ? { text: eventList(2) } : null));
   await u.open({ paused: true }); await u.answer();

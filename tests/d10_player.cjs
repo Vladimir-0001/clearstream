@@ -213,7 +213,7 @@ const TRACKS = [
   { codec: 'aac', channels: 2, language: 'eng', title: 'English', default: true },
   { codec: 'aac', channels: 2, language: 'spa', title: 'Español', default: false },
 ];
-const WHY = 'Your NAS can’t convert this file, so only its own soundtrack can play.';
+const WHY = 'Your library can’t convert this file, so only its own soundtrack can play.';
 test('P3. convertible false: the other soundtrack is greyed out with the reason, and picking it asks nothing', async () => {
   const t = harness.player({ info: { mode: 'direct', convertible: false, audio: TRACKS } });
   await t.open(); await t.plays(0);

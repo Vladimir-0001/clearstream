@@ -21,6 +21,7 @@ from tests.conftest import ADMIN_PASSWORD
 
 PUBLIC = "https://nas.example.ts.net"
 TV_ADDRESS = "192.168.1.114"  # the Samsung TV
+# pragma: allowlist nextline secret
 MEMBER, MEMBER_PASSWORD = "rowan", "member-password-123"
 PROXY_PORT = 8000  # production's PORT: only the host's HTTPS proxies connect to it
 
@@ -192,6 +193,7 @@ def test_pt72_a_tv_linked_to_the_administrator_over_https_does_not_administer(ap
     refused = tv.get("/api/admin/accounts")
     assert refused.status_code == 403
     assert tv.get("/api/admin/activity").status_code == 403
+    # pragma: allowlist nextline secret
     assert tv.post("/api/admin/accounts", json={"username": "x-tv", "password": "member-password-123"}).status_code == 403
     # Bearer (Roku, Android TV) the same.
     bearer = https(app, "100.64.1.9")

@@ -84,7 +84,7 @@ def test_a_sign_in_whose_session_write_runs_out_of_time_says_the_disk_is_busy(
     assert resp.status_code == 503, resp.text
     assert resp.headers["Retry-After"] == "5"
     body = resp.json()
-    assert body["detail"] == "Your NAS is busy writing to its disk. Try again in a moment."
+    assert body["detail"] == "Your library is busy writing to its disk. Try again in a moment."
     assert body["reason"] == "disk" and body["retry_after"] == 5
     assert 0.25 < took < 1.4, took  # it waited the session write's budget, not the holder's whole 1.5 s
     # Nothing half-made: no new session, no new cookie, and the old session was not ended (its playback tokens

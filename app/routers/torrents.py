@@ -8,38 +8,49 @@ import contextvars
 import hashlib
 import hmac
 import logging
+import os
 import re
 import secrets
 import sqlite3
 import time
 import weakref
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Annotated, Any
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi import Path as PathParam
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from app import diskguard, family, greedy, partial, race
+from app import diskguard, family, greedy, legalhold, partial, race, ratings
 from app.attribution import record, record_done, shown_owner
 from app.deps import CsrfDep, SessionDep, StateDep
-from app.display import catalog_names, download_title, library_files
+from app.display import catalog_names, download_match, download_poster, download_title, library_files
 from app.providers import host_allowed
 from app.providers.base import ProviderError
-from app.qbit import ACCOUNT, QbitError
+from app.qbit import ACCOUNT, QbitError, QbitReadOnly
 from app.ratelimit import RateLimiter
 from app.storage import has_free_space
-from app.torrentfile import InvalidTorrentError, TorrentMeta, magnet_params, validate_magnet, validate_torrent
+from app.torrentfile import (
+    MAX_CANONICAL_NAME,
+    InvalidTorrentError,
+    TorrentMeta,
+    canonical_magnet,
+    magnet_params,
+    validate_magnet,
+    validate_torrent,
+)
 from app.watch import (
     FORCED_TAG,
     STAGES,
     _relative,
     forcing,
     note_add_steps,
+    note_asked_again,
+    note_paused,
     note_play_add,
     note_play_candidates,
     play_released,
@@ -81,6 +92,7 @@ class Torrent(BaseModel):
     files: int = 0  # finished: library videos it became (a pack has several)
     stuck: bool = False  # is_stuck: nobody is sharing this copy right now
     label: str | None = None  # day 26: the chip's words when its state's would mislead (STUCK_LABEL, READY_LABEL)
+    poster: str | None = None  # cached catalog poster URL for Downloads rows/groups
 
 
 class TransferInfo(BaseModel):
@@ -103,7 +115,9 @@ class TorrentList(BaseModel):
 
 
 class MagnetRequest(BaseModel):
-    magnet: str = Field(min_length=20, max_length=8192)
+    # Day 32 (user team): no min_length (a short "hello world" was a list-shaped 422 the page shows as "Some details
+    # aren't valid"), and room above 8192 so ``validate_magnet`` says "too long" in words; the body limit is the cap.
+    magnet: str = Field(max_length=32768)
     attest_rights: bool = False
 
 
@@ -123,6 +137,12 @@ class Submitted(BaseModel):
     info_hash: str | None
     name: str | None
     joined: bool = False  # it was already in qBittorrent (someone's download, or a library file): not this request's
+
+    @field_validator("name")
+    @classmethod
+    def _shown_short(cls, value: str | None) -> str | None:
+        """Day 32 (user team): the toast shows the name as sent; a 3000-character ``dn`` ran off the phone's screen."""
+        return value[:MAX_CANONICAL_NAME].rstrip() if value else value
 
 
 class Submission(BaseModel):
@@ -373,6 +393,13 @@ async def active_count(state: Any, username: str) -> int:
     )
 
 
+def _within_level(keep: Callable[[str | None], bool], title: Any, own_unnamed: bool) -> bool:
+    """Day 36 review M3: may a person with a level see this download's row? Its catalog title within the level; a
+    name the catalog can't match is hidden (fail closed), but for the person's own download still coming in (what
+    they added was a copy of an allowed title: ``ratings.require_grant``)."""
+    return keep(title.id) if title is not None else own_unnamed
+
+
 @router.get("", response_model=TorrentList)
 async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
     """Every download for the administrator. A member sees their own (added or joined through Play) and the
@@ -397,6 +424,8 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
     me, admin = session.username, is_admin(state, session.username)
     now = time.time()
     stuck = {str(t.get("hash", "")).lower() for t in raw if is_stuck(t, now)}
+    # Day 36 review M3 (docs/PARENTAL.md): a person with a level sees no download whose title is above it, or unknown
+    keep = ratings.keeper(state, me) if ratings.restricted(state, me) else None
     torrents = []
     for t in sorted((_to_torrent(t) for t in raw), key=lambda t: t.added_on, reverse=True):
         digest = t.hash.lower()
@@ -405,8 +434,11 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         done = digest in finished
         if not _shown(view, me, admin, digest, done):
             continue
+        if keep is not None and not _within_level(keep, download_match(t.name, catalog), mine and not done):
+            continue
         t.can_manage = admin or mine
         t.title = download_title(t.name, catalog)
+        t.poster = download_poster(t.name, catalog)
         t.group = t.title.split(" · ")[0]
         t.stuck = digest in stuck
         if t.stuck:
@@ -430,7 +462,8 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         torrents.append(t)
     removed = [RemovedDownload(title=download_title(g["name"], catalog) if g["name"] else "A download",
                                removed_at=g["created_at"], message=NEVER_FOUND)
-               for g in view.gone if g["username"] == me]
+               for g in view.gone if g["username"] == me
+               and (keep is None or _within_level(keep, download_match(g["name"] or "", catalog), False))]
     # Day 30 (privacy rule 9): the NAS's speeds are everyone's downloads at once, so a member's answer has none. Their
     # page never showed them; the answer still said, to the second, when someone else's download moved.
     return TorrentList(
@@ -455,6 +488,13 @@ def submissions(state: StateDep, session: SessionDep, limit: int = Query(50, ge=
             "FROM submissions WHERE ? OR username=? ORDER BY id DESC LIMIT ?",
             (admin, session.username, limit),
         ).fetchall()
+    if not admin and ratings.restricted(state, session.username):
+        # Round 3 (docs/PARENTAL.md): a person with a level sees their add history within it; a name the catalog
+        # can't match is hidden, failing closed (an add from before the level was set could name anything).
+        keep, catalog = ratings.keeper(state, session.username), catalog_names(state, session.username)
+        shown = [r for r in rows if _within_level(keep, download_match(r["name"] or "", catalog), False)]
+        ratings.counted("submissions", len(rows) - len(shown))
+        rows = shown
     return [Submission(**(dict(r) if admin else {**dict(r), "source": None, "info_hash": None})) for r in rows]
 
 
@@ -477,29 +517,33 @@ async def _joins(state: Any, username: str, info_hash: str) -> bool:
 
 @router.post("/magnet", response_model=Submitted, status_code=201)
 async def add_magnet(body: MagnetRequest, request: Request, state: StateDep, session: CsrfDep) -> Submitted:
-    _require_attestation(body.attest_rights)
-    try:
+    ratings.refuse_adding(state, session.username)  # day 36: a pasted link names no title to rate
+    try:  # day 32 (user team): first whether it is a magnet link at all, then the rights box
         meta = validate_magnet(body.magnet)
     except InvalidTorrentError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    _require_attestation(body.attest_rights)
     await _family_safe(state, session.username, (meta.name,))
     await _warmed(state, meta.info_hash, adopt=False)  # day 27: a warm of it goes first (a pasted link isn't Play)
     joined = await _joins(state, session.username, meta.info_hash)
     member = not joined and not is_admin(state, session.username)
-    if member and await _magnet_lands_on_existing(state, body.magnet, meta.info_hash):
-        raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)  # PT-60: as a .torrent upload is refused
-    if not joined:
-        await asyncio.to_thread(_require_space, state)
-        s = state.settings
-        if member:
-            _guard_room(state, session.username)  # PT-68
-        try:
-            await state.qbit.add_magnet(body.magnet.strip(), save_path=s.qbit_save_path, category=s.qbit_category)
+    async with placing(state):  # day 37 round 4: the check and the add, one placement at a time
+        if member and await _magnet_lands_on_existing(state, body.magnet, meta.info_hash):
+            raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)  # PT-60: as a .torrent upload is refused
+        if not joined:
+            await asyncio.to_thread(_require_space, state)
+            s = state.settings
             if member:
-                guard_metadata(state, meta.info_hash, session.username)
-        finally:
-            if member:
-                _added(state, session.username)
+                _guard_room(state, session.username)  # PT-68
+            try:
+                with placement(state, meta.info_hash, _magnet_names(body.magnet)):
+                    await state.qbit.add_magnet(body.magnet.strip(), save_path=s.qbit_save_path,
+                                                category=s.qbit_category)
+                if member:
+                    guard_metadata(state, meta.info_hash, session.username)
+            finally:
+                if member:
+                    _added(state, session.username)
     await asyncio.to_thread(_audit, state, request, session.username, "joined" if joined else "magnet",
                             body.magnet.strip(), meta.info_hash, meta.name)
     return Submitted(info_hash=meta.info_hash, name=meta.name, joined=joined)
@@ -513,6 +557,7 @@ async def add_torrent_file(
     file: UploadFile = File(..., description=".torrent file"),
     attest_rights: bool = Form(False),
 ) -> Submitted:
+    ratings.refuse_adding(state, session.username)  # day 36: an uploaded file names no title to rate
     _require_attestation(attest_rights)
     s = state.settings
     filename = (file.filename or "upload.torrent").replace("\\", "/").split("/")[-1]
@@ -527,12 +572,15 @@ async def add_torrent_file(
     await _warmed(state, meta.info_hash, adopt=False)  # day 27: a warm of it goes first
     joined = await _joins(state, session.username, meta.info_hash)
     if not joined:
-        if not is_admin(state, session.username) and await asyncio.to_thread(_lands_on_existing, state, content):
-            # A new info hash naming files already on disk (pentest PT-1): qBittorrent would check, overwrite or
-            # delete the library's (or someone's download's) files as this torrent's own.
-            raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
-        await asyncio.to_thread(_require_space, state, meta.total_size)
-        await state.qbit.add_torrent_file(safe_name, content, save_path=s.qbit_save_path, category=s.qbit_category)
+        async with placing(state):  # day 37 round 4: the check and the add, one placement at a time
+            if not is_admin(state, session.username) and await _lands_on_existing(state, content, meta.info_hash):
+                # A new info hash naming files already on disk (pentest PT-1): qBittorrent would check, overwrite or
+                # delete the library's (or someone's download's) files as this torrent's own.
+                raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+            await asyncio.to_thread(_require_space, state, meta.total_size)
+            with placement(state, meta.info_hash, _listed_names(content)):
+                await state.qbit.add_torrent_file(safe_name, content, save_path=s.qbit_save_path,
+                                                  category=s.qbit_category)
     await asyncio.to_thread(_audit, state, request, session.username, "joined" if joined else "file", safe_name,
                             meta.info_hash, meta.name)
     return Submitted(info_hash=meta.info_hash, name=meta.name, joined=joined)
@@ -544,6 +592,16 @@ ALREADY_ON_DISK = ("Files with these names are already in the downloads folder. 
 # way over the files is a paste or an upload in Downloads (still unchecked).
 ADMIN_ON_DISK = ("Files with these names are already in the downloads folder. To add this copy over them anyway, paste "
                  "its magnet link or upload its .torrent file in Downloads.")
+
+
+def _listed_names(content: bytes) -> set[str]:
+    """The names qBittorrent's list will show this .torrent under (``name``, and the ``name.utf-8`` libtorrent
+    prefers): what ``placed`` holds until it is listed. Not its files' first folders (``_top_names``): a listed copy
+    counts by its name and top folder only, so a record of every file's would refuse another pack's ``E01.mkv``."""
+    from app.torrentfile import bdecode
+
+    info = bdecode(content).get(b"info")  # type: ignore[union-attr]  # validated: a dict with an info dict
+    return {n.decode("utf-8", "replace") for n in (info.get(b"name"), info.get(b"name.utf-8")) if isinstance(n, bytes)}
 
 
 def _top_names(content: bytes) -> set[str]:
@@ -562,8 +620,36 @@ def _top_names(content: bytes) -> set[str]:
     return {n.decode("utf-8", "replace") for n in found if isinstance(n, bytes)}
 
 
-def _lands_on_existing(state: Any, content: bytes) -> bool:
-    return _names_land(state, _top_names(content))
+async def _lands_on_existing(state: Any, content: bytes, info_hash: str) -> bool:
+    """A member's upload: a name it writes is taken (``_names_taken``: on disk, or another download's in qBittorrent's
+    list), or any path element is named like FUSE's hidden copy of a deleted file (day 37 round 2: such a file left in
+    a folder makes the folder read as an empty leftover, ``_vacant``, so a torrent naming one is never added)."""
+    elements = _elements(content)
+    if elements is None or any(_fuse_like(e) for e in elements):
+        return True
+    return await _names_taken(state, _top_names(content), info_hash)
+
+
+def _elements(content: bytes) -> set[str] | None:
+    """Every path element a .torrent may write, at any depth: ``_torrent_paths``' elements, and a v2 file tree's keys
+    (day 37: ``_torrent_paths`` gives only a v2-only tree's top-level names). None: too many to read (refused)."""
+    from app.torrentfile import bdecode
+
+    found = {e for parts in _torrent_paths(content) for e in parts}
+    info = bdecode(content).get(b"info")  # type: ignore[union-attr]  # validated: a dict with an info dict
+    tree, seen = [info.get(b"file tree")], 0
+    while tree:  # (no recursion; ``_validate`` already capped the nesting, and VACANT_WALK caps the walk)
+        node = tree.pop()
+        if not isinstance(node, dict):
+            continue
+        for key, sub in node.items():
+            seen += 1
+            if seen > VACANT_WALK * 10:
+                return None
+            if key:  # (b"": a file's own entry)
+                found.add(key.decode("utf-8", "replace"))
+                tree.append(sub)
+    return found
 
 
 def _torrent_files(content: bytes) -> dict[tuple[str, ...], int] | None:
@@ -649,18 +735,79 @@ async def _own_leftovers(state: Any, info_hash: str, tops: set[str], files: dict
     return await asyncio.to_thread(proven)
 
 
-def _names_land(state: Any, names: Iterable[str]) -> bool:
-    root = state.settings.downloads_dir
+def _names_land(state: Any, names: Iterable[str], *, vacant_ok: bool = False) -> bool:
+    """Something is on disk at a name these would be written as. ``vacant_ok`` (day 37: only ``_names_taken``, which
+    has checked qBittorrent's list): an empty leftover folder (``_vacant``) is not in the way."""
+    root, passed = state.settings.downloads_dir, False
     for name in names:
         written = _written_names(name)
         if written is None:
             return True  # not a name qBittorrent would keep as given: can't be told apart, refuse
         for n in written | {n.strip() for n in written}:
             # each on its own: the name as given may be too long for the disk (OSError) where the one written fits
+            # (lexists: a dangling symlink is something there too)
             with contextlib.suppress(OSError):
-                if (root / n).exists():
-                    return True
+                if os.path.lexists(root / n):
+                    if not (vacant_ok and _vacant(root / n)):
+                        return True
+                    passed = True
+    if passed:
+        log.info("taken-name check: an empty leftover folder is not in the way")  # one line per press
     return False
+
+
+async def _names_taken(state: Any, names: Iterable[str], info_hash: str) -> bool:
+    """Day 37 round 2 (the desk's MAJOR): a name is taken when something is on disk there (``_names_land``) or another
+    download in qBittorrent's list has that name or top folder (``_taken_by_others``). An empty leftover folder is
+    passed over only when the list is known and names no other download there: a download whose files are not
+    written yet, or were all deleted, still owns its folder though nothing is in it. Every member add path asks
+    this: a magnet (``_magnet_lands_on_existing``), an upload (``_lands_on_existing``), a warm's move
+    (``greedy._taken``)."""
+    names = set(names)
+    others = await _taken_by_others(state, info_hash)
+    if await asyncio.to_thread(_names_land, state, names, vacant_ok=others is not None):
+        return True
+    return bool(others) and any(w in others or w.strip() in others for n in names for w in _written_names(n) or {n})
+
+
+# Day 37 (docs/GET-AND-PLAY.md "Day 37: an empty leftover folder never refuses a press"): the 2026-12-09 re-measure's
+# top copy was refused (409) over an EMPTY folder at its name, and Play fell to a slow copy (29.9 s instead of ~6 s).
+# The downloads disk is NTFS through FUSE (ntfs-3g): a file deleted while still open (Play's reader, the encoder) is
+# renamed to ``.fuse_hidden<hex>`` in its folder until it is closed, so the engine's delete fails its last step
+# ("Directory not empty") and, once the reader closes, leaves the folder empty. Any cancel or Back during playback can
+# do it, a family member's too. A real folder holding nothing a torrent's file could land on (only folders, and FUSE's
+# hidden copies of already-deleted files) is not in the way: qBittorrent writing there can take nothing as its own.
+# Anything else still refuses: a file anywhere, any symlink, a folder that is itself a link, a tree it can't read or
+# that holds more than VACANT_WALK entries. Nothing is deleted here. Round 2 (the desk's MAJOR): only after
+# qBittorrent's list is read and names no other download there (``_names_taken``), on every member add path; a torrent
+# naming a ``.fuse_hidden`` element is refused (``_written_names``, ``_lands_on_existing``).
+VACANT_WALK = 1_000
+_FUSE_HIDDEN = re.compile(r"\.fuse_hidden[0-9a-fA-F]+")
+
+
+def _vacant(path: Any) -> bool:
+    """Is ``path`` a real folder (not a symlink) holding, at any depth, only folders and FUSE's hidden copies of
+    deleted files? False whenever it can't be told."""
+    import stat
+
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return False
+        folders, seen = [os.fspath(path)], 0
+        while folders:  # (not os.walk: it lists a whole folder before any cap applies)
+            with os.scandir(folders.pop()) as listing:
+                for item in listing:
+                    seen += 1
+                    if seen > VACANT_WALK:
+                        return False
+                    mode = item.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISDIR(mode):
+                        folders.append(item.path)  # a real folder (a symlink to one is not S_ISDIR here)
+                    elif not (stat.S_ISREG(mode) and _FUSE_HIDDEN.fullmatch(item.name)):
+                        return False  # a file, a symlink, a fifo, a socket, a device
+    except OSError:
+        return False  # it can't be read: not provably empty
+    return True
 
 
 # Day 28 round 2 (docs/SECURITY.md "Day 28: a press over a name already there", round 2): Downloads' Remove keeps a
@@ -745,16 +892,29 @@ _LT2_DROPPED = _LT_DROPPED | {chr(0x200B), chr(0xFEFF)}  # libtorrent 2.x
 _UNDECODED = chr(0xFFFD)  # what invalid UTF-8 decodes to here (``errors="replace"``)
 
 
-def _written_names(name: str) -> set[str] | None:
-    """The names libtorrent may give this path element on disk, or None when it can't be told (refuse)."""
+def _variants(name: str) -> set[str]:
+    """``name`` as libtorrent may write it: control characters as "_", the format characters it drops dropped."""
     import unicodedata
 
+    named = "".join("_" if ord(c) < 32 else c for c in name)
+    return {name, named, *("".join(c for c in named if c not in drop) for drop in (_LT_DROPPED, _LT2_DROPPED)),
+            "".join(c for c in named if unicodedata.category(c) != "Cf")}
+
+
+def _fuse_like(element: str) -> bool:
+    """Day 37: a path element libtorrent may write as FUSE's ``.fuse_hidden<hex>`` (a look-alike with a dropped
+    character too). A file of that name left in a folder would make it read as an empty leftover (``_vacant``)."""
+    return any(_FUSE_HIDDEN.fullmatch(n.strip()) for n in _variants(element))
+
+
+def _written_names(name: str) -> set[str] | None:
+    """The names libtorrent may give this path element on disk, or None when it can't be told (refuse)."""
     if not name.strip(" .") or "/" in name or "\\" in name or "\0" in name or _UNDECODED in name:
         return None
-    named = "".join("_" if ord(c) < 32 else c for c in name)
-    written = {name, named, *("".join(c for c in named if c not in drop) for drop in (_LT_DROPPED, _LT2_DROPPED)),
-               "".join(c for c in named if unicodedata.category(c) != "Cf")}
-    return None if not all(n.strip(" .") for n in written) else written
+    written = _variants(name)
+    if not all(n.strip(" .") for n in written) or _fuse_like(name):
+        return None  # day 37 round 2: a name like FUSE's hidden copy of a deleted file can't be told from one (_vacant)
+    return written
 
 
 # Pentest PT-60 (day 18, docs/SECURITY.md "Day 18"): a member's magnet named (``dn=``) like another account's pack
@@ -762,14 +922,17 @@ def _written_names(name: str) -> set[str] | None:
 # in that folder until its metadata came, so it "held" the pack's episodes and opened them to the member (fixed in
 # ``media._lists_file`` too). A member's magnet whose name names something in the downloads folder, or another
 # download in qBittorrent (which may have no folder yet), is now refused the same way; its files, once its metadata
-# names them, are checked by ``guard_metadata``. Every ``dn`` counts (qBittorrent keeps the last, ``validate_magnet``
-# reads the first), decoded with and without "+" as a space, read as libtorrent reads them (``magnet_params``: one
-# after a "#" too).
+# names them, are checked by ``guard_metadata``. Cycle 32 (PT-96, round 2): what qBittorrent is sent is the rebuilt
+# magnet (``canonical_magnet``), so the name checked is the one in it: the first ``dn`` as ``validate_magnet`` reads
+# it (read as libtorrent reads them, ``magnet_params``: one after a "#" too), cut to 200 characters. A ``dn`` the
+# rebuild drops (one with a control character) is no name at all, so the magnet is "named by its metadata only" and
+# ``guard_metadata`` watches it, which a name taken from the raw text did not allow.
 def _magnet_names(uri: str) -> set[str]:
     names = set()
-    for key, value in magnet_params(uri):
-        if key == "dn":
-            names |= {unquote_plus(value), unquote(value)}
+    with contextlib.suppress(InvalidTorrentError):
+        for key, value in magnet_params(canonical_magnet(uri)):
+            if key == "dn":
+                names.add(unquote(value))
     return names
 
 
@@ -779,27 +942,33 @@ async def _magnet_lands_on_existing(state: Any, uri: str, info_hash: str) -> boo
     names = _magnet_names(uri)
     if not names:
         return False  # named by its metadata only: guard_metadata
-    if await asyncio.to_thread(_names_land, state, names):
-        return True
-    written = await _taken_by_others(state, info_hash)
-    if written is None:
-        return False  # the add itself fails next
-    return any(w in written or w.strip() in written for n in names for w in _written_names(n) or {n})
+    return await _names_taken(state, names, info_hash)
 
 
 async def _taken_by_others(state: Any, info_hash: str) -> set[str] | None:
-    """Every other download's name and top folder in qBittorrent, each as libtorrent may write it; None when
-    qBittorrent can't list them."""
+    """Every other download's name and top folder in qBittorrent's list (the opening engine's copies in it), and every
+    warm's, each as libtorrent may write it; None when qBittorrent can't list them."""
     try:
+        # Day 37 round 3 (the desk's review of #512 r2, MUST), narrowed in round 4 (the desk's security review of r3,
+        # Major 1): an adoption's qBittorrent row moving into the save path or moved there but still tagged
+        # (``greedy.warm_rows``: ``torrents()`` leaves tagged rows out), and every copy placed in the last moments
+        # (``placed``: an add qBittorrent doesn't list yet, a move it hasn't started). Never a warm at rest in its own
+        # ``.cs-warm/<n>`` folder: it shares no folder, and a 409 over it told WHAT another account had open.
+        warms = await greedy.warm_rows(state)
         torrents = await state.qbit.torrents()
     except QbitError:
         return None
     save_root = state.settings.qbit_save_path
     taken = set()
-    for raw in torrents:
-        if str(raw.get("hash", "")).lower() != info_hash.lower():
+    mine = info_hash.lower()
+    for raw in [*torrents, *warms]:
+        if str(raw.get("hash", "")).lower() != mine:
             rel = _relative(str(raw.get("content_path") or ""), save_root, str(raw.get("name", ""))).strip("/")
-            taken |= {rel.split("/")[0], str(raw.get("name", ""))}
+            parts = rel.split("/")
+            if parts[0] == greedy.FOLDER and len(parts) > 2:
+                parts = parts[2:]  # (a warm moving out of ``.cs-warm/<n>/``: the name its move takes in the save path)
+            taken |= {parts[0], str(raw.get("name", ""))}
+    taken |= _recently_placed(state, mine, {str(raw.get("hash", "")).lower() for raw in [*torrents, *warms]})
     # Day 19 (docs/STREAMING.md "Day 19: server 2"): both sides as libtorrent may write them (``_written_names``,
     # PT-62). Raw names let "<a download still without a folder>" + U+200E through, which lands in its folder anyway.
     # An other download's name that can't be told is compared as given; the magnet's own was refused above.
@@ -807,6 +976,104 @@ async def _taken_by_others(state: Any, info_hash: str) -> set[str] | None:
     for name in taken:
         written |= _written_names(name) or {name}
     return written
+
+
+# Day 37 round 4 (the desk's security review of #512 r3; docs/GET-AND-PLAY.md "Day 37", round 4): one placement at a
+# time. Every add into the save path and every warm's adoption (qBittorrent's ``setLocation``, the engine's
+# ``adopt_warm``) checks its names and places its copy under this one lock, after a fresh read of the lists, and
+# records what it placed (``placed``) before letting go: qBittorrent lists a new magnet a moment after it accepts it,
+# and a moved warm's row reads at rest until its move starts. So two copies of one name, whatever their hashes, are
+# never both placed in one folder (before: both checked, then both added).
+# Seconds a placed copy's names count while no list shows it yet: longer than the router lets a Play add the engine
+# took go unlisted (app/engine.py PENDING_WAIT, 20 s). Most go at once: a list shows them, or Downloads' Remove.
+PLACED_HOLD = 30.0
+
+
+class _Placement:
+    def __init__(self) -> None:
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.lock = asyncio.Lock()
+        self.placed: dict[str, tuple[frozenset[str], float]] = {}  # hash -> (top names, until)
+
+
+def _placement(state: Any) -> _Placement:
+    got = getattr(state, "_placement", None)
+    if got is None:
+        got = state._placement = _Placement()
+    return got
+
+
+@contextlib.asynccontextmanager
+async def placing(state: Any) -> AsyncIterator[None]:
+    """The placement lock, the lists read afresh inside it (never the 1 s shared read from before another's add)."""
+    record = _placement(state)
+    loop = asyncio.get_running_loop()
+    if record.loop is not loop:  # (one lock per event loop: the app's, a test's portal)
+        record.loop, record.lock = loop, asyncio.Lock()
+    async with record.lock:
+        for client in {id(c): c for c in (state.qbit, getattr(state.qbit, "qbittorrent", None),
+                                          getattr(state.qbit, "opening", None)) if c is not None}.values():
+            forget = getattr(client, "forget_reads", None)
+            if callable(forget):
+                forget()
+        yield
+
+
+def placed(state: Any, info_hash: str, names: Iterable[str]) -> None:
+    """Under ``placing``: this copy is placed (or about to be) under these top names."""
+    names = frozenset(n for n in names if n)
+    if names:
+        _placement(state).placed[info_hash.lower()] = (names, time.monotonic() + PLACED_HOLD)
+
+
+def unplaced(state: Any, info_hash: str) -> None:
+    """Removed (every Clearstream removal), or its add refused for sure (``placement``): its record goes too, or its
+    names stayed taken for PLACED_HOLD."""
+    _placement(state).placed.pop(info_hash.lower(), None)
+
+
+def _abandoned(state: Any) -> Collection[str]:
+    """The engine router's abandoned Play adds (none without the router)."""
+    return getattr(getattr(state, "qbit", None), "_abandoned", None) or ()
+
+
+@contextlib.contextmanager
+def placement(state: Any, info_hash: str, names: Iterable[str]) -> Iterator[None]:
+    """Under ``placing``, around one add or move: recorded before it is sent (an answer lost may still have placed
+    it), dropped when it is refused for sure (``greedy.refused_for_sure``: nothing was placed), and stamped again once
+    it is answered, so its PLACED_HOLD runs from then (round 5, the desk's Minor 1 and 2). Round 6: a refusal puts back
+    the record it found (a same-hash add's: qBittorrent's "Fails." also means "already added", Minor A), and keeps its
+    own when this press made the engine router abandon the hash (``_abandoned``: the engine missed ADD_WAIT and
+    qBittorrent refused the fall-back, so the engine may still take a late copy, Minor B). Round 7: never on a
+    read-only refusal (never sent: a read-only account's paste of a fallen-back hash held its name for everyone), and a
+    record changed while the add was out (one of Clearstream's removals cleared it) is neither put back nor stamped."""
+    key, names, record = info_hash.lower(), frozenset(names), _placement(state).placed
+    before, abandoned = record.get(key), key in _abandoned(state)
+    placed(state, info_hash, names)
+    mine = record.get(key)
+    try:
+        yield
+    except QbitError as exc:
+        caused = not abandoned and key in _abandoned(state) and not isinstance(exc, QbitReadOnly)
+        if greedy.refused_for_sure(exc) and not caused and record.get(key) is mine:
+            if before is None:
+                unplaced(state, info_hash)
+            else:
+                record[key] = before
+        raise
+    if record.get(key) is mine:
+        placed(state, info_hash, names)
+
+
+def _recently_placed(state: Any, mine: str, listed: set[str]) -> set[str]:
+    """The names other copies were placed under moments ago that no list shows yet (``placed``)."""
+    record, now, names = _placement(state).placed, time.monotonic(), set()
+    for digest, (tops, until) in list(record.items()):
+        if until <= now or digest in listed:
+            record.pop(digest, None)  # (listed: the list says it from here)
+        elif digest != mine:
+            names |= tops
+    return names
 
 
 METADATA_WAIT = 1800.0  # seconds a member's magnet is watched for its metadata (over DHT it can take many minutes)
@@ -1022,15 +1289,21 @@ async def _guard_until_checked(state: Any, info_hash: str, username: str, restar
             if rel != "." and rel.split("/")[0] not in {str(f.get("name") or "").split("/")[0] for f in named}:
                 continue  # the (one-second cached) list still shows where it was before its metadata
             files = await root_files(state, mine)
-            if not await asyncio.to_thread(shares_files, state, mine, torrents, library=True, files=files):
+            # Day 37 (the desk's r2 minor 2): a file named like FUSE's hidden copy of a deleted file (``_fuse_like``)
+            # is refused as a magnet's name or an upload's element is; its files, once named, are only known here.
+            fuse = any(_fuse_like(e) for f in named for e in str(f.get("name") or "").split("/"))
+            if not fuse and not await asyncio.to_thread(shares_files, state, mine, torrents, library=True,
+                                                        files=files):
                 return True
             listed = {tuple(str(f.get("name") or "").split("/")): int(f.get("size") or 0) for f in named}
-            if rel not in ("", ".") and await _own_leftovers(state, info_hash, {rel.split("/")[0]}, listed):
+            if not fuse and rel not in ("", ".") and await _own_leftovers(state, info_hash, {rel.split("/")[0]},
+                                                                          listed):
                 return True  # day 28 round 2: its own files, left by its earlier add (``_left_by``): a re-add, kept
             if not state.settings.qbit_automation:  # beta: only production removes (it opens nothing: PT-63)
                 log.warning("member magnet kept: automation off", extra={"info_hash": info_hash})
                 return True
             await state.qbit.delete([info_hash], delete_files=False)
+            unplaced(state, info_hash)  # day 37 round 4: gone, its name free at once
         except QbitError:
             continue
         except RuntimeError:
@@ -1098,6 +1371,7 @@ async def _expire(state: Any, info_hash: str, username: str, sought: int = 0) ->
     for attempt in range(EXPIRE_TRIES):
         try:
             await state.qbit.delete([info_hash], delete_files=False)
+            unplaced(state, info_hash)  # day 37 round 4: gone, its name free at once
             break
         except QbitError:
             if attempt == EXPIRE_TRIES - 1:
@@ -1211,6 +1485,7 @@ async def add_from_result(body: FromResultRequest, request: Request, state: Stat
 
 async def _add_from_result(body: FromResultRequest, request: Request, state: Any, session: Any,
                            steps: AddSteps) -> Submitted:
+    ratings.require_grant(state, session.username, body.torrent_url, body.magnet_url)  # day 36: a person's level
     _require_attestation(body.attest_rights)
     magnet_name = None
     with contextlib.suppress(InvalidTorrentError):
@@ -1387,19 +1662,29 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
     joined = not adopted and await _present(state, meta.info_hash)
     _step("listed")
     if not joined and not adopted:
-        # Day 28, any account: file by file (round 2), and its own leftovers don't count (``_own_leftovers``, proven
-        # by its own file list, round 3)
-        hits = await asyncio.to_thread(_files_hit, state, content)
-        if hits is None or (hits and not await _own_leftovers(state, meta.info_hash, hits,
-                                                              await asyncio.to_thread(_torrent_files, content))):
-            raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
-        _step("names")
-        await asyncio.to_thread(_require_space, state, meta.total_size)
-        _step("space")
-        filename = re.sub(r"[^A-Za-z0-9._-]", "_", meta.name)[:150] + ".torrent"
-        await state.qbit.add_torrent_file(filename, content, save_path=s.qbit_save_path, category=s.qbit_category,
-                                          top=top, forced=tag)
-        _step("add")
+        async with placing(state):  # day 37 round 4: the checks and the add, one placement at a time
+            # Day 28, any account: file by file (round 2), and its own leftovers don't count (``_own_leftovers``,
+            # proven by its own file list, round 3)
+            hits = await asyncio.to_thread(_files_hit, state, content)
+            if hits is None or (hits and not await _own_leftovers(state, meta.info_hash, hits,
+                                                                  await asyncio.to_thread(_torrent_files, content))):
+                raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+            # Day 37 (pre-existing, the desk's r2 review): the file-by-file check reads the disk only, so a copy named
+            # like another listed download whose files aren't written yet was added beside it. qBittorrent's list now
+            # refuses it, as a magnet's and an upload's names are (``_taken_by_others``; not knowing the list: the add
+            # fails next).
+            others = await _taken_by_others(state, meta.info_hash)
+            if others and any(w in others or w.strip() in others
+                              for n in _top_names(content) for w in _written_names(n) or {n}):
+                raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+            _step("names")
+            await asyncio.to_thread(_require_space, state, meta.total_size)
+            _step("space")
+            filename = re.sub(r"[^A-Za-z0-9._-]", "_", meta.name)[:150] + ".torrent"
+            with placement(state, meta.info_hash, _listed_names(content)):
+                await state.qbit.add_torrent_file(filename, content, save_path=s.qbit_save_path,
+                                                  category=s.qbit_category, top=top, forced=tag)
+            _step("add")
     return Added(meta.info_hash, meta.name, "provider", torrent_url, provider.id, joined,
                  bool(tag) and not joined and not adopted, adopted)
 
@@ -1407,23 +1692,25 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
 async def _add_magnet(state: Any, uri: str, info_hash: str, *, top: bool, tag: str | None, guard: str | None) -> None:
     """A result's new magnet: refused when a name it gives lands on something there (``_magnet_lands_on_existing``,
     any account, day 28), else added; ``guard``: the member whose ``guard_metadata`` watches it, in PT-68's cap."""
-    if await _magnet_lands_on_existing(state, uri, info_hash):
-        raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
-    _step("names")
-    s = state.settings
-    await asyncio.to_thread(_require_space, state)
-    _step("space")
-    if guard:
-        _guard_room(state, guard)  # PT-68: a guarded magnet counts
-    try:
-        await state.qbit.add_magnet(uri, save_path=s.qbit_save_path, category=s.qbit_category, trackers=True, top=top,
-                                    forced=tag)
-        _step("add")
+    async with placing(state):  # day 37 round 4: the check and the add, one placement at a time
+        if await _magnet_lands_on_existing(state, uri, info_hash):
+            raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+        _step("names")
+        s = state.settings
+        await asyncio.to_thread(_require_space, state)
+        _step("space")
         if guard:
-            guard_metadata(state, info_hash, guard)
-    finally:
-        if guard:
-            _added(state, guard)
+            _guard_room(state, guard)  # PT-68: a guarded magnet counts
+        try:
+            with placement(state, info_hash, _magnet_names(uri)):
+                await state.qbit.add_magnet(uri, save_path=s.qbit_save_path, category=s.qbit_category, trackers=True,
+                                            top=top, forced=tag)
+            _step("add")
+            if guard:
+                guard_metadata(state, info_hash, guard)
+        finally:
+            if guard:
+                _added(state, guard)
 
 
 async def _warmed(state: Any, info_hash: str, *, adopt: bool = True) -> bool:
@@ -1448,9 +1735,11 @@ class WarmRequest(BaseModel):
 
 
 @router.post("/warm", status_code=202, response_class=Response)
-async def warm_result(body: WarmRequest, state: StateDep, _: CsrfDep) -> Response:
+async def warm_result(body: WarmRequest, state: StateDep, session: CsrfDep) -> Response:
     """Resolve a search result's download link before Play is pressed. Adds nothing to qBittorrent."""
     from app.providers.catalog import CatalogProvider
+
+    ratings.require_grant(state, session.username, body.torrent_url)  # day 36: only a copy of an allowed title
 
     provider = state.registry.get_enabled(body.provider)
     if not isinstance(provider, CatalogProvider) or getattr(provider, "discovery_only", False):
@@ -1458,6 +1747,63 @@ async def warm_result(body: WarmRequest, state: StateDep, _: CsrfDep) -> Respons
     with contextlib.suppress(ProviderError):
         await provider.warm_torrent(body.torrent_url, state.settings.max_remote_torrent_bytes)
     return Response(status_code=202)
+
+
+def deleting_snapshot(state: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """Snapshot of root-0 paths currently being deleted with their files (``deleting_files``): ``(exact, prefixes)``.
+    Capture AFTER reading ``state.qbit.torrents()`` and BEFORE querying ``local_matches`` so a concurrent
+    ``qbit.delete(..., delete_files=True)`` + ``forget_files`` never exposes a doomed partial download as a finished
+    library file."""
+    active: dict[object, tuple[frozenset[str], str | None]] = getattr(state, "_deleting_files", None) or {}
+    if not active:
+        return frozenset(), frozenset()
+    exact = frozenset().union(*(paths for paths, _prefix in active.values()))
+    prefixes = frozenset(prefix for _paths, prefix in active.values() if prefix)
+    return exact, prefixes
+
+
+def is_deleting(row: Any, deleting: tuple[frozenset[str], frozenset[str]]) -> bool:
+    """True when ``row`` names a root-0 file currently inside ``deleting_files``."""
+    exact, prefixes = deleting
+    if (not exact and not prefixes) or row["root_index"] != 0:
+        return False
+    rel = str(row["rel_path"])
+    return rel in exact or any(rel == prefix or rel.startswith(prefix + "/") for prefix in prefixes)
+
+
+@contextlib.asynccontextmanager
+async def deleting_files(state: Any, torrent: dict[str, Any] | None, *, files: bool) -> AsyncIterator[list[str] | None]:
+    """Guard ``state.qbit.delete(..., delete_files=True)`` through ``forget_files``.
+
+    Reads ``own_files`` BEFORE the torrent disappears from qBittorrent/opening-engine (so multi-file torrents drop
+    their own ``media`` rows even while libtorrent unlinks files asynchronously on disk), and holds the target paths in
+    ``state._deleting_files`` until ``forget_files`` commits (or exits without dropping DB rows if ``delete`` fails).
+    """
+    if not files or not torrent:
+        yield None
+        return
+    gone = await own_files(state, torrent)
+    rel = _relative(
+        str(torrent.get("content_path") or ""), state.settings.qbit_save_path, str(torrent.get("name", ""))
+    ).rstrip("/")
+    if gone:
+        exact: frozenset[str] = frozenset(p for p in gone if p)
+        prefix: str | None = None
+    elif rel and rel not in {".", "/"}:
+        exact = frozenset({rel})
+        prefix = rel
+    else:
+        exact, prefix = frozenset(), None
+    active: dict[object, tuple[frozenset[str], str | None]] | None = getattr(state, "_deleting_files", None)
+    if active is None:
+        active = state._deleting_files = {}
+    token = object()
+    if exact or prefix:
+        active[token] = (exact, prefix)
+    try:
+        yield gone
+    finally:
+        active.pop(token, None)
 
 
 def forget_files(state: Any, torrent: dict[str, Any], files: list[str] | None = None) -> None:
@@ -1472,6 +1818,7 @@ def forget_files(state: Any, torrent: dict[str, Any], files: list[str] | None = 
     gone from the disk; a file still there stays until the next scan finds it gone."""
     import os
 
+    from app.routers import media as media_router
     from app.watch import _relative
 
     rel = _relative(str(torrent.get("content_path") or ""), state.settings.qbit_save_path, str(torrent.get("name", "")))
@@ -1492,13 +1839,16 @@ def forget_files(state: Any, torrent: dict[str, Any], files: list[str] | None = 
             return False
         return False
 
+    prefix = rel.rstrip("/") + "/"
     with state.db.connect() as conn:
         under = [r["rel_path"] for r in conn.execute(
             "SELECT rel_path FROM media WHERE root_index=0 AND (rel_path=? OR substr(rel_path, 1, ?)=?)",
-            (rel, len(rel) + 1, rel.rstrip("/") + "/"))]
+            (rel, len(prefix), prefix))]
         own = set(files or ())
         gone = [p for p in under if p in own or p == rel or missing(p)]
         conn.executemany("DELETE FROM media WHERE root_index=0 AND rel_path=?", [(p,) for p in gone])
+    if gone:
+        media_router.forget_resolved(root, gone)
 
 
 async def own_files(state: Any, torrent: dict[str, Any] | None) -> list[str] | None:
@@ -1757,6 +2107,7 @@ async def pause(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Respo
             return await _hide(state, session.username, info_hash, raw)
     await state.qbit.pause([info_hash])
     diskguard.service(state).released(info_hash)  # #399 S1: the person's pause wins over the disk guard's resume
+    await asyncio.to_thread(note_paused, state, [info_hash], True)  # day 38: never the resting sweep's to start
     await asyncio.to_thread(_audit_others, state, session.username, "paused-download", info_hash)
     return Response(status_code=204)
 
@@ -1835,6 +2186,10 @@ async def restart(state: Any, username: str, info_hash: str) -> None:
 async def _restart_claimed(state: Any, info_hash: str) -> None:
     """``restart`` after its claim (``resume_watched`` claims first itself, review m1)."""
     await state.qbit.resume([info_hash])
+    await asyncio.to_thread(note_paused, state, [info_hash], False)  # day 38: a person's pause has ended
+    # Review B1 of #574: a fresh ask ends Back's keep. Play's own wait never wakes a kept copy (``watch.kept_held``),
+    # so only a press, Downloads or a player gets here with one.
+    await asyncio.to_thread(note_asked_again, state, info_hash)
     note_resumed(info_hash)
     play_resumed(state, info_hash)  # day 27 P0: an earlier Back no longer pauses it at the next force-on
     await state.qbit.top_priority([info_hash])
@@ -1975,13 +2330,14 @@ async def cancel(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Resp
         race.let_go(state, session.username, info_hash.lower(), back=True)
         return Response(status_code=204)
     play_released(state, info_hash)
-    gone = await own_files(state, raw) if raw and files else None  # round 3: read before the delete
-    await state.qbit.delete([info_hash], delete_files=files)
-    invalidate_downloads_view()
-    race.let_go(state, session.username, info_hash.lower(), back=True)  # day 27: no longer raced (Play closed, or gave
-    # it up); day 28: Back after a win reaches the winner
-    if raw and files:
-        await asyncio.to_thread(forget_files, state, raw, gone)
+    async with deleting_files(state, raw, files=bool(raw and files)) as gone:
+        await state.qbit.delete([info_hash], delete_files=files)
+        unplaced(state, info_hash)  # day 37 round 4: gone, its name free at once
+        invalidate_downloads_view()
+        race.let_go(state, session.username, info_hash.lower(), back=True)  # day 27: no longer raced (Play closed/gave
+        # it up); day 28: Back after a win reaches the winner
+        if raw and files:
+            await asyncio.to_thread(forget_files, state, raw, gone)
     await asyncio.to_thread(record, state.db, session.username, "cancel-download" if files else "remove-download",
                             str((raw or {}).get("name") or info_hash), info_hash)
     return Response(status_code=204)
@@ -2015,17 +2371,18 @@ async def delete(
     if await _held_for_others(state, session.username, info_hash, raw):
         return await _hide(state, session.username, info_hash, raw, HIDE_DELETE if delete_files else HIDE_REMOVE)
     name = str(raw.get("name", ""))
-    gone = await own_files(state, raw) if delete_files and raw else None  # round 3: read before the delete
-    await state.qbit.delete([info_hash], delete_files=delete_files)
-    invalidate_downloads_view()
-    race.let_go(state, session.username, info_hash.lower())  # day 27: removed in Downloads: no longer raced
-    from app.readyahead import service
+    async with deleting_files(state, raw or None, files=bool(delete_files and raw)) as gone:
+        await state.qbit.delete([info_hash], delete_files=delete_files)
+        unplaced(state, info_hash)  # day 37 round 4
+        invalidate_downloads_view()
+        race.let_go(state, session.username, info_hash.lower())  # day 27: removed in Downloads: no longer raced
+        from app.readyahead import service
 
-    # Day 26: its ready-ahead row goes with it, or a Get & play re-adding the same release within ready-ahead's
-    # 120 s missing-grace was tended (and paused) as the old opening
-    await asyncio.to_thread(service(state).played, info_hash)
-    if delete_files and raw:
-        await asyncio.to_thread(forget_files, state, raw, gone)
+        # Day 26: its ready-ahead row goes with it, or a Get & play re-adding the same release within ready-ahead's
+        # 120 s missing-grace was tended (and paused) as the old opening
+        await asyncio.to_thread(service(state).played, info_hash)
+        if delete_files and raw:
+            await asyncio.to_thread(forget_files, state, raw, gone)
     await asyncio.to_thread(record, state.db, session.username,
                             "delete-download" if delete_files else "remove-download", name or info_hash, info_hash)
     log.info("torrent deleted", extra={"info_hash": info_hash, "delete_files": delete_files})
@@ -2091,11 +2448,12 @@ async def sweep_hidden(state: Any, now: float | None = None) -> list[str]:
         else:
             files = h["action"] == HIDE_DELETE and not _finished(raw) and not await cleanup_keeps_files(
                 state, raw, listed)  # (as asked)
-            gone = await own_files(state, raw) if files else None  # round 3: read before the delete
-            await state.qbit.delete([digest], delete_files=files)
-            await asyncio.to_thread(service(state).played, digest)
-            if files:
-                await asyncio.to_thread(forget_files, state, raw, gone)
+            async with deleting_files(state, raw, files=files) as gone:
+                await state.qbit.delete([digest], delete_files=files)
+                unplaced(state, digest)  # day 37 round 4: gone, its name free at once
+                await asyncio.to_thread(service(state).played, digest)
+                if files:
+                    await asyncio.to_thread(forget_files, state, raw, gone)
             await asyncio.to_thread(record_done, state.db, user, "delete-download" if files else "remove-download",
                                     name, digest)
             log.info("pending removal carried out", extra={"info_hash": digest, "delete_files": files})
@@ -2110,7 +2468,9 @@ async def sweep_hidden(state: Any, now: float | None = None) -> list[str]:
 
 def _prune_hides(db: Any, before: float, stale: list[int]) -> None:
     """Drop hide and HIDE_ENDED rows older than ``before``, except each still-live hide's latest row (``sweep_hidden``:
-    ``stale`` lists the latest rows that hide nothing any more)."""
+    ``stale`` lists the latest rows that hide nothing any more). Never under the legal hold: the audit rows stay."""
+    if legalhold.active():
+        return
     marks = ",".join("?" * len(HIDE_ACTIONS))
     latest = f"SELECT MAX(id) FROM audit WHERE action IN ({marks}) GROUP BY username, lower(detail)"  # noqa: S608
     with db.connect() as conn:

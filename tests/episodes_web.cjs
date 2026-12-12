@@ -93,7 +93,7 @@ test('an episode row says watched, or how much is left', () => {
 test('the season list opens on the season Play is in, until the viewer picks one', () => {
   const list = slice('    renderEpisodes = () => {', '    renderEpisodes();\n');
   // Round 10 area 5: with Play's own next (sheet.next), so the list and Play agree.
-  assert.match(list, /const at = sheet\.avail && !seasonPicked \? primaryTarget\(title, sheet\.avail, sheet\.next\) : null;/);
+  assert.match(list, /const at = sheet\.avail && !seasonPicked \? sheetTarget\(sheet, title\) : null;/);
   assert.match(list, /if \(at && seasons\.includes\(at\.season\) && select\.value !== String\(at\.season\)\) select\.value = String\(at\.season\);/);
   assert.match(list, /select\.addEventListener\("change", \(\) => \{ seasonPicked = true; sheet\.season = Number\(select\.value\); renderEpisodes\(\); sheet\.chose\?\.\(\); \}\);/);
 });
@@ -108,6 +108,7 @@ test('Continue watching shows one card per show, its newest episode', async () =
   const root = { isConnected: true, replaceChildren() {}, classList: { remove() {} } };
   // Day 16 (owner P0): loadContinue asks next-up too and builds its cards with continueCards (none from next-up here).
   const c = vm.createContext({ $: () => root, cachedApi: async (url) => (url.endsWith('/next-up') ? [] : home),
+    hintContinue: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
     keepHomeSnapshot: () => {}, SNAPSHOT_CARDS: 12, // day 17 (tests/d17_relaunch.cjs)
     state: { csrf: 'signed-in' }, // day 18 (PT-59): loadContinue keeps only its own sign-in's answer
     routeSignal: () => null, HOME_TTL: 60000, isAbort: () => false, shelf: () => ({}),

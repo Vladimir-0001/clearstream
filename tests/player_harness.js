@@ -64,7 +64,7 @@ function slice(name) {
   return between(...SLICES[name]);
 }
 
-// Day 32: the slices' `import("/static/…")` (a lazy module, such as native.js) goes to the context's `__import` when it
+// Day 32: the slices' `import("/static/…")` (a lazy module) goes to the context's `__import` when it
 // has one: a vm context can't import without node's --experimental-vm-modules, which CI doesn't pass.
 function load(ctx, ...names) {
   for (const name of names) vm.runInContext(ctx.__import ? slice(name).replace(/\bimport\(/g, '__import(') : slice(name), ctx);
@@ -174,6 +174,9 @@ function recordedClasses(el, log, now) {
   return list;
 }
 
+// Day 32: callbacks for a change of the status line's facts (the line's nodes stay while its numbers move: t.watchNote).
+const factsHooks = [];
+
 function elementClass(document, elements, { mediaEvents = false, recordClasses = false, classLog = [], now = Date.now } = {}) {
   return class Element {
     constructor(tag, attrs = {}) {
@@ -224,7 +227,8 @@ function elementClass(document, elements, { mediaEvents = false, recordClasses =
         .map((k) => (typeof k === 'number' ? String(k) : k));
     }
     get textContent() { return this._kids.map(text).join(''); }
-    set textContent(value) { this.kids = value === null || value === undefined || value === '' ? [] : [String(value)]; }
+    set textContent(value) { this.kids = value === null || value === undefined || value === '' ? [] : [String(value)]
+      if ((this.attrs.class ?? this.className) === 'player-facts') for (const fn of factsHooks) fn(); } // day 32: the status's facts moved
     get children() { return this._kids.filter((k) => k instanceof Element); }
     get childElementCount() { return this.children.length; }
     get firstElementChild() { return this.children[0] ?? null; }
@@ -521,6 +525,13 @@ function player(options = {}) {
     await flush();
   };
   const tripped = () => clock - (firstDue ?? clock) > limit * 1000;
+  const CALM = /^(Slow connection — it’ll keep going in a moment\.|Lost the connection — it’ll pick up where you were\.|Your library is slow to answer — it’ll keep going\.|Your library isn’t answering right now — trying again\.|Taking a while — it’ll keep going in a moment\.|Still getting it ready…|You seem to be offline — it’ll start when you’re back\.) ?/;
+  const noteParts = () => {
+    const shown = $('#player-note').shown ?? [], cls = (k) => k?.attrs?.class ?? k?.className ?? '';
+    const btn = shown.find((k) => cls(k) === 'player-more'), facts = shown.find((k) => cls(k) === 'player-facts');
+    return { details: btn, button: btn, sentence: shown.filter((k) => k !== btn && k !== facts).map(text).join(''),
+      more: facts ? text(facts) : '', summary: btn ? text(btn) : '' };
+  };
   const t = {
     ctx, requests, clients, timers, alert, video, docListeners, fetched, flush, document, Element, Hls, mediaEvents,
     // Day 17, recordClasses: every class change in order ({ ms, el, op, name, on }), and an element's classes now.
@@ -530,7 +541,15 @@ function player(options = {}) {
     elapsed: () => clock - START,
     now: () => clock,
     client: () => clients.at(-1),
-    note: () => ($('#player-note').shown ?? []).map(text).join(''),
+    // Day 32: a note is a calm sentence with its facts behind a Details disclosure; `note()` is what the tests have always read: the facts
+    // (the numbers, the cause), then whatever the visible line says beyond its calm sentence ("Building up…", "Pause to let it load
+    // ahead."); `say()` the visible line, `all()` everything, `noteParts()` the pieces.
+    note: () => { const { more, sentence } = noteParts(); return more ? [more, sentence.replace(CALM, '')].filter(Boolean).join(' ') : sentence; },
+    all: () => { const { more, sentence } = noteParts(); return more ? `${sentence} ${more}` : sentence; },
+    say: () => noteParts().sentence,
+    // `fn` runs at every write of the status line: a new set of nodes, or its sentence and facts moving under the same ones.
+    watchNote: (fn) => { factsHooks.push(fn); const n = $('#player-note'), base = n.replaceChildren.bind(n); n.replaceChildren = (...k) => { base(...k); fn(); }; },
+    noteParts,
     card: () => alert() && { title: text(alert().kids.find((k) => k.tag === 'h3')), text: text(alert().kids.find((k) => k.tag === 'p')),
       buttons: alert().kids.find((k) => k.attrs?.class === 'player-error-actions').kids.filter(Boolean).map(text) },
     text,
@@ -761,7 +780,7 @@ function player(options = {}) {
         await t.advance(step, { answer: false });
         onTick?.(t);
         labels.add(button()?.getAttribute('aria-label'));
-        if (notes.at(-1)?.note !== t.note()) notes.push({ s: (clock - began) / 1000, note: t.note() });
+        if (notes.at(-1)?.all !== t.all()) notes.push({ s: (clock - began) / 1000, note: t.note(), all: t.all() }); // `all`: the sentence too (day 32)
       }
       return { stops, plays, notes, labels, played: at - from - ahead, seconds: (clock - began) / 1000 };
     },
@@ -1220,7 +1239,7 @@ async function greedyLink(t, { kbps, bytes, duration = 6, seconds, ahead = 0, st
     await t.advance(step, { answer: true });
     onTick?.(t);
     labels.add(button()?.getAttribute('aria-label'));
-    if (notes.at(-1)?.note !== t.note()) notes.push({ s: (t.now() - began) / 1000, note: t.note() });
+    if (notes.at(-1)?.note !== t.note()) notes.push({ s: (t.now() - began) / 1000, note: t.note() }); // (the same as d17/d19's own copies: test_sandbox_d19b)
   }
   return { stops, plays, notes, labels, played: at - from, seconds: (t.now() - began) / 1000, framed };
 }

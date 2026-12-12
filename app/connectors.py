@@ -16,6 +16,7 @@ and docs/SECURITY.md "Day 29: connectors".
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -43,6 +44,7 @@ class Spec:
     label: str
     fields: tuple[str, ...]
     use: str  # what it is for, in the administrator's words
+    default_on: bool = True  # False: off until the administrator says yes (one with no key to set has no other gate)
 
 
 SPECS: dict[str, Spec] = {
@@ -50,6 +52,10 @@ SPECS: dict[str, Spec] = {
     "fanarttv": Spec("Fanart.tv", ("api_key",), "Title logos and backdrops"),
     "mediux": Spec("MediUX", ("api_key",), "Community poster sets"),
     "opensubtitles": Spec("OpenSubtitles", ("api_key", "username", "password"), "Finding missing subtitles"),
+    # Day 35 (docs/IDLE.md "The chart"): no key and no account, so it is off until the administrator turns it on.
+    "charts": Spec("Apple TV movie chart", (),
+                   "The idle screen's “#1 in the US” (Apple's public Top Movies list for your country; no key needed)",
+                   default_on=False),
 }
 LABELS = {"api_key": "API key", "username": "Username", "password": "Password"}
 SHOW_LAST4 = frozenset({"api_key"})  # a key's last four characters help tell keys apart; a password's never show
@@ -65,6 +71,10 @@ SEED_FROM = {
 # Test results the page turns into words: ok, or one of these kinds. Never the upstream's own text.
 ERRORS = frozenset({"not_set", "rejected", "rate_limited", "timeout", "unreachable", "upstream_error"})
 SOURCES = frozenset({"file", "admin"})  # where a field's value came from (``seed`` follows a "file" one)
+
+
+def _blank(name: str) -> dict[str, Any]:
+    return {"enabled": SPECS[name].default_on if name in SPECS else True, "fields": {}, "cleared": [], "sources": {}}
 
 
 def _plain(value: Any) -> str:
@@ -85,6 +95,7 @@ class Store:
         self._data: dict[str, dict[str, Any]] = {}
         self.version = 0
         self.tested: dict[str, dict[str, Any]] = {}  # name -> the last Test's result (memory only)
+        self.country = "us"  # the chart connector's country code, from the settings (set by ``of``)
 
     def __repr__(self) -> str:  # never the values
         return f"Store({self.path.name}, version={self.version})"
@@ -106,8 +117,9 @@ class Store:
             entry = entry if isinstance(entry, dict) else {}
             fields = entry.get("fields") if isinstance(entry.get("fields"), dict) else {}
             sources = entry.get("sources") if isinstance(entry.get("sources"), dict) else {}
+            on = entry.get("enabled") is not False if SPECS[name].default_on else entry.get("enabled") is True
             data[name] = {
-                "enabled": entry.get("enabled") is not False,
+                "enabled": on,
                 "fields": {f: str(v)[:MAX_VALUE] for f, v in fields.items() if f in SPECS[name].fields and v},
                 "cleared": sorted({str(f) for f in entry.get("cleared") or [] if f in SPECS[name].fields}),
                 # Round 3: where each field's value came from, "file" (seeded) or "admin" (set in Settings).
@@ -148,7 +160,7 @@ class Store:
         seeded: list[str] = []
         with self._lock:
             for (name, field), setting in SEED_FROM.items():
-                entry = self._data.setdefault(name, {"enabled": True, "fields": {}, "cleared": [], "sources": {}})
+                entry = self._data.setdefault(name, _blank(name))
                 sources = entry.setdefault("sources", {})
                 value = _plain(getattr(settings, setting, None))[:MAX_VALUE]
                 stored = entry["fields"].get(field)
@@ -181,7 +193,7 @@ class Store:
 
     def enabled(self, name: str) -> bool:
         with self._lock:
-            return bool(self._data.get(name, {}).get("enabled", True))
+            return bool(self._data.get(name, {}).get("enabled", SPECS[name].default_on))
 
     def ready(self, name: str) -> bool:
         """On, with every field set: the server may call it."""
@@ -194,7 +206,7 @@ class Store:
         out = []
         with self._lock:
             for name, spec in SPECS.items():
-                entry = self._data.get(name) or {"enabled": True, "fields": {}}
+                entry = self._data.get(name) or _blank(name)
                 fields = []
                 for field in spec.fields:
                     value = str(entry["fields"].get(field, ""))
@@ -215,7 +227,7 @@ class Store:
         if unknown:
             raise ValueError("unknown field")
         with self._lock:
-            entry = self._data.setdefault(name, {"enabled": True, "fields": {}, "cleared": [], "sources": {}})
+            entry = self._data.setdefault(name, _blank(name))
             sources = entry.setdefault("sources", {})
             if enabled is not None:
                 entry["enabled"] = bool(enabled)
@@ -245,6 +257,7 @@ def of(state: Any) -> Store:
         found = Store(state.settings.data_dir / "secrets" / FILE_NAME)
         found.load()
         found.seed(state.settings)
+        found.country = str(state.settings.chart_country).lower()  # the chart connector's country (app/charts.py)
         state._connectors = found
     return found
 
@@ -340,9 +353,18 @@ async def test(state: Any, name: str, store: Store) -> dict[str, Any]:
     now = time.time()
     if last and now - last["at"] < TEST_EVERY:
         return last
-    request = _request(state.http, name, store)
     error: str | None
-    if request is None:
+    request = None if name == "charts" else _request(state.http, name, store)
+    if name == "charts":  # no key: one entry of the chart, read as the idle screen reads it (no cookie, capped)
+        from app import charts
+
+        try:
+            error = kind((await charts.read(state.http, charts.feed_url(charts.country(store), 1)))[0])
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            error = "timeout"
+        except (OSError, httpx.HTTPError):
+            error = "unreachable"
+    elif request is None:
         error = "not_set"
     else:
         try:

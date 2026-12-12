@@ -86,6 +86,6 @@ object AudioCarry {
         val wanted = if (want.language.isNotEmpty()) NAMES[want.language] ?: want.language else want.title.trim()
         if (wanted.isEmpty()) return Start(default, null)
         val name = playing?.language?.let { tag(it) }?.takeIf { it.isNotEmpty() }?.let { NAMES[it] ?: it } ?: "its own soundtrack"
-        return Start(default, "This episode can't switch to $wanted audio: your NAS can't convert it. Playing $name.")
+        return Start(default, "This episode can't switch to $wanted audio: your library can't convert it. Playing $name.")
     }
 }

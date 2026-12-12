@@ -186,7 +186,7 @@ test('H1. /display fails: the cleaned file name, as before; a known title shows 
 
 const ENDED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-ended' ? 'encoder' : null) };
 
-test('N1. "Your NAS stopped preparing the film…" offers no "Download file" (the player is already starting it again)', async () => {
+test('N1. "Your library stopped preparing the film…" offers no "Download file" (the player is already starting it again)', async () => {
   const t = harness.player({ watchdog: true, position: 40, context: { responses: new Map(), HEALTH_URL: '/api/health' } });
   await t.open();
   await t.answer();
@@ -194,7 +194,7 @@ test('N1. "Your NAS stopped preparing the film…" offers no "Download file" (th
   t.video().buffered = { length: 1, start: () => 0, end: () => 10.2 };
   t.client().raise({ type: 'networkError', details: 'levelLoadError', fatal: true, response: { code: 404 }, networkDetails: ENDED });
   await t.flush();
-  assert.match(t.note(), /^Your NAS stopped preparing the film at 0:50\. Starting it again…$/);
+  assert.match(t.note(), /^Your library stopped preparing the film at 0:50\. Starting it again…$/);
   const links = (t.$('#player-note').shown ?? []).filter((n) => n.tag === 'a');
   assert.deepEqual(links, [], 'no download link beside it');
 });

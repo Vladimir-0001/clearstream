@@ -177,6 +177,27 @@ def test_b_never_sees_or_changes_a_s_language(make_client: Any, settings: Any) -
     assert kid.put("/api/auth/language", json={"language": "de"}).status_code in (401, 403)
 
 
+def test_a_new_database_never_reads_a_freed_one_s_language(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32: the remembered choices were keyed by ``id(db)``; a new Database that landed on a freed one's address
+    (1 in 300 in a probe) read the old account's language, and public CI's test_d30_subs_r3 flaked on it. Make every
+    ``id`` the same, the worst case of that reuse: two live databases must still answer from their own rows."""
+    from app.db import Database
+
+    monkeypatch.setattr(language, "id", lambda _obj: 1, raising=False)  # the base keyed on id(): both aliased
+    first, second = Database(tmp_path / "first.sqlite"), Database(tmp_path / "second.sqlite")
+    first.initialize()
+    second.initialize()
+    language.choose(first, "ann", "fr", "l-box")
+    assert (language.account(first, "ann", "en"), language.look(first, "ann")) == ("fr", "l-box")
+    assert (language.account(second, "ann", "en"), language.look(second, "ann")) == ("en", None)
+    # and a database that is freed leaves nothing behind for the next one to find
+    del first, second
+    import gc
+
+    gc.collect()
+    assert len(language._known) == 0
+
+
 # ----- Library health: files without subtitles in a member's language
 
 

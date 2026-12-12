@@ -150,7 +150,8 @@ def test_a_warm_native_vod_start_keeps_one_session(tmp_path: Path, monkeypatch: 
     async def fake_start(path: Path, info: dict[str, Any], start_at: float, audio: int, root: Path,
                          stamp: tuple[int, float] | None, owner: str = "", account: str = "",
                          key: int | None = None, keep: frozenset[str] = frozenset(),
-                         all_audio: bool = False) -> vod.VodSession:
+                         all_audio: bool = False, *, media_id: int | None = None,
+                         client_id: str = "", warm: bool = False) -> vod.VodSession:
         kept.append(keep)
         return playing
 

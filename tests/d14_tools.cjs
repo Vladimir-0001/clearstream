@@ -128,7 +128,7 @@ test('N1. the page\'s fetch through the NAS: playlists, the probe\'s own status 
 // ---------- N2: player({ nas }) with the real openPlayer
 
 const key = (t, k) => t.dialog().emit('keydown', { key: k, target: t.dialog() });
-const SLOW = 'Your NAS asked this screen to slow down. Going on in a moment…';
+const SLOW = 'Your library asked this screen to slow down. Going on in a moment…';
 
 test('N2. player({ nas }): the open is the NAS\'s session (event HLS at the saved point), its playlist the NAS\'s', async () => {
   const t = harness.player({ position: 600, info: { mode: 'transcode' }, nas: harness.fakeNas({ others: ['tv'] }) });

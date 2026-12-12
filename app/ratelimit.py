@@ -199,6 +199,21 @@ class LoginGuard:
             self._familiar.touch((username, key), 0.0)
             self._familiar[(username, key)] = time.monotonic()
 
+    def forgive(self, username: str, client: str) -> None:
+        """Day 36 review M2: a right household PIN clears this address's wrong tries, but never makes the address
+        familiar (``succeeded``): a familiar address skips the per-account ceiling, which the PIN's guessing needs."""
+        with self._lock:
+            self._pairs.pop((username, address_key(client)), None)
+
+    def clear(self, username: str) -> None:
+        """Day 36 round 3: forget every wrong try for this name (the household PIN's pause, when the administrator saves
+        the PIN again in Settings)."""
+        with self._lock:
+            for pair in [p for p in self._pairs if p[0] == username]:
+                self._pairs.pop(pair, None)
+            self._accounts.pop(username, None)
+            self._alerted.pop(username, None)
+
     def addresses(self, username: str) -> int:
         """How many addresses sent wrong passwords for this account in the window (for the administrator)."""
         now = time.monotonic()

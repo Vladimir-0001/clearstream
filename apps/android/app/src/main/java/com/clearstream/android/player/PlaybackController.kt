@@ -776,7 +776,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
                         at = pacer.afterLimit(e.retryAfterSeconds, at) ?: return null
                         continue // not an attempt: the NAS said when
                     }
-                    503 -> note("The NAS is busy with other films. Starting in a moment…")
+                    503 -> note("Your library is busy with other films. Starting in a moment…")
                     0 -> note("Reconnecting…")
                     422 -> if (!force) {
                         force = true // the copied video did not work out: convert it
@@ -799,7 +799,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
                 return api.text(url)
             } catch (e: ApiException) {
                 if (e.status != 503 && e.status != 0) throw e
-                if (SystemClock.elapsedRealtime() > deadline) throw ApiException(503, "The NAS is busy. Try again in a minute.")
+                if (SystemClock.elapsedRealtime() > deadline) throw ApiException(503, "Your library is busy. Try again in a minute.")
                 note("Getting it ready…")
                 delay(1000)
             }

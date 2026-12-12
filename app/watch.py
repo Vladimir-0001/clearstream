@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import contextvars
 import hashlib
+import json
 import logging
 import re
 import time
@@ -41,6 +42,7 @@ from app.releases import (
     info_hash,
     match_release,
     normalize,
+    note_piece_size,
     original_language,
     runtime_minutes,
 )
@@ -900,6 +902,12 @@ class ReleaseFinder:
                 waiter.cancel()
         return search.snapshot()
 
+    def inflight(
+        self, account: str | None, kind: str, identity: str, season: int | None, episode: int | None
+    ) -> Search | None:
+        """This account's own in-flight Search, if still running (PT-88b: never another account's)."""
+        return self._inflight.get((account, kind, identity, season, episode))
+
     @staticmethod
     def _fresh(cached: Search, provisional: bool = False) -> bool:
         """Does this finished search still answer a lookup (``provisional``: one on the title index's title)?"""
@@ -1541,6 +1549,12 @@ async def _select_pack_files(state: Any, digest: str, raw: dict[str, Any],
             f["priority"] = TOP_PRIORITY
         elif index in on:
             f["priority"] = 1
+    from app.routers.torrents import PAUSED_STATES
+
+    if (on or high) and str(raw.get("state", "")) in PAUSED_STATES:
+        # Day 38 P0: a selection wants this file now. Stopped when its earlier episodes finished (``resting``) or
+        # part-way; start_resting leaves what Clearstream or a person holds.
+        await start_resting(state, digest, "selection")
     if high:
         # Remembered, so a read opening on another file of this pack lowers it at once (_read_opened).
         _raised(state).setdefault(digest, set()).update(high)
@@ -1569,6 +1583,290 @@ def _select_paused(state: Any) -> set[str]:
     while len(paused) > 512:
         paused.pop()
     return paused
+
+
+# ------------------------------------------------------------------ day 38 P0: a resting download starts again
+# qBittorrent stops a download once what it wants is done (share limits ratio 0, action Stop: no seeding, by design).
+# A season pack cut down to some episodes stops the moment those finish; a later selection (ready-ahead's next
+# episode, Follow, a Get & play) wants more of it, which made it "stoppedDL" and never started it. Production 12-09:
+# the next episode sat at 0% for 95 minutes and Play's wait said "This download is paused", with no way on
+# (docs/SELF-HEALING.md "Day 38: resting downloads").
+
+REST_BEGUN = 0.02  # a wanted file past this was downloading when it stopped: paused mid-file, not resting
+REST_PIECES = 2  # ... unless that is no more than the pieces it shares with its finished neighbours (big pieces)
+WAKE_GAP = 10.0  # s between Play's wake-ups of one download (its wait asks every second or two)
+PERSON_PAUSED = "downloads.person_paused"  # settings table: the hashes a person paused in Downloads
+KEPT_ASKED = "downloads.kept_asked"  # settings table: hash -> when Play or a player asked for a copy Back had kept
+PAUSE_GONE_ROUNDS = 3  # a person's pause is forgotten once that many real listings in a row lack its download
+SWEEP_TRIES = 3  # the sweep's starts of one download per hour; more means someone keeps stopping it outside Clearstream
+_waking: set[asyncio.Task[None]] = set()  # running Play wake-ups, kept so they aren't collected
+
+
+def resting(raw: dict[str, Any], files: list[dict[str, Any]]) -> bool:
+    """qBittorrent stopped this download when what it wanted finished, and a later selection wants more of it:
+    stopped, some wanted file finished, every unfinished wanted file not begun (at most REST_BEGUN of it, or the
+    REST_PIECES pieces it shares with its neighbours: 16 MiB pieces are 3% of a 541 MiB episode, production 12-09).
+    Told by the files: qBittorrent resets ``completion_on`` once the download is unfinished again."""
+    from app.routers.torrents import PAUSED_STATES
+
+    if str(raw.get("state", "")) not in PAUSED_STATES:
+        return False
+    wanted = [f for f in files if int(f.get("priority", 1) or 0) > 0]
+    left = [f for f in wanted if float(f.get("progress", 0) or 0) < 1]
+    if not 0 < len(left) < len(wanted):
+        return False
+    piece = _piece_bytes(files)
+    return all(float(f.get("progress", 0) or 0) * int(f.get("size", 0) or 0)
+               <= max(REST_BEGUN * int(f.get("size", 0) or 0), REST_PIECES * piece) for f in left)
+
+
+def _piece_bytes(files: list[dict[str, Any]]) -> float:
+    """The pack's piece size, from its files' ``piece_range`` (the last piece is short, so a hair under): a file
+    shares a piece with each neighbour, so one finished next to it gives it up to a piece at each end."""
+    try:
+        ends = [int(f["piece_range"][1]) for f in files]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0.0  # not told: the flat REST_BEGUN alone
+    return sum(int(f.get("size", 0) or 0) for f in files) / (max(ends, default=0) + 1)
+
+
+def person_paused(state: Any) -> set[str]:
+    """The downloads a person paused in Downloads: no sweep or selection starts them again. Play, Downloads' resume
+    and a player do, and forget the pause (``note_paused``). In the settings table, so a restart remembers them."""
+    paused: set[str] | None = getattr(state, "_person_paused", None)
+    if paused is None:
+        raw = None
+        with contextlib.suppress(Exception):  # a fresh or locked database: nothing remembered
+            raw = state.db.get_setting(PERSON_PAUSED)
+        try:
+            paused = {str(h).lower() for h in json.loads(raw)} if raw else set()
+        except (TypeError, ValueError):
+            paused = set()
+        state._person_paused = paused
+    return paused
+
+
+def _kept_at(db: Any, hashes: set[str]) -> dict[str, float]:
+    """``kept_hashes`` with the time of each keep."""
+    if not hashes:
+        return {}
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT lower(a.detail), a.created_at FROM audit a WHERE a.action='kept-download' AND lower(a.detail) IN "  # noqa: S608
+            f"({','.join('?' * len(hashes))}) AND a.id = (SELECT MAX(b.id) FROM audit b WHERE lower(b.detail)="
+            "lower(a.detail))", sorted(hashes)).fetchall()
+    return {r[0]: float(r[1]) for r in rows}
+
+
+def _kept_asked(state: Any) -> dict[str, float]:
+    asked: dict[str, float] | None = getattr(state, "_kept_asked", None)
+    if asked is None:
+        raw = None
+        with contextlib.suppress(Exception):  # a fresh or locked database: nothing remembered
+            raw = state.db.get_setting(KEPT_ASKED)
+        try:
+            asked = {str(h).lower(): float(t) for h, t in json.loads(raw).items()} if raw else {}
+        except (AttributeError, TypeError, ValueError):
+            asked = {}
+        state._kept_asked = asked
+    return asked
+
+
+def note_asked_again(state: Any, digest: str) -> None:
+    """A resume (Play's press, Downloads, a player: ``torrents._restart_claimed``) of a copy Back kept: a fresh ask, so
+    the keep no longer holds it (``kept_held``). Remembered in the settings table; only kept copies are written."""
+    digest = digest.lower()
+    if not _kept_at(state.db, {digest}):
+        return
+    asked = _kept_asked(state)
+    asked[digest] = time.time()
+    while len(asked) > 256:
+        asked.pop(min(asked, key=asked.__getitem__))
+    with contextlib.suppress(Exception):  # never fails the resume it follows
+        state.db.set_setting(KEPT_ASKED, json.dumps(asked))
+
+
+def kept_held(state: Any, digests: set[str]) -> set[str]:
+    """The copies Back kept that nobody asked for again since: no sweep, selection or Play wait starts them. A new
+    Play press (its /resume) or a player does, and that ends the keep (``note_asked_again``). Review B1 of #574: a
+    Play wait's poll still in flight at Back restarted the copy Back had just kept."""
+    kept = _kept_at(state.db, digests)
+    asked = _kept_asked(state)
+    return {h for h, at in kept.items() if asked.get(h, 0.0) <= at}
+
+
+def note_paused(state: Any, digests: Collection[str], paused: bool) -> None:
+    """A person paused these downloads (``paused``), or something started them again (or they are gone)."""
+    kept = person_paused(state)
+    changed = {d.lower() for d in digests} - kept if paused else kept & {d.lower() for d in digests}
+    if not changed:
+        return
+    if paused:
+        kept |= changed
+    else:
+        kept -= changed
+    while len(kept) > 512:
+        kept.pop()
+    with contextlib.suppress(Exception):  # never fails the pause or resume it follows
+        state.db.set_setting(PERSON_PAUSED, json.dumps(sorted(kept)))
+
+
+async def held_by_clearstream(state: Any, digests: set[str], *, play: bool = False) -> dict[str, str]:
+    """Which of these stopped downloads are held on purpose, and by what: the disk guard ("disk"), a race's reserve
+    ("race"), a pack lacking the asked episode ("no-episode"), a ready-ahead opening ("ahead"), Play's kept copy
+    ("kept": ``kept_held``), a person's pause ("person"). A member's hold pauses nothing (``torrents._hide``).
+    ``play``: Play's own wait, which starts a ready-ahead opening and a paused copy (anyone's pause: Play is an ask to
+    watch now, as its /resume always was), never a copy Back kept."""
+    from app.readyahead import service as ready_ahead
+
+    guard = diskguard.service(state)
+    why = dict.fromkeys(digests & (guard.paused | guard.full | guard.engine_paused), "disk")
+    for r in list(race._races(state).values()):
+        for h, c in list(r.copies.items()):
+            if c.paused and h in digests:
+                why.setdefault(h, "race")
+    for h in digests & _select_paused(state):
+        why.setdefault(h, "no-episode")
+    folder = race._journal(state)
+
+    def stored() -> dict[str, str]:
+        found = {h: "race" for h in digests if folder is not None and (folder / f"{h}.json").exists()}
+        found.update({h: "kept" for h in kept_held(state, digests)})
+        if not play:
+            found.update({h: "person" for h in digests & set(person_paused(state))})
+            found.update({h.lower(): "ahead" for h in ready_ahead(state).ahead_states() if h.lower() in digests})
+        return found
+
+    for h, reason in (await asyncio.to_thread(stored)).items():
+        why.setdefault(h, reason)
+    return why
+
+
+def _said_resting(state: Any, digest: str, by: str) -> None:
+    """Logged once per download in this process, with the reason."""
+    said: set[str] | None = getattr(state, "_resting_said", None)
+    if said is None:
+        said = state._resting_said = set()
+    if by == "sweep":
+        _sweep_tries(state).setdefault(digest, []).append(time.monotonic())
+    if digest in said:
+        return
+    said.add(digest)
+    while len(said) > 512:
+        said.pop()
+    log.info("started a resting download again", extra={
+        "hash": digest, "by": by, "reason": "Play waits on it" if by == "play" else
+        "qBittorrent stopped it when its earlier files finished, and a later selection wants more of it"})
+
+
+async def start_resting(state: Any, digest: str, by: str) -> bool:
+    """Start one resting download again unless something holds it, or the disk guard says the disk is low."""
+    if diskguard.service(state).low or await held_by_clearstream(state, {digest}):
+        return False
+    try:
+        await state.qbit.resume([digest])
+    except QbitError as exc:
+        log.warning("could not start a resting download", extra={"hash": digest, "reason": str(exc)[:200]})
+        return False
+    _said_resting(state, digest, by)
+    return True
+
+
+async def sweep_resting(state: Any) -> list[str]:
+    """``keep_sweeper``'s reconcile, at start-up and each round: every stopped download a later selection wants more
+    of (``resting``) starts again, unless it is held (``held_by_clearstream``). It heals what an earlier release or a
+    selection made while qBittorrent was away left stopped. Returns the hashes started."""
+    from app.routers.torrents import PAUSED_STATES, _finished
+
+    torrents = await state.qbit.torrents()
+    listed = {str(r.get("hash", "")).lower(): r for r in torrents}
+    if not listed:  # review M1 of #574: an empty (or unreadable) list is qBittorrent away or reloading, never "gone"
+        return []
+    _forget_gone_pauses(state, set(listed))
+    stopped = {h for h, r in listed.items() if h and str(r.get("state", "")) in PAUSED_STATES and not _finished(r)}
+    if not stopped or diskguard.service(state).low:
+        return []
+    held = await held_by_clearstream(state, stopped)
+    started: list[str] = []
+    for h in sorted(stopped - set(held)):
+        if not _may_try(state, h):
+            continue
+        try:
+            files = await state.qbit.files(h)
+        except QbitError:
+            break  # review m3: qBittorrent is slow or away; the next round tries again
+        if files and resting(listed[h], files) and await start_resting(state, h, "sweep"):
+            started.append(h)
+    return started
+
+
+def _forget_gone_pauses(state: Any, listed: set[str]) -> None:
+    """A person's pause ends with its download: forgotten once PAUSE_GONE_ROUNDS listings in a row lack it, so one
+    partial list while qBittorrent reloads forgets nothing (review M1 of #574)."""
+    misses: dict[str, int] | None = getattr(state, "_pause_misses", None)
+    if misses is None:
+        misses = state._pause_misses = {}
+    paused = set(person_paused(state))
+    for h in list(misses):
+        if h in listed or h not in paused:
+            misses.pop(h)
+    gone = set()
+    for h in paused - listed:
+        misses[h] = misses.get(h, 0) + 1
+        if misses[h] >= PAUSE_GONE_ROUNDS:
+            gone.add(h)
+            misses.pop(h)
+    if gone:
+        note_paused(state, gone, False)
+
+
+def _sweep_tries(state: Any) -> dict[str, list[float]]:
+    tries: dict[str, list[float]] | None = getattr(state, "_sweep_tries", None)
+    if tries is None:
+        tries = state._sweep_tries = {}
+    while len(tries) > 512:
+        tries.pop(next(iter(tries)))
+    return tries
+
+
+def _may_try(state: Any, digest: str) -> bool:
+    """At most SWEEP_TRIES sweep starts of one download an hour (review m1 of #574): one stopped again and again
+    (a pause made in qBittorrent's own page) is left alone, with one warning."""
+    tries = _sweep_tries(state)
+    now = time.monotonic()
+    recent = [t for t in tries.get(digest, []) if now - t < 3600]
+    if len(recent) >= SWEEP_TRIES:
+        if len(recent) == SWEEP_TRIES:
+            log.warning("a resting download keeps stopping; the sweep leaves it for an hour", extra={"hash": digest})
+            recent.append(now)  # warned once for this hour
+        tries[digest] = recent
+        return False
+    tries[digest] = recent
+    return True
+
+
+def wake_for_play(state: Any, username: str, digest: str) -> None:
+    """Play's wait found its own copy stopped: started again in the background, as its /resume does (``restart``:
+    a member's resume of a download they joined gives them no pause or removal of it, PT-1). At most every
+    WAKE_GAP per download."""
+    woken: dict[str, float] | None = getattr(state, "_play_woken", None)
+    if woken is None:
+        woken = state._play_woken = {}
+    now = time.monotonic()
+    if now - woken.get(digest, float("-inf")) < WAKE_GAP:
+        return
+    woken[digest] = now
+    while len(woken) > 256:
+        woken.pop(next(iter(woken)))
+    _background(_play_wake(state, username, digest), _waking)
+
+
+async def _play_wake(state: Any, username: str, digest: str) -> None:
+    from app.routers import torrents as t
+
+    await t.restart(state, username, digest)
+    await asyncio.to_thread(t._audit_others, state, username, "resumed-download", digest)
+    _said_resting(state, digest, "play")
 
 
 def _raised(state: Any) -> dict[str, set[int]]:
@@ -1731,6 +2029,8 @@ async def _film_rate(state: Any, torrent: dict[str, Any], stream: dict[str, Any]
                                     FILM_RATE_WAIT)
     except Exception:  # noqa: BLE001 - not knowing the rate keeps the catalog's runtime; it never fails the answer
         return None
+    if pf is not None and pf.piece_size > 0:
+        note_piece_size(pf.info_hash, pf.piece_size)
     return None if pf is None else partial.byte_rate(pf, transcode.partial_raw(pf.key))
 
 
@@ -1770,11 +2070,13 @@ async def file_stream(
         pf = await partial.find(state, path, [torrent])
         if pf is None:
             return None
+        if pf.piece_size > 0:
+            note_piece_size(pf.info_hash, pf.piece_size)
         # The same opening a single file's stream asks for (partial.stream_option): with the torrent's speed, and
         # the warm-up probe that lowers it from 24 MB to about 15 s of the episode (round 5, docs/PLAY-NOW.md). The
         # plain readiness read used here before kept every pack episode at 24 MB.
         found = await partial.opening(state, pf, float(torrent.get("dlspeed", 0) or 0), focus=focus,
-                                      username=username)
+                                      username=username, carried=partial.row_carried(torrent))
         ready, fraction, need = found["ready"], found["head_fraction"], found.get("need_bytes")
         held, share = found.get("held", False), found.get("opening")
     stream = {
@@ -1867,10 +2169,12 @@ async def sweep_kept(state: Any, now: float | None = None) -> list[str]:
         if await asyncio.to_thread(t._others_took_part, state, k["username"], raw):
             continue  # day 27 P0: another account joined or plays it (before the keep, too): theirs as well
         files = not await t.cleanup_keeps_files(state, raw, torrents)
-        await state.qbit.delete([k["hash"]], delete_files=files)
-        t.invalidate_downloads_view()
-        if files:
-            await asyncio.to_thread(t.forget_files, state, raw)
+        async with t.deleting_files(state, raw, files=files) as gone:
+            await state.qbit.delete([k["hash"]], delete_files=files)
+            t.unplaced(state, k["hash"])  # day 37 round 4: gone, its name free at once
+            t.invalidate_downloads_view()
+            if files:
+                await asyncio.to_thread(t.forget_files, state, raw, gone)
         await asyncio.to_thread(record, state.db, k["username"], t.KEEP_EXPIRED, str(raw.get("name") or k["hash"]),
                                 k["hash"])
         log.info("kept Play copy expired unplayed", extra={"info_hash": k["hash"], "delete_files": files})
@@ -1880,7 +2184,8 @@ async def sweep_kept(state: Any, now: float | None = None) -> list[str]:
 
 async def keep_sweeper(state: Any) -> None:
     """The background loop for ``sweep_kept`` (app/main.py), and day 27's ``sweep_forced``: at start-up (a restart
-    forgot every Play wait), then each round. Day 28: the race copies left behind too (``race.sweep_left``)."""
+    forgot every Play wait), then each round. Day 28: the race copies left behind too (``race.sweep_left``). Day 38:
+    resting downloads (``sweep_resting``)."""
     first, away = True, False
     while True:
         if not first:
@@ -1903,6 +2208,13 @@ async def keep_sweeper(state: Any) -> None:
             await race.sweep_left(state)
         except Exception:  # as above (a locked database too)
             log.exception("race leftover sweep failed")
+        if not away:
+            try:
+                await sweep_resting(state)  # day 38 P0: at start-up too, so a deploy heals what was left stopped
+            except QbitError as exc:  # review m4 of #574: a passing client failure, no traceback every minute
+                log.warning("resting-download sweep skipped", extra={"reason": str(exc)[:200]})
+            except Exception:  # as above
+                log.exception("resting-download sweep failed")
         if first:
             first = False
             continue
@@ -2017,6 +2329,7 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     its chooser Downloads and "Get missing episodes" adds too)."""
     from app.attribution import Attribution
     from app.readyahead import service as ready_ahead
+    from app.routers.torrents import PAUSED_STATES, deleting_snapshot, is_deleting
 
     admin = state.auth.is_admin(username)
     hashes = await own_tracked(state, hashes, username)
@@ -2029,7 +2342,6 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     hashes |= partners
 
     target = target_for(title)
-    local = await asyncio.to_thread(local_matches, state.db, title, target, username)
     downloads: list[dict[str, Any]] = []
     downloads_error = None
     try:
@@ -2037,12 +2349,17 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     except QbitError:
         torrents = []
         downloads_error = "Download status is unavailable right now."
+    # Read torrents first, then snapshot in-flight delete-with-files paths before local_matches so a concurrently
+    # deleted partial download (e.g. an orphaned race partner) is never returned as a finished library file.
+    deleting = deleting_snapshot(state)
+    local = await asyncio.to_thread(local_matches, state.db, title, target, username)
     owners = await asyncio.to_thread(Attribution.load, state.db, torrents, state.settings.qbit_save_path)
     done = await finished_files(state, torrents, {m["media"]["rel_path"] for m in local if m["root_index"] == 0})
     local = [
         m
         for m in local
-        if not unfinished_local(
+        if not is_deleting({"root_index": m["root_index"], "rel_path": m["media"]["rel_path"]}, deleting)
+        and not unfinished_local(
             {"root_index": m["root_index"], "rel_path": m["media"]["rel_path"]}, torrents,
             state.settings.qbit_save_path, done,
         )
@@ -2056,6 +2373,7 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         if str(raw.get("hash", "")).lower() in hashes or isinstance(verdict, Match):
             mine.append((raw, verdict))
     audit = await asyncio.to_thread(submissions_for, state.db, {str(r.get("hash", "")).lower() for r, _ in mine})
+    mine_asked, stopped = {h.lower() for h in asked}, {}
     for raw, verdict in mine:
         name, digest = str(raw.get("name", "")), str(raw.get("hash", "")).lower()
         tracked = digest in hashes
@@ -2071,6 +2389,8 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             # (qBittorrent didn't answer), all of them, as before
             fetched = await _finished_in(state, raw, state.settings.qbit_save_path) if parked(raw) else set()
             for row in await asyncio.to_thread(torrent_files, state.db, rel, username):
+                if is_deleting({"root_index": 0, "rel_path": row["rel_path"]}, deleting):
+                    continue
                 if fetched and row["rel_path"] not in fetched:
                     continue
                 if row["id"] not in known:
@@ -2125,6 +2445,8 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             pick = None
         if phase in {"downloading", "stalled", "queued", "paused"} and (pick is None or len(downloads) in chosen):
             playable.append((len(downloads), raw))
+        if play and digest in mine_asked and status in PAUSED_STATES and phase not in {"ready", "finishing"}:
+            stopped[digest] = len(downloads)  # day 38 P0: Play waits on a stopped copy of its own (below)
         eta = int(raw.get("eta", 0) or 0)
         downloads.append(
             {
@@ -2151,6 +2473,17 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             # Day 30, Riptide round 5 (docs/GET-AND-PLAY.md): said apart from the label, so Play doesn't count this
             # copy as one of its tries (app.js pressPlay, ``free``), as a copy nobody shares at 20 s (``no_peers``)
             downloads[-1]["wait"]["dead"] = "no_episode"
+    if stopped:
+        # Day 38 P0 (docs/PLAY-NOW.md "Day 38: never a dead end"): Play's wait starts its own stopped copy itself (a
+        # joined copy's add only fronts it), unless the disk guard holds it, which the wait then says (``held``).
+        held = await held_by_clearstream(state, set(stopped), play=True)
+        stages = _play_stages(state)
+        for digest, index in stopped.items():
+            if held.get(digest) == "disk" or diskguard.service(state).low:
+                downloads[index]["wait"]["held"] = "disk"
+            elif digest not in held and not (stages.get(digest) or {}).get("released"):
+                # Review B1 of #574: never from a wait Back let go of (``released``); a new press resumes itself
+                wake_for_play(state, username, digest)
     # What "Play now" would play, for every unfinished download at once (each asks qBittorrent for its
     # files and piece map; one after another this added up per download).
     from app import partial
@@ -2213,7 +2546,21 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     if racing:
         # Day 27: this account's races judge their copies, and the press shows as one copy (app/race.py ``rewrite``).
         # After the speed fixes' force start: a partner is never among ``asked``, so it is never force-started.
-        race.observe(state, username, title.kind, title.id, asked, downloads, torrents, bitrates)
+        piece_sizes: dict[str, int] = {}
+        for t in torrents:
+            h = str(t.get("hash", "")).lower()
+            ps = int(t.get("piece_size") or 0)
+            if h and ps > 0:
+                piece_sizes[h] = ps
+                note_piece_size(h, ps)
+        race.observe(state, username, title.kind, title.id, asked, downloads, torrents, bitrates,
+                     piece_sizes=piece_sizes, play=play)
+    else:
+        for t in torrents:
+            h = str(t.get("hash", "")).lower()
+            ps = int(t.get("piece_size") or 0)
+            if h and ps > 0:
+                note_piece_size(h, ps)
     if not admin:
         from app.routers.media import hand_media
 
@@ -2487,7 +2834,7 @@ async def drain_background(wait: float = 2.0) -> None:
     loop = asyncio.get_running_loop()
     race.stop_looks()  # day 28: a race's endless look is cancelled, never waited on
     # This app's (tests run several); day 27: the race's starts, looks and removals too (app/race.py).
-    pending = [t for t in (*_forcing, *_first_last_tasks, *race._tasks) if t.get_loop() is loop]
+    pending = [t for t in (*_forcing, *_first_last_tasks, *_waking, *race._tasks) if t.get_loop() is loop]
     if not pending:
         return
     _done, left = await asyncio.wait(pending, timeout=wait)
@@ -2728,7 +3075,10 @@ def note_play_stages(state: Any, downloads: list[dict[str, Any]], asked: Collect
         if entry is None:
             continue
         at = entry["asked_s"] = round(now - entry["added"], 1)
-        if d["hash"] in asked and not entry.get("forced") and d["phase"] not in {"ready", "finishing", "error"}:
+        if d["hash"] in asked and not entry.get("forced") and d["phase"] not in {"ready", "finishing", "error"} \
+                and not (entry.get("released") and d["phase"] == "paused"):
+            # Review B1 of #574: a stopped copy Back let go of stays let go for a poll still in flight; a new press on
+            # it sends /resume first (``play_resumed``), so its own polls get here
             entry["forced"] = True
             # Day 29: a wait asking is a new wait (``play_resumed``'s rule): Play again on a copy Back kept downloading
             # sends no /resume, and the old release would undo this force at once (``force_now``)

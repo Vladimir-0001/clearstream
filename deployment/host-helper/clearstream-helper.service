@@ -6,6 +6,9 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 -I %h/.config/clearstream/host-helper/clearstream_helper.py serve
+# Day 37: the person's own settings, never written by install.sh and kept by uninstall.sh. Production has none.
+# CLEARSTREAM_HELPER_VPN_FIXES=1 turns on the Health page's "Restart" for the VPN and downloads (off without it).
+EnvironmentFile=-%h/.config/clearstream/host-helper/helper.env
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

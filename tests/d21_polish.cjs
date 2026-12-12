@@ -145,7 +145,6 @@ function sheetPage({ title, copies = [], downloads = [], releases = () => null }
       return renderPrimary;
     }
     function availability(title, sheet, isSeries, content, local, section) {
-      const damagedNote = () => null;
       ${between('  const renderLocal = () => {', '  const update = () => {')}
       return renderLocal;
     }
@@ -429,7 +428,7 @@ function showCard(group) {
   const { h } = dom();
   const ctx = vm.createContext({
     h, state: { admin: false, library: { downloadsAvailable: true } }, icon: () => h('svg'),
-    posterEl: (name) => h('span', { class: 'poster' }, name), collectionOpen() {}, openCompletionPlan() {}, openTitle() {},
+    posterEl: (name) => h('span', { class: 'poster' }, name), collectionOpen() {}, openCompletionPlan() {}, warmCompletion() {}, openTitle() {},
     playButton: (m, { label }) => h('button', { class: 'btn' }, `Play ${label}`), primaryTarget: () => null,
     epShort: (s, e) => `S${s} E${e}`, $: () => null,
   });

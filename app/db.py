@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS user_language (  -- app/language.py: the language an 
 CREATE TABLE IF NOT EXISTS user_avatar (  -- day 30 P0: the picture an account chose ("face:hue"); none: from its name
     username TEXT PRIMARY KEY, avatar TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_ratings (  -- day 36, app/ratings.py: "Ratings allowed"; no row: everything
+    username TEXT PRIMARY KEY, level TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS user_tracks (  -- day 28 round 2: the soundtrack and subtitles an account picked in a file
     username TEXT NOT NULL,
     media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
@@ -163,6 +166,23 @@ CREATE TABLE IF NOT EXISTS follow_grabs (  -- one row per followed episode the s
     created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(title_id, season, episode)
 );
 CREATE INDEX IF NOT EXISTS follow_grabs_hash ON follow_grabs(info_hash);
+CREATE TABLE IF NOT EXISTS smart_accounts (  -- app/smartget.py: an account's one yes (or "Not now") to smart Auto-get
+    username TEXT PRIMARY KEY, enabled INTEGER NOT NULL,  -- 1: keeps the shows it watches ready; 0: "Not now" or off
+    decided_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_smart (  -- app/smartget.py: an account's choice and memory per show
+    username TEXT NOT NULL, title_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,  -- the show switch: 0 off, 1 on
+    chosen INTEGER NOT NULL DEFAULT 0,  -- 1: the person set this show's switch itself (an opt-in for this show only)
+    level TEXT, mark_s INTEGER, mark_e INTEGER,  -- level: into | committed; mark: furthest episode (never back)
+    next_s INTEGER, next_e INTEGER, line_season INTEGER,  -- what the sheet's one line may say (checked when read)
+    seen_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(username, title_id)
+);
+CREATE TABLE IF NOT EXISTS smart_grabs (  -- what smart Auto-get fetched, for its caps and the sheet's line (30 days)
+    username TEXT NOT NULL, title_id TEXT NOT NULL, season INTEGER NOT NULL, episodes INTEGER NOT NULL,
+    first_episode INTEGER NOT NULL DEFAULT 0, info_hash TEXT, created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS smart_grabs_recent ON smart_grabs(username, created_at);
 CREATE TABLE IF NOT EXISTS device_codes (  -- app/devicecode.py: TV sign-in codes, stored as SHA-256 digests
     device_hash TEXT PRIMARY KEY, user_hash TEXT NOT NULL UNIQUE, client TEXT NOT NULL, client_ip TEXT,
     created_at REAL NOT NULL, expires_at REAL NOT NULL,
@@ -211,14 +231,28 @@ _COLUMNS = {
     # lan_http: day 20, PT-65 (docs/SECURITY.md "Day 20: security"): signed in over the plain-HTTP LAN port; 0 for
     # every row before it, which keeps working everywhere as before
     "sessions": {"kind": "TEXT NOT NULL DEFAULT 'browser'", "client": "TEXT", "last_seen_at": "REAL",
-                 "moved_at": "REAL", "host_seen_at": "REAL", "lan_http": "INTEGER NOT NULL DEFAULT 0"},
+                 "moved_at": "REAL", "host_seen_at": "REAL", "lan_http": "INTEGER NOT NULL DEFAULT 0",
+                 # day 32 (docs/SECURITY.md "Day 32: remembered accounts"): 1 for a session this device keeps beside the
+                 # active one: its token is in the container cookie, and get_session refuses it until /api/auth/switch
+                 # makes it the active one (the administrator's asks for the password there). 0 for every row before it.
+                 "parked": "INTEGER NOT NULL DEFAULT 0",
+                 # day 36 review H1 (docs/PARENTAL.md "The lock"): the most limited person seen on the device that holds
+                 # this session; a switch to it asks for the key while that person's level is below this one's. It rides
+                 # on the row (a token move keeps it), so a child signing out, revoking or expiring can't lift it.
+                 "ratings_lock": "TEXT",
+                 # day 36 round 3: the people seen on that device while this session was there (a JSON list, at most
+                 # 32 names), so a level set later locks the devices the person was on (ratings.lock_seen).
+                 "seen": "TEXT"},
     # day 30: the account's subtitle look (app/language.py LOOK); NULL is the player's own
     "user_language": {"subtitle_look": "TEXT"},
     # A database made by the day-4 build before its review (media_damage is new in day 4; production never had it).
     # sound: day 7, on every database before it (production's included).
     # start (day 31, the merge desk's review of the Play P0): 1 for a "couldn't start" report (the press's own, or the
     # player's "unplayable" at the start); spots reported before it are 0, so they never steer Play (health.wont_start).
-    "media_damage": {"start": "INTEGER NOT NULL DEFAULT 0",
+    # server_start (day 32, the lead's N-A): the server's own evidence that the copy can't start (playback-info's press
+    # on a finished unreadable file), not a player's word ("unplayable" at the start): only the first lets one account's
+    # report drive the caretaker's fix pass
+    "media_damage": {"start": "INTEGER NOT NULL DEFAULT 0", "server_start": "INTEGER NOT NULL DEFAULT 0",
                      "reporters": "TEXT NOT NULL DEFAULT '[]'", "confirmed": "INTEGER NOT NULL DEFAULT 0",
                      "sound": "INTEGER NOT NULL DEFAULT 0"},
     # provisional: day 17 (PT-57, docs/SECURITY.md): a point first saved while qBittorrent didn't answer; it resumes

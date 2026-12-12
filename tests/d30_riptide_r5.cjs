@@ -91,7 +91,9 @@ function setup({ releases, copy }) {
     return body?.children?.[0]?.props?.class === 'prep-caption' && !body.children[0].props.role ? body.children[0].children[0] : null;
   };
   const adds = () => calls.filter(([, c]) => c.includes('from-result')).map(([at, c]) => [Math.round(at / 1000), c.split(' ').pop()]);
-  return { calls, played, steps, adds, play, failed, now: () => clock };
+  // The give-up screen's buttons (day 38)
+  const buttons = () => (nodes['#player-slot'].children[0]?.children.at(-1)?.children ?? []).filter((n) => n?.tag === 'button').map((n) => n.children[0]);
+  return { calls, played, steps, adds, play, failed, buttons, now: () => clock };
 }
 
 test('13:57 replayed: a copy nobody shares and a 0-file pack spend no try; after two copies without file details the best shared one is next', async () => {
@@ -141,4 +143,18 @@ test('guard: one copy without details keeps Play\'s order (the best shared comes
   await t.play();
   assert.deepEqual(t.adds().map(([, c]) => c), ['tok-1', 'tok-2'], 'copy 2 in Play\'s order, not the 49-seeder copy 3');
   assert.equal(t.played.length, 1);
+});
+
+test('day 38 P0: a copy that stays stopped though the server starts it again ends with why and Try again, never a dead end', async () => {
+  // Production 12-09: a stopped copy's wait said "This download is paused" for ever, no reason, no button. The server
+  // now starts it again (docs/SELF-HEALING.md "Day 38"); if it still doesn't move, Play gives up as for a stuck copy.
+  const stopped = (d, age) => row(d, { phase: 'paused', label: 'Paused', progress: 0.3, wait: { stage: 'paused', metadata: true, connected: true, age } });
+  const t = setup({ releases: choices([30]), copy: (letter, d, age) => stopped(d, age) });
+  await t.play();
+  assert.equal(t.failed(), 'No working copy found. Copy 1: it wouldn’t start. Try again later or choose a different version.',
+    `before: the wait went on until the viewer closed it, saying ${JSON.stringify(t.steps)}`);
+  assert.ok(t.steps.includes('This download was resting. Starting it again…'), JSON.stringify(t.steps));
+  assert.ok(t.now() < 150000, `gave up at ${t.now()} ms`);
+  const body = t.buttons();
+  assert.ok(body.includes('Try again'), JSON.stringify(body));
 });

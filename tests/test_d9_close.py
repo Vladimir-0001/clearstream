@@ -74,9 +74,10 @@ async def _one_look() -> None:
     task = asyncio.create_task(vod._reap())
     try:
         for _ in range(500):
-            # Parked, not only out of the table (day 9 review: ``park`` takes it out first and records it only after its
-            # files are gone, in a worker thread; the reaper cancelled in between never parked it, 1 run in 4 here).
-            if all(s.id in _parked() for s in silent):
+            # Parked, not only out of the table or mid-teardown: day-10 PT-32 files the session into ``_parked``
+            # with ``expires = _PARKING`` (-1.0) BEFORE ``await _end(session)`` and deletes it on ``CancelledError``.
+            # Wait for ``expires > 0`` (``park`` finished ``_end``) before cancelling ``_reap()`` (CI Turbo Slice 1).
+            if all((p := _parked().get(s.id)) is not None and p.expires > 0 for s in silent):
                 break
             await asyncio.sleep(0.02)
     finally:

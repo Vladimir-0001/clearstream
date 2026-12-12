@@ -105,16 +105,18 @@ test('the toast host follows the topmost open modal dialog and re-enters the top
   vm.runInContext(`${slice('const openModals =', 'new MutationObserver(')}
 this.openModals = openModals;`, ctx);
   ctx.placeToasts();
-  assert.deepEqual(calls.splice(0), ['show']);
+  // Day 35 P0 (docs/UI.md "Day 35: the dock survives toasts"): on a page the host is never an open popover; the iPhone
+  // app hid its dock for one.
+  assert.deepEqual(calls.splice(0), [], 'on a page: a plain layer, no popover');
   const sheet = node('sheet'), confirm = node('confirm');
   ctx.openModals.push(sheet, confirm);
   ctx.placeToasts();
-  assert.deepEqual(calls.splice(0), ['hide', 'into confirm', 'show'], 'above the newest dialog, inside it so it is not inert');
+  assert.deepEqual(calls.splice(0), ['into confirm', 'show'], 'above the newest dialog, inside it so it is not inert');
   confirm.open = false;
   ctx.placeToasts();
   assert.deepEqual(calls.splice(0), ['hide', 'into sheet', 'show']);
   sheet.open = false;
-  host.childElementCount = 0;
   ctx.placeToasts();
-  assert.deepEqual(calls.splice(0), ['hide', 'into body'], 'an empty host stays closed');
+  assert.deepEqual(calls.splice(0), ['hide', 'into body'], 'back on the page with a toast up: closed as a popover, shown as a layer');
+  assert.equal(host.shown, false);
 });

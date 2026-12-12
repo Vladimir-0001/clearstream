@@ -47,11 +47,14 @@ def _recheck_limiter(state: Any) -> RateLimiter:
 
 
 async def _snapshot(state: Any, fresh: bool) -> dict[str, Any] | None:
+    # Day 37: cold (no answer within the helper's reuse window, so it measures afresh) waits STATUS_WAIT_COLD
+    warm = time.monotonic() - getattr(state, "_health_status_at", -1e9) < hosthealth.SNAPSHOT_REUSE
+    wait = hosthealth.RECHECK_WAIT if fresh else hosthealth.STATUS_WAIT if warm else hosthealth.STATUS_WAIT_COLD
     try:
-        answer = await hosthealth.ask_helper(state.settings, "recheck" if fresh else "status",
-                                             hosthealth.RECHECK_WAIT if fresh else hosthealth.STATUS_WAIT)
+        answer = await hosthealth.ask_helper(state.settings, "recheck" if fresh else "status", wait)
     except HelperUnavailable:
         return None
+    state._health_status_at = time.monotonic()
     snap = answer.get("snapshot")
     return snap if isinstance(snap, dict) else None
 

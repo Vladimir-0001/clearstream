@@ -7,13 +7,21 @@
   try {
     sessionStorage.csl ? document.documentElement.classList.add("warm") : (sessionStorage.csl = 1);
   } catch { /* storage off: it plays, as a cold start */ }
-  const get = (path) => {
-    const response = fetch(path, { headers: { Accept: "application/json" }, credentials: "same-origin" });
-    response.catch(() => {}); // An unused failure isn't an unhandled rejection; app.js still sees it if it takes it.
+  const stops = new Map();
+  const get = (path, ms) => {
+    const stop = ms && typeof AbortController === "function" && typeof setTimeout === "function" ? new AbortController() : null;
+    const t = stop ? setTimeout(() => stop.abort(), ms) : 0;
+    if (stop) stops.set(path, stop);
+    const done = () => { if (t) clearTimeout(t); if (stops.get(path) === stop) stops.delete(path); };
+    const response = fetch(path, { headers: { Accept: "application/json" }, credentials: "same-origin", ...(stop ? { signal: stop.signal } : {}) });
+    if (response?.then) response.then(done, done);
+    response?.catch?.(() => {}); // An unused failure isn't an unhandled rejection; app.js still sees it if it takes it.
     return response;
   };
-  const boot = (window.__boot = { at: Date.now(), responses: new Map() });
-  boot.responses.set("/api/auth/session", get("/api/auth/session"));
+  const boot = (window.__boot = { at: Date.now(), responses: new Map(), stops });
+  // Day 37 audit: a cap for a socket that never answers, not a timeout: a slow NAS is waited for (app.js startApp,
+  // REACH_GIVE_UP_MS), and an abort here would fail the check app.js takes over.
+  boot.responses.set("/api/auth/session", get("/api/auth/session", 40000));
   // The title the URL asks for, worked out exactly as parseHash() and syncOverlays() in app.js do.
   try {
     const path = location.hash.replace(/^#\/?/, ""), cut = path.indexOf("?");

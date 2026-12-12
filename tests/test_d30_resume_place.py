@@ -5,6 +5,8 @@ on; and the Home hero never offers "Play" for a title Continue watching offers a
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Any
 
 import pytest
@@ -180,15 +182,18 @@ def test_a_kept_continue_watching_answer_adds_no_wait_to_the_hero(authed, monkey
     changed since, the hero is checked against that answer, with no read (and no wait) of its own. After a save it
     reads again."""
     reads: list[str] = []
+    # Day 37 (flake team; CI 5275, 5384: 'tt-film' == 'tt-next' at the read after the save): that read is joined for
+    # HERO_WATCHING_WAIT, 0.3 s of wall clock, and a stalled CI worker outlasted it, so the hero stayed (the product's
+    # fallback; a 0.4 s read fails this test the same way). This test is about which answers read, not about the
+    # bound: the bound has its own test below, with a read that never answers.
+    monkeypatch.setattr(entertainment, "HERO_WATCHING_WAIT", 30.0)
 
     async def slate(state: Any, username: str, *, refresh: bool = False) -> dict[str, Any]:
         return _slate("tt-film")
 
     async def built(state: Any, username: str) -> tuple[list[ContinueItem], list[Any]]:
         reads.append(username)
-        media = {"id": 1, "title": "f", "kind": "video", "mime": "video/mp4", "size": 1, "mtime": 1.0, "rel_path": "f",
-                 "has_poster": False, "browser_playable": True}
-        return [ContinueItem(media=media, position=225.0, duration=FILM, display={"title_id": "tt-film"})], []
+        return [_watched("tt-film")], []
 
     monkeypatch.setattr(entertainment.recommend, "recommendations", slate)
     monkeypatch.setattr(playback, "_continue_watching", built)
@@ -199,6 +204,36 @@ def test_a_kept_continue_watching_answer_adds_no_wait_to_the_hero(authed, monkey
     _save(authed, _film(authed), 300.0)  # a change: the next hero check reads again
     assert authed.get("/api/entertainment/recommendations").json()["hero"]["id"] == "tt-next"
     assert len(reads) == 2
+
+
+def _watched(title_id: str) -> ContinueItem:
+    media = {"id": 1, "title": "f", "kind": "video", "mime": "video/mp4", "size": 1, "mtime": 1.0, "rel_path": "f",
+             "has_poster": False, "browser_playable": True}
+    return ContinueItem(media=media, position=225.0, duration=FILM, display={"title_id": title_id})
+
+
+def test_a_continue_watching_read_past_the_wait_leaves_the_hero_as_it_was(authed, monkeypatch):
+    """Day 37: the bound the test above no longer bets on. After a change, a Continue watching read that hasn't
+    answered within HERO_WATCHING_WAIT leaves the hero as the slate had it: Home never waits longer for it."""
+    release = threading.Event()
+    reads: list[str] = []
+
+    async def slate(state: Any, username: str, *, refresh: bool = False) -> dict[str, Any]:
+        return _slate("tt-film")
+
+    async def built(state: Any, username: str) -> tuple[list[ContinueItem], list[Any]]:
+        reads.append(username)
+        await asyncio.to_thread(release.wait, 60)  # stuck until the test has seen the answer that didn't wait
+        return [_watched("tt-film")], []
+
+    monkeypatch.setattr(entertainment, "HERO_WATCHING_WAIT", 1.0)
+    monkeypatch.setattr(entertainment.recommend, "recommendations", slate)
+    monkeypatch.setattr(playback, "_continue_watching", built)
+    try:
+        assert authed.get("/api/entertainment/recommendations").json()["hero"]["id"] == "tt-film"
+        assert len(reads) == 1, "the hero joined one read"
+    finally:
+        release.set()
 
 
 def test_guard_the_hero_stays_when_it_is_not_being_watched(authed, watching):

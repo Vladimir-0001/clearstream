@@ -276,3 +276,210 @@ def test_the_background_pass_leaves_older_answers_to_play(authed, monkeypatch):
     _episode(authed, "Show.S01E03.mkv")
     authed.portal.call(warmup.probe_library, state)
     assert authed.portal.call(warmup.credits_library, state) == 1 and calls == ["Show.S01E03.mkv"]
+
+
+def test_multi_card_credits_before_post_credits_scene_start_at_first_card():
+    """Credits split by 1-2 s card transitions followed by a post-credits scene start at the first card, not the last."""
+    duration, first = 1317.0, 1217.0  # 22-minute episode, dense last 100 s
+    # Credits 1230..1260 (14 s + 1 s gap + 4 s + 2 s gap + 5 s + 2 s gap + 2 s), then 56 s post-credits scene.
+    frames = (
+        [SCENE] * 13
+        + [CARD] * 14 + [SCENE] * 1 + [CARD] * 4 + [SCENE] * 2 + [CARD] * 5 + [SCENE] * 2 + [CARD] * 2
+        + [SCENE] * 57
+    )
+    assert len(frames) == 100
+    flags = [credits.is_credits_frame(f) for f in frames]
+    texts = [credits.has_text(f) for f in frames]
+    assert credits.find_card(flags, texts, first, duration) == pytest.approx(1230.0)
+
+
+def test_credits_before_long_post_credits_scene_are_found_from_keyframe_pass(monkeypatch):
+    """A 24 s credits block followed by a 78 s post-credits scene (starting 102 s before end) is found without extra I/O."""
+    duration = 1266.8
+    kf_first = duration - credits.TAIL  # 846.8, 210 samples at 2 s step
+    # Build 210 keyframe samples: black-with-text credits at 1164.8..1188.8 (8 s + 4 s gap + 8 s + 2 s gap + 2 s),
+    # then 78 s of post-credits scene.
+    kf = [SCENE] * 210
+    for idx in (*range(159, 163), *range(165, 169), 170):
+        kf[idx] = CARD
+    # Dense pass over last 100 s starts at 1166.8 (mid-block, 2 s past true start).
+    dense = (
+        [CARD] * 5 + [SCENE] * 2 + [CARD] * 1 + [SCENE] * 1 + [CARD] * 7
+        + [SCENE] * 1 + [CARD] * 1 + [SCENE] * 2 + [CARD] * 1 + [SCENE] * 79
+    )
+    calls: list = []
+    monkeypatch.setattr(credits, "_frames", _fake_frames(kf, dense, calls))
+    start = credits.detect(Path("ShowA.S01E04.mkv"), duration)
+    assert start == pytest.approx(kf_first + 159 * credits.STEP)
+    assert calls == [(kf_first, credits.STEP, False), (duration - credits.DENSE, credits.DENSE_STEP, True)]
+
+    # Guard: a pure-black fade (no lettering) at 102 s before end is never treated as post-credits.
+    kf_fade = [FADE if f is CARD else f for f in kf]
+    dense_fade = [FADE if f is CARD else f for f in dense]
+    monkeypatch.setattr(credits, "_frames", _fake_frames(kf_fade, dense_fade, []))
+    assert credits.detect(Path("ShowA.S01E04.mkv"), duration) is None
+
+    # Guard: a short 8 s card at 120 s before end (< MIN_RUN) is story, not credits.
+    kf_short = [SCENE] * 210
+    for idx in range(150, 154):
+        kf_short[idx] = CARD
+    monkeypatch.setattr(credits, "_frames", _fake_frames(kf_short, [SCENE] * 100, []))
+    assert credits.detect(Path("ShowA.S01E04.mkv"), duration) is None
+
+    # Guard: a block earlier than POST_CREDITS_LEFT (or before 85% runtime) is not closing credits.
+    kf_early = [SCENE] * 210
+    for idx in range(100, 114):  # 220 s before end
+        kf_early[idx] = CARD
+    monkeypatch.setattr(credits, "_frames", _fake_frames(kf_early, [SCENE] * 100, []))
+    assert credits.detect(Path("ShowA.S01E04.mkv"), duration) is None
+
+
+def test_downloading_episode_skips_credits_and_uses_live_stat_once_complete(authed, monkeypatch):
+    """GET /credits must not scan a still-downloading file or poison probe_cache with size=0."""
+    from app.routers import media as media_router
+
+    state = authed.app.state.cs
+    mid = _episode(authed, "ShowA.S01E04.mkv")
+    _probe(monkeypatch, duration="1266.8")
+    credits._memory.clear()
+    # Simulate an episode indexed while still sparse (size=0 in SQLite) before completion.
+    with state.db.connect() as conn:
+        conn.execute("UPDATE media SET size = 0 WHERE id = ?", (mid,))
+
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1164.8)
+
+    async def is_downloading(*_a, **_kw):
+        return True
+
+    monkeypatch.setattr(media_router, "_still_downloading", is_downloading)
+    resp = authed.get(f"/api/media/{mid}/credits").json()
+    assert resp == {"start": None}, "still downloading: no verdict, no guess, no cache poison"
+    assert calls == []
+    with state.db.connect() as conn:
+        cached_rows = conn.execute("SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'").fetchall()
+    assert cached_rows == [], "downloading file must not write to probe_cache"
+
+    # Once the download finishes (even before the indexer updates media.size from 0), live disk stat is used.
+    async def finished(*_a, **_kw):
+        return False
+
+    monkeypatch.setattr(media_router, "_still_downloading", finished)
+    resp2 = authed.get(f"/api/media/{mid}/credits").json()
+    assert resp2 == {"start": 1164.8, "duration": 1266.8}
+    assert calls == [1266.8]
+    with state.db.connect() as conn:
+        keys = [json.loads(r[0]) for r in conn.execute(
+            "SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'").fetchall()]
+    assert len(keys) == 1 and keys[0][3] > 0, "cached under real disk size, never 0"
+
+
+def test_version_3_answers_are_rechecked_on_play_not_background_sweep(authed, monkeypatch):
+    """Bumping VERSION to 4 re-detects stale v3 answers on play while keeping warmup off the disk."""
+    state = authed.app.state.cs
+    mid = _episode(authed, "ShowA.S01E03.mkv")
+    _probe(monkeypatch, duration="1317.0")
+    monkeypatch.setattr(warmup, "PROBE_PAUSE", 0)
+    monkeypatch.setattr(health, "busy", lambda _state: None)
+    authed.portal.call(warmup.probe_library, state)
+    path, stamp = _stamp(state, mid)
+    credits._memory.clear()
+    _remember(state, path, stamp, 3, 1251.0)
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1230.0)
+    assert authed.portal.call(warmup.credits_library, state) == 0 and calls == []
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1230.0, "duration": 1317.0}
+    assert calls == [1317.0]
+
+
+def test_find_card_rejects_isolated_dark_frames_joined_across_gap():
+    """Two isolated 1 s frames separated by 4-6 s must not join into a >=5 s credits card."""
+    duration, first = 1317.0, 1217.0
+    for gap in (3, 4, 5, 6):
+        frames = [SCENE] * 20 + [CARD] + [SCENE] * gap + [CARD] + [SCENE] * (78 - gap)
+        assert len(frames) == 100
+        flags = [credits.is_credits_frame(f) for f in frames]
+        texts = [credits.has_text(f) for f in frames]
+        assert credits.find_card(flags, texts, first, duration) is None, f"gap={gap} has only 2 s of credits frames"
+
+    # Sparse dark frames spanning >= MIN_RUN but with < MIN_RUN/2 actual credits frames are rejected by find_post_credits.
+    kf_first = duration - credits.TAIL
+    sparse_flags = [False] * 210
+    sparse_texts = [False] * 210
+    for idx in (155, 158, 161, 164):  # span = 20 s, credits_s = 8 s < 10 s
+        sparse_flags[idx] = sparse_texts[idx] = True
+    assert credits.find_post_credits(sparse_flags, sparse_texts, kf_first, duration) is None
+
+
+def test_detect_keeps_earlier_dense_card_over_later_keyframe_post_credits(monkeypatch):
+    """When dense find_card touches the left edge, a later sparse keyframe block must not overwrite it."""
+    duration = 1266.8
+    # Dense pass (first = 1166.8) finds true credits starting at 1168.8 (within first + GAP).
+    dense = [SCENE] * 2 + [CARD] * 22 + [SCENE] * 76
+    # Sparse keyframes miss the first 4 s and only show a block starting later at 1172.8 (idx 163).
+    kf = [SCENE] * 210
+    for idx in range(163, 174):  # 1172.8..1194.8
+        kf[idx] = CARD
+    monkeypatch.setattr(credits, "_frames", _fake_frames(kf, dense, []))
+    assert credits.detect(Path("ShowA.S01E05.mkv"), duration) == pytest.approx(1168.8)
+
+
+def test_admin_completed_download_clears_partial_known_immediately_and_updates_mtime(authed, monkeypatch):
+    """Admin user with populated _partial_known clears immediately once qBit reports complete, with live mtime."""
+    import os
+    import time
+
+    from app import partial
+
+    state = authed.app.state.cs
+    mid = _episode(authed, "ShowA.S01E06.mkv")
+    _probe(monkeypatch, duration="1317.0")
+    credits._memory.clear()
+    path, (orig_size, orig_mtime) = _stamp(state, mid)
+
+    # Populate state._partial_known as if this file was just being streamed while downloading.
+    pf = partial.PartialFile(info_hash="a" * 40, index=0, path=path, size=orig_size, offset=0, piece_size=1024)
+    partial._knowns(state)[path] = partial._Known(time.monotonic(), pf, False)
+    assert partial.recall(state, path) is not None
+
+    # Simulate sparse preallocated file whose mtime advanced on completion (same size, newer mtime).
+    new_mtime = orig_mtime + 10.0
+    os.utime(path, (new_mtime, new_mtime))
+    # Clear any cached _finished_media entry so admin hits the live _still_downloading path.
+    (getattr(state, "_finished_media", None) or {}).pop(mid, None)
+
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1230.0)
+    resp = authed.get(f"/api/media/{mid}/credits").json()
+    assert resp == {"start": 1230.0, "duration": 1317.0}
+    assert calls == [1317.0]
+    assert partial.recall(state, path) is None, "partial.find cleared stale _partial_known immediately (no 300 s wait)"
+    with state.db.connect() as conn:
+        keys = [json.loads(r[0]) for r in conn.execute(
+            "SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'").fetchall()]
+    assert len(keys) == 1 and keys[0][4] == pytest.approx(new_mtime), "cached under updated live mtime"
+
+
+def test_qbit_timeout_fails_closed_without_poisoning_credits_cache(authed, monkeypatch):
+    """When qBittorrent times out/errors on an unconfirmed download, /credits fails closed and writes no cache."""
+    from app.routers import media as media_router
+
+    state = authed.app.state.cs
+    mid = _episode(authed, "ShowA.S01E07.mkv")
+    _probe(monkeypatch, duration="1317.0")
+    credits._memory.clear()
+    (getattr(state, "_finished_media", None) or {}).pop(mid, None)
+
+    calls = []
+    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or None)
+
+    async def qbit_down(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(media_router, "_still_downloading", qbit_down)
+    resp = authed.get(f"/api/media/{mid}/credits").json()
+    assert resp == {"start": None}
+    assert calls == [], "must not scan sparse/unconfirmed file during qBit timeout"
+    with state.db.connect() as conn:
+        cached_rows = conn.execute("SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'").fetchall()
+    assert cached_rows == [], "must not poison probe_cache during qBit timeout"

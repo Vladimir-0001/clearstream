@@ -1,5 +1,9 @@
 """Round 10 area 8, "Who's watching?" (docs/UI.md "Round 10, area 8"; the lead's card rule 9 for shared state).
 
+Day 32 note: remembered accounts (docs/SECURITY.md "Day 32: remembered accounts") replaced the browser-storage list
+below with the server's tiles from the browser's own cookie; the guarantee this file tests, that a member's answers
+don't depend on another member, still holds and is tested again in tests/test_d32_remembered_accounts.py.
+
 "Who's watching?" lists only the accounts that signed in on this device (the browser's own storage) and "Someone
 else…"; the household's list stays the administrator's (docs/SECURITY.md "Day 28: Switch account"). It adds no server
 state and no endpoint, so a member's server answers are identical whether or not another member signed in, picked a

@@ -22,7 +22,7 @@ from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializationInfo, computed_field, field_serializer
 
 from app.db import Database
 from app.providers.base import ProviderError, fetch_failure
@@ -30,6 +30,15 @@ from app.providers.base import ProviderError, fetch_failure
 log = logging.getLogger("clearstream.entertainment")
 
 TitleKind = Literal["movie", "series"]
+# Day 34 (app/arttint.py sets it): poster url -> the card glow's colours, "" if not known yet. Read as a title is
+# serialized.
+tint_of: Callable[[str], str] | None = None
+poster_missing: Callable[[str], bool] | None = None
+# Day 36 (app/ratings.py sets it): imdb id -> (certification, descriptors) when a board's rating is known, else None.
+# Read as a title is serialized; the serialized sheets are dropped when a rating changes (``Ratings.changed``).
+cert_of: Callable[[str], tuple[str, list[str]] | None] | None = None
+TINT = re.compile(r"[0-9a-f]{6}(-[0-9a-f]{6}){3}")  # the only shape a tint may have: the client splices it into a style
+
 ART_HOSTS = {
     "live.metahub.space",
     "images.metahub.space",
@@ -234,13 +243,46 @@ class Title(BaseModel):
     adult: bool = False  # never listed in Browse, search or recommendations (family app)
     episodes: list[Episode] = Field(default_factory=list)
 
+    @field_serializer("poster")
+    def _serialize_poster(self, value: str | None, info: SerializationInfo) -> str | None:
+        if info.context and info.context.get("raw_poster"):
+            return value
+        if value and poster_missing and poster_missing(value):
+            return None
+        return value
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def tint(self) -> str:
+        """Day 34 (app/arttint.py): the card glow's four corner colours, "tl-tr-bl-br" (rrggbb each), read from the
+        poster once in the background; "" until then (the card has no glow yet) and for a title with no poster."""
+        found = tint_of(self.poster) if tint_of and self.poster else ""
+        return found if TINT.fullmatch(found) else ""
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def certification(self) -> str:
+        """Day 36 (docs/PARENTAL.md): the official age rating in the household's country ("PG-13", "TV-MA"), or "" when
+        no board rated the title or it isn't known yet. The client shows a badge only for a non-empty one."""
+        found = cert_of(self.id) if cert_of else None
+        return found[0] if found else ""
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def descriptors(self) -> list[str]:
+        """Why, in the board's own words ("language", "violence"), when TMDB says; [] otherwise, never guessed."""
+        found = cert_of(self.id) if cert_of else None
+        return list(found[1]) if found else []
+
 
 def artwork(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     try:
         parsed = urlsplit(value)
-        return value if parsed.scheme == "https" and parsed.hostname in ART_HOSTS and not parsed.username else None
+        if parsed.scheme != "https" or parsed.hostname not in ART_HOSTS or parsed.username:
+            return None
+        return value
     except ValueError:  # day 26, PT-87: "https://[" was a 500 on /art, and a poster like it failed the title index
         return None
 
@@ -729,6 +771,33 @@ class EntertainmentCatalog:
             self._stale |= {f"/meta/{kind}/{identity}.json" for kind in ("movie", "series")}
         return self.art_state(identity)
 
+    def poster_urls(self, identity: str) -> list[str]:
+        """Any known poster URLs for ``identity`` across caches, artwork picks and Metahub defaults."""
+        urls: set[str] = {
+            f"https://images.metahub.space/poster/{size}/{identity}/img"
+            for size in ("small", "medium", "large")
+        }
+        picks = self.art_picks(identity) if self.art_picks else None
+        if picks and isinstance(picks.get("poster"), str):
+            urls.add(picks["poster"])
+        for kind in ("movie", "series"):
+            path = f"/meta/{kind}/{identity}.json"
+            detail = self._details.get(path)
+            if detail and detail[1].poster:
+                urls.add(detail[1].poster)
+            browsed = self._browsed.get(path)
+            if browsed and browsed.poster:
+                urls.add(browsed.poster)
+        with self._members_lock:
+            members = list(self._members.values())
+        for member in members:
+            for kind in ("movie", "series"):
+                path = f"/meta/{kind}/{identity}.json"
+                entry = member.details.get(path)
+                if entry and entry[2].poster:
+                    urls.add(entry[2].poster)
+        return sorted(urls)
+
     def forget_parsed(self, identity: str) -> None:
         """Drop every parsed copy of one title after its artwork override changed (event loop)."""
         for kind in ("movie", "series"):
@@ -763,6 +832,8 @@ class EntertainmentCatalog:
         for field in hidden or ():
             if field in out:
                 out[field] = None
+        if isinstance(out.get("poster"), str) and poster_missing and poster_missing(out["poster"]):
+            out["poster"] = None
         return out
 
     def _normal(self, raw: dict[str, Any], kind: TitleKind) -> Title | None:

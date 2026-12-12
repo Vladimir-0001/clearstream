@@ -32,12 +32,15 @@ function measure(width, buttons, small = []) {
     const row = document.querySelector('.hero-actions');
     const out = { row: box(row), buttons: [...row.querySelectorAll('.btn')].map(box),
       spill: [...row.querySelectorAll('.btn')].filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent),
-      heading: box(document.querySelector('.aside-block h3')), choose: box(document.querySelector('.aside-block .btn')) };
+      aside: box(document.querySelector('.aside-block')), choose: box(document.querySelector('.aside-block .btn')),
+      headingShown: getComputedStyle(document.querySelector('.aside-block h3')).display !== 'none' };
+    const words = document.createRange(); words.selectNodeContents(document.querySelector('.aside-block .btn').firstChild);
+    out.words = box(words);
     document.title = 'RESULT' + JSON.stringify(out);`;
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">${css}</head>
     <body style="margin:0"><dialog id="title-dialog" open style="position:static;width:${width}px;max-width:none;margin:0;border:0;padding:0 20px;box-sizing:border-box">
     <div class="title-headline"><div class="hero-actions">${actions}</div></div>
-    <div class="aside-block"><h3>Availability</h3><button class="btn btn-quiet btn-sm" type="button">Choose a version</button></div>
+    <div class="aside-block"><h3>Availability</h3><button class="btn btn-quiet btn-sm" type="button">Choose a version${icon}</button></div>
     </dialog><script>${script}</script></body></html>`;
   const file = path.join(dir, 'page.html');
   fs.writeFileSync(file, html);
@@ -65,10 +68,17 @@ test('at 390 px the primary button is alone and full width; the others share one
   }
 });
 
-test('at 390 px a lone "Choose a version" starts under its heading, not centred', { skip: !CHROME && 'no Chromium' }, () => {
+// Day 34 (docs/UI.md "Day 34: the d28 browser tests on the default"): day 33 (#461, "Day 33: the phone title hero") hid
+// this "Availability" heading on purpose and made the lone link a bordered row the width of the column, its words at the
+// start and a chevron at the end (tests/d33_phone_hero.cjs). The day-28 test still measured the hidden heading (a 0 px box
+// at x 0) and a link of its own width, which the two tests can't both have. What day 28 was for stays: the words are not
+// centred in a full-width button; they start at the row's edge, and the row lines up with the column.
+test('at 390 px a lone "Choose a version" lines up with the column, its words at the start, not centred', { skip: !CHROME && 'no Chromium' }, () => {
   const m = measure(390, ['Get & play', 'My List', 'Trailer']);
-  assert.ok(Math.abs(m.choose.left - m.heading.left) <= 1, `left ${px(m.choose.left)} vs the heading's ${px(m.heading.left)} (before: a full-width button, its words centred)`);
-  assert.ok(m.choose.width < m.heading.width / 2, `its own width (${px(m.choose.width)} px), not the column's`);
+  assert.equal(m.headingShown, false, 'no heading over a lone link (day 33)');
+  assert.ok(Math.abs(m.choose.left - m.aside.left) <= 1 && Math.abs(m.choose.right - m.aside.right) <= 1,
+    `the row spans the column: ${px(m.choose.left)}-${px(m.choose.right)} of ${px(m.aside.left)}-${px(m.aside.right)}`);
+  assert.ok(m.words.left - m.choose.left <= 16, `its words start at its edge, ${px(m.words.left - m.choose.left)} px in (centred: ${px((m.choose.width - m.words.width) / 2)})`);
 });
 
 test('guard: at 1440 px the buttons are one row, as before', { skip: !CHROME && 'no Chromium' }, () => {

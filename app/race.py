@@ -46,9 +46,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app import diskguard, engine
+from app import diskguard, engine, legalhold
 from app.qbit import QbitError
-from app.releases import TIER_ORDER
+from app.releases import GIANT_PIECE_BYTES, TIER_ORDER, estimated_piece_bytes, learned_piece_bytes
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +86,7 @@ SWITCHED = "Another copy took over · Play picks up where you were"  # the row's
 # press but added only once the press's own copy looks slow (``_slow``); until then that copy plays the moment its
 # opening is in. Thresholds from the real re-measure (getplay-d28-riptide, 37 presses; GET-AND-PLAY.md "Round 3"):
 LAZY_BYTES_AT, LAZY_BYTES = 8.0, 1 << 20  # s after the press, bytes: no first MiB by then (4 dead or stalled firsts)
+GIANT_WAKE_PIECE_BYTES = 32 * 1024 * 1024  # 32 MiB outlier (e.g. mis-estimated giant packs); never standard 16 MiB 4K
 LAZY_RATE_AT = 12.0  # s after the press: the rate over the last RATE_WINDOW ...
 LAZY_RATE_FLOOR, LAZY_MARGIN = 512 * 1024, 1.0  # ... under max(this, MARGIN x the film's bitrate) (3 slow firsts;
 # round 4, the desk: 1x, the bitrate ``sustainable`` judges by: a copy at its film's rate keeps up and isn't "slow")
@@ -111,6 +112,7 @@ class Copy:
     row: dict[str, Any] | None = None  # its last availability row (real hash, before a member's view)
     peers: int = 0
     bitrate: float | None = None
+    piece_size: int = 0  # real observed torrent piece length (bytes) once metadata arrives
     error: bool = False
     paused: bool = False
     resumed: bool = False  # a paused reserve resumed by the watch
@@ -218,8 +220,7 @@ def _settled(state: Any, digest: str) -> None:
     """The race no longer holds the copy: removed, the press's own now (a winner, the page's), or someone else's."""
     folder = _journal(state)
     if folder is not None and _DIGEST.match(digest):
-        with contextlib.suppress(OSError):
-            (folder / f"{digest}.json").unlink(missing_ok=True)
+        legalhold.set_aside(folder / f"{digest}.json")  # unlinked, or kept aside under the legal hold
 
 
 REMOVED_KEEP = 60.0  # s a copy one path removed is never removed again by the other (qBittorrent's reads lag a second)
@@ -328,18 +329,20 @@ async def sweep_left(state: Any) -> list[str]:
                 continue  # a live race took it while this round awaited (its ``_note`` lands before ``race.copies``)
             account = str(entry["account"])
             files = not await t.cleanup_keeps_files(state, raw, listed)
-            try:
-                await state.qbit.delete([digest], delete_files=files)
-            except QbitError as exc:
-                log.warning("could not remove a race copy left behind",
-                            extra={"hash": digest, "reason": str(exc)[:200]})
-                continue
-            _release(state, digest, time.time())  # round 5: stamped and released at the delete, before the awaits
-            released = True
-            t.invalidate_downloads_view()
-            _settled(state, digest)
-            if files:
-                await asyncio.to_thread(t.forget_files, state, raw)
+            async with t.deleting_files(state, raw, files=files) as gone:
+                try:
+                    await state.qbit.delete([digest], delete_files=files)
+                    t.unplaced(state, digest)  # day 37 round 4: gone, its name free at once
+                except QbitError as exc:
+                    log.warning("could not remove a race copy left behind",
+                                extra={"hash": digest, "reason": str(exc)[:200]})
+                    continue
+                _release(state, digest, time.time())  # round 5: stamped and released at the delete, before the awaits
+                released = True
+                t.invalidate_downloads_view()
+                _settled(state, digest)
+                if files:
+                    await asyncio.to_thread(t.forget_files, state, raw, gone)
             await asyncio.to_thread(record, state.db, account, "cancel-download" if files else "remove-download",
                                     str(raw.get("name") or digest), digest)
             removed.append(digest)
@@ -411,10 +414,16 @@ async def hand_over(state: Any, username: str, digest: str) -> bool:
 
 def pressed(state: Any, username: str, kind: str, identity: str, asked: set[str]) -> None:
     """A Play ask (``plan``, the web's wait) for this title names ``asked``: a copy this account just added there
-    starts a race (its partners are added in the background); a race already running is still waited on."""
+    starts a race (its partners are added in the background); a race already running is still waited on. When a
+    reopened client checks ``plan=true`` for the same title with no ``hashes`` yet, refresh any live non-orphaned
+    race's ``asked`` so force-quit + reopen mid-Get-&-play does not kill live race partners at +30 s."""
     now = time.monotonic()
     for race in mine(state, username, kind, identity):
-        if race.handle in asked:
+        own = race.copies.get(race.handle)
+        if race.handle in asked or (
+            not asked and race.orphaned is None and race.winner is None
+            and own is not None and own.unlisted_since is None
+        ):
             race.asked = now
     pending = _pending(state)
     for digest in sorted(asked):
@@ -519,7 +528,10 @@ async def _start(state: Any, race: Race, chosen: list[dict[str, Any]]) -> None:
                                        None if r.get("torrent_url") else r.get("magnet_url"), r.get("title") or "",
                                        top=False, member=member)
         except Exception as exc:  # noqa: BLE001 - a partner that can't be added (409, 429, 507, a dead link) is skipped
-            log.info("race partner not added", extra={"hash": race.handle, "reason": type(exc).__name__})
+            # Day 37: with its answer (a 409 for a taken name was "HTTPException" only, GET-AND-PLAY.md "Day 37")
+            log.info("race partner not added", extra={"hash": race.handle, "reason": type(exc).__name__,
+                                                      "status": getattr(exc, "status_code", None),
+                                                      "taken_name": getattr(exc, "detail", None) == t.ALREADY_ON_DISK})
             continue
         finally:
             engine.PARTNER.reset(partner)
@@ -552,12 +564,59 @@ def _sample(c: Copy, raw: dict[str, Any], now: float) -> None:
     if not c.samples or now - c.samples[-1][0] >= 0.2:
         c.samples.append((now, got))
     c.peers = int(raw.get("num_seeds") or 0) + int(raw.get("num_leechs") or 0)
+    ps = int(raw.get("piece_size") or 0)
+    if ps > 0:
+        c.piece_size = ps
+
+
+def _head_empty(own: Copy) -> bool:
+    """True when the copy has 0 verified contiguous opening bytes (``head_bytes == 0``)."""
+    stream = (own.row or {}).get("stream")
+    if isinstance(stream, dict):
+        if "head_bytes" in stream:
+            return int(stream["head_bytes"] or 0) == 0
+        return float(stream.get("fraction") or 0) <= 0.0
+    got = own.samples[-1][1] if own.samples else 0.0
+    return got < own.piece_size
+
+
+def _tier_rank(tier: str | None) -> int:
+    return RACE_TIERS.index(tier) if tier in RACE_TIERS else len(RACE_TIERS)
+
+
+def _has_smaller_same_tier_partner(race: Race, piece_size: int) -> bool:
+    """True when a chosen partner is at least the press's quality tier and has strictly smaller pieces.
+    Never wakes a lower-quality partner (e.g. 1080p downgrading a healthy 4K press)."""
+    if not race.chosen:
+        return False
+    lead_rank = _tier_rank(race.tier)
+    for partner in race.chosen:
+        if _tier_rank(partner.get("tier")) > lead_rank:
+            continue
+        est = estimated_piece_bytes(partner)
+        if est is not None and est < piece_size:
+            return True
+    return False
+
+
+def _giant_piece_slow(race: Race, own: Copy) -> bool:
+    """Slice 2: wake partners early when metadata reveals a giant piece size with 0 verified head bytes
+    AND a same-or-better quality tier partner has strictly smaller pieces. Standard 16 MiB 4K movies
+    never trigger early wake (only >= 32 MiB 4K remuxes with a smaller 4K partner, or >= 16 MiB non-4K
+    giant packs with a smaller same-or-better tier partner)."""
+    if own.piece_size < GIANT_PIECE_BYTES or not _head_empty(own):
+        return False
+    if race.tier == "2160" and own.piece_size < GIANT_WAKE_PIECE_BYTES:
+        return False
+    return _has_smaller_same_tier_partner(race, own.piece_size)
 
 
 def _slow(race: Race, own: Copy, now: float) -> str | None:
     """Round 3: why the press's own copy looks slow enough to start its partners, or None. Never once its opening is
-    in. An error or a held opening at once; no first MiB LAZY_BYTES_AT after the press (a dead copy: no metadata,
-    nobody sharing); or, LAZY_RATE_AT after it, a rate under max(LAZY_RATE_FLOOR, LAZY_MARGIN x the film's bitrate).
+    in. An error or a held opening at once; a giant piece size with 0 head bytes and a strictly smaller same-or-better
+    tier partner (Slice 2: lets a 2-4 MiB partner beat a 16-32 MiB pack immediately instead of waiting 8-12 s, without
+    downgrading healthy 4K movies); no first MiB LAZY_BYTES_AT after the press (a dead copy: no metadata, nobody
+    sharing); or, LAZY_RATE_AT after it, a rate under max(LAZY_RATE_FLOOR, LAZY_MARGIN x the film's bitrate).
     On the 37 real presses (getplay-d28-riptide) these fire on 9 (films' bitrate as size over 2 h), each ready after
     29 s or never, and on none of the 28 others (GET-AND-PLAY.md "Round 3: the lazy race").
     Round 4: a near-empty warm the press adopted reaches it as ``held`` (the greedy layer's ``weak_at_press`` makes
@@ -569,6 +628,8 @@ def _slow(race: Race, own: Copy, now: float) -> str | None:
         return "error"
     if ((own.row or {}).get("stream") or {}).get("held"):
         return "held"
+    if _giant_piece_slow(race, own):
+        return "giant piece"
     age = now - race.pressed_at
     got = own.samples[-1][1] if own.samples else 0.0
     # Round 5 (the desk's BLOCKER): never on a copy the engine router hasn't listed yet (it lists an engine add late, or
@@ -654,9 +715,12 @@ def _decide(state: Any, race: Race, winner: str, now: float) -> None:
 
 
 def observe(state: Any, username: str, kind: str, identity: str, asked: set[str], downloads: list[dict[str, Any]],
-            torrents: list[dict[str, Any]], bitrates: dict[str, float]) -> None:
+            torrents: list[dict[str, Any]], bitrates: dict[str, float],
+            piece_sizes: dict[str, int] | None = None, *, play: bool = False) -> None:
     """This account's availability answer for the title, before a member's view: the races' copies are sampled and
-    judged, and the answer is rewritten so the page sees ONE copy for the press (``rewrite``)."""
+    judged, and the answer is rewritten so the page sees ONE copy for the press (``rewrite``). ``play``: True for
+    ``plan=true`` Play availability asks, keeping a live non-orphaned race's ``asked`` fresh on reopen when ``asked``
+    has no tracked hashes yet and the press copy is still listed."""
     races = mine(state, username, kind, identity)
     if not races:
         return
@@ -664,7 +728,9 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
     raws = {str(t.get("hash", "")).lower(): t for t in torrents}
     rows = {d["hash"]: d for d in downloads}
     for race in races:
-        if race.handle in asked:
+        if race.handle in asked or (
+            play and not asked and race.orphaned is None and race.winner is None and race.handle in raws
+        ):
             race.asked = now
         for digest, c in list(race.copies.items()):
             raw, row = raws.get(digest), rows.get(digest)
@@ -680,6 +746,10 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
             c.unlisted_since = None
             _sample(c, raw, now)
             c.bitrate = bitrates.get(digest) or c.bitrate
+            if piece_sizes and (ps := int(piece_sizes.get(digest) or 0)) > 0:
+                c.piece_size = ps
+            elif c.piece_size == 0 and (learned := learned_piece_bytes(digest)) is not None:
+                c.piece_size = learned
             if row is not None:
                 c.row = row
                 c.error = row["phase"] == "error"
@@ -784,13 +854,15 @@ async def _remove(state: Any, race: Race, digest: str) -> None:
             return
         watch.play_released(state, digest)  # as cancel does
         files = not await t.cleanup_keeps_files(state, raw, listed)
-        await state.qbit.delete([digest], delete_files=files)
-        _release(state, digest, time.time())  # round 5: stamped and released at the delete, before the awaits
-        released = True
-        _settled(state, digest)
-        t.invalidate_downloads_view()
-        if files:
-            await asyncio.to_thread(t.forget_files, state, raw)
+        async with t.deleting_files(state, raw, files=files) as gone:
+            await state.qbit.delete([digest], delete_files=files)
+            t.unplaced(state, digest)  # day 37 round 4: gone, its name free at once
+            _release(state, digest, time.time())  # round 5: stamped and released at the delete, before the awaits
+            released = True
+            _settled(state, digest)
+            t.invalidate_downloads_view()
+            if files:
+                await asyncio.to_thread(t.forget_files, state, raw, gone)
         await asyncio.to_thread(record, state.db, race.account, "cancel-download" if files else "remove-download",
                                 str(raw.get("name") or digest), digest)
     except QbitError as exc:

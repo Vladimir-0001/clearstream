@@ -50,7 +50,7 @@ test('a sheet\'s hidden bar title is its own from the start, never the last shee
   }
 });
 
-for (const [name, art, want] of [['while it loads', () => new Promise(() => {}), 'IMG'], ['when it fails, its name', null, 'SPAN']]) {
+for (const [name, art, want] of [['while it loads', () => new Promise(() => {}), 'SPAN'], ['when it fails, its name', null, 'SPAN']]) {
   test(`a title's logo keeps one box ${name} (no shift)`, { skip }, async () => {
     const answers = { '/api/entertainment/title/movie/tt0000003': TITLE('tt0000003', 'Logo Film', 'https://example.test/logo.png'),
       '/api/entertainment/availability/movie/tt0000003': NOTHING };
@@ -63,7 +63,7 @@ for (const [name, art, want] of [['while it loads', () => new Promise(() => {}),
         return el?.tagName === tag && { tag: el.tagName, height: el.offsetHeight, text: el.textContent }; // its layout box (the sheet may still be scaling in)
       }, { what: `the logo's ${want}` }, want);
       assert.equal(box.height, 120, 'one height for the logo and its name: before, 0 px until it loaded, then the text\'s own');
-      if (want === 'SPAN') assert.equal(box.text, 'Logo Film');
+      assert.equal(box.text, 'Logo Film', 'day 33: the name is in the box from the first frame, loading or failed');
     } finally {
       await b.close();
     }
@@ -73,7 +73,7 @@ for (const [name, art, want] of [['while it loads', () => new Promise(() => {}),
 // The desk's review of #358 (items 1, 2, 3).
 test('on a phone the title page\'s logo box is 72 px, as the hero\'s (Play doesn\'t sit 50-70 px lower)', () => {
   const phone = css.slice(css.indexOf('@media (max-width: 767px) {'));
-  assert.match(phone, /\.hero-logo,\n\s+\.title-logo \{\n\s+height:72px;\n\s+min-height:72px;/, 'before: 120 px on every width');
+  assert.match(phone, /\.hero-logo,\n\s+\.title-logo \{\n\s+min-height:72px;/, 'before: 120 px on every width');
 });
 
 for (const [name, viewport, mobile, box] of [['a laptop', { width: 1280, height: 800 }, false, 120], ['a phone', { width: 390, height: 844 }, true, 72]]) {

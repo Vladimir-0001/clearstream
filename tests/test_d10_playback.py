@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app import security
+from app import saves, security
 from app.routers import playback
 from tests.conftest import ADMIN_PASSWORD
 from tests.test_d7_stall import hold_write_lock
@@ -102,6 +102,11 @@ def test_another_database_error_in_a_save_is_still_a_server_error(
     """Only "database is locked" is the stalled disk; a 503 for anything else would tell the family to wait for a disk
     that isn't the problem."""
     path = a_video(authed)
+    # Day 35 (CI run 4521, "DID NOT RAISE" under the parallel run): the save answers after saves.ANSWER_WAIT (0.5 s)
+    # whether or not its point is written, and only an error known by then reaches the answer; a later one is logged
+    # ("resume point not saved") behind a 204. On a loaded host the writer thread reached the write after 0.5 s.
+    # This test is about the error known in time, so the answer waits for the write.
+    monkeypatch.setattr(saves, "ANSWER_WAIT", 30.0)
     db = authed.app.state.cs.db
     real = db.connect
 

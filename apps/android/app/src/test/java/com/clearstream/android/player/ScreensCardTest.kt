@@ -12,13 +12,15 @@ class ScreensCardTest {
         assertTrue(ScreensCard.asks(409, "Your account is already playing on 2 other screens."))
         assertFalse("another account's conversion: no screen of this account", ScreensCard.asks(409,
             "The NAS converts 2 films at once, and other accounts are using both. Try again when one finishes."))
+        assertFalse("the same, in the server's current words (round 4: \"library\", not \"NAS\")", ScreensCard.asks(409,
+            "Your library converts 2 films at once, and other accounts are using both. Try again when one finishes."))
         assertFalse(ScreensCard.asks(503, "busy"))
         assertFalse(ScreensCard.asks(422, "can't convert"))
     }
 
     @Test fun aFailedTakeBackSaysWhyAnd409StartsAnyway() {
         assertNull("no screen holds this one's place now: start", ScreensCard.failed(409, "No other screen of yours took this screen's place"))
-        assertEquals("Can't reach your NAS. Check your connection, then try again.", ScreensCard.failed(0, "Can't reach your Clearstream server (timeout)"))
+        assertEquals("Can't reach your library. Check your connection, then try again.", ScreensCard.failed(0, "Can't reach your Clearstream server (timeout)"))
         assertEquals("Your NAS had a problem.", ScreensCard.failed(500, "Your NAS had a problem."))
         assertEquals("That didn't work. Try again.", ScreensCard.failed(502, "HTTP 502"))
         assertEquals("That didn't work. Try again.", ScreensCard.failed(500, null))

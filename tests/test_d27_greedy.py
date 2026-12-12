@@ -18,7 +18,8 @@ import pytest
 from app import display, greedy
 from app.qbit import has_tag
 from tests.conftest import FakeQbit
-from tests.helpers import wait_until
+from tests.helpers import AppRequests, on_app_loop, wait_until
+from tests.helpers import until as async_until
 from tests.test_accounts import create, member
 from tests.test_episodes_library import CH_FILES, KESTRELYN, _local, _media
 from tests.test_episodes_library import net as episodes_net  # noqa: F401 - the shows' fixture
@@ -194,10 +195,10 @@ def test_a_play_lookup_warms_the_top_copy_out_of_sight_and_the_press_adopts_it(f
     the queue's back. Nobody's Downloads or availability lists it, the administrator's included. The press then adds
     nothing: the warm moves into the save path, its limit is lifted and its tag goes, and it is that account's add."""
     client = film.client
-    _on(client)
+    layer = _on(client)
     release = _top(client)
     client.get(URL, params=PLAY)
-    assert wait_until(lambda: fake_qbit.warms(), 5), "before: a lookup never added anything"
+    assert wait_until(lambda: fake_qbit.warms() and not layer._tasks, 5), "before: a lookup never added anything"
     (warm,) = fake_qbit.warms()
     add = fake_qbit.forms[0][1]
     assert add["savepath"].startswith("/downloads/.cs-warm/") and add["tags"] == greedy.TAG
@@ -205,7 +206,14 @@ def test_a_play_lookup_warms_the_top_copy_out_of_sight_and_the_press_adopts_it(f
     assert release["magnet_url"].lower().split("btih:")[1][:40] == warm["hash"]
     create(client, "kid")
     kid = member(client, "kid")
-    assert _seen(client) == _seen(kid) == 0
+
+    async def kid_seen(req: AppRequests) -> int:
+        _fresh(client)
+        torrents = await req.get("/api/torrents", as_=kid)
+        avail = await req.get(AVAIL, as_=kid)
+        return len(torrents.json()["torrents"]) + len(avail.json()["downloads"])
+
+    assert _seen(client) == on_app_loop(client, kid_seen) == 0
     client.app.state.cs.qbit.hidden_tag = None
     assert _seen(client) == 2, "the test's own check: unhidden, Downloads and the film's availability list it"
     client.app.state.cs.qbit.hidden_tag = greedy.TAG
@@ -272,15 +280,24 @@ def test_the_library_scan_never_indexes_a_warm_s_folder(film, media_root) -> Non
 # ------------------------------------------------------------------ privacy: member A and member B
 
 
-def _b_session(client: Any, fake_qbit: GreedyQbit, kid: Any, release: dict[str, Any]) -> tuple[Counter[str], bool]:
-    """B opens the film's sheet (its Play lookup) and presses Play: qBittorrent's changes made for B, and whether B's
-    press found anything of A's (anything but its own add, made after B's lookup: a fresh add or B's own warm)."""
+async def _b_session(req: AppRequests, client: Any, fake_qbit: GreedyQbit, kid: Any,
+                     release: dict[str, Any]) -> tuple[Counter[str], bool]:
+    """B opens the film's sheet (its Play lookup) and presses Play on the app's single event loop: qBittorrent's
+    changes made for B, and whether B's press found anything of A's (anything but its own add, made after B's lookup:
+    a fresh add or B's own warm)."""
     layer = greedy.of(client.app.state.cs)
     assert layer is not None
     start = len(fake_qbit.forms)
-    kid.get(URL, params=PLAY)
-    wait_until(lambda: "kid" in layer._warms and len(fake_qbit.warms()) == 1, 5)
-    pressed = _press(kid, release)
+    assert (await req.get(URL, params=PLAY, as_=kid)).status_code == 200
+    await async_until(
+        lambda: "kid" in layer._warms and len(fake_qbit.warms()) == 1 and not layer._tasks and not layer._removing,
+        timeout=greedy.GONE_WAIT + 15,
+    )
+    resp = await req.post("/api/torrents/from-result", as_=kid, json={
+        "provider": release["provider"], "torrent_url": release.get("torrent_url"),
+        "magnet_url": release.get("magnet_url"), "title": release["title"], "attest_rights": True})
+    assert resp.status_code == 201, resp.text
+    pressed = resp.json()
     mine = fake_qbit.torrents[pressed["info_hash"]]
     work = Counter(a for a, _ in fake_qbit.forms[start:])
     return work, bool(pressed["joined"]) or work["add"] != 1 or mine["save_path"] != "/downloads"
@@ -301,19 +318,22 @@ def test_b_never_meets_a_s_warm_and_b_s_work_is_the_same_whatever_a_warmed(film,
     release = _top(client)
 
     def scenario(same: bool) -> tuple[Counter[str], bool]:
-        fake_qbit.torrents.clear()
-        fake_qbit.forms.clear()
-        layer._lost.clear()
-        layer._claimed.clear()  # day 29 P0: B's press of the run before holds B's warms off that copy for 60 s
-        _fresh(client)
-        if same:
-            client.get(URL, params=PLAY)
-        else:
-            other = {**release, "magnet_url": "magnet:?xt=urn:btih:" + "cd" * 20, "title": "Another film's copy"}
-            _start(client, layer, "admin", other)  # A's lookup of that other film
-        assert wait_until(lambda: fake_qbit.warms(), 5), "A's warm"
-        assert layer._warms["admin"]
-        return _b_session(client, fake_qbit, kid, release)
+        async def run(req: AppRequests) -> tuple[Counter[str], bool]:
+            fake_qbit.torrents.clear()
+            fake_qbit.forms.clear()
+            layer._lost.clear()
+            layer._claimed.clear()  # day 29 P0: B's press of the run before holds B's warms off that copy for 60 s
+            _fresh(client)
+            if same:
+                assert (await req.get(URL, params=PLAY)).status_code == 200
+            else:
+                other = {**release, "magnet_url": "magnet:?xt=urn:btih:" + "cd" * 20, "title": "Another film's copy"}
+                layer._starting["admin"] = token = object()
+                await layer._start("admin", ("movie", "tt0000002", None, None), "sheet", other, token)
+            await async_until(lambda: fake_qbit.warms() and "admin" in layer._warms and not layer._tasks, timeout=15)
+            return await _b_session(req, client, fake_qbit, kid, release)
+
+        return on_app_loop(client, run)
 
     work_same, met_same = scenario(True)
     work_other, met_other = scenario(False)
@@ -332,17 +352,32 @@ def test_another_member_s_play_lookup_removes_a_warm_its_prefetch_and_plain_look
     layer = _on(client)
     create(client, "kid")
     kid = member(client, "kid")
-    kid.get(URL, params=PLAY)  # B opened a title just now
-    client.get(URL, params=PLAY)
-    # A's lookup removes B's warm (started in the background by B's lookup) and qBittorrent may take up to GONE_WAIT
-    # to stop listing it before A's warm of the same copy can start (desk, CI 3557: the fixed 5 s lost that race).
-    assert wait_until(lambda: "admin" in layer._warms, greedy.GONE_WAIT + 15), "A's warm starts after B's lookup"
-    kid.get(URL, params={"prefetch": "true"})
-    kid.get(URL, params={"wait": 5})
-    # (timing lint) ``browse`` takes the warms in the request itself: none left in ``_warms`` would be a removal
-    assert "admin" in layer._warms and not layer._removing, "B's prefetch and plain lookup leave A's warm"
-    kid.get(URL, params=PLAY)
-    assert wait_until(lambda: "admin" not in layer._warms and "kid" in layer._warms, 5), "B's Play lookup: B's now"
+
+    async def scenario(req: AppRequests) -> None:
+        # Run both accounts on the app's single event loop (matching production) so Greedy._lock(), _tasks and
+        # _removing serialize cleanly across accounts without cross-loop lock splits or orphan background tasks.
+        assert (await req.get(URL, params=PLAY, as_=kid)).status_code == 200  # B opened a title just now
+        await async_until(lambda: "kid" in layer._warms and not layer._tasks, timeout=15)
+        assert (await req.get(URL, params=PLAY)).status_code == 200
+        # A's lookup removes B's warm (started in the background by B's lookup) and qBittorrent may take up to
+        # GONE_WAIT to stop listing it before A's warm of the same copy can start (desk, CI 3557).
+        await async_until(
+            lambda: "admin" in layer._warms and "kid" not in layer._warms and not layer._tasks
+            and not layer._removing,
+            timeout=greedy.GONE_WAIT + 15,
+        )
+        assert (await req.get(URL, params={"prefetch": "true"}, as_=kid)).status_code == 200
+        assert (await req.get(URL, params={"wait": 5}, as_=kid)).status_code == 200
+        # (timing lint) ``browse`` takes the warms in the request itself: none left in ``_warms`` would be a removal
+        assert "admin" in layer._warms and not layer._removing, "B's prefetch and plain lookup leave A's warm"
+        assert (await req.get(URL, params=PLAY, as_=kid)).status_code == 200
+        await async_until(
+            lambda: "admin" not in layer._warms and "kid" in layer._warms and not layer._tasks
+            and not layer._removing,
+            timeout=greedy.GONE_WAIT + 15,
+        )
+
+    on_app_loop(client, scenario)
 
 
 def test_ready_ahead_s_add_of_a_warmed_copy_removes_the_warm_first(film, fake_qbit) -> None:

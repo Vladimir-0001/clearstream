@@ -30,6 +30,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from app import ratings
 from app.qbit import QbitError
 from app.readyahead import RESERVE_BYTES, WELL_SHARED
 from app.releases import RESOLUTION_PREFERENCE, original_language
@@ -49,6 +50,7 @@ STALL_PROGRESS = 0.02
 ADD_GRACE = 120.0  # qBittorrent may not list a just-added download yet
 NEW_DAYS = 30  # how long an unwatched arrival stays in "New episodes"
 STARTED = 5.0  # seconds watched after which an episode is no longer new
+CONTINUE_WAIT = 5.0  # seconds Home's New episodes waits for Continue watching's read before listing a show anyway
 
 
 def backoff(attempts: int) -> float:
@@ -179,9 +181,10 @@ class FollowService:
     def poke(self) -> None:
         self._poke.set()
 
-    async def new_episodes(self, username: str, title_id: str | None = None) -> list[dict[str, Any]]:
+    async def new_episodes(self, username: str, title_id: str | None = None,
+                           limit: int | None = 30) -> list[dict[str, Any]]:
         """Followed shows' episodes that arrived since the follow (within ``NEW_DAYS``) and this account
-        hasn't started. Newest arrival first."""
+        hasn't started. Newest arrival first, at most ``limit`` (None: all)."""
         from app.watch import finished_files, local_matches, target_for, unfinished_local
 
         follows = [f for f in await asyncio.to_thread(self.follows, username)
@@ -223,7 +226,54 @@ class FollowService:
                     "episode_title": names.get((m["season"], m["episodes"][0]), ""),
                     "media": media, "arrived_at": media["mtime"],
                 }
-        return sorted(out.values(), key=lambda e: -e["arrived_at"])[:30]
+        return sorted(out.values(), key=lambda e: -e["arrived_at"])[:limit]
+
+    async def new_shows(self, username: str) -> list[dict[str, Any]]:
+        """Home's New episodes: one entry per followed show, never one per episode (a season pack landing was a row
+        of the same picture). ``count`` and ``words`` (say "6 new episodes", plus the range when it is one run),
+        the show's art and the FIRST new episode (``season``, ``episode``, ``episode_title``, ``media``): the next one
+        this account hasn't started.
+        ``in_continue``: the show is already in this account's Continue watching, so Home leaves it out of the row
+        and hints on that card instead. Newest arrival first, at most 30 shows."""
+        eps: dict[str, list[dict[str, Any]]] = {}
+        for e in await self.new_episodes(username, limit=None):
+            eps.setdefault(e["title_id"], []).append(e)
+        seen = await self._continuing(username) if eps else set()
+        out = []
+        for title_id, group in eps.items():
+            group.sort(key=lambda e: (e["season"], e["episode"]))
+            first, last = group[0], group[-1]
+            if len(group) == 1:
+                title = f" · {first['episode_title']}" if first["episode_title"] else ""
+                words = f"S{first['season']} E{first['episode']}{title}"
+            else:
+                words = f"{len(group)} new episodes"
+                if first["season"] == last["season"] and last["episode"] - first["episode"] + 1 == len(group):
+                    words += f" · S{first['season']} E{first['episode']}–E{last['episode']}"
+            out.append({
+                "title_id": title_id, "title": first["title"], "poster": first["poster"], "backdrop": first["backdrop"],
+                "count": len(group), "season": first["season"], "episode": first["episode"],
+                "episode_title": first["episode_title"], "media": first["media"], "words": words,
+                "arrived_at": max(e["arrived_at"] for e in group), "in_continue": title_id in seen,
+            })
+        return sorted(out, key=lambda s: -s["arrived_at"])[:30]
+
+    async def _continuing(self, username: str) -> set[str]:
+        """The shows in this account's Continue watching (its resume cards and its next-up entries). The web asks
+        both at once (Home's own call reuses a finished read for a few seconds), so this shares Continue's own
+        read; if that is slow or fails the row is listed in full (a duplicate card for a moment beats a missing
+        row)."""
+        from app.routers.playback import WATCHING_REUSE_SECONDS, _watching
+
+        try:
+            items, ups = await asyncio.wait_for(
+                _watching(self.state, username, reuse=WATCHING_REUSE_SECONDS), CONTINUE_WAIT)
+        except Exception as exc:  # noqa: BLE001 - Continue watching's trouble must not hide New episodes
+            log.info("new episodes couldn't read continue watching", extra={"error": repr(exc)[:200]})
+            return set()
+        shows = {str(i.display["title_id"]) for i in items
+                 if i.display and i.display.get("kind") == "series" and i.display.get("title_id")}
+        return shows | {str(u.title["id"]) for u in ups if u.title.get("id")}
 
     # ------------------------------------------------------------------ worker
     async def run_forever(self, interval: float = INTERVAL) -> None:
@@ -245,7 +295,10 @@ class FollowService:
 
     async def run_once(self, fill: bool = True) -> None:
         async with self._lock:
-            follows = await asyncio.to_thread(self.follows)
+            # Day 36 review M4 (docs/PARENTAL.md): a person's follow of a show above their ratings level (or unrated) is
+            # paused: nothing is searched or fetched for it while the level stands; raising the level resumes it.
+            follows = [f for f in await asyncio.to_thread(self.follows)
+                       if ratings.allowed(self.state, f["username"], f["title_id"])]
             if not follows and not await asyncio.to_thread(self._active):
                 return
             torrents = {str(t.get("hash", "")).lower(): t for t in await self.state.qbit.torrents()}
@@ -310,24 +363,27 @@ class FollowService:
     async def _drop_stalled(self, row: dict[str, Any], torrent: dict[str, Any], listed: list[dict[str, Any]]) -> None:
         """Day 28: with its files only when nothing else has them (``torrents.cleanup_keeps_files``): a copy that
         landed on a library film's name before the press check takes the film as its own (qBittorrent 5.1)."""
-        from app.routers.torrents import cleanup_keeps_files
+        from app.routers.torrents import cleanup_keeps_files, deleting_files, unplaced
 
         digest = row["info_hash"]
         try:
             files = not await cleanup_keeps_files(self.state, torrent, listed)
-            await self.state.qbit.delete([digest], delete_files=files)
+            async with deleting_files(self.state, torrent, files=files) as gone:
+                await self.state.qbit.delete([digest], delete_files=files)
+                unplaced(self.state, digest)  # day 37 round 4: gone, its name free at once
+                await asyncio.to_thread(self._requeue, row, torrent, files, gone)
         except QbitError:
             return
-        await asyncio.to_thread(self._requeue, row, torrent, files)
         log.info("follow download stalled; another copy will be tried", extra={"info_hash": digest, "files": files})
 
-    def _requeue(self, row: dict[str, Any], torrent: dict[str, Any], files: bool) -> None:
+    def _requeue(self, row: dict[str, Any], torrent: dict[str, Any], files: bool,
+                 gone: list[str] | None = None) -> None:
         from app.attribution import record
         from app.routers.torrents import forget_files
 
         digest = row["info_hash"]
         if files:  # kept files are still there, the library's rows with them
-            forget_files(self.state, torrent)
+            forget_files(self.state, torrent, gone)
         record(self.state.db, row["username"] or "follow", "follow-stalled-removed", digest, digest)
         now = time.time()
         with self.state.db.connect() as conn:
@@ -494,7 +550,8 @@ class FollowService:
             attempts = (prior["attempts"] if prior else 0) + 1
             skip = ",".join(filter(None, [prior["skip"] if prior else "", skip_key or ""]))
             row = self._upsert(ctx["title"].id, e["season"], e["episode"], "waiting", None, None, None,
-                               ctx["follows"][0]["username"], attempts, now + backoff(attempts), now, skip)
+                               (prior["username"] if prior and prior["username"] else ctx["follows"][0]["username"]),
+                               attempts, now + backoff(attempts), now, skip)  # a shared row keeps its account
             ctx["rows"][(e["season"], e["episode"])] = row
 
     # ------------------------------------------------------------------ rows

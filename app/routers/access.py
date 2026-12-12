@@ -208,6 +208,8 @@ async def vpn_test(state: StateDep, session: AdminCsrfDep) -> dict[str, Any]:
         raise HTTPException(409, "This key is the one your VPN uses now. Testing it would drop that tunnel; use "
                                  "another device key from your provider.")
     if not card["can_test"]:
+        if card.get("off") and not card.get("outside"):  # as Apply's: an outside VPN keeps its own reason (desk)
+            raise HTTPException(409, card["off"])
         raise HTTPException(409, "Testing needs the host helper on this server (docs/CONNECTORS.md).")
     if time.time() - float(st.get("vpn_test_at") or 0) < access.TEST_EVERY:
         return await _answer(state, done=True)
@@ -260,6 +262,8 @@ async def _vpn_apply(change: Apply, state: StateDep, session: AdminCsrfDep) -> d
     if not card["can_switch"]:
         # #378 S1: an outside VPN (production's: created from another compose file), or one Clearstream can't see,
         # is never switched, and no command to recreate it is offered.
+        if card.get("off") and not card.get("outside"):  # #528 r2 follow-up 1: the helper's VPN switch is off
+            raise HTTPException(409, card["off"])
         raise HTTPException(409, "This VPN was set up outside Clearstream, or can’t be checked from here, so "
                                  "Clearstream won’t switch it.")
     if not card["switch_ready"]:  # #378 re-review 6: only a passing test of the set-up as saved now

@@ -190,7 +190,7 @@ test('H2. a 429\'s wait the same: paused at the seek, Play during the wait, and 
   const v = t.video();
   v.pause(); v.emit('pause'); await t.flush();
   await seekTo(t, 1500); await t.answer();
-  assert.equal(t.note(), 'Your NAS asked this screen to slow down. Going on in a moment…');
+  assert.equal(t.note(), 'Your library asked this screen to slow down. Going on in a moment…');
   v.play(); v.emit('play'); await t.flush();
   await t.advance(3500);
   assert.equal(t.requests.length, 3, 'asked again after the wait');

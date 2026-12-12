@@ -81,7 +81,7 @@ test("review 1 guard: Back 0.3 s after opening an episode saved at 1:34 still sa
 
 // ----- 3: the 429 wait and the 2 s pacing keep the final seek
 
-const SLOW = "Your NAS asked this screen to slow down. Going on in a moment…";
+const SLOW = "Your library asked this screen to slow down. Going on in a moment…";
 const startOf = (r) => +/start=([\d.]+)/.exec(r.query)[1];
 const ok = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`, start: startOf(r), timeline: "event" });
 const limited = (after) => Object.assign(new Error("Try again in " + after + " seconds."), { status: 429, headers: { "retry-after": String(after) } });

@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel
 
-from app import artwork, grab, greedy, race, readyahead, recommend, titleindex
+from app import arttint, artwork, freefilms, grab, greedy, idle, race, ratings, readyahead, recommend, titleindex
 from app.attribution import record
 from app.deps import AdminCsrfDep, AdminDep, CsrfDep, SessionDep, StateDep
 from app.entertainment import BROWSE_MAX_SKIP, GENRES, MEMBERS_KEPT, Title, TitleKind, TitleNotFound, known_genre
@@ -27,6 +27,7 @@ from app.providers.catalog import LOCAL_INDEX_ID, LocalIndexProvider
 from app.qbit import QbitError
 from app.ratelimit import RateLimiter
 from app.releases import start_cost
+from app.routers import library
 from app.watch import availability as title_availability
 from app.watch import finished_files, local_matches, target_for, unfinished_local
 
@@ -55,8 +56,16 @@ async def catalog(
     # The account's own store is taken before Cinemeta's wait: if the account is deleted meanwhile (and its name made
     # again), the late answer lands in the old, detached store, never the new account's (merge-desk review).
     own = titleindex.of(state).own(session.username) if q.strip() else None
+    # Day 34 (docs/PLAY-NOW.md "Day 34: find what you own"): never respell a name that is a title you own ("Sintel" was
+    # "Intel"): the index's library titles (matched or not), and the files' own names where it hasn't learnt them yet.
+    # Day 36 (docs/PARENTAL.md): for a person with a level only the titles they may see count, never a file's bare
+    # name (no rating): whether a search is respelled must not tell them a hidden file is on the NAS.
+    keep = ratings.keeper(state, session.username) if ratings.restricted(state, session.username) else None
+    respell = not suggest and bool(q.strip()) and not (
+        titleindex.of(state).owns(q, keep)
+        or (keep is None and await asyncio.to_thread(library.owns_name, state, q)))
     page = await state.entertainment.browse(kind, q.strip(), wanted, skip, sort, disambiguate=True,
-                                            respell=not suggest, account=session.username)
+                                            respell=respell, account=session.username)
     # Day 30 (docs/PLAY-NOW.md "Day 30: clean suggestions"): a search that found nothing, respelled word by word too,
     # may be answered for the title index's nearest name (_nearest_page), within NEAR_SECONDS; failed or late: the
     # typed one's empty answer.
@@ -64,7 +73,7 @@ async def catalog(
         with contextlib.suppress(ProviderError, TimeoutError):
             page = await asyncio.wait_for(_nearest_page(state, session.username, own, kind, q.strip(), wanted, sort,
                                                         page), NEAR_SECONDS)
-    artwork.prewarm(state, [t["backdrop"] for t in page["items"][:12]],
+    artwork.prewarm(state, [u for t in page["items"][:12] for u in (t["backdrop"], t.get("logo"))],
                     await artwork.member(state, session.username))  # platform's pre-encode hook
     # Day 24 (re-review of #116): a Browse page every account sees feeds the box's shared index; a search's answer
     # only this account's own (in memory), so no one is offered what another searched for.
@@ -72,6 +81,12 @@ async def catalog(
         own.learn(page["items"])
     else:
         titleindex.of(state).learn(page["items"], skip if sort == "default" else None)
+    if ratings.restricted(state, session.username):  # day 36: nothing above the person's level, nothing unrated
+        kept = ratings.only(state, session.username, page["items"])
+        ratings.counted("catalog", len(page["items"]) - len(kept))
+        page = {**page, "items": kept}
+        if not kept:
+            page.pop("corrected", None)  # review M3: "Showing results for" a name nothing shown is under
     return page
 
 
@@ -87,8 +102,11 @@ async def _nearest_page(state: Any, username: str, own: titleindex.Own, kind: Ti
     name close, a library title matching what was typed, or the other kind finding a title named like it (review of
     #355: a show with no films, "Pondly", was answered in Movies as "Pond" above TV Shows' exact show)."""
     index = titleindex.of(state)
-    names = index.nearest(q, own, kind, 1)
-    if not names or index.suggest(q, own)["library"]:
+    # Day 36 review M3 (docs/PARENTAL.md): a person with a level is never offered a hidden title's name
+    keep = ratings.keeper(state, username) if ratings.restricted(state, username) else None
+    names = index.nearest(q, own, kind, 1, keep)
+    # Day 36: filter inside suggest() so a hidden or unmatched file never hides an owned allowed title's typo fallback
+    if not names or index.suggest(q, own, keep=keep)["library"]:
         return page
     twin: TitleKind = "series" if kind == "movie" else "movie"
     twins = (await state.entertainment.browse(twin, q, genre, 0, sort, respell=False, account=username))["items"]
@@ -107,13 +125,24 @@ async def suggest_titles(state: StateDep, session: SessionDep, q: str = Query(""
     titles join the shared ones, no one else's. Images an admin marked wrong are dropped (``scrub``)."""
     index = titleindex.of(state)
     query = q.strip()
-    found = index.suggest(query, index.accounts.get(session.username))
-    item = {e.id: state.entertainment.scrub(index.item(e, query)) for group in found.values() for e in group}
+    # Day 36 (docs/PARENTAL.md): pass ``keep`` into ``suggest`` so hidden/unmatched titles fail closed before the typo
+    # fallback gate and group cap (neither suppressing typo fallback nor crowding out allowed suggestions).
+    keep = ratings.keeper(state, session.username) if ratings.restricted(state, session.username) else None
+    found = index.suggest(query, index.accounts.get(session.username), keep=keep)
+    item = {e.id: state.entertainment.scrub(index.item(e, query)) for group in found.values() for e in group
+            if e.id not in index.unmatched}
+
+    def listed(e: titleindex.Entry) -> dict[str, object]:
+        # Day 34: a title the catalog has no id for (key "<kind>:<media id>", no ``title``): the Library's own item
+        # opens it (the web asks for it on the tap).
+        if e.id in index.unmatched:
+            return {"key": e.id, "kind": e.kind, "name": e.title, "year": e.year, "title": None, "ready": True}
+        return {"key": f"{e.kind}:{e.id}", "kind": e.kind, "name": e.title, "year": e.year, "title": item[e.id],
+                "ready": True}
     return {
         "movie": [item[e.id] for e in found["movie"]],
         "series": [item[e.id] for e in found["series"]],
-        "library": [{"key": f"{e.kind}:{e.id}", "kind": e.kind, "name": e.title, "year": e.year, "title": item[e.id],
-                     "ready": True} for e in found["library"]],
+        "library": [listed(e) for e in found["library"]],
         "ready": index.ready,
     }
 
@@ -162,19 +191,38 @@ async def recommendations(state: StateDep, session: SessionDep) -> dict[str, obj
     # Slates are stored: images marked wrong since (admin "Wrong artwork") are dropped on the way out.
     result: dict[str, Any] = state.entertainment.scrub(await recommend.recommendations(state, session.username))
     result = await _hero_not_watching(state, session.username, result)
+    free = await freefilms.shelf(state)
+    if free and ratings.restricted(state, session.username):  # day 36: the shelf's films within the person's level
+        films = ratings.only(state, session.username, free["films"])
+        free = {**free, "films": films} if films else None
     if setup := grab.hero(state, state.auth.is_admin(session.username)):
         # Day 32 (docs/SOURCES.md): an install that can't grab yet never features a title it couldn't fetch.
-        result = {**result, "hero": None, "setup": setup}
+        empty = await freefilms.library_empty(state)
+        result = {**result, "hero": None, "setup": freefilms.setup_hero(setup, free, empty)}
+    if free:
+        # Day 32 (docs/FREE-FILMS.md): a fresh install, no films of its own: Home leads with what plays right now.
+        result = {**result, "free": free}
     shown = [result.get("hero"), *list(result.get("for_you") or [])[:8]]
-    artwork.prewarm(state, [t.get("backdrop") for t in shown if isinstance(t, dict)],
+    artwork.prewarm(state, [t.get(k) for t in shown if isinstance(t, dict) for k in ("backdrop", "logo")],
                     await artwork.member(state, session.username))
     return result
 
 
+@router.get("/idle")
+async def idle_slides(state: StateDep, session: SessionDep, response: Response) -> dict[str, object]:
+    """Day 34 (docs/IDLE.md): the idle screen's slides for this account, read only when a screen goes idle."""
+    response.headers["Cache-Control"] = "private, no-store"
+    items = await idle.slides(state, session.username)
+    artwork.prewarm(state, [t.get(k) for t in items[:4] for k in ("backdrop", "logo")],
+                    await artwork.member(state, session.username))
+    return {"slides": items}
+
+
 @router.post("/recommendations/refresh")
 async def refresh_recommendations(state: StateDep, session: SessionDep, _: CsrfDep) -> dict[str, object]:
-    return await _hero_not_watching(state, session.username,
-                                    await recommend.recommendations(state, session.username, refresh=True))
+    result: dict[str, Any] = state.entertainment.scrub(
+        await recommend.recommendations(state, session.username, refresh=True))
+    return await _hero_not_watching(state, session.username, result)
 
 
 @router.put("/recommendations/dismiss/{kind}/{identity}", status_code=204)
@@ -215,7 +263,8 @@ async def art(
     except artwork.ArtUnavailable:
         # The page still gets its picture at once, the original, which the CSP already admits; the WebP is made
         # behind it for the next request (day 29 round 3, the lead: a miss never waits on the NAS).
-        return RedirectResponse(u, status_code=307, headers={"Cache-Control": "no-store"})
+        # A logo's is TMDB's 500 px rendition, not its original (day 33: artwork.fallback).
+        return RedirectResponse(artwork.fallback(u), status_code=307, headers={"Cache-Control": "no-store"})
     return FileResponse(path, media_type="image/webp",
                         headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
@@ -260,9 +309,10 @@ async def title_response(state: Any, title: Title, gzipped: bool, account: str) 
 async def detail(kind: TitleKind, identity: TitleId, state: StateDep, session: SessionDep,
                  request: Request) -> Response:
     titleindex.of(state)  # PT-88: the household titles (shared rows) are known after a restart too
+    ratings.require(state, session.username, identity)  # day 36: above this person's level, or unrated: a plain 403
     title = await state.entertainment.detail(kind, identity, account=session.username)  # its own caches (PT-88)
     # The platform's hook: returns at once, never raises.
-    artwork.prewarm(state, [title.backdrop], await artwork.member(state, session.username))
+    artwork.prewarm(state, [title.backdrop, title.logo], await artwork.member(state, session.username))
     return await title_response(state, title, "gzip" in request.headers.get("accept-encoding", ""), session.username)
 
 
@@ -361,7 +411,10 @@ async def mark_artwork(identity: TitleId, mark: ArtworkMark, state: StateDep, se
         result = await asyncio.to_thread(write)
     except sqlite3.Error as exc:  # the stored marks couldn't be read: nothing was written over them
         raise HTTPException(503, "Artwork marks couldn’t be saved right now. Try again shortly.") from exc
+    poster_urls = state.entertainment.poster_urls(identity) if changes.get("poster") is False else []
     state.entertainment.forget_parsed(identity)
+    if changes.get("poster") is False:
+        await asyncio.to_thread(arttint.of(state).forget_missing, poster_urls, identity)
     for bodies in (getattr(state, "_title_bodies", None) or {}).values():
         for kind in ("movie", "series"):
             bodies.pop((kind, identity), None)  # every member's serialized copy of the title sheet
@@ -402,6 +455,7 @@ async def releases(
     answer's ``more`` says whether they are still searching ("searching") or were not asked ("available").
     ``play``: Play's own lookup or the opened title sheet's, which someone is waiting on: never queued behind the
     server-wide cap on searches in flight (still charged to the per-user one)."""
+    ratings.require(state, session.username, identity)  # day 36: no lookup (so no Get & play) above the person's level
     if kind == "series" and episode is not None and season is None:
         raise HTTPException(422, "Choose a season for this episode")
     if kind == "movie":
@@ -409,7 +463,7 @@ async def releases(
     if (layer := greedy.of(state)) is not None and (play or order) and not prefetch:
         # Day 27: another account's warm goes before this Play lookup can offer one (in the background: this lookup
         # never waits on it). Other lookups can't offer one; their adds are ``claim``'s (SECURITY.md "presence").
-        layer.browse(session.username)
+        layer.browse(session.username, key=(kind, identity, season, episode))
     if prefetch and (retry := prefetch_refused(state, session.username)):
         # Speculative work is the first to go: the real lookup (sheet open, Play) is never refused.
         return {"prefetch": "skipped", "retry_after": retry, "complete": False}
@@ -446,7 +500,14 @@ async def releases(
         # round 3: never for a film or episode already in the library, which Play plays from there (the web sheet asks
         # this before its library answer is in). ``browse`` above still ran: any Play lookup removes other accounts'
         # warms, whatever it is for, so whether a warm survived never says what someone opened.
-        layer.offer(session.username, (kind, identity, season, episode), found)
+        offer_key = (kind, identity, season, episode)
+        layer.offer(session.username, offer_key, found)
+        if not found.get("complete"):
+            layer.offer_inflight(
+                session.username, offer_key,
+                state.releases.inflight(session.username, kind, identity, season, episode),
+            )
+    ratings.grant(state, session.username, found)  # day 36: the copies a person with a level may then add
     if not order:
         return found
     copies = play_order(found)[:PLAY_COPIES]
@@ -458,6 +519,14 @@ async def releases(
 
 
 PLAY_COPIES = 3  # copies one Get & play press starts at most (app.js PLAY_MAX_COPIES): the answer lists no more
+
+
+@router.delete("/warm", status_code=204, response_class=Response)
+async def cancel_warm(state: StateDep, session: SessionDep, _: CsrfDep) -> Response:
+    """Cancel this account's in-flight title-sheet warm when they close the sheet (app/greedy.py)."""
+    if (layer := greedy.of(state)) is not None:
+        layer.cancel(session.username)
+    return Response(status_code=204)
 
 
 def play_order(found: dict[str, Any]) -> list[dict[str, Any]]:
@@ -594,6 +663,7 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
     within ``LIBRARY_QBIT_WAIT`` the answer goes without it (the full answer that follows corrects it,
     and Play always waits for the full answer before fetching anything)."""
     from app.attribution import Attribution
+    from app.routers.torrents import deleting_snapshot, is_deleting
 
     started = time.monotonic()
     try:
@@ -601,6 +671,7 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
         torrents = await asyncio.wait_for(state.qbit.torrents(), LIBRARY_QBIT_WAIT)
     except (QbitError, asyncio.TimeoutError):
         torrents = []
+    deleting = deleting_snapshot(state)
     save = state.settings.qbit_save_path
     matches = await asyncio.to_thread(local_matches, state.db, title, target_for(title), username)
     done: set[str] = set()
@@ -617,8 +688,9 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
         found = [
             m
             for m in matches
-            if not unfinished_local({"root_index": m["root_index"], "rel_path": m["media"]["rel_path"]}, torrents,
-                                    save, done)
+            if not is_deleting({"root_index": m["root_index"], "rel_path": m["media"]["rel_path"]}, deleting)
+            and not unfinished_local({"root_index": m["root_index"], "rel_path": m["media"]["rel_path"]}, torrents,
+                                     save, done)
         ]
         owners = Attribution.load(state.db, torrents, save)
         admin = state.auth.is_admin(username)
@@ -636,6 +708,15 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
         "checked_at": time.time(),
         "partial": True,
     }
+
+
+async def _with_free(state: Any, title: Title, result: dict[str, Any]) -> dict[str, Any]:
+    """Day 32 (docs/FREE-FILMS.md): a film on the free list says so, so Play can fetch it over HTTPS (no torrent, no
+    VPN, no rights question: its licence is on the card), but only while the household has no films of its own and
+    nothing is downloading for it (``freefilms.offer``). Any other title's answer is as it was."""
+    if title.kind == "movie" and (offer := await freefilms.offer(state, title.id, result)) is not None:
+        return {**result, "free": offer}
+    return result
 
 
 AVAILABILITY_WAIT_MAX = 10.0  # s an availability ask may be held (Play asks for 1.1 s, then 2 s after a minute)
@@ -667,11 +748,12 @@ async def availability(
     player starts without asking for them."""
     from app.watch import held_availability, note_play_wait, own_tracked
 
+    ratings.require(state, session.username, identity)  # day 36
     # Day 27: what you own needs only the title's name (a show's episode inventory, the full answer, its list too).
     title = ((await title_soon(state, kind, identity, session.username))[0] if library or kind == "movie"
              else await state.entertainment.detail(kind, identity, account=session.username))
     if library:
-        return await library_answer(state, title, session.username)
+        return await _with_free(state, title, await library_answer(state, title, session.username))
     tracked = {h.lower() for h in hashes.split(",") if len(h) in (40, 64)}
     # Filtered once here (PT-5), for the answer and for the held ask's piece maps alike: a member's held ask no longer
     # makes the NAS read the piece map of a download that isn't theirs, or of a hash qBittorrent doesn't list.
@@ -696,7 +778,7 @@ async def availability(
         note_play_wait(state, session.username, result)  # Play's queued rescue by opaque id (PT-12, ``front``)
     if plan:
         result["plans"] = await handoff_plans(request=request, state=state, session=session, result=result, hevc=hevc)
-    return result
+    return await _with_free(state, title, result)
 
 
 async def handoff_plans(*, request: Request, state: Any, session: Any, result: dict[str, Any],
@@ -761,7 +843,10 @@ def watchlist(state: StateDep, session: SessionDep) -> list[SavedTitle]:
             (session.username,),
         ).fetchall()
     scrub = state.entertainment.scrub  # saved payloads predate any "Wrong artwork" mark
-    return [SavedTitle(**scrub(json.loads(row["payload"])), added_at=row["added_at"]) for row in rows]
+    saved = [SavedTitle(**scrub(json.loads(row["payload"])), added_at=row["added_at"]) for row in rows]
+    kept = ratings.only(state, session.username, saved, lambda t: t.id)  # day 36: My List within the person's level
+    ratings.counted("watchlist", len(saved) - len(kept))
+    return kept
 
 
 def watchlist_stamp(state: Any, username: str) -> float:
@@ -773,9 +858,10 @@ def watchlist_stamp(state: Any, username: str) -> float:
 async def save_title(kind: TitleKind, identity: TitleId, state: StateDep, session: CsrfDep,
                      added_at: Annotated[float | None, Query(ge=0)] = None) -> Response:
     """Save a title. ``added_at`` (Undo after a removal) puts it back at its original place, never in the future."""
+    ratings.require(state, session.username, identity)
     stamp = await asyncio.to_thread(watchlist_stamp, state, session.username)
     title = await state.entertainment.detail(kind, identity, account=session.username)
-    payload = json.dumps(title.model_dump())
+    payload = json.dumps(title.model_dump(context={"raw_poster": True}))
 
     def write() -> None:  # a worker thread: BEGIN IMMEDIATE froze the whole site for 7.4 s in a disk stall
         with state.db.connect() as conn:

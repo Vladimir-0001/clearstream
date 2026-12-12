@@ -4831,3 +4831,971 @@ The choices are weights on the copy-rank rule above (`releases.group`'s `prefer`
 table at every start and on each change), not a new engine. Balanced is today's rule exactly:
 `tests/test_d31_caretaker.py::test_balanced_is_todays_ranking` pins the answers to 5f9a9bd's. The table of effects is in
 [LIBRARY-CARETAKER.md](LIBRARY-CARETAKER.md#get--play-preferences-releasesgroup).
+
+## Riptide Neon Slices 2 + 4: piece/pack-aware copy ranking & opening-only sheet-dwell warmup
+
+### Slice 2: piece-size & pack-overhead copy ranking (`app/releases.py`)
+- Season/series packs divide their size across episodes (`_pack_episode`), which previously let giant 24–60 GiB packs
+  (16–32 MiB pieces, requiring 48–96 MiB just for opening + tail `moov`) outrank comparable single episodes (1–2 MiB
+  pieces, ~10–12 MiB opening) and compact 4–8 MiB-piece packs.
+- `app/releases.py` estimates BitTorrent piece length (`estimated_piece_bytes`) from total torrent size
+  (`torrent_size_bytes`) and adds a pack/piece opening-overhead weight (`effective_start_size`, `_pack_tier`) in
+  `_pick_order`, `_play_key`, and `_lead` (for `balanced`/`smaller` modes).
+- Single movies (no `pack`, no explicit `>=16 MiB` piece metadata) receive 0 overhead, keeping
+  `test_balanced_is_todays_ranking` (`TODAY`) bit-for-bit unchanged. Quality tiers, seed-health floors, and explicit
+  `prefer="quality"` / `prefer="seeders"` semantics stay intact.
+
+### Slice 4: opening-only sheet-dwell warmup (`app/config.py`, `app/greedy.py`, `app/watch.py`, `app/routers/entertainment.py`, `app/indexer.py`, `app/static/app.js`)
+- **Opening-only cap:** Default `greedy_warm_bytes` drops from 64 MiB to **8 MiB** (`partial.MIN_START_BYTES`), so an
+  opening-engine warm keeps only `[0, 8 MiB)` + 2-piece tail/`moov` at non-zero priority, enters end-game mode on the
+  opening immediately during the sheet dwell, and stops (`is_finished=True`, 0 B/s) instead of pulling the rest of the
+  film while browsing.
+- **Active-playback yield:** Sheet warms skip starting and active sheet warms drop on `tend()` whenever any household
+  HLS/VOD session is active (`_streams_busy`) or any non-warm download is actively pulling bytes/deadlines
+  (`_downloads_busy`). Household-wide content/identity-blind presence bit only; `CLEARSTREAM_GREEDY` kill switch and
+  all presence mitigations stay intact.
+  - *Hotfix (paused/stopped `opening_engine` torrents):* `_downloads_busy()` skips paused, stopped, errored, missing,
+    and upload/seeding states (`stopped*`, `paused*`, `error*`, `missing*`, `uploading`, `*UP`) before checking
+    `dlspeed` or `deadlines > 0`, so paused `opening_engine` torrents with lingering deadlines never block warming.
+  - *Day 38 (the log names the reason):* a yield logs `greedy warm yielded` (before it starts) or `greedy warm
+    stopped, yielded` (a running warm on `tend()`) with `yielded_to`: `playback` (`_streams_busy`), `opening deadline`
+    (an opening press waits on deadlines; it wins over a plain download) or `other download` (any other download
+    pulling bytes), from `_busy_reason`. Before, every yield said "yielded to active playback". Who yields is
+    unchanged; yielding only to a press or playback is an open proposal (ROADMAP.md "Open: a sheet warm yields to any
+    download"). Test: `tests/test_d38_greedy_yield_log.py`.
+- **Zero-delay warm triggers & prompt cancellation:** `ReleaseFinder.inflight()` + `Greedy.offer_inflight()` start
+  warming the instant an account's own in-flight search settles (removing the 1.5–4 s poll gap after `wait=0`);
+  `run_forever()` polls `pick_pending()` every `0.25 s` while a season-pack `pick` warm awaits metadata; switching
+  titles (`browse(..., key=...)`) or closing a sheet (`DELETE /api/entertainment/warm` from `closeSheet()`) cancels
+  only that account's own sheet warm promptly. `SHEET_TTL` tightens from 180 s to 90 s.
+- **Warm adoption P0-6 guards:** `_adopt_engine()` names a season-pack `pick` warm's episode file before `adopt_warm`
+  if metadata arrived before `tend()`, preventing whole-pack enablement; `MediaIndexer.index_file()` refuses `.cs-warm`
+  paths if `move_storage` is still in flight.
+
+### Measured loopback swarm benchmark (libtorrent 2.0.11, `--network=none`, 128 MiB end-moov, 4 MiB pieces, 4×1 MiB/s + 12×8 KiB/s)
+
+| Scenario | Pre-Slice-1 Baseline (`d54f3ab7`, 64 MiB warm) | Slice 1 (`#481`) + 64 MiB Warm | Slice 1 (`#481`) + Slice 4 (8 MiB Opening-Only) | Waste @ Ready |
+|---|---:|---:|---:|---:|
+| **0 s cold press** | 24.51 s (72 MiB, 4.50×) | 6.28 s avg (5.52 / 7.03 s) | **6.28 s avg** (5.52 / 7.03 s) | **1.00×** (16 MiB) |
+| **5 s sheet dwell** | 16.43 s (44 MiB, 2.75×) | 2.09 s avg (2.81 / 1.36 s) | **0.93 s avg** (0.47 / 1.38 s) | **1.00×** (16 MiB) |
+| **8 s sheet dwell** | 17.88 s (72 MiB, 4.50×) | 2.14 s avg (3.36 / 0.92 s) | **0.08 s avg** (0.15 / 0.00 s) | **1.00×** (16 MiB) |
+| **12 s idle browse (no press)** | pulls up to 64 MiB + tail | 20–32 MiB pulled, still running (`stopped=False`) | **16.0 MiB cap**, 4/4 opening done, **`stopped=True`** | **1.00×** |
+
+## Riptide Neon v2 Slice 2: warmup & pack-episode parity
+
+Closes the three warmup/pack-episode bottlenecks identified in the Riptide Neon v2 plateau audit:
+
+1. **Pack warm tail deadlines (`app/greedy.py`):** *(Reverted by the audit, 2026-12-09: pack warms pass `index=[]`
+   again; see "Riptide Neon v2 audit fixes" below.)* `_pick_file()` and `_adopt_engine()` now pass `index=None` instead
+   of `index=[]` to `opening.focus(...)`. Passing `index=[]` told `opening_engine/plan.py` that no tail index was
+   needed, starving MP4 `moov` and MKV `Tags` during the entire sheet dwell. With `index=None`, pack episode warms
+   prioritize the episode's last `TAIL_GUESS_PIECES` (2) pieces alongside its head pieces (matching films) while
+   `lease.wanted` and `file_priorities` continue to keep all neighbor episodes at priority 0 (0 byte leaks).
+2. **Capped-warm in-place adoption + speed carry-over (`opening_engine/engine.py`):**
+   - When a warm hits its opening cap (`is_finished=True`) while live peers remain connected under
+     `close_redundant_connections=False`, `adopt_warm()` now skips `_fresh()` (avoiding the handle re-add that dropped
+     seeders) and lifts file + piece priorities synchronously in-place, followed by an immediate `_refresh()`.
+   - A `WARM_RESUME_GRACE` (`2.5 s`) check in `_tick()` still falls back to `_fresh()` automatically if peers
+     disconnect (`num_peers == 0`) or libtorrent transfers zero new payload bytes (`total_payload_download`) after
+     uncapping (handling concurrent `remove()` `RuntimeError`, opening-gate `total_wanted_done` shrinks, `pause()`,
+     `_swap()`, and `storage_moved_failed_alert` cleanly).
+   - `_note_warm_rate()` records the warm's active download rate (and freezes/infers it when capped), carrying it across
+     adoption via `WARM_SPEED_GRACE` (`4.0 s`) in `info()` only while live peers remain connected (`num_peers > 0`) and
+     clearing immediately once real `download_rate` catches up, peers drop, or the grace expires — eliminating the false
+     `dlspeed=0` → `24 MiB` opening-floor snap on already-warmed fast titles without masking slow or stalled swarms.
+   - *Warm pre-probe note:* Triggering `Gate.warm()` during sheet dwell is intentionally not done: warm hashes are
+     hidden from `EngineRouter._held`, `transcode._partial_raw` is a household-shared cache (probing a browsing-only
+     warm would leak cross-account browsing presence under Rule 9), and cancelling a warm deletes its files.
+3. **Learned `info_hash -> piece_length` LRU + giant-piece early race wake (`app/releases.py`, `app/race.py`, `app/watch.py`, `opening_engine/engine.py`):**
+   - `opening_engine/engine.py:info()` exposes `"piece_size"` (`ti.piece_length()` once metadata arrives, else `0`).
+   - `app/releases.py` maintains a strictly bounded in-memory LRU (`PIECE_CACHE_MAX = 512`, validated hex info hashes
+     only, zero disk/DB writes) consulted by `estimated_piece_bytes()`, `_pack_tier()`, and `_pack_overhead_bytes()`.
+     Populated only from real household downloads (never browsing-only warms).
+   - *(Audit 2026-12-09: the wake now also needs a measured rate saying the first piece won't land by `LAZY_BYTES_AT`;
+     see "Riptide Neon v2 audit fixes" below.)*
+   - `app/race.py:_slow()` wakes race partners immediately (`why="giant piece"`) when metadata reveals a giant piece
+     size with `head_bytes == 0` **and** a same-or-better quality tier partner in `race.chosen` has strictly smaller
+     `estimated_piece_bytes` (standard `16 MiB` 4K movies never trigger early wake, and lower-tier partners never
+     silently downgrade a healthy press), letting a 2–4 MiB same-tier partner beat a 16–32 MiB pack immediately instead
+     of waiting `LAZY_BYTES_AT` / `LAZY_RATE_AT` (8–12 s).
+
+## Riptide Neon v2 audit fixes (2026-12-09)
+
+An independent audit of the Neon v2 merges (#497 46e69322, #498 44c56b46, #499 e6a7c036, #503 317bc8ed, CI #504
+575118ae) raised six items. Each item was checked on the default branch (2be86241) with a test that was run on the base
+first, and the reason it failed was read before any fix. Tests: `tests/test_riptide_neon_audit.py`, plus updates to
+`tests/test_d36_neon_v2_slice2.py`, `tests/test_d36_neon_v2_slice3.py` and `tests/test_d23_server.py`.
+
+**This change touches `opening_engine/engine.py`, so the engine image must be rebuilt and deployed and promise 1 re-run.**
+
+| # | Item | Reproduced? | Fail-before reason (on base) | Fix |
+|---|------|-------------|------------------------------|-----|
+| 1 | A choked warm's old peak passes the fast tier | yes | `info()` reported the carried `warm_speed_grace` as `dlspeed` with nothing marking it as old. One 4 MiB/s reading at ≥ 2 peers gave the 3 MiB fast tier, and `partial.opening()` had no way to tell carried from current (`TypeError` on `carried`). | The engine row now carries `dlspeed_carried`. `partial.steady_speed` records the flag per reading. `partial.current_speed` (the upper median of non-carried readings) is the speed the fast tier judges. The carried speed still feeds the moderate tier (no `24 MiB` snap, which was the point of the carry). |
+| 2 | Pack warms put the tail guess before the head | yes | `greedy` sent `index=None`, so `plan` put the 2 tail-guess pieces first. Slice 2 gave a reason (moov/Tags) but no measurement. | Head-first restored: pack warms pass `index=[]`. |
+| 3 | `fast_start` releases segment 0 before the deferred sound check, which can restart the run under the same names | yes, library files only | `startup_ready()` returned True at 1 s listed for a library file whose sound check could still switch to the silent/other stage and rewrite `init.mp4`/`seg00000` in place. | `SoundCheck.can_switch()` and `Conversion.sound_may_restart`: while a restart is still possible, the fast-start release waits for `HLS_STARTUP_SECONDS` (the classic rule). Partial (downloading) files never restart (`elsewhere()` is False), so Get & play keeps its 1 s release. |
+| 4 | `race._giant_piece_slow` fires before the age/sample guards | yes | `'giant piece'` came back at metadata time (1.2 s, one sample, no rate). | The rule now needs `_rate()` evidence (RATE_SPAN of samples) that the first piece won't land by `LAZY_BYTES_AT`. A healthy giant-piece copy is never abandoned. **Reverted in r3 (below):** the real re-measure showed the wait cost up to 2.7 s, so the rule fires at metadata time again. |
+| 5 | `plan.FAST_NEED` copies `partial.FAST_MIN_START_BYTES` by hand | no bug (values equal today) | n/a, the pin passes on base | Pin test (`test_the_engines_opening_floors_are_the_apps`; also `DEFAULT_NEED == MIN_START_BYTES`). The engine image imports no app code, so a single shared source would need a shared module in both images. The pin is the cheaper guard. |
+| 6 | `test_d23_server` lost its bound on the save path and `SEEN_ANSWER_WAIT` | test-only | The bounds pass on current code. Mutation proofs: a per-look qbit cap gave `5009 < 4000` (fails), and `SEEN_ANSWER_WAIT = 10` gave `10003 < 2500` (fails). | The bounds are restored in whole ms (no float wall-clock asserts, so the timing lint is happy). `QBIT_WAIT_SECONDS` is stretched to 2.5 s so that one shared cap and two separate caps differ by more than the slack. |
+
+### Round 2 (the desk's review of #509, 2026-12-09)
+
+A fresh review approved the change with fixes. Two findings risked the speed this change is meant to protect:
+
+- **M1: item 1 marked healthy adopts "carried".** Real libtorrent check (now `test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_three_seconds`,
+  on the Jetson): the seeder sent about 4 MiB/s right after an in-place adopt (+3.5 MiB of payload in 0.5 s). libtorrent's smoothed
+  `download_rate` read only 0.59-0.74 MB/s and stayed below the warm's 1.16 MB/s peak for 1 s. Round 1 marked every one of those polls
+  carried, so the fast tier had no reading to judge. On the round-1 engine the test fails for this reason. Fix: `carried` now
+  needs evidence that the swarm isn't sending. Either every connected peer chokes us, or no payload
+  (`total_payload_download`, which steps about every 0.5 s) has arrived `CARRY_PAYLOAD_PROOF` (1 s) after the adopt. The smoothed rate
+  alone never sets it. The healthy case judges its reading at the first poll, and the choked test still sets carried. Limit: a
+  peer that unchoked us but sends nothing passes the fast tier for at most the first second.
+- **M2: item 3 held back every transcoded library film.** `sound_may_restart` now also needs the decoder to have rejected at least one
+  of the track's packets. A restart needs 80 % (`SOUND_UNREADABLE_SHARE`) rejected at the 2 s check, and a first second without a
+  single error can't reach that. So a healthy transcoded film keeps Slice 3's 1 s release (tested), and a film whose track is being
+  rejected is still held. The B1 test's fake ffmpeg now writes its decode errors before segment 0, as ffmpeg does.
+- **m1 (reverted in r3, below):** the giant-piece rule measures over its own `GIANT_RATE_SPAN` (3 s) instead of `RATE_SPAN` (5 s). A sluggish giant piece
+  now wakes partners about 4 s after the press. 2 s of samples is still no evidence. (`_rate`'s span default is read at call time,
+  because tests monkeypatch `RATE_SPAN`.)
+- **m2 (not measured):** head-first order moves an end-of-file index (MP4 `moov` at the end; MKV `Cues`/`Tags`, which aren't
+  needed to start) from the warm into the Play wait. We have no harness that times the Play wait of a pack with a trailing
+  `moov` through the real probe, so neither order was measured. Round 1's head-first decision stands on the missing measurement
+  for tail-first. If a trailing-`moov` pack episode shows a slower Play wait, measure both orders on it before changing back.
+- **m3:** `opening()` now reads `dlspeed_carried` from the engine row (as it reads peers), and the callers pass no new argument. The
+  tier test drives the flag through the row, so on the base it fails for the tier reason (`need_bytes` 3 MiB from a carried peak),
+  not with a TypeError.
+- **CI 4672 (r1 red, 7 tests):** the `readiness` fakes now accept `fast_speed`, and the `carried` fakes need no change because
+  callers no longer pass it. `tests/test_d23_server.py` keeps `_timed` in seconds for `test_d23_review_server.py` and adds
+  `_timed_ms` for the two restored bounds.
+- **Full tier before push (r2, 4 failures):** two were ours. (a) The slice-2 `FakeHandle` had no `get_peer_info()`; it now
+  returns `[]`. (b) The choked test failed because the seeder never really choked. Loopback peers sit in libtorrent's local
+  peer class, which ignores unchoke slots, so the seeder unchoked the warm once the adopt made it interested, and about 500 KiB
+  arrived. Not carried was the right answer. The test now clears `ignore_unchoke_slots` on the seeder's local class. Then the
+  peer stays choked, yet exactly 160 KiB (5 allowed-fast pieces of 32 KiB) still arrives after the adopt. With the engine
+  checking chokes only while no payload had moved, that trickle cleared `carried` (fails on that engine for this reason). The
+  engine now checks chokes for the whole grace window, so a fully choked swarm stays carried whatever trickles in. The other
+  two failures (`test_recommend.py::test_inflight_deleted_and_recreated_account_cannot_write`,
+  `test_streaming_slice_c.py::test_r2_handover_toctou_...`) were FLAKY (passed alone) and belong to other teams.
+
+Speed: none of the fixes add a wait on the Get & play path. Item 1 changes the tier only when the speed is carried (the
+first polls after adopting a capped warm whose peers went quiet), and a real reading restores the fast tier on the next
+poll. Item 3 does not apply to partial files. Item 4 delayed a wake that had no evidence; it was reverted in r3 (below), because
+that delay cost up to 2.7 s in the real re-measure.
+
+### Riptide Neon r3 (2026-12-09): after the real re-measure
+
+Source: the #509 matched cold re-measure (`~/.local/state/clearstream/getplay-neon-v2-audit/REPORT.md`, 21 presses
+against getplay-neon-v2-full) and the r2 review's follow-ups.
+
+| # | Change | Why | Test (fails before) |
+|---|---|---|---|
+| 1 | **Item 4 / m1 reverted.** The giant-piece rule fires on its condition alone again (giant piece, empty head, a smaller same-or-better partner), at metadata time, with no rate wait. `GIANT_RATE_SPAN` and `_rate`'s span argument are gone. | In the real run the rule fired only on one 32 MiB pack (5444's 0d1e2f3a). The wait moved its wake from 0.0 s to 3.3-3.4 s on all 3 presses and cost +2.74, +0.39 and +0.35 s, and the partner won every time. Waking costs little and waiting never helped. No cheap guard was found that keeps the wake at 0.0 s: at metadata time nothing else is known about the copy. | `test_the_giant_piece_rule_fires_at_metadata_time_without_waiting_for_a_rate`; slice 2's `test_giant_piece_wakes_race_early_before_lazy_bytes_at` back to its pre-audit form |
+| 2 | **Mixed swarm.** After an in-place adopt the engine reports the warm's peak as `dlspeed_carried` from the first poll until the payload counter's clusters after the adopt's burst give the swarm's own rate (r4, below), and always while every peer chokes us. A rate under `CARRY_SHARE` (0.5) of the peak stays carried; from `CARRY_MATCH` (0.8) of it the peak is reported as current; in between, that rate (r5: alone, no longer raised to libtorrent's; libtorrent's rate is kept between the counter's last spans for 10 s after the adopt). The formula is `opening_engine/carry.py` (no libtorrent). | Choked seeds plus one unchoked slow peer: not all choked, and payload arrives, so r2 never marked the peak carried; on the Jetson the swarm sent about 25 kB/s while `info()` reported the 1.16 MB/s peak as current. The app's fast tier latches on its first qualifying reading, so the first second must be carried too (review M1), and a short fall at 1 s only delays the fast tier rather than failing it (review M2). A proven swarm sending a third to two thirds of the peak must not report the peak as current (review follow-up 2). Bytes since the adopt, not per-peer rates: those are libtorrent's smoothed ones, the lag round-2 M1 was about. | `test_the_carry_formula_through_the_apps_fast_tier` (deterministic, every poll through `steady_speed`/`current_speed`/`start_bytes`: healthy fast within 3 s and stays fast; choked and mixed never fast), `test_a_swarm_under_twice_the_films_bitrate_never_reaches_the_fast_tier`, `test_a_swarm_sending_its_warm_peak_reaches_the_fast_tier_within_three_seconds_and_stays`, `test_a_healthy_swarm_on_a_film_near_its_peak_never_asks_for_the_slow_tier`, `test_a_fast_verdict_stands_until_the_swarm_really_slows` (bounds: r4 and r5, below), and r5's swept tests `test_no_swept_counter_shape_reads_fast_under_1_2x_the_films_bitrate`, `test_a_swarm_that_falls_loses_the_fast_tier_within_a_poll`, `test_a_healthy_swept_swarm_goes_fast_soon_and_stays`; real libtorrent: `test_a_mixed_swarm_of_choked_seeds_and_one_slow_peer_marks_its_carried_speed`, the choked test, and `test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_three_seconds` |
+| 3 | **Sound hold.** `sound_may_restart` holds a library file's fast_start segment 0 from `SOUND_HOLD_ERRORS` (3) rejected packets of the track, not from one. | A TS rip cut mid-frame has one or two leading AC3/AAC packets rejected and then plays fine; with "any error" it lost Slice 3's 1 s release to a 2 s hold. Not a share of a second's packets (r3's first try, 80 %): a 0.9 s segment 0 of an 80-90 % bad track logs only 21-22 errors at the release, and ffmpeg prints "Last message repeated N times" only when a different line comes. A false hold costs at most 1 s. | `test_fast_start_holds_segment_0_while_a_library_files_sound_check_can_restart_the_run` (1 and 2 errors released; 3 held; 0.9 s with 21 errors held; one line plus "Last message repeated 5 times" held) |
+| 4a | `partial.stream_option` and `watch` pass `carried=row_carried(torrent)` from the same row their `dlspeed` came from. | `opening()` read the flag from the router's cached listing, and the speed from the caller's listing. | `test_playnow_pack_opening`'s fake accepts `carried` |
+| 4b | The slice-3 B1 test waits with `helpers.until` (deadline `PATIENT`). | It spun on `asyncio.sleep(0)`. | |
+| 4c | The choked test compares each poll against that poll's own rate. | It compared against the rate at the end. | |
+
+Speed: change 1 removes a 3.3 s wait. Change 2 applies only during the 4 s grace after an in-place adopt: a swarm that
+has not yet proven its old peak loses only the fast 3 MiB tier, which it couldn't fill quickly anyway, and keeps the
+peak for the moderate tier. Change 3 applies only to library films. `opening_engine/engine.py` changed (change 2): the desk rebuilds the engine image.
+
+#### r3 review (the desk's review of #511, 2026-12-09)
+
+- **M1: the mixed-swarm check missed the first second.** r3 judged the bytes only from `CARRY_PAYLOAD_PROOF` (1 s) on. Before
+  that, a mixed swarm reported its peak with `dlspeed_carried` False. `start_bytes` sets `_fast_keys` on the first reading that
+  qualifies, and `current_speed` takes the median of uncarried readings, so a poll about 0.3 s after the adopt already earned the
+  fast tier. **Now the peak is carried from the first poll until the bytes prove it:** the payload since the adopt must be at
+  least `CARRY_SHARE` (0.5) of the peak over `max(CARRY_PAYLOAD_PROOF, time since the adopt - CARRY_COUNTER_STEP)`.
+  `CARRY_COUNTER_STEP` is 0.5 s, because `total_payload_download` steps about every 0.5 s. Every peer choking us still marks
+  it, whatever trickles in. `now` is read under the same engine lock as the payload counter (nit).
+- **M2: 0.5 × the peak by 1 s left no room for a healthy internet swarm.** In r3, falling short at 1 s marked the reading
+  carried. Now falling short only delays the fast tier, poll by poll; the moderate tier still gets the peak. The window
+  grows with the time since the adopt (minus one counter step), so a swarm that ramps up proves itself a poll or two later
+  instead of failing a fixed 1 s test. The grace itself ends after `WARM_SPEED_GRACE` (4 s), or once libtorrent's own rate
+  reaches the peak.
+- **Test (review's requirement):** each real-libtorrent swarm test now runs every poll's reading through the app's judgement
+  (`steady_speed` → `current_speed` → `start_bytes`, helper `_fast_tier` in `tests/test_riptide_neon_audit.py`), for a film
+  the peak passes the fast tier by (peak = 3 × its byte rate, on 2 peers). Results: mixed (one 4 MiB/s seed choking, one
+  20 KiB/s seed not) never passes, choked never passes, and healthy (4 MiB/s seed, adopted after a 3 s dwell) first passes
+  within 1.5 s of the adopt and stays fast. Jetson, e8bd1493, `--repeat 3`: 3 rounds, 0 failed; healthy first passed at
+  0 ms and 303 ms (the payload counter had already moved), and mixed stayed carried on every poll (it sent about 60 KiB
+  in 2.7 s against a 1.15-1.22 MB/s peak).
+- **Not measured: RTT and real-swarm ramp.** The tests run on loopback (no latency, no unchoke rounds, no TCP slow start
+  across the internet, no move wait from `greedy.py`). The test containers (`scripts/ci/jetson-pytest.sh`, CI) run
+  without `--cap-add NET_ADMIN`, so `tc netem` cannot add latency there. Requirement (b), "a healthy adopted warm still passes the fast tier within about 1.5 s", holds on loopback only;
+  the post-deploy Get & play re-measure is the check on a real swarm. What to look for there: presses that adopt a capped warm
+  in place and open on the moderate tier although their swarm was fast.
+- **m1: sound hold.** `sound_may_restart` now holds segment 0 from `SOUND_HOLD_ERRORS` (3) rejected packets of the track,
+  not 80 % of a second's packets. A segment 0 of 0.9 s of an 80-90 % bad AC3 track logs about 21-22 errors at the release,
+  under r3's 23, and ffmpeg prints a run of identical lines' "Last message repeated N times" only when a different line
+  comes, so the count at the release reads low. One or two rejected leading packets (a TS rip cut mid-frame) keep the 1 s
+  release. A false hold costs at most 1 s. Test: same test as row 3 (2 errors released, 3 held, 0.9 s with 21 errors held,
+  one line plus "Last message repeated 5 times" held); on r3's rule it fails at the 3-error case.
+- **m2:** the round-1 item-4 rows above now say they were reverted in r3.
+
+Second review (of e8bd1493), folded into the same PR:
+
+- **Once proven, the swarm's own bytes, not the peak.** A mixed swarm whose slow peer sends about a third of the peak or
+  more proves itself (with the allowed-fast pieces), and r3-review's engine then reported the peak itself, uncarried, so
+  it sat in the app's 5 s steady window as a current speed: the stall shape. Now a proven reading is
+  `min(peak, max(libtorrent's rate, payload since the adopt / time since it))`. The formula moved to
+  `opening_engine/carry.py`, which has no libtorrent, so `test_the_carry_formula_through_the_apps_fast_tier` runs it
+  everywhere: a fake swarm (counter steps of 0.5 s, a smoothed rate that climbs over 3 s, lead-ins of 0, 0.3 and 0.5 s)
+  through `steady_speed`/`current_speed`/`start_bytes`. On the head's rule it fails for this reason (0.34 × peak reports
+  the peak as current from 1.5 s).
+- **"Stays fast once proven" really checks now.** The healthy swarm test's assertion was always true (`all()` over
+  non-empty slices). It now takes the first fast poll's index and asserts every later poll is fast. Checked by breaking
+  the formula (readings drop after 1.5 s): it fails.
+- **Cost, stated (corrected by the third review, of 5f21fdba):** the number this bullet first gave was wrong. Dividing
+  the bytes since the adopt by the whole time since it read a swarm sending exactly its old peak at 0.58-0.81 × peak,
+  and those readings sat in the app's 5 s steady window. Reviewer's model (sends = peak, 0.3 s lead-in), time to the
+  first fast reading, live / e8bd1493 / 5f21fdba: film at peak/3.0: 0 / 1.2 / 4.5 s; peak/2.6: 0 / 1.2 s / not within
+  4.8 s; peak/3.0 with a 5 s catch-up of libtorrent's rate: 0 / 1.2 s / not within 4.8 s. Missing the fast tier is the
+  8 MiB head instead of 3 MiB, about +4 s at 1.2 MB/s. The same low readings dragged `steady_speed` under the slow
+  tier's 1.15× line on a film at peak/1.3, which then asked for 24 MiB from about 2.4 s.
+
+Third review (of 5f21fdba), the last engine round for #511 (its formula and bounds are replaced by r4, below; kept as the record of what shipped in #511):
+
+- **A proven reading uses the proof's window.** Once proven, the reading is
+  `min(peak, max(libtorrent's rate, payload since the adopt / max(CARRY_PAYLOAD_PROOF, since - CARRY_COUNTER_STEP)))`,
+  the same window the proof uses (`carry.window`): one counter step of slack for the lead-in and the 0.5 s steps of
+  `total_payload_download`. In the test's model (16 polls 0.3 s apart): a swarm sending exactly its peak after a 0.3 s
+  lead-in is first fast at 1.5 s on films at peak/3.0 and peak/2.6, with a 3 s or a 5 s catch-up; a healthy swarm
+  (its peak or 4×) on a film at peak/1.3 never asks for the slow tier, at lead-ins of 0-0.5 s. All three checks fail
+  on 5f21fdba's rule (first fast at 4.5 s or never; slow from 2.4 s).
+- **Judged against the film's bitrate, not fractions of the peak.** A swarm delivering at or below 1× the film's
+  bitrate would stall, so it must never qualify for fast. Pinned: up to 1.35× bitrate never fast (films at peak/3.0 and
+  peak/2.6, lead-ins 0-0.5 s, catch-up 3 or 5 s, with 160 KiB of allowed-fast pieces; the last never-fast share in a
+  sweep was 1.38× on /3.0 and 1.43× on /2.6). Between that and the fast tier's own 2.5×, the window can over-read for a
+  poll or two early on (the allowed-fast pieces plus the slack: on /3.0, 0.5-0.66 × peak, which is 1.5-2× bitrate,
+  reads fast at the 1.5 s poll, and 0.66 × peak from 1.5 to 3.6 s). At or above 2.5× (2.55× tested), fast is right.
+- **Known flicker:** a swarm sending exactly its peak can alternate fast/moderate for a poll or two after its first
+  fast reading (0.5 s lead-in on /3.0, 0.3-0.5 s on /2.6), because the counter steps every 0.5 s. The first fast
+  reading is what the tests pin; a faster swarm (the usual case) stays fast.
+- `WARM_SPEED_GRACE` lives in `carry.py`; the engine and the deterministic test take it from there.
+
+Speed: no new wait on the path. The fast tier is the only thing delayed, and only after an in-place adopt of a capped warm
+whose bytes have not yet proven its peak. `opening_engine/engine.py` changed again: the desk rebuilds the engine image.
+
+### Riptide Neon r4 (2026-12-09): the #511 follow-up
+
+The Riptide team, base `9fd22cef` (#511 integrated). Code: `opening_engine/carry.py` (`Ticks`, `reading`),
+`opening_engine/engine.py` (`Entry.warm_ticks`, `_note_warm_ticks`, `info()`), `app/partial.py` (`FAST_KEEP_MARGIN`).
+Tests: `tests/test_riptide_neon_audit.py`. ENGINE CHANGED.
+
+**The desk's review of 2b7f4dbc (ship with follow-ups), as symptoms.**
+- M1: at its 1.5 s poll the window divided about 1.5 s of bytes by about 1 s. With a 400 KiB first burst, films at
+  /4-/6 read fast at 0.54-0.76× their bitrate, so a swarm that can't keep up could start on 3 MiB and stall. The
+  tests swept only /3 and /2.6 with a 160 KiB burst.
+- M2: with a 0.5 s lead-in, a swarm sending exactly its peak on /2.6 went fast at 1.5 s and then moderate on every
+  later poll (about +4 s against live when the head is under 3 MiB at 1.5 s). The test ran only lead 0.3.
+- Flicker: `start_bytes` dropped a fast verdict on any later reading under 2.5× (`_fast_keys` popped). The 30 s hold
+  covers only playback-info's no-speed ask. The need went back to 8 MiB, the wait's percentage and time left jumped,
+  and `race.py`'s shelf timing (it reads `need_bytes`) moved.
+
+**Measured first (Jetson, real libtorrent, 4 swarms: 4 MiB/s on 64 KiB pieces, 1.2 MB/s on 64 KiB and 1 MiB pieces,
+300 kB/s on 256 KiB; a 6 s trace of every counter move after an in-place adopt, uncommitted probe).**
+- `total_payload_download` moves in clusters, one every 0.50 s (libtorrent's tick; gaps 0.41-0.51 s), each spread
+  over 10-80 ms of updates.
+- The first cluster lands at the adopt itself (0-0.02 s after it) and holds 0.26-1.0 MB. That is the burst: blocks
+  already on their way. The next clusters came 0.41-0.46 s after the adopt, so the tick's phase is unrelated to it.
+- The adopt's snapshot (`warm_resume_payload`) had no lag: it equals the counter just before the adopt in all 4.
+- Loopback has no lead-in: bytes were moving at the first read. A real swarm's lead-in (RTT, an unchoke round) is
+  not measured here; the model sweeps 0-0.5 s.
+- libtorrent's smoothed rate took 3-5 s to reach the real one (0.41 → 1.03 MB/s over 5 s on the 64 KiB 1.2 MB/s swarm).
+
+**Fix.**
+- Engine (`carry.Ticks`): it notes each counter cluster when it sees the counter move, from its own tick (0.1 s while
+  an opening is gated) and from `info()`. The rate is the bytes from the first sending cluster to the last one over the
+  time between their starts. The adopt's burst cluster (first seen within `CARRY_BURST_WINDOW`, 0.25 s) and the first
+  sending cluster's own bytes are left out, so neither the burst nor a lead-in counts.
+- Engine (`carry.reading`): no rate yet, or every peer choking: the peak, carried. A rate under `CARRY_SHARE` (0.5)
+  of the peak: the peak, carried (the mixed swarm). From `CARRY_MATCH` (0.8) of it: the peak itself, current, because a
+  single 0.5 s span is noisy (on the Jetson's traces a swarm at 1.36× its peak read 0.83× at one poll) and reporting
+  the raw rate would flip the fast tier. In between: that rate, current.
+- App (`start_bytes`): a fast verdict stands while the judged speed keeps `FAST_KEEP_MARGIN` (2×) bitrate on 2 or more
+  peers; it goes when the swarm really slows (under 2×), has too few peers, or has no current reading.
+  `test_d36_neon_v2_slice1`'s tier table clears the hold between its independent asks.
+
+**What the tests prove (a deterministic model, no libtorrent).** Clusters every 0.5 s from a phase of 0.05, 0.25 or
+0.45 s after the adopt, each two updates 30 ms apart; the burst at the adopt; the engine noting at a 0.1 s tick and at
+each app poll; app polls every 0.3 s (the reviewer's model) or 1.1 s (app.js's `PLAY_POLL_MS`) for 8 s; libtorrent's
+rate catching up over 3 s or 5 s; every poll through `steady_speed`, `current_speed` and `start_bytes`.
+- Never fast while delivering under 2× the film's bitrate (0.5×, 1× and 1.9× tested) on films at /2.6, /3, /4, /5 and
+  /6, with bursts of 160 KiB, 400 KiB and 1 MiB, lead-ins of 0 and 0.5 s, either catch-up and either poll gap. The
+  bound is 2×, not 2.5×: a rate of 0.8× the peak reports the peak, which is 1.25× the rate. 2.6× may be fast (each
+  film).
+- A swarm sending exactly its peak (lead-ins 0.3, 0.4 and 0.5 s, films /3.0 and /2.6, either catch-up, every phase) is
+  fast by 1.5 s, and every later poll keeps the fast opening, through the grace's end and libtorrent's catch-up. A
+  steady need means the wait's percentage and time left (head / need) don't jump.
+- A swarm at 4× its peak is fast by 1.5 s (0.3 s polls) or by the 2.2 s poll (1.1 s polls), at lead-ins of 0-0.5 s,
+  with or without a 400 KiB burst, and stays fast.
+- Choked (allowed-fast pieces only) and mixed (20 KiB/s plus a 160 KiB-1 MiB burst) swarms are never fast, and are
+  carried throughout the grace.
+- On a film at peak/1.3, a swarm at its peak or 4× it never asks for the slow tier.
+- Fail-before on 9fd22cef, each new test read for why: the mixed swarm's 1 MiB burst proved the peak and was reported
+  as current; /2.6 at 0.5× bitrate with a 1 MiB burst read the peak and went fast; a 0.3 s lead-in on /3.0 (phase
+  0.05) read 0.75× the peak and wasn't fast by 1.5 s; the /1.3 film went slow at 0.6 s; a 2.4× reading dropped the
+  fast verdict.
+
+**Not proven.** The model's numbers are only as good as its counter shape. Not covered: a poll inside a cluster's
+10-80 ms reads that cluster one poll later, and a burst split across two clusters would leak its second part into the
+rate (a safety risk: r5 below measured it reading fast at 0.3× bitrate and fixed it). The real lead-in of a remote swarm is not measured. A real swarm whose rate wobbles around 0.8× its peak can flip
+between reporting the peak and its own rate; the app's 5 s upper median and the 2× hold absorb a single low reading.
+
+
+### Riptide r5 (2026-12-09): four clusters, a hold that follows the swarm
+
+The Riptide team, base `0565a7cc` (#514 live as `45931f32`). Code: `opening_engine/carry.py`, `opening_engine/engine.py`
+(`info()`, `_note_warm_ticks`, `_tracking`, the loop's tick), `app/partial.py` (`current_speed`). Tests:
+`tests/test_riptide_neon_audit.py`, `tests/test_d36_neon_v2_slice1.py`. Harness: the desk's
+`~/.local/state/clearstream/team/riptide-514-sweeps/sweep_r5.py` (outside the repo; its README has the commands and
+the full tables). **ENGINE CHANGED.**
+
+**Symptoms** (desk sweep of #514, seed 11). The lowest true multiple of the film's bitrate that ever read fast was 1.7×
+(basic), 1.2× (jitter), 1.0× (tick5), 0.3× (split) and 0.3× (remote). A 3 MiB fast start on a swarm under the film's
+bitrate stalls right after the first picture. After a healthy start fell, Play was still ready on the fast need more
+than 1.2 s after the fall in 190 of 6,000 presses (worst about 4.5 s), because the fast hold read the 5 s upper median.
+
+**Fix.**
+- `carry.Ticks.rate` needs four sending clusters (`CARRY_SPANS` + 1) after the adopt's burst. It is the minimum of the
+  last three spans and the whole run, and 0 once the counter hasn't moved for `CARRY_STALL` (0.7 s). The newest
+  cluster is left out while it is under `CARRY_YOUNG` (0.1 s) old, so a cluster still arriving never counts as two.
+- Between `CARRY_SHARE` and `CARRY_MATCH` the reading is the counter's rate alone, no longer raised to libtorrent's.
+- For `CARRY_TRACK` (10 s) after the adopt, `carry.after_grace` keeps libtorrent's lagging rate after the grace within
+  the counter: no lower than the smaller of the last two spans and the whole run, no higher than the larger of the last
+  two spans, and 0 once the counter stalls.
+- The engine ticks at 0.1 s while any copy is gated or tracked, so libtorrent's 0.5 s clusters are seen whole. Before,
+  an ungated 0.5 s tick could land inside a cluster and split it: a lump read fast at 1.12×.
+- `partial.current_speed` (the fast tier and its 2× hold) is None while the newest reading is carried, and never above
+  the newest reading. A swarm that falls, or a counter that stops, drops the fast tier on that poll.
+- At the end of tracking the engine logs one line per adopt: `carry <hash8>: clusters 0.31:412 0.82:690 ...`
+  (start s : cumulative KiB, first 24 clusters, then `+N`). It has no file names or titles. The desk's post-deploy
+  re-press reads real remote clusters from it.
+
+**v18 against v24.** v18 was this design with three sending clusters (`CARRY_SPANS` = 2). The r5 sweep added a remote
+first wave counted over two libtorrent clusters (`remote2` in the desk harness, `remote` with a two-cluster wave in the
+team's sweep). v18 read that wave as the swarm's rate. The lead chose v24: a stall after a 3 MiB start is worse than
+half a second more before first fast, and d90 stays at about +1.1 s.
+
+Desk harness, seed 11 (25,000 per steady model, 8,000 healthy, 6,000 collapse). v18 is the same tree run with
+`--spans 2`, and it reproduces v18's own floors.
+
+| | v24 (this PR) | v18 | #514 (live before) |
+|---|---|---|---|
+| lowest fast multiple: basic / jitter / tick5 / split / remote | 2.0 / 2.0 / 1.8 / 2.0 / 2.0× | 2.0 / 1.9 / 1.4 / 1.3 / 1.8× | 1.7 / 1.2 / 1.0 / 0.3 / 0.3× |
+| `remote2`: lowest fast multiple, fast under 1.2× | 1.8×, 0 of 7,318 | 0.3×, 540 of 7,318 | not run |
+| team sweep (5 models × 240): fast under 1.2× | 0 of 1,200 | 20 (remote, 0.22-0.98×) | 162 on 66b6ad3b (lump 54, split 12, remote 96) |
+| healthy at the peak, gated tick: first fast median | 2.70 s | 2.23 s | |
+| healthy, ready against v18: d50 / d90 / max | +0 / +1.1 / +1.1 s (peak); 2×, 3×, 4× d90 +1.1 s | — | |
+| healthy at the peak: flips after fast | 0 | 0 | |
+| collapse: fast-ready after the fall, median / max, over 1.2 s | 0.24 / 1.335 s, 1 | 0.25 / 1.335 s | 0.39 / 4.5 s, 190 |
+
+**The 0.9× peak tails are correct.** At 0.9× the peak, 36 of 1,025 gated presses are never fast (v18: 6), and the
+worst is ready 5.5 s later than v18. They are films /2.5-/2.8, where 0.9× the peak is 2.25-2.5× the bitrate. The fast
+tier asks for 2.5× (`FAST_SPEED_MARGIN`), so these swarms are at or under the rule's line: moderate, or a late fast, is the
+right answer. v18 read them fast early because the third span was still inflated by the burst's tail.
+
+**Team sweep** (`tests/test_riptide_neon_audit.py`, models basic, lump, split, remote and jitter, randomized phase,
+gaps 0.41-0.51 s, bursts 0-1 MiB, lead-ins 0-1 s, 60/40 cluster spread over 10-80 ms, catch-up 3 or 5 s, polls every
+0.3 or 1.1 s).
+- 0 of 1,200 presses at 0.2-1.2× bitrate read fast.
+- Falls from 4-6× to 0 or 0.6× at 1.5-7 s: no fast poll later than 1.4 s after the fall in 400 runs.
+- Healthy presses (1, 2 or 4× the peak, films /3): fast within 4.2 s of the lead-in and stay fast. Medians and p90s are
+  1.7/2.2 s at 0.3 s polls and 2.1/2.7 s at 1.1 s polls.
+- The peak test's bound moves from 1.5 s to 2.7 s (measured worst). The real-libtorrent healthy test's bound moves to
+  2,700 ms. Both are renamed `..._within_three_seconds...`.
+- `test_d36_neon_v2_slice1`'s moderate tier is now asked at 1.8× (450 kB/s), under the 2× hold, instead of clearing
+  `_fast_keys` before a 2.0× ask: the fast verdict above it ends there, as it would in a real press.
+
+**Engine CPU of the 0.1 s tick.** Measured on the Jetson with real libtorrent, 6 warms and 2 presses: `_tick` takes
+2.53-2.55% of one core at 0.1 s against 0.63-0.73% at 0.5 s (2.66 ms per tick). That is about +1.9% of a core, and
+only for 10 s after an adopt, or while a gate is engaged. Not material, so it is not limited further.
+
+**Fail-before on 66b6ad3b** (with a shim: `CARRY_TRACK` 99 and an identity `after_grace`), each read for why:
+- The floor sweep fails: a lump case at 0.42× bitrate on a /3 film reads fast.
+- The fall test keeps fast 3.4 s after the fall.
+- The healthy sweep fails on a lump case whose first fast came at 3.38 s.
+- The hold test: the 5 s median stays at 950,000 after a 0 reading.
+- The cluster log line: `Ticks.line` is missing.
+
+**Not proven.**
+- A remote swarm's real clusters. The models are synthetic; the desk's post-deploy re-press logs real ones (above).
+- After `CARRY_TRACK`, libtorrent's raw rate is reported again. By then it has caught up (3-5 s) in every model, but
+  it is not clamped.
+- The split burst is no longer open: `split` and both remote models are swept, with 0 fast cases under 1.2×. The
+  ungated `tick5` alias no longer applies to a tracked adopt, because the engine ticks at 0.1 s for its first 10 s.
+
+
+## Day 37: an empty leftover folder never refuses a press
+
+The 409 team, 2026-12-09, base `76684caa` (#509). Code: `app/routers/torrents.py` (`_names_land`, the new `_vacant`).
+Tests: `tests/test_d37_empty_leftover.py`, `tests/test_d37_empty_leftover_warm.py` (round 2). Evidence: `~/.local/state/clearstream/getplay-neon-v2-audit/` (job 15).
+
+**Symptom.** In the #509 COLD re-measure, job 15 (pack series 3461 S1E5, 08:44:54Z) had its top 1080p copy `c8c7e022`
+refused by `/from-result` with 409 "Files with these names are already in the downloads folder". The steps line shows
+`link`, `warm` and `listed` only, so the refusal came from the magnet name check (`_add_magnet` →
+`_magnet_lands_on_existing` → `_names_land`). Play fell back to a 720p copy, and a race partner won at 29.9 s. The
+baseline pressed the same title in 6.1 s.
+
+**What was in the way** (read-only: names hidden, counts, sizes and owners only). An **empty folder** sat at the copy's
+name: 0 files, 0 subfolders, owner uid 1000 (the containers' user), mtime 2026-12-08 23:28:07Z. That is 41 s after the
+baseline's last add of the same copy (job 29, 23:27:26Z). No other info hash in the submissions audit names it. The
+downloads folder held 5 such empty top-level folders:
+- one from 11-09, with no audit claim;
+- one from 12-06 18:57, from a family member's own download;
+- the baseline's;
+- two made during the audit itself (08:34:52Z, movie copy `579dda87`; 08:41:06Z, episode copy `0e593363`).
+
+**Why folders are left empty.** The downloads disk is NTFS mounted through FUSE (ntfs-3g, `fuseblk`). When a file is
+deleted while still open (Play's partial-file reader, the encoder), FUSE renames it to `.fuse_hidden<hex>` in the same
+folder and removes it once the last reader closes it. libtorrent's delete-with-files removes the torrent's files and
+then its folders. The folder still holds the hidden file at that moment, so the delete fails its last step. Each of the
+two audit leftovers matches an engine line `torrent_delete_failed_alert error="Directory not empty"` (08:34:37.692 and
+08:41:06.044). The 0e593363 folder's mtime (08:41:06.301) is the moment the reader let go: the same millisecond as the
+app's partial-gate `FileNotFoundError` on that file. The folder is then empty, and nothing removes it.
+
+**Second case (job 22, 09:04:31Z).** Episode-next 4947 S3E10's rank-0 copy `0e593363` was refused the same way. Its
+race partner add of the same copy failed too (`race partner not added`, reason `HTTPException`), so the race ran with 2
+copies, and the fallback was ready at 91.9 s. Its folder is the 08:41:06Z leftover from job 11's teardown: 0 files.
+
+**Which removals leave a folder.** Removing a torrent never left any of its files on disk; only its emptied folder
+stayed. Any delete with files can leave one: Play's cancel or Back, the race's loser removal, a Downloads delete, the
+probe's teardown (which goes through the same cancel API), and the engine's or qBittorrent's own removal. It happens
+when a file of the torrent is still open at that moment. The cause is the filesystem, not one code path, so the fix
+sits at the add, where every path meets.
+
+**Who can hit it.** Anyone. Every Back or cancel during playback deletes a file that is still being read, and race
+losers are removed the same way. One of the leftovers came from a family member's download. A later press of the same
+copy (or any copy whose magnet `dn` is that name) was refused and fell to a worse copy. Ready-ahead and Follow skipped
+the copy silently. A re-press right after Back is refused too, as long as the `.fuse_hidden` file is still open. The
+persisted app logs (12-04 to 12-09) show one refused Play add: this one.
+
+**Fix.** `_names_land` no longer counts a name whose path is a real folder holding, at any depth, only folders and
+FUSE's hidden copies of deleted files (`_vacant`). qBittorrent writing into such a folder can take nothing as a
+torrent's own, which is the harm the day-18/28 rule exists to stop. Everything else still refuses:
+- a file anywhere in the tree;
+- any symlink, including a dangling one or a symlinked folder inside;
+- a folder that is itself a symlink;
+- a dot-file whose name isn't `.fuse_hidden<hex>`, or a `.fuse_hidden` name that is not a regular file;
+- a tree it can't read, or one with more than `VACANT_WALK` (1,000) entries.
+
+An empty folder is passed over only after qBittorrent's list is read and names no other download there
+(`_names_taken`, round 2): a download whose files aren't written yet, or were all deleted, still owns its folder. Not
+knowing the list counts the folder as taken. Nothing is deleted. The press heals itself whoever left the folder. The
+same check covers every member add path: a pasted magnet or a press (`_magnet_lands_on_existing`), an upload
+(`_lands_on_existing`) and the qBittorrent warm's move (`greedy._taken`). `_names_land` on its own never exempts a
+folder. The engine's adopt and the `.torrent` file-by-file check (`_files_hit`) already looked at files only. A press
+that passes one logs `taken-name check: an empty leftover folder is not in the way` once (no name).
+
+**Round 2 (the desk's security review of r1).** r1 put the exemption in `_names_land`, but only the magnet path also
+read qBittorrent's list, so the docs' "another listed download still refuses" held for magnets only. The desk's probe:
+an admin's pack listed in qBittorrent, its episode files gone, a member's `.torrent` of that name answered 201 and
+reached qBittorrent (base: 409), the PT-1/PT-60 shape. Now the upload and the warm move read the list too, which also
+closes the base's older gap of an upload named like a listed download that has no folder yet. A torrent naming a
+`.fuse_hidden<hex>` element is refused (a file it wrote would make its folder read as empty); only a regular file of
+that name counts as FUSE's copy (a fifo or socket refuses). `_vacant` stops reading after 1,000 entries without listing
+a whole folder first, and a dangling symlink at the top name counts as something there (`lexists`). Every new r2 test
+fails on r1 with 201 (or the warm's `setLocation`), except the fifo/socket guards, which r1 already refused.
+The race's partner add goes through the same check, so it heals too. Its `race partner not added` line now also
+carries `status` and `taken_name`, which says whether a 409 was a taken-name refusal.
+
+**Fail-before (read).** On `76684caa`, 3 tests fail with the production text. The member gets "…Only an administrator
+can add a torrent over them." The administrator gets "…paste its magnet link or upload its .torrent file". Both are the
+409 over an empty folder, and over one holding only empty subfolders and a `.fuse_hidden` file. The `VACANT_WALK` test
+fails with `AttributeError`. The 9 guard tests pass on the base and with the fix.
+
+Three older security tests used an empty folder to stand in for "a folder already there" while they tested name
+matching: PT-60's "+" read as a space (`test_d18_security`), PT-62's control character written as "_" and the
+too-long name (`test_d19_security`), and the 200-character cut name (`test_d32_cycle32_pentest`). Each folder now holds
+a file, so they keep testing the name rule against real data, which is the harm the rule prevents.
+
+**Not done in #510.**
+- The engine's rmdir-only retry: done next, in "Day 37: the engine clears the folders its deletes leave" below.
+- The 5 empty folders on production stay. With this change they are harmless, and production is read-only for teams.
+
+## Day 37: the engine clears the folders its deletes leave
+
+The 409 team, 2026-12-09, base `ef36dd93` (#510 integrated). **opening_engine changes: the engine image needs a
+rebuild.** Code: `opening_engine/leftover.py` (new), `opening_engine/engine.py` (`_note_folder`, `_live_folder`,
+`_sweep_leftovers`, the delete alerts in `_alert`), `app/routers/torrents.py` (the r2 review follow-ups below). Tests:
+`tests/test_d37_leftover_engine.py` (pure parts, plus two real-libtorrent swarm tests), `tests/test_d37_followups.py`.
+
+**What it does.** #510 made an emptied folder never refuse a press. This removes such folders, so they stop piling up:
+1. Each engine delete with files (`remove`, the start-up removal of a parked copy and of a last run's warm) first notes
+   the copy's own top folder: `save_path/<first element of its files' paths>`, only when its files sit in a folder and
+   only inside the downloads folder (`leftover.folder_of`). A single-file copy has no folder and notes nothing.
+2. libtorrent answers. `torrent_deleted_alert` forgets the note. `torrent_delete_failed_alert` ("Directory not empty")
+   moves the folder to a waiting list. The alert names the copy by its best hash, which the engine's key is (a hybrid
+   torrent's truncated v2), or by its v1 (round 2: v1 only missed hybrids). A note that gets neither answer is forgotten after 10 minutes.
+3. Every `RETRY_EVERY` (30 s) the tick looks at each waiting folder (`leftover.look`): it must be a real folder (not a
+   symlink) whose tree, at most 1,000 entries, holds only real folders and regular `.fuse_hidden<hex>` files.
+   - Only folders (**empty**; a folder named like `.fuse_hidden<hex>` is a folder too): removed with `os.rmdir`,
+     deepest first (`leftover.clear`). Nothing else is ever called, so a file that appears between the look and the
+     rmdir makes rmdir fail, and the file stays. Every rmdir goes through open folder descriptors (`os.fwalk`), and
+     the top folder is opened with `O_NOFOLLOW` and must have the device and inode the look saw (round 2). Its parent
+     is reached from the downloads folder one element at a time, each opened `O_NOFOLLOW` (round 3), so no folder on
+     the way, the top or any parent, is followed if it was swapped for a symlink, and nothing outside the downloads
+     folder is reached. (The downloads folder itself is opened as configured.)
+   - Also a regular `.fuse_hidden` file (**waiting**): a reader still holds a deleted file. Looked at again later.
+   - Anything else (a file, a symlink, a fifo or socket, more than 1,000 entries, a tree it can't read): **left** as
+     it is and forgotten.
+   - **Busy**, treated as waiting, asked under the engine's lock (the one its adds and, since round 3, its warm
+     adoptions take) right before the rmdirs: the same copy added again since its delete (a magnet re-press too),
+     another engine copy whose files go in that folder or are moving to or from it (libtorrent's save path, the
+     recorded one, an adoption's destination, a fresh re-add's), or an engine magnet still without metadata whose name
+     is the folder's, or that has no name yet.
+     qBittorrent's copies are not looked at: a qBittorrent copy of the same name would have to start writing in the
+     instant between the check and the rmdir, and then libtorrent makes the folder again.
+   - Still waiting after `GIVE_UP` (6 h, longer than a film watched to the end): left and forgotten.
+4. The log has one line per outcome: `delete <key8>: its emptied folder removed|kept|left|gave up`, and one when a
+   delete fails: `delete <key8>: its folder is still in use; removed once it is empty`. No names.
+
+**Why this is safe.** It removes only a folder the engine itself just tried to delete, after libtorrent said that
+delete failed, and only with `rmdir`, which cannot remove data. The rules are the same as the app's `_vacant`.
+
+**What it does not cover.**
+- **The 5 empty folders already on production.** The engine never tried to delete them in this run, so it never notes
+  them and leaves them. Since #510 they are harmless. Nobody removes them by hand. The owner may remove them if
+  wanted: each is an empty folder.
+- **qBittorrent's own deletes** (a Downloads delete of a qBittorrent copy). Only the engine's deletes are noted.
+- **A restart.** The waiting list is in memory only, so a folder still waiting at a restart stays.
+- The `.cs-warm/<slot>/` folder of a removed warm stays, as before. Only the copy's own folder inside it is removed.
+
+**Fail-before (read).** On `ef36dd93` the pure tests fail with `AttributeError: 'NoneType' object has no attribute
+...`, because there is no `opening_engine.leftover`. The real-engine test waits for the failed delete to be noted and
+times out ("the failed delete noted as waiting (before day 37: never)"). The swarm tests need libtorrent, so they run
+on the Jetson and in CI, not on a machine without it.
+
+**Round 2 (the desk's security review of #512 r1, FIX FIRST).** The clean-up was judged data-safe; the MAJOR was in
+follow-up (a), below, now reverted. The minors:
+1. A symlink swap between the walk and the rmdirs made r1's `rmdir("Pack/Season 01/Subs")` follow it (the desk's probe
+   removed an empty folder outside the copy). Now `clear` works through folder descriptors, as in step 3.
+2. The busy check read the engine's copies once, outside the lock adds take, and never saw a magnet re-press. Now it
+   runs under that lock right before the rmdirs, and the same key added again is busy.
+3. The alert was keyed by v1 only; a hybrid torrent's engine key is its truncated v2. Now either matches.
+Nits: an empty folder named like `.fuse_hidden<hex>` is removed (r1's doc said "left"), and a sweep no longer drops a
+newer failed delete's record of the same folder. Fail-before on `76916bf2`: the Major's press answers 201 and the warm
+adoption sends `setLocation`; a probe calling r1's `clear` with the swap removes `outside/Season 01/Subs`; the other
+new tests fail on r1's older signatures (`clear` without the folder's identity, one key per alert, `busy(folder)`).
+
+**Engine warm rows in the merged list (the desk's question).** An engine warm's row carries libtorrent's own
+`save_path`, which reads `.cs-warm/<slot>` until libtorrent's move is done, and the engine's state map never says
+`moving`. So r1's skip would have missed an engine warm mid-move too. r2 reverted (a), so every row in the merged list
+counts, whichever engine holds it. That was not every warm: a qBittorrent warm is tagged `cs-warm` and left out of
+the list (`hidden_tag`), and the engine leaves warms out of `info`. Round 3 below counts those too.
+
+### The #510 round-2 review follow-ups (same PR)
+
+- **Minor 1: another account's warm takes a name: kept (r1's change reverted).** `_taken_by_others` counts every
+  listed download's name in the save path. r2 said this included another account's greedy warm in `.cs-warm/<slot>/`;
+  it did only for an untagged row, as r2's tests used. A real warm is tagged and in no list, so round 3 counts warms
+  separately (below). With that, a press
+  of a same-named copy with a different hash can drop its own warm and get a 409. r1 skipped a warm "at rest" there.
+  The desk's review found that unsafe: once an adoption passes its check and sends `setLocation`, the row still reads
+  at rest until qBittorrent starts the move (and the list is cached for 1 s). Two same-named adoptions, or a press
+  and an adoption, then both land in one folder, and qBittorrent takes same-named files as its own, so a later delete
+  with files removes the other copy's data (day 28). The rare 409 is the safe side, so every listed name counts again.
+  Tests: a press named like such a warm, and a second same-named warm's adoption, are both refused (round 3: with
+  tagged rows).
+- **Minor 2: `guard_metadata` and `.fuse_hidden`.** The docs said a member magnet's named files are checked for FUSE
+  look-alikes, but the guard ran only `shares_files`. Now a member magnet whose metadata names a `.fuse_hidden<hex>`
+  element (look-alikes included) is removed with its files kept, like any other refused copy. Fail-before: kept.
+- **Nits: nested look-alikes and v2-only trees.** Every path element now goes through `_fuse_like`, which tests each
+  way libtorrent may write it (`_variants`: control characters as `_`, dropped format characters). Before, only
+  top-level names did. A v2-only file tree's elements are read at every depth (`_elements`), not only its top-level
+  names. More than 10,000 elements refuses. Fail-before: 201 for both.
+- **Pre-existing: a source's `.torrent` and qBittorrent's list.** `_files_hit` compares a provider `.torrent` file by
+  file against the disk only. A `.torrent` named like a listed download with no files yet was added beside it. The
+  press now also reads qBittorrent's list (`_taken_by_others`) and refuses such a name with 409, for an administrator
+  and a member alike. Fail-before: 201.
+
+### Round 3 (the desk's review of #512 r2, SHIP WITH FOLLOW-UPS; merged up to `9fd22cef`, #511 integrated)
+
+**opening_engine changes: the engine image needs a rebuild.** Code: `app/greedy.py` (`warm_rows`, `_own_name`, the
+engine adoption's `_taken`), `app/routers/torrents.py` (`_taken_by_others`), `app/engine.py`
+(`DeadlineEngine.warm_names`), `opening_engine/engine.py` (`warm_names`, `adopt_warm`, `_live_folder`),
+`opening_engine/api.py` (the warm endpoint's `names`), `opening_engine/leftover.py` (`_open_parent`, `clear`'s root).
+Tests: `tests/test_d37_round3.py` (new), plus round 3 tests in `tests/test_d37_followups.py`,
+`tests/test_d37_empty_leftover_warm.py` and `tests/test_d37_leftover_engine.py`.
+
+**MUST: every warm takes its name.** (Round 4 narrowed this: a warm at rest counts for no one again, and the engine's
+`names` is gone. See round 4 below.) r2 counted the rows of the merged list, and no warm is in it: qBittorrent's are
+tagged `cs-warm` and `torrents()` leaves them out (`hidden_tag`), and the engine leaves its warms out of `info`. The
+engine's adoption also never asked the app's check; the engine's own check (`lexists` per file) sees only files
+already written. So a press of another copy of the same name, or another adoption, could land in the folder a warm
+was moving into, and a later delete with files takes the other copy's data (day 28). Now:
+- `_taken_by_others`, which every member add path asks (a magnet, an upload, a source's `.torrent`) and `greedy._taken`
+  asks for both adoptions, also counts `greedy.warm_rows`: every qBittorrent row tagged `cs-warm`, wherever it is (at
+  rest in `.cs-warm/<n>/`, moving, or moved but not yet untagged), and every engine warm and every copy adopted from
+  one (`Engine.warm_names`). A warm in `.cs-warm/<n>/` counts under the name its move takes there, not as `.cs-warm`.
+  The copy's own hashes are never counted (a hybrid's v1 and its engine key both).
+- `tagged()` and `torrents()` share one cached read of qBittorrent's list, so a qBittorrent warm is in one or the
+  other at any moment: tagged until its move is done and its limits set, listed from its untag on.
+- The engine's adoption (`_adopt_engine`) now asks `greedy._taken`, as qBittorrent's does, before `adopt_warm`. A warm
+  without metadata yet is checked by its own name (a magnet's `dn`; `_own_name`), in both adoptions.
+- The engine's `adopt_warm` also refuses (409) a move when another engine copy (a warm, moving or not, or a listed
+  copy) has the same top name; its files may not be written yet.
+- `Engine.warm_names` reaches the app as `names` in the warm endpoint's answer (v1-additive; docs/OPENING-ENGINE.md).
+  The app asks it on each check whenever the engine is configured, whatever the router last read of its health, so
+  warms from before an app restart count until their lease ends.
+
+**What it does not cover.** An engine that doesn't answer within `HEALTH_WAIT` (2 s), or one from before round 3,
+adds no warms to the check (logged at info: `taken-name check: the opening engine's warms not read`). Its warms are
+then not counted; a hung engine costs that check up to 2 s once, and its client's breaker answers at once after. A
+listed download added in the last second (the list is read once a second) is not seen; that is older than this PR.
+An administrator's magnet without a `dn` is not name-checked before its add (unchanged; a member's is guarded once
+its metadata names its files).
+
+**Privacy.** A member's press now answers 409 when another account's warm (in no list) holds a copy of the same name.
+That says a copy of that name is being fetched ahead, the same as a 409 over another account's listed download
+already says, and never which account or which copy. The engine's `names` is the app's alone (the engine's token);
+no answer to anyone carries it.
+
+**Minor 1: a symlinked parent.** r2 opened the top folder's parent by path, following symlinks: `.cs-warm/1` moved
+outside the downloads folder (the same `Pack` inside, so its device and inode still matched) and replaced by a
+symlink made r2 empty and remove that tree outside. Now `clear` takes the downloads folder as `root` and reaches the
+parent from it element by element with `O_NOFOLLOW`; a path not strictly inside `root`, or with `..`, is refused.
+
+**Minor 2: busy covers a move.** libtorrent's save path reads `.cs-warm/<n>` until an adoption's move ends, so r2's
+`_live_folder` saw the folder the warm moves into as free. Now it checks every folder the copy is in or moving between
+(libtorrent's save path, the recorded one, `adopted_to`, a fresh re-add's). `adopt_warm` now takes `engine.lock` before
+the entry's lock, the lock the sweep asks `busy` and runs the rmdirs under, so a sweep never runs in the middle of an
+adoption. A test asserts the wiring: `_sweep_leftovers` passes `_live_folder` and a hold that takes `engine.lock`, and
+`adopt_warm` holds `engine.lock` when it takes the entry's.
+
+**Docs.** The two overclaims are fixed: r2's "every listed name counts" (true only of listed rows, and no warm is
+listed) and "never through a path" (r2's parent was opened by path). Each now says what the code does.
+
+**CI-4684, the warm-dir flake: test timing, fixed in the test.**
+`test_opening_engine_warm::test_a_warm_is_never_a_completion_and_the_next_engine_start_removes_it_with_its_files`
+failed once: the warm's folder was missing just after "the opening pieces arrived". The wait was
+`all(p[i] for i in (0, 1, 30, 31))` on libtorrent's piece states, where 1 means "requested" and only 2 means
+"have" (written and hash-checked). So the wait could return with nothing written yet, before libtorrent created the
+folder at its first write. Evidence:
+- A probe of the old wait on the Jetson at 16 KiB/s returned with the states `[1, 1, 1, 1]`, and at 2 KiB/s with `[2, 2, 1, 1]`: the wait returns while pieces are
+  only requested. The folder was already there in those probes; the failure is the run where it returns before the
+  first write, when libtorrent has not created the folder yet.
+- Nothing else can remove the folder in that test. #510 changed `app/` only, and this test runs the engine alone.
+  #512's sweep acts only on a folder noted at one of the engine's own failed deletes, and this test deletes nothing
+  before the assert. The warm's lease is `until=1e12`, so `_expire_warms` can't end it.
+- Not a worker killed for memory: an OOM-killed xdist worker shows as a crashed node ("node down", the test
+  rerun elsewhere or reported as a crash), not as this assertion; the desk read CI 4684's log and it has no
+  worker-crash, `Killed` or signal 9 line. Memory pressure that slows the disk can widen the
+  window between "requested" and the first write, but the window itself is in the test's wait: the probes above
+  reproduce the early return in a small targeted Jetson run (a few tests, not the 6-worker full suite), by throttled
+  rates alone.
+The fix waits for state 2 on those pieces, then for the folder (10 s), before the asserts. No KNOWN-FLAKES row.
+
+**Known follow-up (minor 3, not in this PR).** The sweep runs `os.fwalk` and the rmdirs under the engine's RLock. On
+ntfs-3g a stalled disk would then hold up adds and adoptions for as long as that walk takes (at most 1,000 entries). A
+later change could look and walk outside the lock and keep only a final identity check and the rmdirs under it.
+
+**Fail-before (read).** Each new test run on r2 (31641dd1) fails for the reason it guards:
+- the engine adoption tests (test_d37_round3.py): the adoption was made over the other copy's name;
+- the press's check test: `_taken_by_others` answered an empty set (no warm counted);
+- the tagged-row presses (test_d37_followups.py): 201, not 409;
+- the tagged-row adoptions (test_d37_empty_leftover_warm.py): `setLocation` was sent onto the other warm's name;
+- the parent-swap test: r2 followed the symlinked parent and removed the empty tree outside the downloads folder;
+- the root-bounds test: r2's `clear` has no `root`;
+- the mid-move busy and lock-wiring tests (libtorrent, run on the Jetson against r2): "adopted: moving to the
+  downloads folder" (r2's `_live_folder` ignores `adopted_to`), and "the engine's lock is held when the entry's is
+  taken" `[0] == [1]` (r2's `adopt_warm` takes only the entry's lock).
+The guard test (an engine warm with no other copy of its name is still adopted) passes on r2 and here.
+
+### Round 4 (the desk's security review of #512 r3: no P1, one Major; merged up to `45931f32`)
+
+**opening_engine changes: the engine image needs a rebuild** (`adopt_warm`'s name check, and the warm endpoint loses
+round 3's unreleased `names`). Code: `app/routers/torrents.py` (`placing`, `placed`, `unplaced`, `_recently_placed`,
+`_listed_names`, `_taken_by_others`, the four add paths, and `unplaced` after each removal; the same one line in
+`app/race.py`, `app/follow.py`, `app/readyahead.py` and `app/watch.py`), `app/greedy.py` (`warm_rows`, both
+adoptions, `_engine`), `app/qbit.py`
+(`forget_reads`), `app/privacy_manifest.py`, `opening_engine/engine.py` (`_name_held`; `warm_names` removed). Reverted
+to r2: `app/engine.py`, `opening_engine/api.py`, `tests/engine_double.py`. Tests: `tests/test_d37_r4_placement.py`
+and `tests/test_d37_r4_engine.py` (new; they replace `tests/test_d37_round3.py`), plus round 4 changes in
+`tests/test_d37_followups.py`, `tests/test_d37_empty_leftover_warm.py`, `tests/test_d28_taken_name.py`,
+`tests/test_pentest_downloads.py` and `tests/test_opening_engine_warm.py`.
+
+**Major 1: a warm at rest no longer counts.** Round 3 counted every warm, at rest in its own `.cs-warm/<n>` folder
+too. A warm starts when a member opens a sheet or Play looks up copies, before any press. So a member's press of a
+same-named copy answered 409 over another account's warm, which told them what that account had just browsed
+(SECURITY.md rule 10). A member's own warm of another copy also refused their own press. r3's text called this the
+same channel as a 409 over a listed download; it was not, because a listed download is always someone's press. Now
+the check (`_taken_by_others`, which every add path and both adoptions ask) counts only:
+- copies qBittorrent's list shows, the engine's listed copies merged in (unchanged);
+- a qBittorrent warm's row moving into the save path, or moved there but still tagged (`greedy.warm_rows`): only an
+  adoption, a press, moves a warm;
+- copies placed in the last moments that no list shows yet (`placed`, below).
+A warm at rest, qBittorrent's or the engine's, counts for no one. The engine's adopt refusal (`Engine._name_held`)
+likewise counts only a copy listed in that save path or being adopted into it.
+
+**One placement at a time: what replaces counting warms at rest.** Round 3 counted warms at rest to stop two copies of
+one name being placed in one folder: a press landing where a warm's adoption was about to move, or two adoptions
+landing in each other's folder. Now each placement takes one app-wide lock (`torrents.placing`) from its name check
+through its add or move:
+- a member's magnet (`add_magnet`), an upload (`add_torrent_file`), a result's magnet (`_add_magnet`) and a result's
+  `.torrent` (`_add_result`);
+- qBittorrent's adoption (`greedy._adopt`: the check, then `setLocation`);
+- the engine's adoption (`greedy._adopt_engine`: the check, then `adopt_warm`).
+Inside the lock the lists are read afresh (`forget_reads` on qBittorrent's client and the engine's), never the 1 s
+shared read from before another placement. Before letting go, a placement records its hash and top names (`placed`):
+the names a list will show it under, as a listed copy counts. For a `.torrent` that is its `name` (and `name.utf-8`,
+`_listed_names`), never each file's first folder: a first cut recorded those, and a pack holding `E01.mkv` refused the
+next pack uploaded with an `E01.mkv` of its own (`test_d19_security.py` PT-62 caught it).
+The record exists because the lists lag: qBittorrent lists a magnet a moment after it accepts it, and a warm's
+`setLocation` doesn't show until its move starts. A record goes when a list shows its hash, when any of
+Clearstream's own removals takes the copy (`unplaced` after every `qbit.delete`: Downloads' Remove, Play's cancel, a
+race's losers, the metadata guard, follows, ready-ahead, the keep's clean-up), or after `PLACED_HOLD` (30 s: longer
+than the router lets an engine-taken Play add go unlisted, `PENDING_WAIT`). Known limit: a copy removed outside
+Clearstream (qBittorrent's own UI) before any check saw it listed holds its name for the rest of those 30 s (a 409 that
+names nothing; Play tries its next copy). The first cut dropped a record on Downloads' Remove only, so press, cancel,
+press another copy of the name was refused for 30 s (`test_pentest_downloads.py` caught it;
+`test_a_cancelled_copy_frees_its_name_at_once`). The race (two Play presses of different copies of one name, at
+once) was: both checked, then both added. Now one is added and the other gets 409, and Play tries its next copy. An
+adoption records its names before `setLocation` or `adopt_warm` is sent, so an answer lost after the move began still
+holds the name. Lock order: a press claims its warm (`greedy.claim`, under greedy's own lock) before it takes the
+placement lock; an adoption takes the placement lock inside greedy's lock. Nothing takes them the other way round.
+
+**Why the app no longer asks the engine for its warms (the lead's items 2–4).** The lead asked to keep r3's
+`warm_names` but fail open: cache its last answer as a stand-in, respect `ENGINE_QUIET`, and never hold its 2 s wait
+inside greedy's lock (m1). With at-rest warms out of the count, the engine has nothing left to report that its list
+doesn't already show. An engine warm is in no list only while at rest. `adopt_warm` makes it a listed copy
+(`warm=None`, `adopted_to` set) in the same locked step, and only the app adopts, under the placement lock and record.
+The router's list (`EngineRouter.torrents()`) already fails open: it waits at most `HEALTH_WAIT` (2 s), keeps its last
+rows as a stand-in on any failure, and skips the engine for `ENGINE_QUIET` (10 s) after a time-out. So the warm
+endpoint's `names` and `DeadlineEngine.warm_names` are removed, and with them m1's wait under greedy's lock. m3's "the
+real `Engine.warm_names`" is moot; its other half, the engine's own same-name refusal, is tested (below). An engine
+warm adopted before its metadata is checked by its magnet's `dn` (the release's own link), as a qBittorrent warm's
+row name is.
+
+**m4: an engine answer that isn't JSON fails open.** `greedy._engine` caught only time-outs. A proxy's HTML page, or a
+truncated answer, raised `ValueError` through the press as a 500. Now it is `QbitUnavailable`: no adoption, and the
+press adds afresh. Test: `test_an_engine_answer_that_is_not_json_fails_open` (on r3: `JSONDecodeError`, a 500).
+
+**m3: the engine's own same-name refusal, tested.** `Engine._name_held` (its own method now) has stand-in-handle
+tests: a listed copy of the name in the save path, another adoption moving there, or an unreadable handle refuses; a
+warm at rest, another folder or another name doesn't. A real-libtorrent test makes the adopt raise `Conflict` over a
+listed same-name copy, and go through beside a warm of that name at rest. Both need libtorrent, so they run on the
+Jetson and in CI.
+
+**Known follow-ups (not in this PR; noted for the desk).**
+- m2: a magnet is checked by its `dn` only before its metadata. `guard_metadata`'s check once the files are named reads
+  `shares_files` and the look-alikes, not the placement record or the moving warms. A `dn`-less member magnet whose
+  metadata names a copy another adoption is moving into is caught only by the disk check, once files exist.
+- An administrator's paste and upload skip the name check by design (the override, SECURITY.md "Day 18"). They take
+  the placement lock and record what they add, so members' presses see them at once.
+- The leftover sweep (`os.fwalk` and up to 1,000 rmdirs) runs under `engine.lock`, and `adopt_warm` holds
+  `engine.lock` during its `lexists` per file. On a stalled ntfs-3g disk either holds up the engine's adds and
+  adoptions. A later change could walk outside the lock and keep only the identity check and the rmdirs or moves
+  inside.
+- The engine's own name match is exact-string. The app compares every form libtorrent may write (`_written_names`:
+  control characters, format characters, "Create subfolder"). The app's check runs first and is the stronger one.
+
+**Fail-before (read), on r3 (`2cf0e137`) with round 4's tests:**
+- the race (`test_two_presses_of_different_copies_of_one_name_never_both_place`): both added (`added + 2`), no 409;
+- the at-rest presses: 409 over another account's resting warm (test_d37_followups.py), and over the presser's own
+  engine warm of another copy (test_d37_r4_engine.py: "Files with these names are already in the downloads
+  folder");
+- the at-rest adoptions: no `setLocation` beside a resting qBittorrent warm (test_d37_empty_leftover_warm.py), and no
+  `adopt` beside a resting engine warm (test_d37_r4_engine.py; r3's double named it through `names`);
+- `greedy.warm_rows` returned the resting row too;
+- m4: `JSONDecodeError`, a 500;
+- the engine adoption over a listed download of its `dn`: adopted (r3 named a metadata-less engine warm only through
+  the engine's `names`, never its own link);
+- the placement-record, fresh-read and record-lapse tests: r3 has no `placed` or `placing` (`AttributeError`); the
+  behaviour they pin is the race's, above;
+- the libtorrent tests (Jetson, on r3: 14 failed, 2 passed): the engine's same-name stand-in tests fail with
+  `AttributeError` (r3 has no `Engine._name_held`; it refused through `warm_names`); real libtorrent's adopt beside
+  another warm of its name at rest raised `Conflict: another copy of the same name is held` (Major 1 on the engine's
+  side), while its adopt over a listed copy of the name is refused on r3 and here (a guard). On this head the same
+  targeted run (the r4 tests, `test_opening_engine_warm.py`, `test_d37_leftover_engine.py`,
+  `test_engine_contract.py`) passed with no failures; its 14 xfails are the contract's known `FakeOpening` drifts.
+The guards (two different names both place; a listed download still refuses; an engine warm with no other copy of its
+name is still adopted) pass on r3 and here.
+
+### Round 5 (the desk's security review of #512 r4: SHIP WITH FOLLOW-UPS; merged up to `0aded0cb`)
+
+No P1 and no Major; the review notes are `docs/days/day37-pr512-r4-security-review.md`. Code: `app/routers/torrents.py`
+(`placement`, used by the four add paths) and `app/greedy.py` (`refused_for_sure`, `placement`, `_listed`, both
+adoptions). No engine change. Tests: `tests/test_d37_r5_refusals.py`, `tests/test_d37_r5_adoptions.py`,
+`tests/test_d37_r5_engine_adopt.py` (new), and one fixture line in `tests/test_d37_r4_engine.py`.
+
+**Minor 1: a refusal frees its name at once.** Round 4 recorded a placement before sending it and dropped the record
+only when a list showed the copy or a removal took it. An add refused for sure (the client's own `QbitReadOnly`, a
+4xx, the engine's 409 or 404, qBittorrent's "Fails.") placed nothing, yet its name stayed taken for 30 s: a read-only
+beta account could hold any name for everyone by pasting it, renewably, and a Get & play of a same-named copy 409'd
+for 30 s after a failed add. Now every add and both adoptions run inside `torrents.placement`, which records before
+sending (an answer lost may still have placed it) and drops the record when `greedy.refused_for_sure` says nothing was
+placed: a `QbitRequestError` (the read-only refusal is one) that is not a 5xx. No answer, a time-out (`QbitUnavailable`)
+or a 5xx may have placed it, so those keep the record, as in round 4.
+
+**Minor 2: the hold runs from the answer.** `PLACED_HOLD` (30 s) ran from before the add. An engine-taken Play add may
+spend the engine's health wait and its add (up to 7 s) before the answer, and the router's pending rescue lists it up
+to `PENDING_WAIT` (20 s) after that, so the record could lapse up to 7 s before the copy was listed. `placement` now
+stamps the record again once the add or move is answered, so the 30 s runs from the answer. This is better than raising
+the hold to 40 s, which would also lengthen how long a copy removed outside Clearstream holds its name.
+
+**Nit: an adoption records the names a list will show.** qBittorrent's adoption recorded `_tops(files)`, each file's
+first folder. For a pack with no root folder that is every file (`E01.mkv`, `E02.mkv`), not the name qBittorrent lists
+it by. `greedy._listed` records the row's name, plus the single top folder when there is exactly one, and falls back
+to the files' tops only when there is no row (an engine warm before its metadata uses its single file or folder).
+
+**Nit: the plumbing-only test now proves behaviour.** On r3
+`test_an_engine_warm_is_never_adopted_onto_a_listed_download_of_its_name` failed because it never gave the engine
+warm a name (`_named`), not because of r3's code. With that line it is a guard: it passes on r3 (`2cf0e137`) and
+here.
+
+**SECURITY.md wording.** The rule-10 paragraph now says each counted copy is "an add Clearstream made" (a Play, paste
+or upload, or a ready-ahead or Follow add), not "a press", and that a 409 over one is the same channel rule 10 already
+accepts for a listed download. Another member never sees that download in their list (`_shown`).
+
+**Fail-before (read), on r4 (`baf16ddb`) with round 5's tests: 19 failed, 9 passed.**
+- The behaviour tests fail for the reason they pin:
+  - the read-only paste probe: the next paste of another copy of the name got 409, not 201;
+  - a refused Play add: the next press of another copy got 409 ("Files with these names are already…");
+  - qBittorrent's adoption refused (`setLocation` 4xx), and the engine's adopt refused with 409 or 404: the hash stayed
+    in the record;
+  - the clock test (a Play add answered after 25 s): its name was no longer held 29 s after the answer.
+- The unit tests of `placement` and `_listed` fail with `AttributeError`: r4 has neither. The pack-without-root case
+  is a unit test only, because the behaviour (a press of another copy named like the pack, inside the adoption's
+  window) is the same record path the adoption tests already pin.
+- The guards pass on r4 too: an answered add holds; an unanswered add keeps its record and the next press gets 409; a
+  lost adoption keeps its record; the hold outlasts `PENDING_WAIT`.
+
+### Round 6 (the desk's security review of #512 r5: SHIP WITH FOLLOW-UPS)
+
+No P1 and no Major; the review notes are `docs/days/day37-pr512-r5-security-review.md`. The lead called r6 for the two
+Minors, because impatient double presses are real for our users. Code: `torrents.placement` and `_abandoned` in
+`app/routers/torrents.py`. Tests: `tests/test_d37_r6_records.py` (new).
+
+**Minor A: a duplicate refusal no longer frees another add's name.** The record is keyed by hash. Two presses of the
+same copy both pass `_present` (qBittorrent lists a magnet a moment after taking it), then add one after the other
+under `placing`. qBittorrent answers the second "Fails.", which also means "already added", and round 5's drop removed
+the first add's freshly stamped record, so the name was free until qBittorrent listed the first copy. Now `placement`
+notes the record it found before stamping its own and, on a refusal for sure, puts that one back (or drops the record
+when there was none, as in round 5).
+
+**Minor B: an engine add abandoned keeps its name.** Play's add to the engine missed `ADD_WAIT` (5 s), and the
+fall-back's add to qBittorrent was refused, so round 5 dropped the record. The engine may still take its late copy:
+the router hides it from every list (`_fallen`) and removes it with the files it wrote (never shared ones) once it
+shows up (`_discard`).
+A same-name press in that gap was placed in the folder the engine was writing, the day-28 shape. Now a refusal keeps
+the record while the hash is in the router's `_abandoned`, so the press gets 409 for the hold's 30 s. (An engine that
+takes the add later than that is past the hold, as in round 4.)
+
+**Nit (accepted, no change in r6; fixed in round 7):** an add's answer stamps its record again even if one of
+Clearstream's removals cleared it while the add was out (`placing` is held, but a removal doesn't take it). That name
+can stay taken up to 30 s more: a 409 that names nothing new, no worse than round 4's accepted limit for a copy removed
+outside Clearstream. Minor A's put-back does the same (the desk's r6 review, Nit 2).
+
+**Fail-before (read), on r5 (`c5ce59c9`) with round 6's tests: 2 failed, 1 passed.**
+- Minor A (`test_a_double_press_refused_as_a_duplicate_keeps_the_first_adds_name`): the press of another copy of the
+  name was not refused (`DID NOT RAISE` 409) and reached qBittorrent's add.
+- Minor B (`test_an_engine_add_abandoned_keeps_its_name_while_the_engine_may_take_it`, `ADD_WAIT` 0.05 s, the engine
+  takes the add and its answer hangs, qBittorrent answers "Fails."): the same-name press was not refused (`DID NOT
+  RAISE` 409).
+- The guard (a lone refused press still frees its name, round 5's fix) passes on r5 and here.
+
+**The desk's open question, measured (2026-12-09, the Jetson).** Production's image (`qbittorrent-nox:5.1.0-1`) on an
+internal Docker network with no route out, so a magnet waits for metadata forever (`metaDL`), as a dead or slow one
+does. 5 trials, a fresh random hash each: the first add answered `200 Ok.`; a second add of the same magnet sent right
+after answered `200 Fails.` (it is still loading: so yes, "Fails." means "already added" too); the magnet was listed
+in `torrents/info` within 4-5 ms of the first answer, already by the time the second add was answered; an add after
+it was listed answered `Fails.` as well. So on an idle qBittorrent, Minor A's window (the record dropped, the copy not
+yet listed) was a few milliseconds, and every placement reads the lists afresh under `placing`. A loaded or slow
+qBittorrent may list later, which is why the record is kept anyway. Probe: a throwaway script driving
+`scripts/sandbox/realqbit.py`'s `Client` (the sandbox's `--real-qbit` setup), not committed.
+
+### Round 7 (the desk's security review of #512 r6: SHIP WITH FOLLOW-UPS; merged up to `042c3686`)
+
+No P1 and no Major; the review notes are `docs/days/day37-pr512-r6-security-review.md`. Called because a security PR
+must not re-open a hold it already closed. Code: `torrents.placement`. Tests: `tests/test_d37_r7_records.py` (new).
+
+**Minor 1: round 6 brought r4's read-only hold back, for a fallen-back hash.** Round 6 kept a refused add's record
+whenever its hash was in the router's `_abandoned`. A hash the router holds as fallen back (`_fallen`: 600 s, and its
+`delete` never clears it) that qBittorrent doesn't list goes straight to qBittorrent's client on the next press of it.
+A read-only account's paste of it, with any `dn`, raised `QbitReadOnly` there, and `_fall_back_add` (which catches
+everything) abandoned the hash, so the record stayed: 409 on that name for everyone for 30 s, renewable by pasting
+again. Now `placement` notes whether the hash was abandoned before the add, and keeps the record on a refusal only
+when this press made the abandon and the refusal was not read-only. Both conditions are needed: on a fallen-back hash
+the read-only press itself makes the abandon. Minor B's case (the engine missed `ADD_WAIT`, qBittorrent refused the
+fall-back) is this press's own abandon and is not read-only, so its record stays (r6's test passes).
+
+**Nit 2: a removal's clear stays cleared.** Every removal clears a record outside `placing`, and the add's network
+wait is inside `placement`. Round 5's stamp at the answer and round 6's put-back on a refusal both brought back a
+record a removal cleared meanwhile. Now `placement` keeps the record object it stamped and puts back or stamps again
+only while the record is still that object.
+
+**Nit 3:** SECURITY.md's round 5 line said the read-only hold was closed, which r6 had re-opened for fallen-back hashes;
+it now says round 7 closes it, and covers the put-back case. The over-long lines in this section are wrapped.
+
+**Not changed (pre-existing, noted by the desk):** the router abandons on a read-only refusal at all, so `_discard`
+runs for someone else's fallen-back hash. It is guarded when qBittorrent lists the hash.
+
+**Fail-before (read), on r6 (`57ed4420`) with round 7's tests: 3 failed, 1 passed.**
+- The desk's probe (`test_a_read_only_paste_of_a_fallen_back_hash_holds_no_name`): after the read-only paste of the
+  fallen-back hash, a paste of another copy of the name got 409 ("Files with these names are already…").
+- A removal while a second add of the copy was out
+  (`test_a_record_a_removal_cleared_while_the_add_was_out_stays_cleared`, refused and taken): another copy of the
+  name got 409 both ways (the put-back, the stamp).
+- The guard (a refusal after this press's own abandon keeps the record, Minor B) passes on r6 and here.
+
+## Day 38: an MPEG-TS copy had no stream
+
+The Riptide fix team, 2026-12-09, base `b0d2b593` (#532 integrated), the lead's #517 (a), a P1 on the core path.
+**ENGINE NOT CHANGED** (`opening_engine/` untouched). Code: `app/formats.py` (new), `app/indexer.py`, `app/partial.py`,
+`app/subtitles.py`, `app/transcode.py`. Tests: `tests/test_d38_ts_library.py`.
+
+**What happened.** In the #517 re-press, the report's job 31 (`582964ae`, a 1.91 GiB `.ts`, Get & play's #1 copy)
+published no need for 47 s, with its opening already on disk; the race rescued the press at 49 s. The library's extension list (`indexer.VIDEO_EXT`) had no `.ts` or
+`.m2ts`, while the download side (`partial.VIDEO_SUFFIXES`) and subtitle names had them all along. So:
+1. `partial.stream_option` picked the `.ts` file but found no library row, and `index_file` refused to add one: the
+   download carried `stream: null`. Play then had no `ready`, no `need_bytes` and no deadlines, and waited blind for
+   the whole copy's slow fallback.
+2. Once finished, the scan skipped the file too, and `watch` marks a finished download ready only through library rows
+   under its folder: the copy stayed "finishing / Adding to your library" for good.
+Production had no `.ts` files on 2026-12-09, so no person was stuck; any `.ts` release Get & play chose would have been.
+Evidence: `~/.local/state/clearstream/getplay-517-repress/REPORT.md` section 3, and a sandbox repro (a `.ts` vs `.mkv`
+magnet of the same film: the `.mkv` got a stream, the `.ts` got `null`).
+
+**Fix: one list.** `app/formats.py` holds every "is this a video" list:
+- `VIDEO_MIME`: the library's videos and the stored type. `.ts`/`.m2ts` are `video/mp2t`. `indexer.VIDEO_EXT` is it.
+- `DOWNLOAD_SUFFIXES`: what a downloading copy can open, which is every library video except `.ogv`, on purpose: the
+  gate's demuxer whitelist (`transcode.GATE_FORMATS`) has no ogg. `partial.VIDEO_SUFFIXES` is it.
+- `SUBTITLE_VIDEO_SUFFIXES`: wider on purpose (`.wmv`, `.mpg`, `.mpeg` too), because a sidecar beside such a file still
+  names the film. `subtitles.VIDEO_SUFFIXES` is it.
+- Left out, because they don't decide "is a video": the per-container read/repair lists (`partial.MKV_SUFFIXES`,
+  `MP4_SUFFIXES`, `transcode.FAST_PROBE_SUFFIXES`, `caretaker.REMUX_FORMATS`) and `releases`' name parsing for ranking.
+  The kept-copy sweep, greedy warms, read-ahead and the caretaker keep no list of their own (they read the library's
+  `kind`), so they follow the library now.
+
+**Tests (fail on `b0d2b593`, each for the right reason).**
+- `.ts`, `.m2ts` and `.TS` are classified `("video", "video/mp2t")` and `index_file` adds them. Before: `classify`
+  returned `None`.
+- A finished `.ts` is found by the scan, so its download turns ready. Before: the scan gave `[]`.
+- The real `stream_option` for a downloading `.ts` returns a stream with `ready`, `need_bytes` and `video/mp2t`.
+  Before: `None` ("no stream: Play gets no readiness, need or deadlines").
+- The drift guard: every list above comes from `app/formats.py`, and every download suffix has a demuxer the gate
+  allows. Before: `formats` didn't exist.
+- MPEG-TS never plays direct in a browser (`video/mp2t` isn't in `BROWSER_PLAYABLE`; the plan is remux for H.264, also
+  with HEVC allowed). This one passed before too: it is a guard.
+
+**Should Get & play rank a TS copy #1? Measured: yes, as now.** On a `--deadline-engine` sandbox (`tsrace`, this
+change, the real engine and a local swarm), the same 270 s H.264/AAC film seeded as `.ts` and as `.mkv` under ten
+titles, one copy per press, alternating which went first (`getplay --copies 1`), 2026-12-09:
+
+| | press → stream ready (s) | median | mean |
+|---|---|---|---|
+| `.ts` | 3.80, 8.39, 7.68, 6.46, 4.14 | 6.46 | 6.09 |
+| `.mkv` | 3.69, 5.99, 6.79, 7.53, 8.53 | 6.79 | 6.51 |
+
+No difference beyond the spread of five presses each, and every TS press got a stream (none `null`). In the browser,
+first frame after ready was 0.13 s (TS) vs 0.10 s (MKV) in Chrome, 0.43 vs 0.36 s in WebKit. So no ranking change is
+proposed. Limits: a small 640x360 film and a local swarm. A real 1080p `.ts` is larger than an MKV of the same
+bitrate (TS packet overhead, about 2-5%), so the measurement above can't show the effect of size; Get & play's size
+and speed signals already price that in.
+
+**Found on the way: a TS copy didn't remux.** Proving the TS path in Chrome showed the copied AAC needed
+`aac_adtstoasc`; without it every TS play fell to a full re-encode. Fixed in `app/transcode.py`; details, tests and
+the browser proof in STREAMING.md "Day 38: MPEG-TS plays through remux", which also says how a `.ts` plays on each
+screen.

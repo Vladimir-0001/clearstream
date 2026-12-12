@@ -45,8 +45,8 @@ def test_no_hint_before_the_walk_passes_mdat_or_for_a_fast_start_file(tmp_path, 
     """Guard: the hint never stands in for an index it can't place."""
     monkeypatch.setattr(partial, "_ranges", {})
     pf, _start = _late_moov(tmp_path / "film.mp4", 16, PIECE, 4)
-    assert partial.focus_ranges(pf, [0] * 16) == []  # not even the first piece: the engine guesses
-    assert partial.focus_ranges(pf, None) == []
+    assert partial.focus_ranges(pf, [0] * 16) is None  # not even the first piece: unknown -> engine guesses
+    assert partial.focus_ranges(pf, None) is None
     fast = tmp_path / "fast.mp4"  # moov before mdat: moov_range finds it from the head
     with fast.open("wb") as fh:
         fh.write((24).to_bytes(4, "big") + b"ftypisom" + b"\x00" * 12)
@@ -85,15 +85,17 @@ def test_plays_wait_sends_the_engine_the_tail_past_mdat(tmp_path, monkeypatch):
 
 
 def test_the_engines_own_tail_guess_stays_the_last_2_pieces():
-    """The engine's fallback (``index: []``) stays the last 2 pieces (merge desk review: 8 MiB for every ``[]`` delayed
-    each opening whose answer is "no index needed", or whose head hadn't landed). Press 15's moov, 3 pieces before the
-    end, is placed by the app's ``moov_hint`` (the tests above) once the head is in."""
+    """The engine's fallback (``index=None``, unknown) stays the last 2 pieces, while an explicit ``index=[]``
+    (known no tail needed, e.g. .ts or a clean MKV) fetches no tail pieces at all. Press 15's moov, 3 pieces before
+    the end, is placed by the app's ``moov_hint`` (the tests above) once the head is in."""
     span = plan.Span(offset=0, size=2_161_327_993 + 6 * MiB, piece_length=2 * MiB,
                      num_pieces=(2_161_327_993 + 6 * MiB + 2 * MiB - 1) // (2 * MiB))
-    wanted = plan.plan(span, plan.Focus(file=0, index=[], need=8 * MiB), [False] * span.num_pieces, now=0.0)
+    wanted = plan.plan(span, plan.Focus(file=0, index=None, need=8 * MiB), [False] * span.num_pieces, now=0.0)
     last = span.num_pieces - 1
     assert {p for p in wanted if p > 8} == set(span.pieces(span.size - 2 * span.piece_length, span.size))
     assert last - 3 not in wanted  # the moov's first piece: the app's hint asks for it
+    known_empty = plan.plan(span, plan.Focus(file=0, index=[], need=8 * MiB), [False] * span.num_pieces, now=0.0)
+    assert {p for p in known_empty if p > 8} == set(), "known-empty index=[] must not append tail pieces"
     # the engine's own guess on metadata, before the app's first focus, stays the last 2 pieces: the 8 MiB one there
     # cost the kit's fast-start film 6 MB and 1.1 s (round 4's interleaved kit presses)
     own = plan.plan(span, plan.Focus(file=0, need=8 * MiB, guessed=True), [False] * span.num_pieces, now=0.0)

@@ -71,23 +71,25 @@ test('the press\'s waiting picture, also the video\'s poster, comes from the NAS
   assert.match(open, /if \(\/\^https\?:\/i\.test\(art\)\) art = `\/api\/entertainment\/art\?u=\$\{encodeURIComponent\(art\)\}&w=1280`;/);
 });
 
-test('the title page shows the logo, named for a reader, and the name itself if the logo fails', () => {
+test('the title page shows the logo over the name, which stays the heading\'s text for a reader and if the logo fails', () => {
   const header = part('h("h2", { id: "title-dialog-heading" }', 'metaLine(title)');
-  // Round 10 area 9: through logoArt, which keeps the logo's box for its name (tests/d30_area9.cjs).
-  assert.match(header, /title\.logo \? logoArt\("title-logo", artAttrs\(title\.logo\)\.src, title\.title\) : title\.title/);
-  assert.match(source, /const logoArt = \(cls, src, name\) => h\("img", \{ class: cls, src, alt: name, onerror: \(e\) => e\.target\.replaceWith\(h\("span", \{ class: cls \}, name\)\) \}\);/);
-  // The sticky bar names the title from the logo's alt when the heading has no text.
-  assert.match(source, /heading\.textContent \|\| \$\("img", heading\)\.alt/);
+  // Day 33: through logoArt, a box that holds the name from the first frame (tests/d33_title_logos.cjs, tests/d30_area9.cjs).
+  assert.match(header, /title\.logo \? logoArt\("title-logo", title\.logo, title\.title\) : title\.title/);
+  assert.match(source, /const logoArt = \(cls, logo, name\) => \{\n  const img = h\("img", \{ alt: "", src: artAttrs\(logo\)\.src \}\)/);
+  // The sticky bar takes the heading's text: the name is in it whether or not the logo has loaded.
+  assert.match(source, /\$\("#title-bar-title"\)\.textContent = heading\.textContent;/);
 });
 
 test('an episode without a file of ours shows TMDB\'s picture of it', () => {
-  assert.match(source, /have \|\| ep\.still \? h\("span", \{ class: "episode-thumb" \}, h\("img", \{ src: have \? `\/api\/media\/\$\{have\.media\.id\}\/thumbnail\?v=\$\{encodeURIComponent\(have\.media\.mtime\)\}` : ep\.still,/);
+  assert.match(source, /const thumbUrl = have \? `\/api\/media\/\$\{have\.media\.id\}\/thumbnail\?v=\$\{encodeURIComponent\(have\.media\.mtime\)\}` : ep\.still;/);
 });
 
 test('only the administrator loads Connectors; a member\'s page never asks for it', () => {
-  const settings = part('async function loadSystem()', '// Settings: this account');
+  // Day 37 lean: Settings' page is system.js's (app.js imports it only when Settings opens).
+  const settings = fs.readFileSync('app/static/system.js', 'utf8');
   assert.match(settings, /if \(state\.admin\) import\("\/static\/connectors\.js"\)/);
-  assert.equal((source.match(/connectors\.js/g) || []).length, 2, 'one import, one comment: nothing else loads it');
+  assert.equal((settings.match(/connectors\.js/g) || []).length, 2, 'one import, one comment');
+  assert.doesNotMatch(source, /connectors\.js/, 'nothing in app.js loads it');
 });
 
 test('Connectors: keys are write-only, the box empties once sent, Test says the error kind', async () => {

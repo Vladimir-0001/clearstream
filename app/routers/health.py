@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
-from app import connectors, display, health, subfinder
+from app import connectors, display, health, ratings, subfinder
 from app.attribution import record_done
 from app.deps import AdminCsrfDep, CsrfDep, SessionDep, StateDep
 from app.qbit import QbitError
@@ -19,20 +19,32 @@ from app.ratelimit import RateLimiter
 from app.routers.library import cached_titles
 
 # Pentest PT-13: a member's per-id routes, as in routers/media.py; PT-16 (day 7): its rule for the list and the check.
-from app.routers.media import MemberMedia, _downloading_for_others, _hidden_from
+from app.routers.media import MemberMedia, _downloading_for_others, _hidden_from, _subtitle_list_verified, level_rows
 
 router = APIRouter(tags=["health"])
 log = logging.getLogger(__name__)
 
 
 @router.get("/api/media/{media_id}/health", dependencies=[MemberMedia])
-def media_health(media_id: int, state: StateDep, session: SessionDep) -> dict[str, Any]:
+async def media_health(media_id: int, state: StateDep, session: SessionDep) -> dict[str, Any]:
     """The last result, or ``{"status": "unchecked"}`` (never checked, or the file changed since). Spots players
-    reported: those this account may see (health ``_PLAYED_VISIBLE``, day-4 review)."""
+    reported: those this account may see (health ``_PLAYED_VISIBLE``, day-4 review). Stored subtitle facts are
+    reconciled against the player's live track list so the title sheet never promises subtitles that aren't there."""
     try:
-        return health.stored(state.db, media_id, _viewer(state, session))
+        result, stamp = await asyncio.to_thread(health.stored_with_stamp, state.db, media_id, _viewer(state, session))
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found") from exc
+    if result.get("subtitles") is not None and stamp is not None:
+        try:
+            tracks, probed, live_stamp = await _subtitle_list_verified(media_id, state)
+        except (HTTPException, LookupError, OSError):
+            tracks, probed, live_stamp = None, False, None
+        if tracks is not None and probed and live_stamp == stamp:
+            live = health.facts_from_tracks(tracks)
+            if live != result["subtitles"]:
+                result = {**result, "subtitles": live}
+                await asyncio.to_thread(health.update_subtitles, state.db, media_id, live, stamp)
+    return result
 
 
 def _viewer(state: StateDep, session: Any) -> str | None:
@@ -156,11 +168,16 @@ async def summary(state: StateDep, session: SessionDep) -> dict[str, Any]:
     another copy (catalog ``title_id``/``kind``/``season``/``episode`` when the file is recognised). ``checked``
     (day 6): files with a current check; an unchecked file a player reported counts as a warning, as its row says,
     so "N of M files checked" can't be read off the counts any more. PT-16 (day 7): a member's list and counts leave
-    out the downloads that member can't reach (PT-13's rule), and so does ``checking``."""
+    out the downloads that member can't reach (PT-13's rule), and so does ``checking``. Day 37 audit
+    (docs/PARENTAL.md): for a person with a ratings level, only the files the file catalog shows them (a matched title
+    within the level, no music: ``media.level_rows``) are listed or counted, and ``checking`` names no other."""
     viewer = _viewer(state, session)
     hidden = await _unreachable(state, viewer) if viewer is not None else {}
+    visible: set[int] | None = None
+    if viewer is not None and ratings.restricted(state, viewer):
+        visible = {int(r["id"]) for r in await level_rows(state, viewer, "kind = 'video'", [], "mtime DESC", "health")}
     counts, rows, checked = await asyncio.to_thread(health.summary_rows, state.db, viewer, set(hidden.values()),
-                                                    state.settings.media_roots)
+                                                    state.settings.media_roots, visible)
     cached = await asyncio.to_thread(cached_titles, state)
     # Day 5: the administrator's list carries each player-reported spot (Settings' Clear and Confirm), and only the
     # administrator gets the file's path; a member sees catalog names (the day-4 server review).
@@ -197,7 +214,8 @@ async def summary(state: StateDep, session: SessionDep) -> dict[str, Any]:
         # device over the last 7 days (health.start_medians), for the administrator only.
         reports["start_timings"] = await asyncio.to_thread(health.start_medians, state.db)
     return {"counts": counts, "total": sum(counts.values()), "checked": checked, "version": health.VERSION,
-            "checking": None if checking in hidden else checking, "items": items} | reports \
+            "checking": None if checking in hidden or (visible is not None and checking not in visible) else checking,
+            "items": items} | reports \
         | ({"subtitles": subtitles} if subtitles is not None else {})
 
 

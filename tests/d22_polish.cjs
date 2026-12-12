@@ -90,7 +90,8 @@ test('C. U22-5/6/8: Devices rows wrap under the name, "Added by you" stays whole
   assert.match(rule('.device-row > div'), /flex:\s*1 1 160px/, 'the name keeps room for "Clearstream app on iPhone"');
   assert.doesNotMatch(rule('.device-row strong'), /overflow-wrap:\s*anywhere/, 'before: "Clearstr/eam app"');
   assert.match(rule('.added-by'), /white-space:\s*nowrap/);
-  assert.match(css, /\.collection-art \.poster-fallback span \{\s*display:\s*none;/, 'before: "Sandbo/x Show"');
+  // Day 32 (user team P2-5): the rule is gone because the span is: no card's missing poster prints the title a second time.
+  assert.doesNotMatch(css, /\.poster-fallback span/, 'the fallback has no title text to hide');
 });
 
 test('D. U22-6: the page\'s line says how many are waiting, not "2 downloading" over two rows at 0 B/s', async () => {

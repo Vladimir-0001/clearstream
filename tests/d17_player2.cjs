@@ -191,7 +191,7 @@ test('S1. U17-3: a 2.1 Mbit/s film\'s start at 700 kbit/s (~18 s for its first p
 });
 
 test('S1. guards: a lower quality the NAS doesn\'t offer isn\'t named; a start with nothing arriving keeps its retries', async () => {
-  const none = await heavyStart({ low_code: 'no_gpu', low_reason: 'A lower quality of this film needs a graphics card, and this NAS has none it can use. This one keeps the original quality.' });
+  const none = await heavyStart({ low_code: 'no_gpu', low_reason: 'A lower quality of this film needs a graphics card, and your library has none it can use. This one keeps the original quality.' });
   const quiet = await greedyLink(none.t, { kbps: 700, bytes: 1_575_000, seconds: 20 });
   const start = quiet.notes.map((n) => n.note).find((n) => /Starting takes longer/.test(n));
   assert.ok(start && !/lower quality/i.test(start), start);
@@ -205,7 +205,7 @@ test('S1. guards: a lower quality the NAS doesn\'t offer isn\'t named; a start w
 
 // ---------- A1 (U17-4): Auto's step down on a copied film
 
-const NO_GPU = 'A lower quality of this film needs a graphics card, and this NAS has none it can use. This one keeps the original quality.';
+const NO_GPU = 'A lower quality of this film needs a graphics card, and your library has none it can use. This one keeps the original quality.';
 // The Heavy Film on desktop Chrome (event HLS, 2 s fragments of 525 kB: 2.1 Mbit/s), a copy, from 1:00. `info`: more
 // playback-info (the NAS's up-front refusal).
 async function heavyChrome(info = {}) {
@@ -233,7 +233,7 @@ test('A1. U17-4: where the NAS offers none (no graphics card, playback-info\'s l
   const run = await t.slowLink({ kbps: 700, bytes: 525_000, seconds: 100 });
   assert.ok(!t.requests.slice(asked).some(low), 'nothing asked: refused for the whole viewing');
   const said = [...new Set(run.notes.map((n) => n.note))];
-  const held = said.filter((n) => HOLD.test(n) && n.endsWith(NO_GPU));
+  const held = said.filter((n) => HOLD.test(n) && n.includes(NO_GPU));
   assert.ok(held.length, `the hold says why: ${JSON.stringify(said)}`);
   assert.ok(said.some((n) => SLOW.test(n) && !HOLD.test(n) && n.includes(NO_GPU)), 'and the slow words between holds');
   const first = run.notes.find((n) => n.note.includes(NO_GPU));
@@ -250,7 +250,7 @@ test('A1. guard: at 350 kbit/s the lower quality wouldn\'t help: its words, as d
 
 // ---------- D1: a gone session's playlist, asked for by a paused tab
 
-const GONE = 'This playback ended on your NAS. Press Play to go on from 5:00.'; // day 19: Play goes on from the frame (paused at 5:00)
+const GONE = 'Playback stopped. Press Play to go on from 5:00.'; // day 19: Play goes on from the frame (paused at 5:00)
 const keepalives = (fn, ms) => ms === 30000 || fn.toString().includes('stuckSince'); // the paused keep-alive and the watchdog
 const playlistAsks = (t) => t.calls.filter((c) => /\/hls\/s0\/index\.m3u8$/.test(c.url)).length;
 

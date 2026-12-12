@@ -84,12 +84,12 @@ test('missing from a catalog show: a tap\'s "Get & play S1 E4", no countdown, no
   assert.equal(t.text(t.next()), 'Get & play');
   await t.at(1700);
   for (const at of [1705, 1712, 1718, 1730]) await t.at(at);
-  assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 isn’t on your NAS yet', go: 'Get & play S1 E4' }, 'day 15: no tap at all');
+  assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 isn’t in your library yet', go: 'Get & play S1 E4' }, 'day 15: no tap at all');
   assert.ok(t.fills.length > 0 && t.fills.every((f) => f === '0%'), `the ring never fills (${[...new Set(t.fills)].join(', ')})`);
   assert.equal(t.played.length, 0, 'the countdown fetched nothing');
   await t.toEnd();
   assert.equal(t.played.length, 0, 'the end fetched nothing');
-  assert.equal(t.endNext(), 'S1 E4 isn’t on your NAS yet');
+  assert.equal(t.endNext(), 'S1 E4 isn’t in your library yet');
   assert.ok(t.next(), 'at the end the bar still offers Get & play');
   t.next().emit('click', { detail: 1 }); await t.flush();
   assert.equal(t.played.length, 1, 'a tap looks for a copy (pressPlay)');
@@ -104,7 +104,7 @@ test('day 29: missing, the rights answer remembered: the countdown goes on to Ge
   const t = await episode({ status: status('missing', null), credits: 1700, remembered: true });
   assert.equal(t.card().shown, false, 'before the credits, no card');
   for (const at of [1700, 1705, 1712, 1718]) await t.at(at);
-  assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 isn’t on your NAS yet', go: 'Get & play S1 E4' });
+  assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 isn’t in your library yet', go: 'Get & play S1 E4' });
   assert.ok(t.fills.some((f) => f !== '0%'), 'the ring fills');
   assert.equal(t.played.length, 1, 'before day 29 the countdown fetched nothing: the viewer had to tap');
   assert.deepEqual({ ...t.played[0][1] }, { season: 1, episode: 4 });
@@ -127,7 +127,7 @@ test('words alone when nothing can be played or fetched', async () => {
   const cases = [
     ['another account\'s download, or one with no file yet (no media_id)', { status: status('downloading', null, 0.3) },
       'S1 E4 is still downloading to your library… 30% so far'],
-    ['a show the catalog doesn\'t know, E4 missing', { status: status('missing', null), library: true }, 'S1 E4 isn’t on your NAS yet'],
+    ['a show the catalog doesn\'t know, E4 missing', { status: status('missing', null), library: true }, 'S1 E4 isn’t in your library yet'],
     ['a show the catalog doesn\'t know, E4 downloading for another account', { status: status('downloading', null), library: true },
       'S1 E4 is still downloading to your library…'],
   ];

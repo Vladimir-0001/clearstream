@@ -25,9 +25,9 @@ object NextFetch {
     const val RETRY_MS = 3_000L
     const val GIVE_UP_MS = 10 * 60_000L
     const val WAITING = "Waiting for the next episode…" // the player's WaitWatch.NEXT
-    const val NO_ANSWER = "Waiting for the next episode. Your NAS hasn’t answered yet…"
-    const val BUSY = "Waiting for the next episode. Your NAS is busy, asking again…"
-    const val GAVE_UP = "Your NAS didn’t send the next episode. Press Next Episode to try again."
+    const val NO_ANSWER = "Waiting for the next episode. Your library hasn’t answered yet…"
+    const val BUSY = "Waiting for the next episode. Your library is busy, asking again…"
+    const val GAVE_UP = "Your library didn’t send the next episode. Press Next Episode to try again."
 
     /**
      * The next episode's ask ([PlaybackController.playNext]): [fetch] until it answers, [again]'s waits apart, saying

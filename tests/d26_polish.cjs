@@ -1,5 +1,5 @@
 // Day 26, polish team (docs/BRAND.md "Day 26: polish"; user team F5): Playwright's Chromium, which has no H.264, was
-// told "This file couldn’t be converted. Your NAS tried, but couldn’t turn it into something this browser plays."
+// told "This file couldn’t be converted. Your library tried, but couldn’t turn it into something this browser plays."
 // The NAS had converted it; the browser couldn't play the result. A browser with no H.264 at all now hears that it
 // can't play this format, and what to do. Run: node --test tests/d26_polish.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
 const { test } = require('node:test');
@@ -32,5 +32,5 @@ test('F5: a browser with no H.264 hears that it can’t play the format, not tha
 test('F5: a browser that plays H.264 still hears that the NAS couldn’t convert it', async () => {
   const card = await deadEnd(true);
   assert.equal(card.title, 'This file couldn’t be converted');
-  assert.equal(card.text, 'Your NAS tried, but couldn’t turn it into something this browser plays. Try again, or download the file to play it in another app.');
+  assert.equal(card.text, 'Your library tried, but couldn’t turn it into something this browser plays. Try again, or download the file to play it in another app.');
 });

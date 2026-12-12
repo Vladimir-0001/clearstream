@@ -32,7 +32,7 @@ function page() {
   const asked = [];
   const ctx = vm.createContext({
     Map, Set, Promise, Date, URLSearchParams, globalThis: {},
-    state: { saved: new Map(), follows: new Map(), tracked: new Map(), homeSeq: 0, browse: { seq: 0 }, admin: false },
+    state: { saved: new Map(), follows: new Map(), tracked: new Map(), homeSeq: 0, browse: { seq: 0 }, admin: false, accounts: [] },
     // As the server answers whoever is signed in (the session cookie): `who` is the account the next ask is for.
     who: 'sbx-member', points: { 'sbx-member': 12, 'sbx-ana': 4 },
     api: (path) => {
@@ -43,8 +43,8 @@ function page() {
     hevcParam: () => '', greedyWanted: () => false, ensureHls: () => Promise.resolve(), navigator: { vendor: '' },
     preloadPlayerEngine() {}, // day 29: warmPlayback's script head start is this one call now
     document: { createElement: () => ({ canPlayType: () => '' }), body: { dataset: {} } },
-    forgetHomeSnapshot: () => {}, typeaheadForget: new Set(), stopDownloadsPolling: () => {},
-    closeMenu: () => {}, setChrome: () => {}, showLock: () => {}, location: { hash: '' },
+    forgetHomeSnapshot: () => {}, forgetNewEpisodes: () => {}, typeaheadForget: new Set(), stopDownloadsPolling: () => {},
+    closeMenu: () => {}, setChrome: () => {}, showLock: () => {}, accountTiles: () => {}, location: { hash: '' },
     history: { state: null, replaceState() {} }, // day 26 (privacy 2b): showAuth reads the entry's account
     route() {}, // day 27 (PT-92): showAuth ends with route(), which, signed out, only clears the address
     $: element, $$: () => [],
@@ -123,6 +123,8 @@ const ALLOWED = {
   typeaheadForget: 'the typeaheads\' forget callbacks, which showAuth runs (day 23 B1)',
   watchlistCards: 'its cards are kept only for `owner` (state.username), and dropped for anyone else',
   viewerQuestions: 'the open question\'s waiters; showAuth closes every dialog',
+  reach: 'the boot check\'s state: its AbortControllers in flight (stops), each removed when its check settles; no account data',
+  warming: 'the logo URLs whose ask is in flight (day 33), each removed when its answer settles; no response is kept',
 };
 
 const registry = () => [...between('const accountStores = () => [', '];').slice('const accountStores = () => ['.length)

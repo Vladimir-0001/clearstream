@@ -79,6 +79,9 @@ def build_csp(image_hosts: set[str]) -> str:
 
 CSP = build_csp(set())
 SKIP_LIMIT_PATHS = {"/healthz", "/readyz"}
+# Day 32: "/api/auth/switch" is NOT here: a switch holds a remembered session already (a household taps it many times
+# a minute, and one address's ten sign-ins a minute must not refuse a child's tap); the only password it takes, the
+# administrator's, goes through check_password's own wrong-password guard.
 LOGIN_PATHS = {"/api/auth/login", "/api/auth/setup", "/api/auth/device/start", "/api/auth/reauth"}
 # One address (a household behind one router) may use this many sessions' worth of the per-session budget.
 ADDRESS_SESSIONS = 5
@@ -639,7 +642,8 @@ SITE_REFUSED = "This request came from another site"
 # 4 in a minute across every address, and at most 8 refused (401/403) requests from one address in a minute: 60 is 7x
 # the busiest. A refused request is refused either way; the 429 tells a client to wait and writes no access line.
 GUARD_REFUSALS_PER_MINUTE = 60
-SIGN_IN_PATHS = {"/api/auth/login", "/api/auth/setup", "/api/auth/device/poll"}  # the answers that set a new session
+SIGN_IN_PATHS = {"/api/auth/login", "/api/auth/setup", "/api/auth/device/poll",
+                 "/api/auth/switch"}  # the answers that set a new session (day 32: or another remembered one)
 _PATH_DEPTH = 12  # path segments a deletion covers (the API's deepest path has 6)
 _DOMAIN_LABELS = 8
 _HOST_NAME_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)*$")

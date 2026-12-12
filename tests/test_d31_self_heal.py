@@ -8,6 +8,7 @@ The first-MB probe's own test runs against an HTTP server on 127.0.0.1: no reque
 from __future__ import annotations
 
 import http.server
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -248,13 +249,28 @@ class DiskRunner(DoorRunner):
         self.containers_all: list[str] = []
         self.images: list[dict[str, Any]] = []  # {"ID", "tags": ["repo:tag", ...], "CreatedAt", "Containers", ...}
         self.ps_rc = self.ls_rc = 0
+        self.container_images: dict[str, str] = {}  # day 37 M2: container id -> the image id it uses
+        self.retag: dict[str, str] = {}  # day 37 M2: tag -> the image id it names now, when moved since the plan
 
     def run(self, argv: list[str], timeout: float = 60.0) -> tuple[int, str]:
         import json
+        if argv[:4] == ["docker", "ps", "-a", "-q"]:
+            self.calls.append(list(argv))
+            return self.ps_rc, "\n".join(self.container_images)
+        if argv[:4] == ["docker", "inspect", "--format", "{{.Image}}"]:
+            self.calls.append(list(argv))
+            return 0, "\n".join(self.container_images[i] for i in argv[4:])
+        if argv[:3] == ["docker", "image", "inspect"]:
+            self.calls.append(list(argv))
+            tag = argv[-1]
+            if tag in self.retag:
+                return 0, self.retag[tag] + "\n"
+            found = next((i["ID"] for i in self.images if tag in i["tags"]), None)
+            return (0, found + "\n") if found else (1, "Error: No such image: " + tag)
         if argv[:3] == ["docker", "ps", "-a"]:
             self.calls.append(list(argv))
             return (self.ps_rc, "\n".join(self.containers_all)) if not self.ps_rc else (self.ps_rc, "TimeoutExpired")
-        if argv[:4] == ["docker", "system", "df", "-v"]:
+        if argv[:4] == ["docker", "system", "df", "-v"] and "{{json .BuildCache}}" not in argv:
             self.calls.append(list(argv))
             rows = [{"Repository": i["tags"][0].split(":")[0], "Tag": i["tags"][0].split(":")[1], "ID": i["ID"],
                      "CreatedAt": i["CreatedAt"], "Containers": i["Containers"], "UniqueSize": i["UniqueSize"]}
@@ -303,10 +319,13 @@ def disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock) -> Any:
     return shm, runner, host
 
 
-def _made(path: Path, size: int = 1000, folder: bool = True) -> Path:
+def _made(path: Path, size: int = 1000, folder: bool = True, marked: bool = True) -> Path:
+    """A folder as its creator leaves it (day 37: with helper.CLEAN_MARKER unless ``marked`` is False), or a file."""
     if folder:
         path.mkdir(parents=True)
         (path / "evidence.txt").write_bytes(b"x" * size)
+        if marked:
+            (path / helper.CLEAN_MARKER).write_text(helper.marker_text(os.stat(path)))
     else:
         path.write_bytes(b"x" * size)
     return path
@@ -322,7 +341,7 @@ def test_only_stale_folders_of_the_fixed_kinds_are_planned(disk: Any, clock: Clo
     _aged(fresh_gate / "new.txt", 1 / 24, clock)
     browser = _made(shm / "cs-sheet-browser-AbCdEf")
     _aged(browser, 5, clock)
-    pytest_out = _made(shm / "t3-xyz-pytest.txt", folder=False)
+    pytest_out = _made(shm / "t3-xyz-pytest.txt", folder=False)  # day 37: a loose file carries no marker: never
     _aged(pytest_out, 4, clock)
     other = _made(shm / "release-123456")  # not a kind Clean up knows: never, however old
     _aged(other, 30, clock)
@@ -334,8 +353,7 @@ def test_only_stale_folders_of_the_fixed_kinds_are_planned(disk: Any, clock: Clo
     _aged(live, 3, clock)
     runner.containers_all = ["clearstream-sbx-livebox-qbit", "clearstream-app"]
     planned = sorted(p.name for p, _ in host._stale_folders())
-    assert planned == ["clearstream-promises-20261201T010101", "cs-sheet-browser-AbCdEf", "oldbox",
-                       "t3-xyz-pytest.txt"]
+    assert planned == ["clearstream-promises-20261201T010101", "cs-sheet-browser-AbCdEf", "oldbox"]
 
 
 def test_a_folder_a_process_sits_in_is_left_alone(disk: Any, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:

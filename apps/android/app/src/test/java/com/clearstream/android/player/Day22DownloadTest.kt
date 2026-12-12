@@ -43,7 +43,7 @@ class Day22DownloadTest {
     @Test fun theWaitWordsSayWhatTheNasSays() {
         val start = "Still downloading. You can watch up to 4:27."
         val end = " It goes on by itself once more has downloaded."
-        assertEquals("$start Your NAS is slow to answer right now.$end", EventEdge.waitWords(267.0, Downloading(0.3, 267.0, 0.0, false), unknown = true))
+        assertEquals("$start Your library is slow to answer right now.$end", EventEdge.waitWords(267.0, Downloading(0.3, 267.0, 0.0, false), unknown = true))
         assertEquals("$start The next part is still on its way.$end", EventEdge.waitWords(267.0, Downloading(0.3, 267.0, 850_000.0, false)))
         assertEquals("a slow piece holds the start while pieces land", "$start The next part is still on its way.$end",
             EventEdge.waitWords(267.0, Downloading(0.3, 267.0, 0.0, true)))

@@ -89,10 +89,11 @@ def test_pt60_a_members_magnet_named_like_someone_elses_pack_is_refused_as_the_u
     added = len(fake_qbit.added)
     r = _magnet(rowan, MEMBERS, PACK)
     assert (r.status_code, r.json()["detail"]) == (409, REFUSED), "was 201 joined:false"
-    # qBittorrent keeps the last dn (validate_magnet reads the first), "+" may be a space, and a name with "/" can't
-    # be told apart: all refused.
+    # "+" may be a space, and a name with "/" can't be told apart: all refused. (A second dn is no longer a way in: day 32
+    # qBittorrent is sent a rebuilt magnet with the first dn only, so only that one is a name; tests/test_d32_cycle32_pentest.)
     (media_root / "Some Show S01").mkdir()
-    for names in (("Harmless.Name", PACK), ("Some+Show+S01",), ("Some%20Show%20S01",), (f"{PACK}%2Fx.mp4",), ("..",)):
+    (media_root / "Some Show S01" / "e01.mp4").write_bytes(b"\0")  # day 37: an empty folder is nothing to land on
+    for names in (("Some+Show+S01",), ("Some%20Show%20S01",), (f"{PACK}%2Fx.mp4",), ("..",)):
         assert _magnet(rowan, MEMBERS, *names).status_code == 409, names
     # Another download that has no folder yet (a magnet still fetching its metadata) is a name taken too.
     _put(fake_qbit, "e" * 40, "Not.On.Disk.Yet", state="metaDL")

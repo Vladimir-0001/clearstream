@@ -16,8 +16,8 @@ const NOTHING = { local: [], downloads: [], downloads_error: null, indexing: fal
 
 // ---------------------------------------------------------------- area 15: words that agree
 
-test('area 15: no user-facing "Follow" left in app.js or settings.js (the button says "Auto-get")', () => {
-  for (const file of ['app/static/app.js', 'app/static/settings.js']) {
+test('area 15: no user-facing "Follow" left in app.js, settings.js or system.js (the button says "Auto-get")', () => {
+  for (const file of ['app/static/app.js', 'app/static/settings.js', 'app/static/system.js', 'app/static/completion.js']) { // day 37: Settings' page; Get missing episodes
     // Code only: whole-line comments and " // " tails go first (they quote the old words on purpose).
     const code = fs.readFileSync(file, 'utf8').split('\n').map((l) => l.replace(/^\s*\/\/.*$/, '').replace(/\s\/\/\s.*$/, '')).join('\n');
     const strings = code.match(/(["`])(?:(?!\1)[^\\\n]|\\.)*\1/g) ?? [];
@@ -173,9 +173,9 @@ const openPicker = async () => {
   while (!document.querySelector('#avatar-pick').contains(document.activeElement)) await new Promise((r) => requestAnimationFrame(r));
 };
 
-test('area 17: faces at least 40 px on a desktop and 44 px on a phone; one checked before a first pick; a pick says "Picture saved"', { skip }, async () => {
-  for (const [viewport, mobile, least, row] of [[{ width: 1280, height: 800 }, false, 40, 8], [{ width: 390, height: 844 }, true, 44, 8],
-    [{ width: 375, height: 667 }, true, 44, 6]]) {
+test('area 17: icons at least 40 px on desktop and 44 px on phone; icon + color checked before first pick; a pick says "Picture saved"', { skip }, async () => {
+  for (const [viewport, mobile, least, row] of [[{ width: 1280, height: 800 }, false, 40, 6], [{ width: 390, height: 844 }, true, 44, 6],
+    [{ width: 375, height: 667 }, true, 44, 4]]) {
     let saved = null;
     const b = await launch({ viewport, mobile, answers: { '/api/auth/session': () => ({ ...ME, avatar: saved }),
       '/api/auth/avatar': (req) => { saved = req.body.avatar; return { ...ME, avatar: saved }; } } });
@@ -184,51 +184,68 @@ test('area 17: faces at least 40 px on a desktop and 44 px on a phone; one check
       await b.waitFor(() => !!document.querySelector('#menu-avatar .av'), { what: 'the picture' });
       await b.evaluate(openPicker);
       const grid = await b.evaluate(() => {
-        const faces = [...document.querySelectorAll('#avatar-pick [role=radio]')], r = faces[0].getBoundingClientRect();
+        const faces = [...document.querySelectorAll('#avatar-pick .avatar-faces [role=radio]')], r = faces[0].getBoundingClientRect();
+        const colors = [...document.querySelectorAll('#avatar-pick .avatar-colors [role=radio]')];
         const menu = document.querySelector('#account-menu').getBoundingClientRect();
-        return { w: r.width, h: r.height, checked: faces.filter((f) => f.getAttribute('aria-checked') === 'true').length, inside: menu.right <= innerWidth && menu.left >= 0,
-          right: Math.max(...faces.map((f) => f.getBoundingClientRect().right)) <= menu.right };
+        return {
+          w: r.width, h: r.height,
+          checkedFaces: faces.filter((f) => f.getAttribute('aria-checked') === 'true').length,
+          checkedColors: colors.filter((c) => c.getAttribute('aria-checked') === 'true').length,
+          inside: menu.right <= innerWidth && menu.left >= 0,
+          right: Math.max(...[...faces, ...colors].map((f) => f.getBoundingClientRect().right)) <= menu.right,
+        };
       });
       assert.ok(grid.w >= least && grid.h >= least, `${viewport.width}: ${grid.w}x${grid.h} (before: 25 px on a desktop, 38 px on a phone)`);
-      assert.equal(grid.checked, 1, 'before: none checked until the first pick');
-      assert.ok(grid.inside && grid.right, 'the menu and its faces stay on the screen');
-      // The arrows go down one row (8 faces, 6 on a phone under 390 px wide): the same face, one colour group on.
-      const at = await b.evaluate(() => [...document.querySelectorAll('#avatar-pick button')].indexOf(document.activeElement));
+      assert.equal(grid.checkedFaces, 1, 'one icon checked before first pick');
+      assert.equal(grid.checkedColors, 1, 'one color checked before first pick');
+      assert.ok(grid.inside && grid.right, 'the menu and its picker stay on the screen');
+      // The arrows go down one row (6 icons a row, 4 on a phone under 390 px wide).
+      const at = await b.evaluate(() => [...document.querySelectorAll('#avatar-pick .avatar-faces button')].indexOf(document.activeElement));
       await b.key('ArrowDown');
-      assert.equal(await b.evaluate(() => [...document.querySelectorAll('#avatar-pick button')].indexOf(document.activeElement)), at + row);
-      await b.evaluate(() => document.querySelector('#avatar-pick [aria-label="Teal, laughing"]').click());
+      assert.equal(await b.evaluate(() => [...document.querySelectorAll('#avatar-pick .avatar-faces button')].indexOf(document.activeElement)), at + row);
+      await b.evaluate(() => document.querySelector('#avatar-pick .avatar-faces [aria-label="Rocket"]').click());
       await b.waitFor(() => document.querySelector('#avatar-saved')?.textContent === 'Picture saved', { what: 'before: no word after a pick' });
       assert.equal(await b.evaluate(() => document.querySelector('#avatar-saved').getAttribute('role')), 'status');
-      assert.equal(saved, '1:175');
+      await b.evaluate(() => document.querySelector('#avatar-pick .avatar-colors [aria-label="Teal"]').click());
+      await b.waitFor(() => document.querySelector('#menu-avatar .av')?.style.getPropertyValue('--hue') === '175', { what: 'color saved' });
+      assert.equal(saved, '6:175');
     } finally {
       await b.close();
     }
   }
 });
 
-test('area 17: before a first pick, the checked face is the nearest one to the picture shown', { skip }, async () => {
+test('area 17: before a first pick, the checked icon and color match the picture shown', { skip }, async () => {
   const b = await launch({ answers: { '/api/auth/session': ME } });
   try {
     await b.open('#/home');
     await b.waitFor(() => !!document.querySelector('#menu-avatar .av'), { what: 'the picture' });
     await b.evaluate(openPicker);
     const got = await b.evaluate(() => {
-      const av = document.querySelector('#menu-avatar .av'), on = document.querySelector('#avatar-pick [aria-checked=true] .av');
-      return { face: av.querySelector('use').getAttribute('href'), hue: +av.style.getPropertyValue('--hue'),
-        onFace: on.querySelector('use').getAttribute('href'), onHue: +on.style.getPropertyValue('--hue'), focused: document.activeElement.contains(on) };
+      const av = document.querySelector('#menu-avatar .av');
+      const onFaceBtn = document.querySelector('#avatar-pick .avatar-faces [aria-checked=true]');
+      const onColorBtn = document.querySelector('#avatar-pick .avatar-colors [aria-checked=true]');
+      return {
+        face: av.querySelector('use').getAttribute('href'),
+        hue: +av.style.getPropertyValue('--hue'),
+        onFace: onFaceBtn.querySelector('use').getAttribute('href'),
+        onHue: +onColorBtn.style.getPropertyValue('--hue'),
+        focused: document.activeElement === onFaceBtn,
+      };
     });
     const ring = (a, b) => Math.min(Math.abs(a - b), 360 - Math.abs(a - b));
     const nearest = Math.min(...[0, 28, 50, 130, 175, 215, 270, 320].map((x) => ring(x, got.hue)));
     assert.equal(got.onFace, got.face, 'the same face');
     assert.equal(ring(got.onHue, got.hue), nearest, JSON.stringify(got));
-    assert.ok(got.focused, 'and it has the focus');
+    assert.ok(got.focused, 'and the checked icon has the focus');
   } finally {
     await b.close();
   }
 });
 
 test('area 17: "Someone else…" is a plain "+", like no account\'s picture', { skip }, async () => {
-  const b = await launch({ answers: { '/api/auth/session': ME }, storage: { 'clearstream.accounts': JSON.stringify(['sbx-member', 'ana']) } });
+  // Day 32: the tiles are the server's (the session answer's `accounts`), not a localStorage list.
+  const b = await launch({ answers: { '/api/auth/session': { ...ME, accounts: [{ username: 'ana', avatar: null, asks: false }] } } });
   try {
     await b.open('#/home');
     const tiles = await b.waitFor(() => {

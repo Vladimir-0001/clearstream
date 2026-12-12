@@ -191,6 +191,7 @@ def test_editorial_fallback_answers_by_its_deadline_while_title_lookups_hang(tmp
 
 def test_editorial_fallback_remembers_failed_lookups_for_a_minute(tmp_path, monkeypatch):
     monkeypatch.setattr(entertainment, "EDITORIAL_SECONDS", 60)  # not the deadline's test: a loaded host is slow
+    monkeypatch.setattr(entertainment, "CACHE_WRITE_WAIT", PATIENT)  # wait for the 3 good titles' cache writes under load
     db = database(tmp_path)
     lookups: list[str] = []
 
@@ -206,11 +207,14 @@ def test_editorial_fallback_remembers_failed_lookups_for_a_minute(tmp_path, monk
         first = await catalog.browse("movie", "", "", 0)
         assert [t["id"] for t in first["items"]] == MOVIES[:3]
         assert sorted(lookups) == sorted(f"/meta/movie/{i}.json" for i in MOVIES)  # each asked once
-        started = time.monotonic()
-        second = await catalog.browse("movie", "", "", 0)
-        assert time.monotonic() - started < 0.5
+        # Day 35 (#479 CI): `second` still checks SQLite cache via to_thread for every failed title, which crossed a
+        # 0.5 s wall-clock bound under parallel CI load. Failure memory is asserted directly: zero lookups, all failed
+        # paths recorded for BROWSE_RETRY, and no lingering editorial jobs.
+        second = await asyncio.wait_for(catalog.browse("movie", "", "", 0), PATIENT)
         assert [t["id"] for t in second["items"]] == MOVIES[:3]
         assert len(lookups) == len(MOVIES)  # the failures are remembered: none asked again
+        assert set(catalog._detail_failed) == {f"/meta/movie/{i}.json" for i in MOVIES[3:]}
+        assert entertainment.BROWSE_RETRY == 60 and not catalog._editorial_jobs
         catalog._detail_failed = {p: 0.0 for p in catalog._detail_failed}  # BROWSE_RETRY later
         await catalog.browse("movie", "", "", 0)
         assert len(lookups) == 2 * len(MOVIES) - 3  # the failed ones asked again; the cached three not
