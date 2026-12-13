@@ -551,8 +551,8 @@ private fun CacheLabel(state: PlayerState, modifier: Modifier) {
 
 @Composable
 private fun RoundIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, size: Int, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Focusable(onClick = onClick, shape = CircleShape, modifier = modifier, lift = 1.12f) { focused ->
-        Box(Modifier.size(size.dp).background(if (focused) Brand.Text else Color(0x55000000), CircleShape), contentAlignment = Alignment.Center) {
+    Focusable(onClick = onClick, shape = CircleShape, modifier = modifier, lift = 1.08f) { focused ->
+        Box(Modifier.size(size.dp).background(if (focused) Brand.Aqua else Color(0xA6060E18), CircleShape), contentAlignment = Alignment.Center) {
             Icon(icon, label, tint = if (focused) Brand.Ink else Brand.Text, modifier = Modifier.size((size * 0.6f).dp))
         }
     }

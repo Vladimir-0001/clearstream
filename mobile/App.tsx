@@ -1,3 +1,4 @@
+import { palette } from "./src/palette";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -9,6 +10,7 @@ import {
   Linking,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -510,13 +512,17 @@ function Shell({
         />
         {loading && !error && (
           <View style={s.loading} pointerEvents="none">
-            <ActivityIndicator color="#71e7cf" />
+            <ActivityIndicator color={palette.accent} />
             <Text style={s.loadingText}>Loading…</Text>
           </View>
         )}
         {error && (
-          <View style={s.error}>
-            <Ionicons name="cloud-offline-outline" size={44} color="#71e7cf" />
+          <ScrollView style={s.error} contentContainerStyle={s.errorContent}>
+            <Ionicons
+              name="cloud-offline-outline"
+              size={44}
+              color={palette.accent}
+            />
             <Text style={s.errorTitle}>{down.title}</Text>
             {down.text && <Text style={s.errorText}>{down.text}</Text>}
             <Pressable
@@ -542,7 +548,7 @@ function Shell({
                 <Text style={s.secondaryText}>Open {down.switchTo.name}</Text>
               </Pressable>
             )}
-          </View>
+          </ScrollView>
         )}
       </KeyboardAvoidingView>
       <TabBar
@@ -643,26 +649,40 @@ const s = StyleSheet.create({
     flexDirection: "row",
     gap: 10,
     justifyContent: "center",
-    backgroundColor: "#151b27",
+    backgroundColor: palette.raised,
   },
-  loadingText: { color: "#c3cbd9", fontSize: 13 },
+  loadingText: { color: palette.secondary, fontSize: 13 },
   error: {
     ...StyleSheet.absoluteFill,
     backgroundColor: BG,
+  },
+  errorContent: {
+    flexGrow: 1,
     alignItems: "center",
     justifyContent: "center",
     padding: 32,
     gap: 18,
   },
-  errorTitle: { color: "#f4f6fa", fontSize: 23, fontWeight: "600" },
-  errorText: { color: "#a9b0c1", textAlign: "center", lineHeight: 24 },
+  errorTitle: {
+    color: palette.text,
+    fontSize: 24,
+    textAlign: "center",
+    fontWeight: "700",
+  },
+  errorText: { color: palette.secondary, textAlign: "center", lineHeight: 24 },
   retry: {
-    backgroundColor: "#71e7cf",
+    backgroundColor: palette.accent,
     paddingVertical: 14,
     paddingHorizontal: 26,
-    borderRadius: 24,
+    borderRadius: 12,
   },
-  retryText: { color: "#09271f", fontWeight: "700" },
-  secondary: { paddingVertical: 12, paddingHorizontal: 22 },
-  secondaryText: { color: "#a9b0c1", fontWeight: "600" },
+  retryText: { color: palette.onAccent, fontWeight: "700" },
+  secondary: {
+    minHeight: 44,
+    paddingVertical: 12,
+    paddingHorizontal: 22,
+    backgroundColor: palette.raised,
+    borderRadius: 12,
+  },
+  secondaryText: { color: palette.secondary, fontWeight: "600" },
 });

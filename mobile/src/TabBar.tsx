@@ -1,3 +1,4 @@
+import { palette } from "./palette";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AccessibilityInfo,
@@ -227,7 +228,11 @@ export function TabBar({
             onPress={() => onSelect(tab.route)}
             style={({ pressed }) => [s.tab, pressed && s.pressed]}
           >
-            <Icon prims={tab.prims} color={color} selected={on} />
+            <Icon
+              prims={tab.prims}
+              color={on ? palette.accent : color}
+              selected={on}
+            />
             <Text
               numberOfLines={1}
               maxFontSizeMultiplier={1.15}

@@ -208,7 +208,7 @@ sub showButtonFocus()
     for i = 0 to m.buttons.Count() - 1
         b = m.buttons[i]
         on = (m.zone = "buttons" and i = m.buttonIndex)
-        b.pill.color = iif(on, "0x5eead4FF", "0x2a2a36FF")
+        b.pill.color = iif(on, "0x5eead4FF", "0x27394cFF")
         b.label.color = iif(on, "0x0b0b0fFF", "0xF0F0F4FF")
     end for
 end sub

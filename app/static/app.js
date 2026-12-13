@@ -1967,7 +1967,10 @@ function shelf(label, cards, href, { wide = false } = {}) {
   const next = h("button", { class: "rail-nav next", type: "button", "aria-label": `Scroll ${label} forward`, tabindex: "-1" }, icon("chevron-right"));
   prev.hidden = next.hidden = true;
   watchRailEnds(rail, prev, next);
-  const page = (dir) => rail.scrollBy({ left: dir * rail.clientWidth * 0.85, behavior: "smooth" });
+  const page = (dir) => rail.scrollBy({
+    left: dir * rail.clientWidth * 0.85,
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+  });
   prev.addEventListener("click", () => page(-1));
   next.addEventListener("click", () => page(1));
   railKeys(rail);
@@ -1978,9 +1981,11 @@ function shelf(label, cards, href, { wide = false } = {}) {
       "div",
       { class: "shelf-head" },
       h("h2", {}, label),
-      href ? h("a", { class: "shelf-link", href }, "See all", icon("chevron-right")) : null,
+      h("div", { class: "shelf-tools" },
+        href ? h("a", { class: "shelf-link", href, "aria-label": `See all: ${label}` }, "See all", icon("chevron-right")) : null,
+        prev, next),
     ),
-    h("div", { class: "rail-wrap" }, prev, rail, next),
+    h("div", { class: "rail-wrap" }, rail),
   );
 }
 
@@ -7430,7 +7435,7 @@ function continuitySurface(entry, refresh) {
   const thumbUrl = item.kind === "video" ? `/api/media/${item.id}/thumbnail?v=${encodeURIComponent(item.mtime)}` : d.backdrop;
   const bar = h("span");
   bar.style.width = `${pct}%`;
-  const resumeBtn = h("button", { class: "btn btn-primary btn-sm continuity-play", type: "button", "aria-label": label, dataset: { base: label } }, icon("play"), "Resume");
+  const resumeBtn = h("button", { class: "btn btn-primary btn-sm continuity-play", type: "button", "aria-label": label, dataset: { base: label } }, icon("play"), h("span", {}, "Resume"));
   resumeBtn.addEventListener("click", () => openPlayer(item, resumeBtn, null, { known: d }));
   const hideBtn = h("button", { class: "icon-btn continuity-hide", type: "button", "aria-label": "Dismiss", title: "Hide for now" }, icon("x"));
   hideBtn.addEventListener("click", () => {

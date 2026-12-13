@@ -21,25 +21,25 @@
       <Label id="loadingTitle" translation="[0,430]" width="1920" horizAlign="center" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
       <Label id="loadingSub" translation="[0,520]" width="1920" horizAlign="center" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
       <BusySpinner id="spinner" translation="[912,600]" spinInterval="1" />
-      <Label id="loadingStatus" translation="[260,720]" width="1400" horizAlign="center" color="0xC0C0CAFF" font="font:SmallSystemFont" wrap="true" />
+      <Label id="loadingStatus" translation="[260,720]" width="1400" horizAlign="center" color="0xC2CBD7FF" font="font:SmallSystemFont" wrap="true" />
     </Group>
     <Group id="tracks" visible="false">
-      <Rectangle translation="[1260,0]" width="660" height="1080" color="0x0b0b0fE6" />
+      <Rectangle translation="[1260,0]" width="660" height="1080" color="0x10141bF5" />
       <Label translation="[1320,90]" text="Audio and subtitles" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" />
       <LabelList id="trackList" translation="[1320,170]" itemSize="[540,64]" numRows="12" color="0xD0D0D8FF"
                  focusedColor="0x0b0b0fFF" focusBitmapBlendColor="0x5eead4FF" font="font:SmallSystemFont" focusedFont="font:SmallBoldSystemFont" />
     </Group>
     <Group id="next" visible="false" translation="[1180,760]">
-      <Rectangle width="680" height="230" color="0x0b0b0fE6" />
+      <Rectangle width="680" height="230" color="0x10141bF5" />
       <Rectangle width="680" height="6" color="0x5eead4FF" />
       <Label id="nextTitle" translation="[32,30]" width="616" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" />
-      <Label id="nextName" translation="[32,82]" width="616" color="0xC0C0CAFF" font="font:SmallSystemFont" />
+      <Label id="nextName" translation="[32,82]" width="616" color="0xC2CBD7FF" font="font:SmallSystemFont" />
       <Label id="nextHint" translation="[32,150]" width="616" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
     </Group>
     <!-- This start stopped another screen of the account (day 3): the server's words for 12 s once it plays. Day 6:
          also "This copy's sound couldn't be read" (or another soundtrack plays) for 10 s (soundDue). -->
     <Group id="notice" visible="false" translation="[260,60]">
-      <Rectangle id="noticeBack" width="1400" height="110" color="0x0b0b0fE6" />
+      <Rectangle id="noticeBack" width="1400" height="110" color="0x10141bF5" />
       <Label id="noticeText" translation="[32,18]" width="1336" height="74" vertAlign="center" color="0xFFFFFFFF" font="font:SmallSystemFont" wrap="true" />
     </Group>
     <Timer id="retryTimer" duration="2" />

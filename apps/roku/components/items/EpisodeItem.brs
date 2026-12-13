@@ -15,7 +15,7 @@ sub onContent()
     m.name.text = e.episode.ToStr() + ".  " + e.title
     m.overview.text = e.overview
     ready = e.mediaId <> invalid
-    m.name.color = iif(ready, "0xF0F0F4FF", "0x7A7A86FF")
+    m.name.color = iif(ready, "0xF0F0F4FF", "0xA6B3C5FF")
     m.state.text = e.stateText
     show = ready and e.duration > 0 and e.position > 5
     m.bar.visible = show
@@ -31,7 +31,7 @@ sub onFocus()
     f = m.top.focusPercent
     if not m.top.listHasFocus then f = 0
     m.edge.opacity = f
-    m.bg.color = iif(f > 0.5, "0x2a2a36FF", "0x1c1c24FF")
+    m.bg.color = iif(f > 0.5, "0x27394cFF", "0x171e28FF")
 end sub
 
 function iif(condition as boolean, a as dynamic, b as dynamic) as dynamic

@@ -75,8 +75,8 @@ sub show()
     for i = 0 to m.rows.Count() - 1
         row = m.rows[i]
         on = (i = m.index)
-        row.bg.color = iif(on, "0x5eead4FF", "0x1c1c24FF")
-        row.title.color = iif(on, "0x0b0b0fFF", "0x9A9AA6FF")
+        row.bg.color = iif(on, "0x5eead4FF", "0x171e28FF")
+        row.title.color = iif(on, "0x0b0b0fFF", "0xA6B3C5FF")
         row.valueLabel.color = iif(on, "0x0b0b0fFF", "0xF0F0F4FF")
         row.title.text = row.label
         if row.id = "submit" then

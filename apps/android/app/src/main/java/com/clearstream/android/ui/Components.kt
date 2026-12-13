@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,7 +71,7 @@ import com.clearstream.android.R
 fun Focusable(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(10.dp),
+    shape: Shape = RoundedCornerShape(12.dp),
     onLongClick: (() -> Unit)? = null,
     lift: Float = 1.06f,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
@@ -163,10 +164,11 @@ fun CsButton(
     enabled: Boolean = true,
 ) {
     val tv = LocalTv.current
-    Focusable(onClick = { if (enabled) onClick() }, modifier = modifier, shape = RoundedCornerShape(8.dp), lift = 1.05f) { focused ->
+    Focusable(onClick = { if (enabled) onClick() }, modifier = modifier, shape = RoundedCornerShape(12.dp), lift = 1.04f) { focused ->
         val (surface, color) = buttonColors(primary, focused, enabled)
         Row(
             Modifier
+                .heightIn(min = if (tv) 48.dp else 44.dp)
                 .background(surface?.let { Brush.linearGradient(listOf(it, it)) } ?: Brand.Gradient)
                 .padding(horizontal = if (tv) 22.dp else 16.dp, vertical = if (tv) 12.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -203,8 +205,9 @@ fun Wordmark(modifier: Modifier = Modifier, height: Dp = 18.dp) {
 
 @Composable
 fun Artwork(url: String?, fallback: String, modifier: Modifier = Modifier, alternate: String? = null) {
-    Box(modifier.background(Brand.Raised), contentAlignment = Alignment.Center) {
-        Text(fallback, color = Brand.Muted, textAlign = TextAlign.Center, fontSize = 13.sp, maxLines = 3,
+    Box(modifier.background(Brand.Poster), contentAlignment = Alignment.Center) {
+        Text(fallback, color = Brand.Text, textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold,
+            fontSize = if (LocalTv.current) 16.sp else 14.sp, maxLines = 3,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(8.dp))
         var failed by remember(url) { mutableStateOf(false) }
         val shown = if (failed) alternate else url ?: alternate
@@ -219,8 +222,8 @@ else androidx.core.text.HtmlCompat.fromHtml(this, androidx.core.text.HtmlCompat.
 
 @Composable
 fun ProgressLine(fraction: Float, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxWidth().height(4.dp).background(Color(0x66FFFFFF))) {
-        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(4.dp).background(Brand.Gradient))
+    Box(modifier.fillMaxWidth().height(5.dp).background(Color(0xB309111C))) {
+        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(5.dp).background(Brand.Gradient))
     }
 }
 
@@ -235,8 +238,9 @@ fun PosterCard(title: String, caption: String?, image: String?, onClick: () -> U
             if (progress != null && progress > 0f) ProgressLine(progress, Modifier.align(Alignment.BottomCenter))
         }
         Spacer(Modifier.height(6.dp))
-        Text(title, color = Brand.Text, fontSize = if (tv) 15.sp else 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (caption != null) Text(caption, color = Brand.Muted, fontSize = if (tv) 13.sp else 12.sp, maxLines = 1)
+        Text(title, color = Brand.Text, fontWeight = FontWeight.SemiBold, fontSize = if (tv) 16.sp else 14.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (caption != null) Text(caption, color = Brand.Muted, fontSize = if (tv) 13.sp else 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -253,7 +257,8 @@ fun WideCard(title: String, caption: String?, image: String?, progress: Float, o
             if (progress > 0f) ProgressLine(progress, Modifier.align(Alignment.BottomCenter))
         }
         Spacer(Modifier.height(6.dp))
-        Text(title, color = Brand.Text, fontSize = if (tv) 15.sp else 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(title, color = Brand.Text, fontWeight = FontWeight.SemiBold, fontSize = if (tv) 16.sp else 14.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (caption != null) Text(caption, color = Brand.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         // Day 17: a next-up card's where and how (HomeTab.nextUpNote), up to two lines.
         if (!note.isNullOrBlank()) Text(note, color = Brand.Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
