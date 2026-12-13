@@ -10,12 +10,12 @@
   </interface>
   <script type="text/brightscript" uri="EpisodeItem.brs" />
   <children>
-    <Rectangle id="bg" width="1400" height="104" color="0x1c1c24FF" />
+    <Rectangle id="bg" width="1400" height="104" color="0x171e28FF" />
     <Rectangle id="edge" width="6" height="104" color="0x5eead4FF" opacity="0" />
     <Label id="name" translation="[28,12]" width="1060" color="0xF0F0F4FF" font="font:SmallBoldSystemFont" />
-    <Label id="state" translation="[1100,12]" width="270" horizAlign="right" color="0x9A9AA6FF" font="font:SmallestSystemFont" />
-    <Label id="overview" translation="[28,56]" width="1340" color="0xA8A8B4FF" font="font:SmallestSystemFont" />
-    <Rectangle id="barTrack" translation="[28,96]" width="1340" height="4" color="0x3a3a44FF" visible="false" />
+    <Label id="state" translation="[1100,12]" width="270" horizAlign="right" color="0xA6B3C5FF" font="font:SmallestSystemFont" />
+    <Label id="overview" translation="[28,56]" width="1340" color="0xC2CBD7FF" font="font:SmallestSystemFont" />
+    <Rectangle id="barTrack" translation="[28,96]" width="1340" height="4" color="0x405168FF" visible="false" />
     <Rectangle id="bar" translation="[28,96]" width="0" height="4" color="0x38bdf8FF" visible="false" />
   </children>
 </component>

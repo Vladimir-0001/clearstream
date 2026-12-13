@@ -14,7 +14,7 @@
     <Poster uri="pkg:/images/wordmark.png" translation="[96,56]" width="228" height="30" />
     <Label translation="[96,120]" text="Search" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" />
     <MiniKeyboard id="keyboard" translation="[80,220]" />
-    <Label id="status" translation="[760,240]" width="1060" color="0xB0B0BAFF" font="font:SmallSystemFont" wrap="true"
+    <Label id="status" translation="[760,240]" width="1060" color="0xC2CBD7FF" font="font:SmallSystemFont" wrap="true"
            text="Type a title. Results from your library come first." />
     <RowList id="results" translation="[760,220]" itemComponentName="PosterItem" numRows="2"
              itemSize="[1100,430]" rowItemSize="[[180,334]]" rowItemSpacing="[[24,0]]" itemSpacing="[0,20]" showRowLabel="[true]"

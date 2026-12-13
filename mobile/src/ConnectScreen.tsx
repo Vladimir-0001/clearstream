@@ -1,6 +1,7 @@
 // "Connect to your Clearstream" (README "Connect the app to your server"): the first screen of a build with no preset
 // server, and Servers → Add a server. Type the address or scan the code in Clearstream's Settings → Devices → Connect
 // your phone; the app checks it's a Clearstream (src/servers.ts checkServer) before saving it.
+import { palette } from "./palette";
 import React, { useState } from "react";
 import {
   ActivityIndicator,
@@ -8,6 +9,7 @@ import {
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -70,67 +72,75 @@ export function ConnectScreen({
   return (
     <SafeAreaView style={s.root}>
       <KeyboardAvoidingView
-        style={s.body}
+        style={s.root}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
-        <Ionicons name="tv-outline" size={40} color="#71e7cf" />
-        <Text accessibilityRole="header" style={s.title}>
-          {CONNECT_WORDS.title}
-        </Text>
-        <Text style={s.text}>{CONNECT_WORDS.text}</Text>
-        <TextInput
-          accessibilityLabel="Server address"
-          value={address}
-          onChangeText={(t) => {
-            setAddress(t);
-            setProblem(null);
-          }}
-          onSubmitEditing={() => connect(address)}
-          placeholder={CONNECT_WORDS.placeholder}
-          placeholderTextColor="#5d6270"
-          autoCapitalize="none"
-          autoCorrect={false}
-          keyboardType="url"
-          textContentType="URL"
-          returnKeyType="go"
-          editable={!busy}
-          style={s.input}
-        />
-        {problem && (
-          <Text accessibilityRole="alert" style={s.problem}>
-            {problem}
-          </Text>
-        )}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ disabled: busy || !address.trim() }}
-          disabled={busy || !address.trim()}
-          onPress={() => connect(address)}
-          style={[s.primary, (busy || !address.trim()) && s.dim]}
+        <ScrollView
+          contentContainerStyle={s.body}
+          keyboardShouldPersistTaps="handled"
         >
-          {busy && <ActivityIndicator color="#09271f" />}
-          <Text style={s.primaryText}>
-            {busy ? CONNECT_WORDS.checking : CONNECT_WORDS.connect}
+          <View style={s.emblem}>
+            <Ionicons name="tv-outline" size={30} color={palette.accent} />
+          </View>
+          <Text accessibilityRole="header" style={s.title}>
+            {CONNECT_WORDS.title}
           </Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          disabled={busy}
-          onPress={scan}
-          style={s.secondary}
-        >
-          <Ionicons name="qr-code-outline" size={20} color="#e9eef7" />
-          <Text style={s.secondaryText}>{CONNECT_WORDS.scan}</Text>
-        </Pressable>
-        {onCancel && (
+          <Text style={s.text}>{CONNECT_WORDS.text}</Text>
+          <Text style={s.fieldLabel}>Server address</Text>
+          <TextInput
+            accessibilityLabel="Server address"
+            value={address}
+            onChangeText={(t) => {
+              setAddress(t);
+              setProblem(null);
+            }}
+            onSubmitEditing={() => connect(address)}
+            placeholder={CONNECT_WORDS.placeholder}
+            placeholderTextColor={palette.caption}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+            textContentType="URL"
+            returnKeyType="go"
+            editable={!busy}
+            style={s.input}
+          />
+          {problem && (
+            <Text accessibilityRole="alert" style={s.problem}>
+              {problem}
+            </Text>
+          )}
           <Pressable
             accessibilityRole="button"
-            onPress={onCancel}
-            style={s.cancel}
+            accessibilityState={{ disabled: busy || !address.trim() }}
+            disabled={busy || !address.trim()}
+            onPress={() => connect(address)}
+            style={[s.primary, (busy || !address.trim()) && s.dim]}
           >
-            <Text style={s.cancelText}>Cancel</Text>
+            {busy && <ActivityIndicator color={palette.onAccent} />}
+            <Text style={s.primaryText}>
+              {busy ? CONNECT_WORDS.checking : CONNECT_WORDS.connect}
+            </Text>
           </Pressable>
-        )}
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={scan}
+            style={s.secondary}
+          >
+            <Ionicons name="qr-code-outline" size={20} color={palette.text} />
+            <Text style={s.secondaryText}>{CONNECT_WORDS.scan}</Text>
+          </Pressable>
+          {onCancel && (
+            <Pressable
+              accessibilityRole="button"
+              onPress={onCancel}
+              style={s.cancel}
+            >
+              <Text style={s.cancelText}>Cancel</Text>
+            </Pressable>
+          )}
+        </ScrollView>
       </KeyboardAvoidingView>
       <Modal
         visible={scanning}
@@ -171,20 +181,45 @@ export function ConnectScreen({
 }
 
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#090909" },
-  body: { flex: 1, justifyContent: "center", padding: 28, gap: 14 },
-  title: { color: "#f4f6fa", fontSize: 26, fontWeight: "700" },
-  text: { color: "#a9b0c1", fontSize: 15, lineHeight: 22 },
+  root: { flex: 1, backgroundColor: palette.canvas },
+  body: {
+    flexGrow: 1,
+    justifyContent: "center",
+    padding: 24,
+    gap: 14,
+    width: "100%",
+    maxWidth: 480,
+    alignSelf: "center",
+  },
+  emblem: {
+    alignSelf: "flex-start",
+    padding: 14,
+    backgroundColor: palette.raised,
+    borderRadius: 18,
+  },
+  fieldLabel: {
+    color: palette.secondary,
+    fontWeight: "600",
+    marginTop: 12,
+    marginBottom: -6,
+  },
+  title: {
+    color: palette.text,
+    fontSize: 28,
+    fontWeight: "700",
+    letterSpacing: -0.7,
+  },
+  text: { color: palette.secondary, fontSize: 15, lineHeight: 22 },
   input: {
-    marginTop: 8,
-    height: 50,
+    minHeight: 50,
+    paddingVertical: 10,
     borderRadius: 12,
     paddingHorizontal: 14,
-    backgroundColor: "#191b20",
-    color: "#f4f6fa",
+    backgroundColor: palette.raised,
+    color: palette.text,
     fontSize: 16,
     borderWidth: 1,
-    borderColor: "#2a2e36",
+    borderColor: palette.line,
   },
   problem: { color: "#ff9b8f", fontSize: 14, lineHeight: 20 },
   primary: {
@@ -192,25 +227,27 @@ const s = StyleSheet.create({
     gap: 10,
     justifyContent: "center",
     alignItems: "center",
-    backgroundColor: "#71e7cf",
-    height: 50,
-    borderRadius: 25,
+    backgroundColor: palette.accent,
+    minHeight: 50,
+    paddingVertical: 12,
+    borderRadius: 12,
   },
-  primaryText: { color: "#09271f", fontWeight: "700", fontSize: 16 },
+  primaryText: { color: palette.onAccent, fontWeight: "700", fontSize: 16 },
   dim: { opacity: 0.5 },
   secondary: {
     flexDirection: "row",
     gap: 8,
     justifyContent: "center",
     alignItems: "center",
-    height: 48,
-    borderRadius: 24,
+    minHeight: 50,
+    paddingVertical: 12,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: "#2f343d",
+    borderColor: palette.line,
   },
-  secondaryText: { color: "#e9eef7", fontWeight: "600", fontSize: 15 },
-  cancel: { alignItems: "center", padding: 10 },
-  cancelText: { color: "#a9b0c1", fontWeight: "600" },
+  secondaryText: { color: palette.text, fontWeight: "600", fontSize: 15 },
+  cancel: { alignItems: "center", minHeight: 44, justifyContent: "center" },
+  cancelText: { color: palette.secondary, fontWeight: "600" },
   scanner: { flex: 1, backgroundColor: "#000" },
   scanFoot: {
     position: "absolute",
@@ -221,5 +258,5 @@ const s = StyleSheet.create({
     gap: 14,
     backgroundColor: "#000000b3",
   },
-  scanHint: { color: "#e9eef7", textAlign: "center", lineHeight: 21 },
+  scanHint: { color: palette.text, textAlign: "center", lineHeight: 21 },
 });

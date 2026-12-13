@@ -52,7 +52,9 @@ sub layoutBar()
         item = c.cs
         if item.duration <> invalid and item.duration > 0 and item.position > 0 then
             show = true
-            m.bar.width = m.top.width * item.position / item.duration
+            fraction = item.position / item.duration
+            if fraction > 1 then fraction = 1
+            m.bar.width = m.top.width * fraction
         end if
     end if
     m.bar.visible = show
@@ -63,5 +65,10 @@ sub onFocus()
     focused = m.top.focusPercent
     if m.top.rowListHasFocus = false and m.top.gridHasFocus = false then focused = 0
     m.frame.opacity = focused
+    if focused > 0.5 then
+        m.caption.color = "0x5eead4FF"
+    else
+        m.caption.color = "0xF5F5F7FF"
+    end if
     m.top.scale = [1 + 0.04 * focused, 1 + 0.04 * focused]
 end sub

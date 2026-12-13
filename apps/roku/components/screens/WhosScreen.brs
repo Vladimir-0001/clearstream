@@ -80,7 +80,7 @@ sub show()
         on = (i = m.index)
         n.circle.uri = iif(on, "pkg:/images/person_on.png", "pkg:/images/person.png")
         n.letter.color = iif(on, "0x0b0b0fFF", "0xF4F4F5FF")
-        n.name.color = iif(on, "0xFFFFFFFF", "0xA1A1AAFF")
+        n.name.color = iif(on, "0xFFFFFFFF", "0xA6B3C5FF")
     end for
 end sub
 

@@ -14,12 +14,12 @@
   <script type="text/brightscript" uri="PosterItem.brs" />
   <children>
     <Rectangle id="frame" color="0x5eead4FF" opacity="0" />
-    <Rectangle id="tile" color="0x1c1c24FF" />
+    <Rectangle id="tile" color="0x171e28FF" />
     <Label id="fallback" color="0xC8C8D0FF" font="font:SmallBoldSystemFont" horizAlign="center" vertAlign="center" wrap="true" />
     <Poster id="art" loadDisplayMode="scaleToZoom" />
-    <Rectangle id="barTrack" color="0x3a3a44FF" height="6" visible="false" />
+    <Rectangle id="barTrack" color="0x405168FF" height="6" visible="false" />
     <Rectangle id="bar" color="0x38bdf8FF" height="6" visible="false" />
-    <Label id="caption" color="0xE6E6EAFF" font="font:SmallestSystemFont" />
-    <Label id="caption2" color="0x9A9AA6FF" font="font:SmallestSystemFont" />
+    <Label id="caption" color="0xF5F5F7FF" font="font:SmallestBoldSystemFont" />
+    <Label id="caption2" color="0xA6B3C5FF" font="font:SmallestSystemFont" />
   </children>
 </component>

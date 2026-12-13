@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -77,7 +78,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 private fun field(): androidx.compose.material3.TextFieldColors = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = Brand.Aqua, unfocusedBorderColor = Brand.Raised, cursorColor = Brand.Aqua,
+    focusedBorderColor = Brand.Aqua, unfocusedBorderColor = Brand.Outline, cursorColor = Brand.Aqua,
     focusedLabelColor = Brand.Aqua, unfocusedLabelColor = Brand.Muted,
 )
 
@@ -111,10 +112,10 @@ fun SignInScreen(model: AppModel) {
     }
     val intro: @Composable () -> Unit = {
         Wordmark(height = if (tv) 30.dp else 24.dp)
-        Text("Sign in to your Clearstream", color = Brand.Text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Text("Sign in to your Clearstream", color = Brand.Text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         Text("Use the same address and account as the web app. You only do this once on this device.", color = Brand.Muted)
         phoneUrl?.let { url ->
-            Column(Modifier.fillMaxWidth().background(Brand.Surface).padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.fillMaxWidth().background(Brand.Surface, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Easier: sign in from your phone", color = Brand.Text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
                 Text("On a phone on the same Wi-Fi, open this address and type there:", color = Brand.Muted)
                 Text(url, color = Brand.Aqua, fontSize = 24.sp, fontWeight = FontWeight.Bold)
@@ -142,7 +143,7 @@ fun SignInScreen(model: AppModel) {
         if (error != null) Text(error!!, color = Brand.Bad)
         CsButton(if (busy) "Signing in…" else "Sign in", submit, icon = Icons.Filled.Login, primary = true)
     }
-    Box(Modifier.fillMaxSize().background(Brand.Ink).statusBarsPadding(), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(Brand.Backdrop).statusBarsPadding(), contentAlignment = Alignment.Center) {
         if (tv) {
             // 10-foot: the phone option on the left, the remote form on the right, all on one screen.
             Row(Modifier.widthIn(max = 1300.dp).padding(48.dp), horizontalArrangement = Arrangement.spacedBy(48.dp)) {
@@ -194,7 +195,7 @@ private fun HideBar(note: HomeTab.HideNote, undo: (HomeTab.Hidden) -> Unit, done
         if (undoFocused && refocus != null) refocus()
         done()
     }
-    Row(modifier.padding(16.dp).background(Brand.Raised, androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+    Row(modifier.padding(16.dp).background(Brand.Raised, RoundedCornerShape(12.dp))
         .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(note.words, color = Brand.Text, fontSize = 14.sp, modifier = Modifier.weight(1f, fill = false))

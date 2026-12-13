@@ -118,6 +118,7 @@ test('S4. the row arriving late moves neither the title nor Play, and fits a pho
   const b = await sheet(async () => { await held; return { available: true, account: true, asked: true, on: false, line: '', note: '' }; });
   try {
     await b.waitFor(() => document.querySelector('#title-dialog[open] .title-hero-content h1, #title-dialog[open] .title-hero-content h2'), { what: 'the title' });
+    await b.evaluate(() => document.fonts.ready.then(() => true));
     await wait(300);
     const where = () => b.evaluate(() => {
       const box = (s) => { const r = document.querySelector(s)?.getBoundingClientRect(); return r && [Math.round(r.top), Math.round(r.height)]; };
@@ -260,7 +261,7 @@ test('S10. the smart panels in Settings arrive, are off or fail without moving L
     off: { account: { on: false, asked: false, available: false }, admin: { enabled: false, per_night: 6 } },
     failed: { account: reply(500, { detail: 'no' }), admin: reply(500, { detail: 'no' }) },
   };
-  for (const width of [1280, 390]) {
+  for (const width of [1280, 390, 320]) {
     for (const [name, st] of Object.entries(states)) {
       let release;
       const held = new Promise((r) => { release = r; });

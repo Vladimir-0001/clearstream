@@ -2,8 +2,8 @@
    Chromium 53 safe: flexbox only (no grid, no flex gap, no clamp/min/max, no :focus-visible, no inset). */
 @font-face { font-family: "Inter"; src: url("../fonts/InterLatin.woff2") format("woff2"); font-weight: 100 900; }
 :root {
-  --bg: #0b0b0f; --panel: #16161d; --panel-2: #20202a; --line: #2c2c38; --text: #f4f4f7; --dim: #a6a6b4;
-  --faint: #6c6c7a; --aqua: #5eead4; --sky: #38bdf8; --warn: #fbbf24; --bad: #f87171; --focus: #ffffff;
+  --bg: #0b0b0f; --panel: #171e28; --panel-2: #212b38; --line: #354457; --text: #f4f4f7; --dim: #c2cbd7;
+  --faint: #a6b3c5; --aqua: #5eead4; --sky: #38bdf8; --warn: #fbbf24; --bad: #f87171; --focus: #ffffff;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); }
@@ -19,8 +19,8 @@ img { display: block; }
 
 /* ---------- focus: always obvious ---------- */
 .f { outline: none; transition: transform .16s ease-out, box-shadow .16s ease-out, background-color .16s; }
-.f.is-focus { box-shadow: 0 0 0 6px var(--focus), 0 0 34px 8px rgba(94, 234, 212, .45); position: relative; z-index: 5; }
-.card.f.is-focus { transform: scale(1.08); }
+.f.is-focus { box-shadow: 0 0 0 6px var(--focus), 0 0 0 9px #0b0b0f, 0 0 22px 8px rgba(94, 234, 212, .32); position: relative; z-index: 5; }
+.card.f.is-focus { transform: scale(1.045); }
 .btn.f.is-focus, .chip.f.is-focus, .key.f.is-focus, .tab.f.is-focus, .menu-item.f.is-focus, .field.f.is-focus,
 .osd-btn.f.is-focus, .setting.f.is-focus { background: var(--text); color: #0b0b0f; }
 .btn.f.is-focus .sub, .setting.f.is-focus .sub { color: #3a3a46; }
@@ -43,8 +43,8 @@ img { display: block; }
 .wordmark { width: 228px; height: 30px; margin-right: 64px; flex: none; }
 .tab { height: 64px; padding: 0 30px; margin-right: 12px; border-radius: 32px; display: flex; align-items: center; color: var(--dim);
   font-size: 30px; font-weight: 600; }
-.tab.current { color: var(--text); }
-.tab.current:after { content: ""; display: block; position: absolute; }
+.tab.current { color: var(--aqua); background: rgba(94, 234, 212, .1); }
+.tab.current.f.is-focus { background: var(--aqua); color: #0b0b0f; }
 .tab .ico { width: 34px; height: 34px; margin-right: 12px; }
 .clock { margin-left: auto; color: var(--dim); font-size: 30px; font-variant-numeric: tabular-nums; }
 
@@ -61,7 +61,7 @@ img { display: block; }
   background: radial-gradient(70% 60% at 20% 0, rgba(56, 189, 248, .16), rgba(56, 189, 248, 0) 70%),
               radial-gradient(50% 50% at 85% 8%, rgba(94, 234, 212, .11), rgba(94, 234, 212, 0) 70%); }
 .hero-info { position: absolute; left: 96px; top: 170px; width: 980px; }
-.hero-title { font-size: 76px; line-height: 1.05; font-weight: 800; letter-spacing: -1px; margin-bottom: 18px; }
+.hero-title { font-size: 76px; line-height: 1.05; font-weight: 800; letter-spacing: -2px; margin-bottom: 18px; }
 .meta { color: var(--dim); font-size: 30px; margin-bottom: 18px; }
 .meta .pill { display: inline-block; padding: 2px 14px; border: 2px solid var(--faint); border-radius: 8px; margin-right: 12px; font-size: 24px; }
 /* Day 12 (U12-5): the "·" ends the part before it (app.js metaEl); + the space after it: 12px either side. */
@@ -88,7 +88,7 @@ img { display: block; }
 .card img.art { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s; }
 .card img.art.loaded { opacity: 1; }
 .card .fallback { position: absolute; left: 0; top: 0; width: 100%; height: 100%; padding: 22px; display: flex; align-items: flex-end;
-  font-size: 30px; font-weight: 700; line-height: 1.15; white-space: normal; background: linear-gradient(160deg, #1d2a33, #14141b 60%); }
+  font-size: 30px; font-weight: 700; line-height: 1.15; white-space: normal; background: radial-gradient(ellipse at 85% 0%, #225e70, transparent 72%), linear-gradient(150deg, #233a55, #10141b); }
 .card .badge { position: absolute; left: 12px; top: 12px; padding: 4px 12px; border-radius: 8px; font-size: 20px; font-weight: 700;
   background: rgba(11, 11, 15, .85); color: var(--dim); }
 .card .badge.local { color: var(--aqua); }
@@ -160,6 +160,9 @@ img { display: block; }
 .key .ico { width: 38px; height: 38px; }
 
 /* ---------- sign-in ---------- */
+.signin-wrap, .whos-wrap {
+  background: radial-gradient(ellipse at 80% 0%, #153540, rgba(11, 11, 15, 0) 65%);
+}
 .signin-wrap { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; display: flex; align-items: center; padding: 0 140px; }
 .signin-left { width: 860px; margin-right: 120px; }
 .signin-left .wordmark { width: 304px; height: 40px; margin-bottom: 50px; }
@@ -205,9 +208,9 @@ img { display: block; }
 .person.add .avatar { background: none; box-shadow: inset 0 0 0 4px var(--line); color: var(--dim); }
 .person .person-name { margin-top: 26px; max-width: 248px; color: var(--dim); font-size: 34px; font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.person.f.is-focus { box-shadow: none; transform: scale(1.08); }
+.person.f.is-focus { box-shadow: none; transform: scale(1.045); }
 .person.f.is-focus .avatar { background: linear-gradient(135deg, var(--aqua), var(--sky)); color: #06221f;
-  box-shadow: 0 0 0 6px var(--focus), 0 0 34px 8px rgba(94, 234, 212, .45); }
+  box-shadow: 0 0 0 6px var(--focus), 0 0 0 9px #0b0b0f, 0 0 22px 8px rgba(94, 234, 212, .32); }
 .person.add.f.is-focus .avatar { background: var(--text); color: #0b0b0f; }
 .person.f.is-focus .person-name { color: var(--text); }
 .whos-wrap.add h1 { margin-bottom: 20px; }
@@ -305,8 +308,8 @@ img { display: block; }
 .osd-status { margin-right: 28px; color: var(--dim); font-size: 26px; }
 .osd-status b { color: var(--aqua); font-weight: 600; }
 .menu { position: absolute; right: 96px; bottom: 300px; width: 560px; max-height: 640px; padding: 18px; border-radius: 18px;
-  background: rgba(22, 22, 29, .97); box-shadow: 0 10px 40px #000; overflow: hidden; }
-.menu h3 { font-size: 26px; color: var(--dim); padding: 6px 18px 14px; }
+  background: rgba(16, 20, 27, .98); box-shadow: 0 10px 40px #000; overflow: hidden; }
+.menu h3 { font-size: 26px; color: var(--aqua); padding: 6px 18px 14px; }
 .menu-item { display: flex; align-items: center; height: 74px; padding: 0 22px; border-radius: 12px; font-size: 30px; }
 .menu-item .tick { width: 36px; margin-right: 12px; color: var(--aqua); }
 .menu-item.f.is-focus .tick { color: #0b0b0f; }
@@ -324,13 +327,13 @@ img { display: block; }
 .spinner { position: absolute; left: 910px; top: 490px; width: 100px; height: 100px; border-radius: 50px; border: 8px solid rgba(255, 255, 255, .15);
   border-top-color: var(--aqua); animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.player-note { position: absolute; left: 96px; top: 220px; max-width: 1100px; padding: 18px 28px; border-radius: 14px; background: rgba(22, 22, 29, .92);
+.player-note { position: absolute; left: 96px; top: 220px; max-width: 1100px; padding: 18px 28px; border-radius: 14px; background: rgba(16, 20, 27, .96);
   font-size: 30px; }
 /* Day 36: the rating at the start of a viewing, top left under the heading (the OSD's title and episode end at about 172 px;
    the first picture shows it with the OSD). Not focusable; it never touches the controls at the bottom. A note that
    would sit there waits below it. It fades out (no animation for reduced motion). */
 .rating-card { position: absolute; left: 96px; top: 184px; display: flex; align-items: center; max-width: 1100px; padding: 10px 24px; border-radius: 14px;
-  background: rgba(22, 22, 29, .92); transition: opacity .5s; }
+  background: rgba(16, 20, 27, .96); transition: opacity .5s; }
 .rating-card.out { opacity: 0; }
 .rating-card .cert { font-size: 44px; font-weight: 800; letter-spacing: .02em; flex: none; }
 .rating-card .words { margin-left: 22px; color: var(--dim); font-size: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -372,3 +375,8 @@ img { display: block; }
 .boot .wordmark { width: 380px; height: 50px; margin: 0 0 50px; }
 .boot .msg { color: var(--dim); font-size: 32px; margin-top: 40px; max-width: 1300px; text-align: center; }
 .boot .spinner { position: static; }
+
+@media (prefers-reduced-motion: reduce) {
+  .f, .rows, .rail, .hero-bg, .backdrop, .card img.art { transition: none; }
+  .card.f.is-focus { transform: none; }
+}

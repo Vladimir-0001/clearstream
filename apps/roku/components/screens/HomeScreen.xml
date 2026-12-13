@@ -21,7 +21,7 @@
     <Label id="heroTitle" translation="[96,190]" width="1000" height="80" color="0xFFFFFFFF" font="font:LargeBoldSystemFont" wrap="false" />
     <Label id="heroMeta" translation="[96,272]" width="1000" color="0x5eead4FF" font="font:SmallBoldSystemFont" />
     <Label id="heroText" translation="[96,320]" width="860" height="160" color="0xD0D0D8FF" font="font:SmallSystemFont" wrap="true" maxLines="4" />
-    <Label id="status" translation="[96,620]" width="1500" color="0xB0B0BAFF" font="font:MediumSystemFont" wrap="true" />
+    <Label id="status" translation="[96,620]" width="1500" color="0xC2CBD7FF" font="font:MediumSystemFont" wrap="true" />
     <RowList id="rows" translation="[96,520]" itemComponentName="PosterItem" numRows="2"
              itemSize="[1824,460]" rowItemSpacing="[[28,0]]" itemSpacing="[0,24]" showRowLabel="[true]"
              rowLabelColor="0xE6E6EAFF" rowLabelFont="font:SmallBoldSystemFont" rowLabelOffset="[[0,14]]"
