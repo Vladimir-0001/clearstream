@@ -82,6 +82,8 @@ test('K. Home has category chips under the header; each opens a page the app alr
 function hero(title, then = null) {
   const node = h('section', { id: 'home-hero' });
   const ctx = vm.createContext({ h, icon, $: () => node, openTitle() {}, URLSearchParams,
+    // Day 38: logoArt measures the logo on a canvas; this one is a white logo (a dark one is tests/d38_logo_tone_resume_art.cjs).
+    document: { createElement: () => ({ getContext: () => ({ drawImage() {}, getImageData: () => ({ data: [255, 255, 255, 255] }) }) }) },
     ownedTitles: async () => new Set(), savedKey: (t) => `${t.kind}/${t.id}`,
     artAttrs: (u) => ({ src: `/api/entertainment/art?${new URLSearchParams({ u, w: 1280 })}` }), dismissPick() {}, toast() {}, watchButton: () => h('button', {}, 'My List') });
   vm.runInContext(`${between('function rating(', '\n}\n')}${between('function runLength(', '\n}\n')}${between('function metaLine(', '\n}\n')}
@@ -147,8 +149,21 @@ test('W2. the title page glows with its own art down the sheet, never the last t
   const render = source.slice(at, source.indexOf('content.replaceChildren(', at));
   assert.match(render, /if \(art !== previous\) content\.style\.removeProperty\("--glow"\);/,
     'before: no glow; now a new title clears the last one\'s at once');
-  assert.match(render, /addEventListener\("load", \(\) => \{ art\.classList\.add\("is-loaded"\); glow\(content, art\); \}/,
-    'set from the header\'s own picture once it has loaded (the same file)');
+  const calls = [], art = { classList: { add: cls => calls.push(cls) } }, content = { contains: node => node === current };
+  let current = null;
+  vm.runInNewContext(render.slice(render.indexOf('if (art && art !== previous)')), {
+    art, previous: null, content, glow: (parent, img) => calls.push(parent, img),
+  });
+  art._restore = () => {};
+  art.onload();
+  assert.deepEqual(calls, [], 'a pending sheet picture that arrives in the player starts no glow request');
+  art._restore = null;
+  current = {};
+  art.onload();
+  assert.deepEqual(calls, [], 'after Escape, a late load cannot paint over another title');
+  current = art;
+  art.onload();
+  assert.deepEqual(calls, ['is-loaded', content, art]);
   const sheet = /\n#title-content::before \{([^}]*)\}/.exec(css);
   assert.ok(sheet, 'the sheet draws the glow behind its rows');
   assert.match(sheet[1], /background:var\(--glow\)/);
@@ -170,6 +185,7 @@ function identity(storage) {
   const $ = (sel) => (el[sel] ??= h('div', { id: sel }));
   // day 30: setIdentity puts the account's subtitle look on <html data-sub>
   const ctx = vm.createContext({ h, $, $$: () => [], icon, state: {}, JSON, localStorage: storage, document: { documentElement: { dataset: {} } },
+    sessionGeneration: 1, pending: new Map(), // day 41 r4: a sign-in of another person starts a session
     switchAccount() {}, addAccount() {},
     api: () => { throw new Error('a picture asks the server nothing'); } });
   // (the code before had no avatar(): the test then fails on what the sheet shows, not on a missing function)

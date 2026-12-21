@@ -14,6 +14,7 @@ Timing-lint clean: no sub-1s sleeps, no sub-1s timeouts, no float wall-clock ass
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -430,7 +431,12 @@ def test_giant_piece_wakes_race_early_before_lazy_bytes_at(
     # End-to-end race.observe() wakes immediately when engine row carries piece_size=32 MiB and same-tier partner exists.
     caplog.set_level(logging.INFO, logger="app.race")
     spawned: list[Any] = []
-    monkeypatch.setattr(race, "_spawn", lambda coro, **kw: (coro.close(), spawned.append(kw)) and None)
+
+    def record_spawn(coro, **kw):
+        coro.close()
+        spawned.append(kw)
+
+    monkeypatch.setattr(race, "_spawn", record_spawn)
     h_own = "11" * 20
     state = SimpleNamespace(_races={h_own: race.Race("alice", "series", "tt5444", h_own, tier="1080")})
     live = state._races[h_own]
@@ -516,6 +522,9 @@ def test_check_warm_resume_monotonic_payload_gated_done_pause_and_move_failed(
             self.num_peers = num_peers
             self.paused = False
 
+        def info_hash(self) -> str:
+            return key
+
         def is_valid(self) -> bool:
             return True
 
@@ -565,13 +574,12 @@ def test_check_warm_resume_monotonic_payload_gated_done_pause_and_move_failed(
         warm_resume_check=now - 1.0, warm_resume_done=16 * MiB, warm_resume_payload=16 * MiB,
         warm_resume_path="/downloads", warm_speed_grace=4 * MiB, warm_speed_until=now + 10.0,
     )
-    fake2 = SimpleNamespace(
-        entries={key: e2}, _stopping=False,
-        _intended_file_prios=Engine._intended_file_prios,
-        _intended_wanted_size=Engine._intended_wanted_size,
-        _clear_warm_carry=Engine._clear_warm_carry,
-    )
-    Engine._check_warm_resume(fake2, key, e2, now)  # type: ignore[arg-type]
+    fake2 = Engine.__new__(Engine)
+    fake2.entries = {key: e2}
+    fake2.lock = threading.RLock()
+    fake2._stopping = False
+    fake2._check_warm_resume(key, e2, now)
+    assert len(e2.saves) == 1
     assert e2.fresh == "/downloads", "gated handle must not disarm warm_resume_check early as done"
     assert e2.warm_speed_grace == 0 and e2.warm_resume_check == 0.0
 
@@ -592,7 +600,7 @@ def test_check_warm_resume_monotonic_payload_gated_done_pause_and_move_failed(
     # Case 4: storage_moved_failed_alert clears entry.fresh, warm_resume_check, and warm_resume_path.
     class FakeMoveFailedAlert:
         def __init__(self) -> None:
-            self.handle = SimpleNamespace(info_hash=lambda: key)
+            self.handle = h1
 
         def category(self) -> int:
             return 0
@@ -602,8 +610,10 @@ def test_check_warm_resume_monotonic_payload_gated_done_pause_and_move_failed(
         handle=h1, category="c", added_on=1, play=True,
         fresh="/downloads", warm_resume_check=now + 5.0, warm_resume_path="/downloads",
     )
-    fake4 = SimpleNamespace(entries={key: e4}, kill=SimpleNamespace(up=True))
-    Engine._alert(fake4, FakeMoveFailedAlert())  # type: ignore[arg-type]
+    fake4 = Engine.__new__(Engine)
+    fake4.entries = {key: e4}
+    fake4.lock = threading.RLock()
+    fake4._alert(FakeMoveFailedAlert())
     assert e4.fresh == "" and e4.warm_resume_check == 0.0 and e4.warm_resume_path == ""
 
 

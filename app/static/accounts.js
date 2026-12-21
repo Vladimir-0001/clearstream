@@ -141,7 +141,7 @@ async function loadAccounts() {
     list.setAttribute("aria-busy", "false");
     list.replaceChildren(...data.accounts.map(accountCard));
     $("#accounts-notice").textContent = [...data.errors,
-      data.unattributed_downloads ? `${data.unattributed_downloads} ${data.unattributed_downloads === 1 ? "download was" : "downloads were"} added before Clearstream recorded who added them, so ${data.unattributed_downloads === 1 ? "it shows" : "they show"} no name.` : ""].filter(Boolean).join(" ");
+      data.unattributed_downloads ? `${data.unattributed_downloads} ${data.unattributed_downloads === 1 ? "download was" : "downloads were"} added before Static recorded who added them, so ${data.unattributed_downloads === 1 ? "it shows" : "they show"} no name.` : ""].filter(Boolean).join(" ");
     feed.dataset.count = String(events.length);
     feed.replaceChildren(...(events.length ? events.map(activityItem) : [h("li", { class: "muted small" }, "No activity yet.")]));
     $("#activity-more").hidden = events.length < ACTIVITY_PAGE;

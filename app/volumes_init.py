@@ -16,6 +16,12 @@ Now this step keeps the password in ``config/clearstream/qbit-password`` (0600, 
 ``CLEARSTREAM_QBIT_PASSWORD_FILE``): ``CLEARSTREAM_QBIT_PASSWORD`` from .env when set, else the one already there,
 else a new random one. A qBittorrent with no settings file yet gets that password's hash in the settings file the
 image would have written. An existing qBittorrent's settings are never changed.
+
+**Junk files (2026-12-15, owner-approved).** That new settings file also turns on qBittorrent's "excluded file names"
+with ``JUNK_FILE_NAMES`` (``*.exe``, ``*.scr``, ``*.bat``, ``*.lnk``, ``*.msi``), so a torrent's Windows programs and
+shortcuts are never downloaded: a film never needs them and they are a classic malware carrier. An existing
+qBittorrent is changed only on purpose, through its API: ``python -m app.cli qbit-exclude-junk`` (keeps every entry
+already there, adds the missing ones, writes nothing when all are present). docs/SECURITY.md "Junk files".
 """
 
 from __future__ import annotations
@@ -95,7 +101,7 @@ def settle(root: Path, uid: int, gid: int) -> list[str]:
         try:
             note = _settle_one(root / rel, rel, private, uid, gid)
         except OSError as exc:
-            note = (f"couldn't make or change {host_path(rel)} ({exc.strerror or type(exc).__name__}); if Clearstream "
+            note = (f"couldn't make or change {host_path(rel)} ({exc.strerror or type(exc).__name__}); if Static "
                     f"can't write there, run on the server: sudo mkdir -p {host_path(rel)} && "
                     f"sudo chown {uid}:{gid} {host_path(rel)}")
         if note:
@@ -107,7 +113,7 @@ def _settle_one(path: Path, rel: str, private: bool, uid: int, gid: int) -> str 
     """One folder: made, handed over when empty, closed when private. A warning, or None."""
     if not path.is_dir():
         if path.exists():
-            return f"{rel} is a file, not a folder: Clearstream can't use it"
+            return f"{rel} is a file, not a folder: Static can't use it"
         path.mkdir()
     st = path.stat()
     if (st.st_uid, st.st_gid) != (uid, gid):
@@ -116,7 +122,7 @@ def _settle_one(path: Path, rel: str, private: bool, uid: int, gid: int) -> str 
         elif st.st_uid != uid:
             if rel in QUIET:
                 return None
-            return (f"{rel} belongs to user {st.st_uid} and holds files, so it was left alone. If Clearstream "
+            return (f"{rel} belongs to user {st.st_uid} and holds files, so it was left alone. If Static "
                     f"can't write there, run on the server: sudo chown -R {uid}:{gid} {host_path(rel)}")
     if private and path.stat().st_uid == uid:
         path.chmod(0o700)
@@ -125,6 +131,16 @@ def _settle_one(path: Path, rel: str, private: bool, uid: int, gid: int) -> str 
 
 QBIT_PASSWORD = "config/clearstream/qbit-password"  # noqa: S105 - a path
 QBIT_CONF = "config/qbittorrent/qBittorrent/config/qBittorrent.conf"
+JUNK_FILE_NAMES: tuple[str, ...] = ("*.exe", "*.scr", "*.bat", "*.lnk", "*.msi")
+
+
+def merge_excluded_names(existing: str, extra: tuple[str, ...] = JUNK_FILE_NAMES) -> str:
+    """qBittorrent's excluded-file-name list (one pattern per line, as its API's ``excluded_file_names``) with
+    ``extra`` added: every existing entry kept in order, an extra one added only when no entry matches it already
+    (case-insensitively, as Windows names are)."""
+    kept = [line.strip() for line in existing.replace("\r", "").split("\n") if line.strip()]
+    have = {line.casefold() for line in kept}
+    return "\n".join(kept + [name for name in extra if name.casefold() not in have])
 
 
 def qbit_hash(password: str, salt: bytes | None = None) -> str:
@@ -164,7 +180,8 @@ def qbit_password(root: Path, uid: int, gid: int, chosen: str, username: str = "
     for folder in (conf.parent.parent, conf.parent):
         folder.mkdir(exist_ok=True)
         os.chown(folder, uid, gid)
-    conf.write_text("[BitTorrent]\nSession\\DefaultSavePath=/downloads\nSession\\Port=6881\n"
+    conf.write_text("[BitTorrent]\nExcludedFileNamesEnabled=true\nSession\\DefaultSavePath=/downloads\n"
+                    f"Session\\ExcludedFileNames={', '.join(JUNK_FILE_NAMES)}\nSession\\Port=6881\n"
                     f"Session\\TempPath=/downloads/temp\n\n[Preferences]\nWebUI\\Username={name}\n"
                     f"WebUI\\Password_PBKDF2=\"{qbit_hash(password)}\"\n", encoding="utf-8")
     conf.chmod(0o600)

@@ -240,6 +240,34 @@ test('R4. Settings: the administrator sets a level per member and the PIN; a lim
   } finally { await b.close(); }
 });
 
+// R4b (day 38): the PIN row read "Set PIN null" for an administrator with no PIN: drawPin handed replaceChildren() a bare null
+// for the missing Remove button, and the DOM prints a null as the text "null". The row's whole text, not just its buttons.
+test('R4b. the PIN row reads "Set PIN" with no PIN, at first and after Remove; never "null"', { skip, timeout: 60000 }, async () => {
+  let pin = false;
+  const b = await app({ '/api/auth/session': { ...SESSION, admin: true, username: 'sbx-admin' },
+    '/api/admin/accounts': () => ({ accounts: [{ username: 'sbx-admin', role: 'admin', ratings: 'all' }, { username: 'kid', role: 'member', ratings: 'kids' }],
+      ratings_pin: pin, ratings_source: false, errors: [], unattributed_downloads: 0 }),
+    '/api/admin/ratings-pin': (r) => { pin = !!r.body.pin; return reply(204); } }, { viewport: { width: 390, height: 844 }, mobile: true });
+  const row = () => { const r = document.querySelector('#ratings-kid')?.closest('.panel')?.querySelector('.device-buttons');
+    return r && { text: r.textContent, nodes: r.childNodes.length }; };
+  try {
+    await b.open('#/system');
+    await b.evaluate(`window.__row = ${row}`);
+    const first = await b.waitFor(() => window.__row(), { what: 'the PIN row', timeout: 20000 });
+    assert.deepEqual(first, { text: 'Set PIN', nodes: 1 }, 'before: "Set PIN" + a "null" text node');
+    assert.doesNotMatch(await b.evaluate(() => document.querySelector('#ratings-kid').closest('.panel').textContent), /\bnull\b/);
+    await b.evaluate(() => document.querySelector('#ratings-kid').closest('.panel').querySelector('.device-buttons .btn').click());
+    await b.waitFor(() => document.querySelector('dialog[open] #fd-pin'), { what: 'the PIN dialog' });
+    await b.evaluate(() => { document.querySelector('#fd-pin').value = '482193'; document.querySelector('dialog[open] form').requestSubmit(); });
+    assert.deepEqual(await b.waitFor(() => { const r = window.__row(); return r?.nodes === 2 ? r : null; }, { what: 'Change and Remove' }), { text: 'Change PINRemove PIN', nodes: 2 });
+    await b.evaluate(() => [...document.querySelectorAll('.device-buttons .btn')].find((x) => x.textContent === 'Remove PIN').click());
+    await b.waitFor(() => document.querySelector('dialog[open] .btn-danger'), { what: 'the confirm' });
+    await b.evaluate(() => document.querySelector('dialog[open] .btn-danger').click());
+    assert.deepEqual(await b.waitFor(() => { const r = window.__row(); return r?.text.startsWith('Set PIN') ? r : null; }, { what: 'back to Set PIN' }), { text: 'Set PIN', nodes: 1 });
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
 test('R5. the switch prompt: password or PIN, and a wrong or too many in the server’s words', { skip, timeout: 60000 }, async () => {
   const sent = [];
   const answers = [reply(401, { detail: 'That PIN isn’t right', tries_left: 2 }), reply(401, { detail: 'That PIN isn’t right', tries_left: 5 }), reply(429, { detail: 'Too many wrong PINs. Try again later, or use the password.', retry_after: 60 })];

@@ -12,7 +12,7 @@
         "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
         "statement": "Films come only from archive.org's curated public-domain film collections (Feature Films, Public Domain Movies, the Prelinger Archives); other media also from items whose uploader declared a Creative Commons or public-domain license. Review the item page and license before downloading or redistributing; public-domain status can differ by jurisdiction.",
         "evidence_url": "https://archive.org/about/terms.php",
-        "reviewed_by": "Clearstream maintainers (bundled default)",
+        "reviewed_by": "Static maintainers (bundled default)",
         "reviewed_on": "2026-12-04"
       },
       "media_types": ["video", "audio", "text", "software", "image"],

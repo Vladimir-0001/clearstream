@@ -1,7 +1,52 @@
 # Get & play
 
-Status: built in round 3 (2026-11-21) on branch `feature-branch` and
-deployed with merge 1a6ae8d (2026-11-21 09:33 UTC). Round 4's changes ("Round 4" at the end) are not deployed yet.
+## Full startup cache · December 16
+
+For an unfinished download, Play waits for the selected file's full startup buffer. The usual
+target is 24 MiB of contiguous verified pieces from the file's first byte. A larger known first
+segment raises the target. A shorter file needs its entire contents. The container's opening
+index must also be available, even if it is at the other end of the file. A preallocated file
+with an empty header cannot start. This rule also applies to an episode inside a season pack,
+where the first file byte can fall in the middle of a piece.
+
+The same rule applies to Get & play availability, pack selection and playback-info, including
+prefetch. Each passes `full_cache=True`. A probe, a warm copy or a burst of speed cannot
+reduce this target. The adaptive estimate described in older sections remains available for
+engine experiments. A complete local file does not enter this wait.
+
+The opening engine gets the full request in the first focused poll. It can still schedule
+small batches internally. FFprobe starts in parallel when the header is present and the
+player can reuse that work. Waiting for a bitrate and rechecking the same piece map would
+delay the request without changing the target. Pre-press bandwidth limits stay unchanged.
+`stream.opening` counts the target and outlying index ranges, with 100 reserved for ready.
+Discovery of additional required bytes can increase the denominator.
+
+### Measurement and checks
+
+For the download stage use `asked_s` on the **ready** outcome of `get and play stages`.
+This runs from the server recording the add or join to observing readiness. It excludes
+search before the add and player work afterwards. Inspect `head_s`, `index_s`, `gap_s` and
+`need_bytes` for individual copies. A partner win records its own outcome on the original
+press, so the original copy's head need not have arrived. For end-to-end comparisons keep
+press-to-cache-ready, first picture and subsequent stalls separate. A 24 MiB buffer cannot
+guarantee uninterrupted playback if the network falls behind.
+
+Offline replay with a pending probe, an 8 MiB prefix, 1 MiB pieces and a simulated fast source
+sent the first focus in 1010 ms on 62ac5aa4 and 4 ms with this change. After the probe, the old
+answer at 8 MiB was ready. The new answer was 33%, then 95% at 23 MiB and ready at 24 MiB.
+These are synthetic poll results. Filling the extra bytes can take longer than the former
+3 or 8 MiB early start, especially on a slow source. No live download was used.
+
+Run the focused cases from the app directory in Bash with the project test environment.
+
+```bash
+python -m pytest -q tests/test_{full_start_cache,d28_wait_share,playnow_pack_opening,d27_play_paths,d38_ts_library}.py
+```
+
+The two targeted runs passed 108 and 110 cases, including both backends, delayed probes,
+offset packs, gaps, index ranges, longer first segments, EOF, the existing stream gate and
+playback-info. Server release goes through CI, the merge desk and beta. No client update
+or migration is required. Reverting the server change restores the previous thresholds.
 
 ## Purpose
 
@@ -10,8 +55,8 @@ qBittorrent, and the player starts while the file downloads. The local index ans
 [LOCAL-INDEX.md](LOCAL-INDEX.md)), then the public sources.
 
 Day 27: the owner approved a deadline-based "opening engine" for Get & play adds. Its design, its measurements
-against qBittorrent and its service skeleton are in [OPENING-ENGINE.md](OPENING-ENGINE.md). It is not deployed, and
-everything below still describes qBittorrent.
+against qBittorrent and its service skeleton are in [OPENING-ENGINE.md](OPENING-ENGINE.md). The historical
+rounds below describe the policies in effect at the time.
 
 Round 3 changed three things:
 - **Episodes from season packs.** An episode the local index only had inside a season pack used to wait for the
@@ -1746,11 +1791,82 @@ qBittorrent 5.1.0 (the Jetson; output in `~/.local/state/clearstream/getplay-d27
   - Nothing removed the entry on cancel; it lives until 64 later downloads push it out.
 - **Change:** `torrents.add_result` calls `partial.forget` after every new add (not a join), for Play, ready-ahead,
   Follow and the race. It drops that hash's opening, its stuck-piece clock (`Pieces._first_gap`, `_nudged`), its
-  piece map and its probe failures. Nobody can be reading a hash that wasn't in qBittorrent, so no one else's state
-  changes.
+  piece map and its probe failures. A lookup or read from the earlier add may still be in progress. The gate
+  invalidates its coverage as described below.
 - **Tests:** `test_a_copy_cancelled_and_added_again_is_not_held_at_once` goes through the real cancel and re-add: held
   at 31 s; cancelled; re-added an hour later; not held 3.5 s later (before: held); held again after its own 30 s. Also
   `test_a_re_add_forgets_the_stuck_piece_clock_and_the_old_map`.
+
+**14 December follow-up, removal during a read.** A `pieceStates` 404
+can come from the old holder during hand-over. The opening engine's
+404 still routes to qBittorrent. If the routed call returns 404, discard
+the map immediately. A body already in progress gets up to two more
+lookups, 250 ms apart, through the current routing decision. No bytes
+from the discarded map may be sent in the meantime. A confirmed miss
+ends the body at INFO without a hash, filename or traceback. Background
+refreshes invalidate immediately and log a missing map at INFO. A
+missing map does not put the gate into its freeze fallback.
+
+Each download's lock counts both active and queued lookups. An
+`asyncio.Lock` can appear unlocked while its next waiter is waking.
+Keeping the same lock through that interval prevents an older 200 from
+overwriting a newer 404. A missing map or a new add also advances the
+lock's generation. Check it when a lookup returns, after a stuck-piece
+restart, and before and after each disk read. If a concurrent refresh
+revokes a contiguous range, recheck the map at the first unsent byte.
+
+Run `python -m pytest -q tests/test_d8_words.py tests/test_piece_map_removal.py`
+with Python 3.12. On a006d3ba an uncached removal logged an error, an
+expired map served 4,096 stale bytes and a refresh retained the stale
+map. On 663e7503 a single 404 ended the response even during hand-over.
+The revised gate passed the following forced interleavings with fake
+transports and generated bytes.
+
+| Scenario | 663e7503 | Revised gate |
+|---|---:|---:|
+| Direct 404 followed by 200, bytes sent | 0 / 4,096 | 4,096 / 4,096 |
+| Engine takes over during a qBittorrent request, bytes sent | 262,144 / 524,288 | 524,288 / 524,288 |
+| 404 while draining the first chunk, stale bytes sent | 262,144 | 0 |
+| 404 during the second disk read, stale bytes sent | 262,144 | 0 |
+| Delayed 200 after a queued refresh and a later 404 | overlapping requests, old map restored | serialized, no map |
+| Re-add during a successful lookup or refresh | old map accepted | old map rejected |
+
+**Replacement during the 404 retry.** A new map can describe a different
+file at the same path. Before serving each newly verified range, the gate
+compares the device and inode of the open descriptor with the current path
+off the event loop. If the path disappeared or changed, the response ends
+at the last verified byte. Reopening in place would splice two copies into
+one response. The generation check still runs between chunks and after
+each disk read.
+
+The two-piece regression replaces the file during the retry, calls
+`partial.forget` and returns a complete map. On c8136c8c the response
+included 262,144 zero bytes from the unlinked copy. The corrected reader
+delivers just the first 262,144 verified bytes. The same-file hand-over
+above still serves both pieces.
+
+**Validation on 6e7e8aee, x86 desktop, Jetson offline.** The isolated
+Python 3.12 CI image passed 135 checks, including privacy and the
+hand-over and removal races. All five FFmpeg cases skipped in CI passed
+with generated media in the app runtime. An HTTP transport probe matched
+a006d3ba for 403, 409, 500, 503 and timeout responses, each with and
+without cached coverage. All ten matched on exception, request count,
+bytes delivered and freeze state. Ruff passed on all changed Python files.
+
+The sandbox used the cached 2e7cd1d runtime with matching Dockerfile
+and dependencies. All 168 tracked application and TV files matched
+the checkout by SHA-256. Promise 2 passed all six playback checks with
+`--only 2 --slow-catalog 25 --wait-slot 3600`. Times below are seconds
+from press to first frame, excluding the rights prompt. Both runs used
+generated media on a busy desktop. These browser runs cover round 2,
+before the additional file identity check.
+
+| Configuration | Main | Delayed Chrome | Delayed WebKit |
+|---|---:|---:|---:|
+| Deadline engine, greedy and race enabled | 4.48 | 17.50 | 15.41 |
+| Defaults, flags off | 4.99 | 12.17 | 13.66 |
+
+Deploy the NAS app only. No engine image change is needed.
 
 ### 3. Play's own add is force-started in the add (`play` on `/from-result`)
 
@@ -5799,3 +5915,636 @@ and speed signals already price that in.
 `aac_adtstoasc`; without it every TS play fell to a full re-encode. Fixed in `app/transcode.py`; details, tests and
 the browser proof in STREAMING.md "Day 38: MPEG-TS plays through remux", which also says how a `.ts` plays on each
 screen.
+
+## Binge-ahead: the whole next episode before this one ends (day 38)
+
+The P0 team, 2026-12-09/10, stacked on #574 (resting downloads). The owner's repeat ask (12-10): while an episode
+plays, the WHOLE next episode should be on the NAS about ten minutes before the end; a next episode at 0% is the wall.
+Code: `app/readyahead.py` (`binge_target`, `_fill`, `_tend_whole`, `_yield`, `_whole_from`, `offer`, `unthrottle`),
+`app/watch.py` (`note_play_wait`'s poke), `app/routers/torrents.py` (`restart`, `resume_watched`), `app/smartget.py`
+(`binge` in the sheet's answer), `app/static/binge.js` (new), `app/static/smart.js`. Tests:
+`tests/test_d38_binge_ahead.py`, `tests/d38_binge_offer.cjs`.
+
+**Before.** Ready-ahead (DOWNLOADS.md "Ready-ahead openings") fetched only the next episode's opening (`PRIME_BYTES`,
+~200 MiB) once an episode passed halfway, then paused it. Auto-play reached the next episode with ~5% on disk and
+the rest arriving at swarm speed: fine on a fast swarm, a wait on a slow one.
+
+**Design.**
+- *Which episode.* `binge_target(username)`: the account's latest save, if it is under `BINGE_WINDOW` (900 s) old and
+  past halfway (`_past_halfway`: 50% or ≤ 10 min left), names a series episode; the next aired one is the target.
+  It is fetched whole only when it is also one of `candidates` (so ratings, consent and "not interested" still rule).
+  One per account, one episode ahead.
+- *States.* `whole` (the whole episode, full speed) and `yielded` (held to `YIELD_RATE`, 16 KiB/s). Both count as an
+  unplayed fetch-ahead everywhere `fetching`/`primed` did (`AHEAD`): Play claims them (`played`), Settings lists them,
+  switching off removes them, leaving My List forgets them.
+- *Openings wait.* A whole episode bypasses the openings' budget (`FETCHING_MAX`), and while one is in flight new
+  openings wait (`_load_fill_state` counts it). An opening already fetching never blocks it.
+- *An opening already there.* If the target's opening is `fetching` or `primed`, `_whole_from` moves it to `whole`
+  (and resumes a primed one) instead of adding a second copy. In a season pack the episode's file is already the
+  selection (`select_files`); for single copies the best copy is added as for an opening.
+- *Never steals bandwidth.* While any Play wait, race or growing-file read runs (`_playback_active`), a whole episode
+  is held to `YIELD_RATE` with `qbit.set_download_limit` (claimed in SQLite first; peers stay connected, never paused).
+  After `CALM` (30 s) without one it takes the bandwidth again (limit 0). A new Play wait pokes ready-ahead at once
+  when a whole episode is in flight (`watch.note_play_wait`, `ReadyAhead.yielding`), so it yields within a tick, not
+  at the next `TEND_INTERVAL`. Play's claim of a yielded episode lifts the limit (`unthrottle` after `played`, in
+  `restart` and `resume_watched`); a limit whose row went any other way is lifted at the next run (`_trickled`).
+- *Never slows its own Play (round 2, the desk's MUST).* It yields to everyone else's stream, never to one of
+  itself. `_claimed(hash)`: a live Play wait listed this download (by hash, or by the opaque id a member's answer
+  shows), a race's press or partner is it, or the Gate reads one of its files. Then it is that person's download:
+  the row is dropped, the limit lifted with force (one set before a restart too), and it is never yielded again.
+  This is checked first on every tend, and `_whole_from` never upgrades a claimed opening. Before it, a TV or Android
+  Play (no `/resume`, so no `played`) on the binge-ahead episode kept it at 16 KiB/s for the press's ~30 s wait, and
+  someone watching it before it finished kept it there for good (their own Gate reads counted as "playback").
+- *Disk guard.* `_room`: the disk guard isn't low or holding it, and the volume keeps `min_free_bytes` +
+  `RESERVE_BYTES` + what is left of the episode. Without room it becomes an ordinary opening (`fetching`), primed and
+  paused like any other.
+- *Ends.* Done when its file is in (row `done`, kept a day for the hash lookup); an ordinary download once someone
+  watches it or presses Play on it (the limit lifted with force, so one from before a restart goes too); dropped as
+  a dead swarm if it has less than an opening after `FETCH_TIMEOUT` at full speed.
+- *Consent: its own opt-in (round 3, the lead's FINAL).* Binge-ahead has its own switch, apart from openings:
+  `user_ready_ahead.binge` (NULL never asked, 0 no or off, 1 yes; `binge_at` when). Only Yes on the once-only card,
+  or its own Settings switch ("Have the next episode ready while I watch"), turns it on, each with the rights
+  acknowledgement (`PUT /api/ready-ahead/binge {on, attest_rights}`; 422 without it, off needs none). Openings stay
+  exactly as before: same switch, same consent wording ("fetches their openings ahead"), and they never fetch a whole
+  episode. A whole row needs `binge`; an opening needs openings on (or binge on, for a series, as binge-ahead's
+  no-room fallback) (`_flags`/`_wants`). Switching openings off keeps a whole episode while binge-ahead is on;
+  switching binge-ahead off clears its episode and keeps the openings.
+- *The once-only card.* An account never asked about binge-ahead (`binge` NULL, whatever its openings switch says)
+  that has watched an episode of this show past halfway gets `binge: true` in the series sheet's smart-get answer;
+  smart.js lazily imports `binge.js`, which shows one calm card: what it does ("Have the next episode ready before
+  this one ends?" — the next episode downloads while you watch, so it plays at once), roughly how much space (about
+  one episode, usually 1–4 GB), and how to turn it off (Settings). Showing it records "not now" (`binge` 0), so it
+  never shows again and is not a second consent wall; Yes records Yes. Decision: the round-2 paragraph that let the
+  openings consent cover whole episodes is dropped. People who said yes to openings said yes to ~200 MiB per title,
+  not an episode of disk and bandwidth while they watch, so binge-ahead asks for its own yes.
+- *Whose Play claims it.* Anyone's. A whole or yielded episode is claimed by any account's Play on it, a wait
+  (`_claimed`) or a `/resume` (`played`, round 3): it becomes that person's ordinary download at full speed, the
+  same rule `_tend`'s claim already used. Openings keep the owner-only claim from the round-2 security review.
+
+**Deploy note (#581 review MAJOR 2, corrected in round 3).** Binge-ahead starts with `min_free_bytes` (5 GiB) +
+`RESERVE_BYTES` (20 GiB) free, plus the rest of the episode, on the DOWNLOADS folder: `has_free_space(s.downloads_dir,
+…)` in `note`, `_room` and `_fill`. The "about 12 GB free" in the review was the root filesystem, not that folder. In
+production `downloads_dir` is `/downloads`, on its own disk with about 64 GB free (12-10), so binge-ahead ships LIVE.
+`tests/test_d38_binge_ahead.py::test_the_free_space_guard_measures_the_downloads_folder` pins the guard to
+`downloads_dir` (never `/` or `/data`); the 25 GiB threshold is unchanged.
+
+**Validation.** `tests/test_d38_binge_ahead.py` (37; 27 in round 2, 18 in round 1): the whole fetch and openings waiting, a whole episode beside an
+opening in flight, yield on a Play wait and full speed after CALM, the poke, Play's claim lifting the limit, a gone
+row's limit lifted, no room / low disk → opening, a primed opening upgraded and resumed, done, `binge_target`'s
+window/halfway/last-episode cases, the offer once only, and #574's m-c. 14 fail on the base `a1d10231` for the right
+reasons (no `whole` state, no limit, no `binge_target`/`offer`); the 4 fallbacks (no binge, no room, low disk, done)
+pass on both, as guards. Round 2 adds 9: Play on the binge-ahead episode itself (its wait by hash and by opaque
+id, a race copy, a Gate read; whole and yielded-before-a-restart) drops it at full speed and never yields it again,
+and someone watching a yielded episode after a restart gets its limit lifted. All 9 fail on round 1's `8df99933`
+(the row stays yielded; the watched path leaves 16 KiB/s). Round 3 adds the separate opt-in (binge-ahead alone fetches only the next episode; openings alone never fetch a whole
+one; each switch off keeps the other; openings on still leaves the offer; Yes needs the rights acknowledgement), the
+downloads-folder pin, and a probe account pressing Play through the HTTP API on the very episode binge-ahead fetches
+(availability with `plan=true` as a member, whole and yielded) and resuming it (`/api/torrents/{opaque id}/resume`):
+never `YIELD_RATE`, the row gone, the limit lifted at once. 8 fail on round 2's `f493ef56` for the right reasons
+(openings alone fetched a whole episode; openings on hid the offer; no `/binge`; a probe's `/resume` left the
+admin's whole row, because `played` only dropped the presser's own rows); the probe's two Play-wait cases and the pin
+pass on both, as guards. The round-3 review's ask adds one more: account A switching binge-ahead on and off leaves
+account B's switch and B's whole episode alone (it fails if `set_binge`'s deletes lose their `username` scope).
+`tests/test_readyahead.py`'s two exact settings answers gain `binge`.
+`tests/d38_binge_offer.cjs` renders the card with a stub builder: "not now" (`PUT /binge on:false`) on display, Yes
+after it (with `attest_rights`), Not now, a failed Yes, and the card's space and turn-off words.
+
+**Known limits.**
+- A limit set before a restart whose row was then deleted while the server was down is not lifted by `_trickled`
+  (in memory); a yielded row that survives a restart is (`_lift(force=True)` on CALM). qBittorrent forgets nothing,
+  so such a copy keeps 16 KiB/s until it finishes or someone resumes it in Downloads.
+- Only Clearstream's own whole episode yields. A pack another account added, joined by ready-ahead, is "done" for
+  ready-ahead and not throttled.
+- "Watching now" is the latest save under 15 min old: an episode paused longer ages out, and its next episode stays
+  an opening.
+- The offer shows once per account, on the first series sheet of a show it watched; "Not now" is final there (Settings'
+  own binge-ahead switch can still turn it on).
+- Slow to yield, by seconds (#581 review minor 5): only a fresh Play wait pokes; a race or a Gate read is seen at the
+  next tend (`TEND_INTERVAL`, 10 s). `run_once` holds its lock while `_fill` searches, so a poke can wait for a search
+  (13-25 s each). A whole torrent added moments ago is not tended until `ADD_GRACE`. `_whole_from` resumes a primed
+  opening at full speed if a stream starts during the fill's searches (the fill is skipped while one runs); the next
+  tend yields it.
+- Disk accounting is approximate (#581 review minor 6): `_fill`'s check before adding leaves out the episode's own
+  size (`_room` counts it at the next tend); a magnet without metadata reports size 0 until it arrives; several whole
+  episodes and other downloads in flight are not added together. Each is bounded by the next tend and the 20 GiB
+  reserve.
+- Another account's Play claims the episode (#581 r3 review): once a different account plays or resumes the
+  episode binge-ahead fetched for someone, it stays an ordinary download. Its owner turning binge-ahead off no longer
+  removes it. This is intended, since someone is watching it.
+- Turning openings off with binge-ahead on also removes a series opening that binge-ahead fell back to (no room for
+  the whole episode). The next fill adds it back.
+
+## Astra pack openings
+
+**Engine image rebuild required.** Rebuild with `scripts/ci/build-engine-image.sh` and deploy through the desk.
+The app API, playback buffer thresholds, verified-piece checks, race timing, warm caps and player are unchanged.
+Rolling back the engine image restores the old speculative deadlines.
+
+On 8 December, Neon v2 logged 35 active cold presses. The median press to ready was 12.19 s,
+and the first playlist arrived at 12.47 s. Of 24 episodes, 13 with 1–2 MiB pieces reached ready
+at a median 9.81 s and 10 with 8–32 MiB pieces at 21.38 s. One lacked a piece reading.
+Those sizes describe the initial copy at ready, even if its partner won. For the 13 and 7 respective
+presses with a matching first-copy ready stage and a first-byte reading, median time from bytes to
+ready was 4.70 and 14.20 s. These observations motivated the experiment. They cannot isolate
+the effect of piece size from swarm health. The 6 s dwell baseline is 11.00 s for all nine active
+presses or 9.88 s for the eight that kept the same copy. The drivers measured readiness and
+playlist arrival. Neither clock measures a decoded frame.
+
+Before the head arrives, a file ending mid-piece can span three pieces in the last two piece
+lengths. At 32 MiB each, the engine could request 96 MiB of speculative tail alongside the head.
+For an unknown index at position zero, `opening_engine/plan.py` first guesses the final 2 MiB
+when a file starts mid-piece and pieces are at least 8 MiB. This keeps EOF in flight and includes
+the previous piece if less than 2 MiB of the file falls in the last one. The rule applies by file
+geometry, so it can also affect straddled extras in multi-file releases. Aligned files, smaller
+pieces, active readers and seeks keep their previous behavior. The app's full MP4 moov and MKV
+SeekHead hints replace the guess on the next focus. A larger index may require another piece then.
+An explicit empty index still requests no tail. A guess never grants readiness.
+
+### Recovering an index without a header hint
+
+Review of 406af6df found that the narrow guess could finish before the app could locate
+the index. AVI has no missing-header hint, and the MP4 walk with no known moov suppresses
+hints longer than 64 MiB. In both cases the planner went into lookahead, which could leave
+the header waiting for sequential download. The initial guess is now a first stage only.
+Once the pieces covering the first min(3 MiB, requested head) and the final 2 MiB verify,
+an unknown index restores the original two-piece-length guess. The gate, deadlines and held
+piece diagnostics use the same verified map. Explicit ranges and an explicit empty list
+override either guess immediately. This preserves the previous coverage for unknown indexes.
+Headers outside even that wider guess still rely on parser hints or sequential delivery.
+
+The real parser and planner regression in `tests/test_astra_pack_tail.py` puts a 986 MiB file
+at offset 40 MiB with 32 MiB pieces. On 406af6df, after verifying pieces 1 and 32 the gate
+lifted and only lookahead piece 2 had a deadline. The AVI idx1 in piece 31 and the padded
+MP4 moov in piece 30 both stayed unreadable. Those two tests and the gate transition test
+failed. The ordinary MP4 control passed because it supplied an explicit range. With this
+fix, the gate keeps pieces 30 and 31 for the unknown index and only 31 for the explicit
+hint. In all three fixtures the real index, probe and playback readiness checks turn true
+after fetching the scheduled pieces. A separate sweep of 6,048 combinations of 8/16/32 MiB
+pieces, file offsets, lengths and head targets reached the original opening coverage by
+fulfilling gated deadlines alone, without a hint or any sequential pieces.
+
+### Private swarm method
+
+**x86 desktop, Jetson offline** (day 39 fallback). Python 3.12 in the pinned x86 CI image,
+libtorrent 2.0.11, Docker `--network=none`, two CPUs and 2350 MiB. Use `tests.engine_swarm`
+with private generated v1 data and one 12 MiB/s loopback seeder. For piece length P, make files
+of 1.25P, 6.25P and 2P, selecting only the middle file. For the film use just 6.25P.
+Add with Play, focus at zero with a 3 MiB need and unknown index, then connect. When the
+first piece verifies, send a range covering the last 2 MiB (moov model), 64 KiB (Tags model)
+or 9 MiB (16 MiB case crossing a boundary). Sample every 25 ms until all head and index
+pieces verify. Read libtorrent's total payload downloaded at that instant. Check that completion
+has not fired, the gate lifts, and a piece outside the required set arrives or is already present,
+with no completed piece outside the selected file's span. This measures synthetic opening time
+from connecting the seed, excluding search, magnet metadata, HLS and decoding.
+
+| Geometry and modeled range | Trials per build | Base fc414f29 median s (range) | First revision 406af6df median s (range) | Median payload MiB, base → Astra |
+|---|---:|---:|---:|---:|
+| 32 MiB pack, moov | 3 | 15.085 (13.567–17.067) | 11.053 (8.057–13.069) | 128 → 64 |
+| 16 MiB pack, Tags | 5 | 8.049 (6.531–12.571) | 6.067 (5.046–8.048) | 48.44 → 32 |
+| 16 MiB pack, 9 MiB crossing boundary | 3 | 11.066 (9.537–12.048) | 11.051 (10.045–13.030) | 64 → 48 |
+| 4 MiB film, moov | 3 | 4.511 (3.526–4.513) | 3.520 (3.516–3.531) | 13 → 13 |
+| 2 MiB pack, Tags | 5 | 3.037 (2.525–4.515) | 3.034 (3.029–3.525) | 10 → 10 |
+
+All 38 counted base and first-revision runs passed the completion and selection checks. The first base 2 MiB pilot
+waited for only 1.5 MiB of head and was replaced with a run that required all 3 MiB.
+The 16 and 32 MiB packs began with pieces 1, 5, 6 and 7 on base and 1 and 7 on Astra.
+The controls kept identical opening sets. The film's timing difference illustrates the noise
+from scheduling and host load. The oversized index had a slower worst trial with nearly equal
+medians. These small samples establish a reduction in speculative traffic on this geometry.
+Production speed and playback quality still need a matched run after deployment.
+
+On the base, 10 of 11 cases in `tests/test_astra_pack_tail.py` failed. The plan guessed pieces
+5–7 instead of 7, or 6–7 for a one-byte final slice. The unchanged-path guard passed.
+All 69 targeted cases passed on Astra, including that file, the planner, MP4 moov and MKV Tags
+readiness, multi-piece hints, gate lift, pack priorities, and privacy cache checks. Ruff passed
+on the changed Python files.
+
+### Browser gate, first revision 406af6df, 14 December
+
+Ran `scripts/sandbox/promises.sh --only 2 --slow-catalog 25` on the desktop with the default
+app image `release-202cff1` (app and sandbox trees identical to fc414f29). The flags-on run
+added `--deadline-engine --env CLEARSTREAM_GREEDY=true --env CLEARSTREAM_RACE=true`
+and built the engine from this checkout. Both passed, including the deliberately delayed
+Chrome and WebKit starts. All timings were marked above load 8. With the rights question
+excluded, the main press took 4.85 s on and 4.96 s off. Late Chrome and WebKit took 14.56
+and 14.04 s on, 13.18 and 12.45 s off. These are playback checks on synthetic films.
+
+The first flags-on attempt failed before WebKit pressed Play. The session check answered
+200, a suggestion was cancelled and the last suggestion returned 401. There were zero
+torrent and HLS requests from that browser. The default flags-off control and full fresh
+flags-on retry each returned 200 for all eight WebKit suggestions. The cause of the isolated
+401 is unknown. No authentication code changed.
+
+### Checks after restoring the wider fallback
+
+**x86 desktop, Jetson offline.** All 83 targeted tests passed with libtorrent required,
+including the 15 pack-tail cases, the full Neon opening-gate suite, the parser, privacy
+checks and pack continuation. Ruff passed on all three changed Python files.
+
+Repeated the same browser gate with a new engine build and then with flags off.
+The main press reached a displayed frame in 5.60 s on and 5.16 s off, excluding the
+rights question. Delayed Chrome and WebKit reached it in 14.69 and 13.75 s on, 13.13
+and 12.52 s off. Both gates passed. All six traces had zero HTTP 401 responses.
+The gate marked these runs above load 8. The two configurations use different download
+backends, so their timing difference cannot isolate the planner change.
+
+Repeated the private swarm method above with 19 fresh trials per build, running the
+revised engine first and then fc414f29 in the same x86 CI image. All 38 passed the
+completion and file-selection checks.
+
+| Geometry and modeled range | Trials per build | Fresh base median s (range) | Revised median s (range) | Median payload MiB, base → revised |
+|---|---:|---:|---:|---:|
+| 32 MiB pack, moov | 3 | 15.547 (10.562–16.544) | 7.557 (7.555–11.077) | 128 → 64 |
+| 16 MiB pack, Tags | 5 | 9.558 (7.544–12.598) | 5.537 (5.032–8.108) | 64 → 32 |
+| 16 MiB pack, 9 MiB crossing boundary | 3 | 8.046 (7.553–8.049) | 7.545 (7.024–12.043) | 64 → 48 |
+| 4 MiB film, moov | 3 | 4.534 (3.516–4.535) | 3.539 (3.031–4.006) | 13.83 → 13 |
+| 2 MiB pack, Tags | 5 | 3.027 (2.528–3.031) | 3.033 (2.557–3.531) | 10 → 10 |
+
+The fresh runs retained the lower payload for hinted large-piece indexes. A crossing
+index can take longer if the head must reveal another piece. Its slowest revised run was
+12.043 s against 8.049 s on base. Control piece sets were identical and host load varied.
+These numbers measure opening pieces for modeled ranges. The no-hint AVI and padded MP4
+regressions above check correctness without assuming any speedup.
+
+### Ordering concurrent refreshes
+
+Removing a torrent during a refresh or an alert must leave other openings
+with their deadlines in the same tick and preserve their resume files.
+The engine checks live handles before applying alerts and serializes their
+writes with removal. A cancelled hand-over cannot pause a new Play of the
+same hash. Shutdown waits for each surviving handle's own flush even when
+a periodic save was already in flight. If a resume write fails, the engine
+finishes handling the batch before reporting the error so a later periodic
+save cannot authorize a hand-over after a failed flush.
+See [handling removal during a tick](OPENING-ENGINE.md#handling-removal-during-a-tick)
+for the desk findings, private swarm tests and engine deployment instructions.
+
+The engine tick can be setting fallback deadlines just as the app learns the
+index location. A late write from the tick could leave a deadline on the
+torrent after the app had removed it from the plan. The [engine notes](OPENING-ENGINE.md#ordering-tick-and-focus-deadlines-after-627)
+describe the ordering and the regression test. On 46598055, a forced overlap
+left deadlines 30 and 31 on the handle when the app needed only 31. After
+serializing the snapshot and writes under the torrent's existing lock, both the
+handle and the plan ended with just 31. No playback stall was observed in the
+reproduction. This change requires an engine image rebuild through the desk.
+It leaves the opening ranges, readiness checks and player unchanged.
+
+**x86 desktop, Jetson offline.** All 89 targeted tests passed in the Python 3.12
+CI image with libtorrent required. Ruff passed on both changed Python files.
+
+The first browser attempts ran out of time in the shared queue. Reruns of
+`--only 2 --slow-catalog 25` passed for both configurations on app 2e7cd1dc.
+With the rebuilt deadline engine, race and greedy enabled, press to displayed
+frame took 7.04 s in the main case, 15.06 s in delayed Chrome and 13.96 s in
+delayed WebKit. With the flags off the same checks took 5.09, 13.44 and
+12.48 s. These clocks exclude the rights prompt. All six completed traces
+had zero HTTP 401 responses. The kit flagged load above 8. These are sandbox
+playback checks with different backends. They cannot measure the effect of
+the lock on production press to ready.
+
+The private swarm method above ran nine cases on 46598055 and then the fix,
+followed by ten more per build in reverse build order. All 38 continued into
+the selected file. Initial piece sets and median payload were unchanged.
+
+| Geometry and modeled range | Trials per build | 46598055 median s (range) | Serialized median s (range) | Median payload MiB, before → after |
+|---|---:|---:|---:|---:|
+| 32 MiB pack, moov | 5 | 9.569 (7.581–11.556) | 9.543 (7.570–10.043) | 64 → 64 |
+| 16 MiB pack, Tags | 5 | 5.547 (5.030–6.550) | 5.546 (5.030–6.051) | 32 → 32 |
+| 16 MiB pack, 9 MiB crossing boundary | 3 | 6.544 (6.529–7.039) | 7.544 (7.527–10.045) | 48 → 48 |
+| 4 MiB film, moov | 3 | 3.510 (3.020–3.520) | 4.516 (3.530–4.535) | 13 → 13 |
+| 2 MiB pack, Tags | 3 | 3.035 (3.032–3.523) | 3.030 (2.540–3.031) | 10 → 10 |
+
+The film and crossing index each took about a second longer in those three
+trials. We repeated each four more times per build, alternating which build
+went first in each pair. All 16 additional trials passed. The repeat medians
+were 3.276 → 3.043 s for the film and 7.286 → 7.047 s for the crossing index.
+Across all seven per build, film time was 3.510 → 3.517 s and the crossing
+index was 7.039 → 7.527 s, with median payload still 13 and 48 MiB respectively.
+The crossing index remains 0.488 s slower in the pooled sample. The small
+sample and reversal between runs leave its cause uncertain. The demonstrated
+benefit is removal of the stale deadline in the forced race.
+
+### Production re-measure after #627, 14 December 2026
+
+**The run missed both targets.** Of 36 presses, 34 reached ready within 300 s.
+Two failed (5.56%, target at most 2%). Median press to ready was 22.745 s
+(target below 15 s). Six reached ready in under 15 s. The ten ready episodes
+came from season packs and had a lower median than the 24 ready films.
+
+| Cold presses | Count | Failed | Median ready (s) | Ready p90 (s) | First playlist returned | Median to playlist (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| All | 36 | 2 | 22.745 | 35.57 | 32 | 23.32 |
+| Films | 25 | 1 | 23.99 | 36.38 | 23 | 24.61 |
+| Episodes | 11 | 1 | 21.57 | 26.87 | 9 | 21.03 |
+
+The historical clock starts at release lookup and ends at the first client
+observation of `stream.ready`. Percentiles use successful observations for
+each clock and inclusive interpolation. The driver asks for HLS at ready and
+fetches the playlist once. Two presses reported ready but the playlist returned
+HTTP 503 `TranscodePending` after 8 s, one film and one 16 MiB-piece episode.
+The film's race partner won. The episode's original copy won. No retries or
+frames were measured, so playback by five minutes is unknown for those two.
+All 34 sessions were closed. The runner explicitly closed the first pending
+session and then put session cleanup in a finally block for subsequent probes.
+
+#### Comparisons by title and episode
+
+The full 28 November run counted 37 presses, one failure and a 32.075 s median.
+The same 41 jobs were presented in the same order. Five were already present
+this time and were skipped. The active sets differ. The table uses only rows
+counted in both runs for each comparison, including failures in the counts.
+
+| Reference | Shared presses | Failures, reference → current | Overall median s | Film median s | Episode median s |
+|---|---:|---:|---:|---:|---:|
+| 28 November | 35 | 1 → 2 | 32.075 → 22.34 | 26.89 → 23.22 | 40.11 → 21.57 |
+| Neon v2 cold | 22 | 0 → 1 | 11.205 → 23.15 | 9.78 → 24.76 | 12.39 → 21.57 |
+
+Of 32 titles ready in both November and this run, 22 were faster this time.
+Of 21 ready in both Neon and this run, five were faster. Only two of the
+22 Neon matches started with the same copy, both episodes. The live Get & play
+preference was `quality` when checked. All 11 matched films started with 2160p
+copies, versus ten 1080p and one 720p in Neon. Median listed size rose from
+1.86 to 79.57 GiB and median advertised seeders fell from 18 to 9. These are
+release sizes, not bytes downloaded. On these films median lookup rose from
+0.16 to 2.03 s and first add to ready from 7.80 to 19.65 s. The preference was
+left unchanged. The previous preference is unknown. Copy selection and swarm
+conditions prevent attributing these differences to the engine change.
+
+#### Where the time went
+
+On ready presses median lookup took 740 ms and the first add answered at
+815 ms from the press. Measured from the add on ready handles, median metadata
+time was 2,200 ms (33 observations), first bytes 6,600 ms (31), index 10,700 ms
+(25) and head 15,850 ms (20). Median first bytes to ready was 9,300 ms (31).
+The stages overlap and have different sample sizes. A partner won 15 of 34
+decided races, so the handle's piece history can describe the initial copy
+while another supplies the stream.
+
+- The deadline engine listed all 43 direct probe adds. None was observed in
+  qBittorrent. These counts exclude internal race partners.
+- One film timed out after four adds. One copy received 2,827,679 bytes and
+  its first opening piece stayed missing for 231.4 s, the worst recorded
+  `gap_s`. The longest gap among ready handles was 36.1 s. This is a sampled
+  wait on the same first missing piece. The engine separately logs a one-time
+  warning per piece after ten seconds, which peaked at 10.4 s here.
+- One episode exhausted three copies with zero bytes. None was labelled as a
+  pack. The other ten episodes used packs. Only three ready episodes had
+  observed direct-copy pieces of at least 8 MiB (8, 8 and 16 MiB). The
+  run provides little evidence about the large-piece tail change in isolation.
+
+#### Run and safeguards
+
+The run used app 2e7cd1dc and engine 46598055 (image aac703ab8696) from
+10:49 to 11:20 UTC, before the #629 engine rollout. A throwaway account
+created with `create_user` made one cold press at a time. The probe removed
+its own downloads and files after measurement and verified equality of the
+two clients' hash sets after all 41 jobs and again after `delete_user`.
+All 127 initial entries were restored. Preflight free space stayed at or
+above 159.4 GiB. Peak sampled upload was 8.33 Mbit/s. No family requests were
+observed in the activity checks. No playback preference or transfer settings
+were changed.
+
+The private evidence is in `~/.local/state/clearstream/getplay-astra-627/`.
+Run `python3 -I bin/compare.py` there to recompute matched results using
+the archived Day 27 sample, November results and Neon job list. The next
+controlled test should fix the release and piece geometry while comparing
+engine builds, and time playlist retries and the first decoded frame separately.
+
+### When the first event playlist is still buffering
+
+The two pending playlists in the 14 December re-measure were copied MKVs
+starting at zero. The requests waited 8002.6 and 8001.9 ms. The episode
+had 35,185,787 verified bytes at the front, above its 25,165,824-byte
+floor. The film switched to its race partner, so the first copy's head
+does not describe the winning copy. The logs do not give the keyframe
+positions. The synthetic cases below reproduce one way this happens.
+
+**Why the two answers could disagree.** The opening check used a byte
+cushion and the container index. MP4 also had a first-segment check.
+An MKV can meet its byte floor with a long interval between video
+keyframes. When FFmpeg copies that video it needs a keyframe at least
+two seconds into the first segment to close it. The next such keyframe
+can be beyond the first gap. The verified-piece gate correctly keeps
+FFmpeg waiting there.
+
+For AVC in Matroska, `app/partial.py` reads SimpleBlock headers in the
+verified prefix, using the video track number, timestamp scale and signed
+offset from the cluster timestamp. FFmpeg measures elapsed time from the
+earlier of the first audio packet and the first video keyframe. Only a
+later video keyframe can close the segment. Multiple soundtracks with
+an unknown selection or missing audio timing keep the usual byte rule. The opening must cover the closing keyframe block and the same
+256 KiB read margin used for MP4. If the prefix ends before the closing
+keyframe, focus advances one piece at a time. The existing floor remains
+in effect. No new Cues download, sparse read or cached guess is required.
+
+The scan stops at 4,096 elements or 128 MiB of file position and reads at
+most 32 bytes per element. A probe indicating a required transcode,
+unsupported layouts such as BlockGroup, or an exhausted scan keep the
+usual byte rule. Readiness is still an estimate of available input.
+Encoder load and an actual disk stall can delay the first playlist.
+
+**Client contract.** While the first event playlist is still buffering,
+`GET /api/media/hls/{session_id}/index.m3u8` keeps HTTP 503 with
+`Retry-After: 1` and `Cache-Control: no-store`. The JSON body identifies
+`reason=playlist_pending` and carries a retry message in `detail`. Retry
+the same URL on the same session. Each request waits up to eight seconds.
+An encoder that has exited on an I/O error before its first segment
+cannot catch up. Its playlist and missing segments answer 404 with
+`X-Clearstream-Ended: encoder` so the player starts a new session.
+A conversion failure before output still gives 422. Session creation
+conflicts and native VOD capacity limits keep their own meanings.
+
+Installed web, Apple WebView and TV players already retry 503. Android
+EVENT playback for downloads relies on Media3's existing retry handling.
+Ship the NAS app and TV assets. No Android or opening engine rebuild
+is required. TV now checks the session again after the one-second delay,
+so Back during buffering cannot send another GET after the DELETE.
+
+**Reproduction on a006d3ba, x86 desktop, Jetson offline.** Run
+`python -m pytest -q tests/test_mkv_playlist_opening.py tests/test_d27b_partner.py`
+in Python 3.12 with FFmpeg, ffprobe and libx264. The test generates two
+42-second videos with 20-second keyframe intervals and serves them
+through the real piece gate with a controlled availability map. Both
+initial heads reported ready on base, then hit the eight-second playlist
+timeout. The revised check waited for one additional verified piece in
+each case. Both first playlists then contained a complete segment.
+
+| Generated case | Initial verified head, bytes | Verified head at ready, bytes | Required bytes including margin |
+|---|---:|---:|---:|
+| 4 Mbit/s film, 4 MiB pieces | 8,388,608 | 12,582,912 | 10,460,124 |
+| 16 Mbit/s episode, 16 MiB pieces | 35,185,787 | 51,963,003 | 40,332,058 |
+
+**Round 2 regressions on 7cd4e5f6.** A third generated MKV has AAC
+at 0 s, video at 0.521 s and a keyframe near 2.25 s. FFmpeg already
+wrote a 1.750 s first segment with 8 MiB verified. Measuring from video
+alone requested 9 MiB. The test checks the segment and the 8 MiB floor
+through the same gate.
+
+`test_installed_players_attach_to_one_session_after_pending` sends the
+actual server response statuses through the repository's player harnesses.
+To check installed clients, mount the a006d3ba versions of
+`app/static/app.js` and `apps/tv-web/www/js/app.js` at those paths before
+running the test with Node available. With 409 followed by 200, each of
+web, Apple native HLS mode and TV requested two sessions. With 503
+followed by 200, each attaches after two reads on one session.
+The rendered cases in `tests/d33_reload_browser.cjs` and
+`tests/d39_tv_player_dpad_browser.cjs` also check for page errors.
+
+On 7cd4e5f6 an I/O exit before output returned 409 for the playlist and
+503 for the missing segment. The TV Back test counted a second playlist
+GET after cancellation. Both failures have dedicated regression tests.
+
+The offline builder could not install FFmpeg from apt. The sandbox used
+the cached 2e7cd1d runtime with the checkout's app and TV files copied
+over it. Its Dockerfile and dependency files matched a006d3ba. All 166
+tracked app and TV files matched the checkout by SHA-256 inside the image.
+Run `scripts/sandbox/promises.sh --only 2 --slow-catalog 25` with the
+candidate image, then repeat with `--deadline-engine --env CLEARSTREAM_GREEDY=true --env CLEARSTREAM_RACE=true`.
+
+**Round 2 validation, x86 desktop, Jetson offline.** The Python 3.12
+CI image passed 235 checks. Six FFmpeg-dependent cases skipped there.
+The app image covered those cases in 13 passing checks. Its only skip
+was the Node harness, which passed in CI and with the installed a006d3ba
+bundles mounted. All 46 player tests passed in Node. The gzip and Brotli
+budgets passed. Web is byte-identical to a006d3ba. Served TV JavaScript
+fell from 38,981 to 38,978 bytes gzip and 35,129 to 35,114 bytes Brotli.
+Both rendered retry tests passed without page errors. Promise 2 passed
+3/3 in each configuration. Two earlier flags-off attempts hit the
+300 s per-play limit waiting for a browser slot. The second was stopped
+after that timeout. The full rerun used the same image and checks.
+
+These press-to-first-frame times in seconds exclude the rights prompt.
+The desktop was busy in both runs. They establish playback with synthetic
+media and do not measure a production speed change.
+
+| Configuration | Main | Delayed Chrome | Delayed WebKit |
+|---|---:|---:|---:|
+| Deadline engine, greedy and race enabled | 7.69 | 15.23 | 14.34 |
+| Defaults, flags off | 5.18 | 13.37 | 12.87 |
+
+**Round 3, an encoder that keeps exiting before playback.** A 503 still
+waits on the same encoder. When the server answers 404 with
+`X-Clearstream-Ended: encoder`, a download can restart twice. If three
+encoder stops arrive without a `playing` event, web, Apple native HLS mode
+and TV close that session and offer **Try again**. A picture resets the
+count. A manual retry starts a fresh attempt at the saved point on web
+or the current load position on TV. No conversion, damage report or
+replacement download follows from these stops. This limit is independent
+of slow responses, ordinary network reconnects and the repair rules for
+finished files.
+
+With every first playlist returning that 404, a9a15970 started 44 sessions
+per player in ten simulated minutes. The updated players stop at three.
+The harnesses then switch to a healthy playlist and exercise a manual
+retry. Only that action starts session four. Run
+`node --test tests/d5_playback.cjs apps/tv-web/tests/encoder.test.js`.
+The rendered regressions in `tests/d33_reload_browser.cjs` and
+`tests/d39_tv_player_dpad_browser.cjs` serve the same response header.
+Both opened an unsolicited fourth session on a9a15970. Both now focus
+**Try again** without page errors, and clicking it plays the generated
+clip on web. Both rendered 503 cases still pass.
+
+Deploy the NAS app with its web and TV assets. Existing tabs need a
+reload to pick up the restart limit. No engine or Android build is
+required. The API keeps the round 2 contract for installed players.
+
+**Round 3 validation, x86 desktop, Jetson offline.** The served web
+bundle went from 169,864 to 169,823 bytes gzip and 141,898 to 141,801
+bytes Brotli. TV went from 38,978 to 38,910 and 35,114 to 35,080
+respectively. Web reuses the existing buffer measurement and start error
+panel, with single-use retry intervals inlined at their previous values.
+TV initializes optional session fields when needed. No budget increased.
+
+On the first Promise 1 run, Chrome passed and WebKit stopped answering
+3.3 s after the press. The kit classified the 203% CPU and busy
+`llvmpipe` threads as the [known software GL hang](KNOWN-FLAKES.md).
+The same image passed the full rerun, with 0.0 s stopped and 0.0 s of
+spinner in both engines. First fragments came 0.7 s after release on
+Chrome and 1.7 s on WebKit. The gate runs used `--wait-slot 3600`.
+Promise 2 with the 25 s catalog delay passed all six playback checks.
+Press-to-frame seconds exclude the rights prompt and use generated media.
+
+| Configuration | Main | Delayed Chrome | Delayed WebKit |
+|---|---:|---:|---:|
+| Deadline engine, greedy and race enabled | 4.85 | 14.54 | 13.79 |
+| Defaults, flags off | 4.86 | 13.09 | 11.91 |
+
+The isolated Node run passed 670 tests. All 13 skipped Chrome cases
+passed separately on the desktop. The TV compatibility checks used
+the lockfile's Acorn 8.19.0. The same cached runtime method as round 2
+verified 166 tracked application and TV files by SHA-256.
+
+**Round 4, a retry panel owns the next start.** When an encoder stops
+after playlist preflight but before the first frame, Apple native HLS
+can report a network error. The player now checks the current session's
+`/stats` first. An encoder exit counts toward the three-start limit.
+A duplicate code-2 event for that load does not spend another attempt.
+An ordinary outage retains the existing startup and mid-play retry rules.
+
+The player token stays valid behind the error panel, so token checks
+alone still let a lock-screen seek start a session. Web and TV now
+check whether the viewing can continue at load and recovery entry.
+TV also clears the pending remote seek on the third exit and ignores
+late playback events until **Try again**. Web checks the load number
+on asynchronous replies. The counter still resets on `playing`.
+
+Run `node --test --test-name-pattern='terminal gate' tests/d5_playback.cjs apps/tv-web/tests/encoder.test.js`.
+On f548ce21 the DOM tests recorded five sessions for Apple startup
+and four each for web and Apple Media Session seeks, a queued TV seek
+and a late TV error. Each test checks the session count after 30 more
+seconds on the simulated clock. The Apple test uses the native HLS mode
+in the harness, without a physical iPhone.
+
+**Round 4 validation, x86 desktop, Jetson offline.** All five cases
+stopped at three sessions. The broader player suite initially caught a
+duplicate native error consuming two attempts. With one probe per load
+the suite passed 690 checks, including the native diagnostic limit.
+All 13 Chrome cases skipped in the isolated run passed separately on
+the desktop. Two TV runs were stopped when another browser was admitted
+during the run. The remaining files passed after reacquiring the slot.
+The four rendered playlist and retry checks passed with no page errors.
+
+The served gzip and Brotli budgets passed without a change to the limits.
+Web measured 169,765 and 141,748 bytes, down 58 and 53 from round 3.
+TV measured 38,897 and 35,051 bytes, down 13 and 29. Single-use web
+thresholds keep their previous values inline. TV sets optional player
+fields on first use. The sandbox image matched all 166 tracked app and
+TV files. Ship the web and TV assets with the NAS app.
+
+The first Promise 1 run passed WebKit. Chrome logged a nonfatal
+`bufferStalledError` with 23.7 s buffered. Its spinner was visible to
+the harness from 14.186 to 14.196 s. That 10 ms interval failed the
+gate even though the summary rounded it to 0.0 s. On the same image
+the full rerun passed both browsers with zero measured stops and zero
+spinner time. After network release, Chrome received its first fragment
+in 1.1 s and WebKit in 2.0 s.
+
+Promise 2 passed all six cases with `--slow-catalog 25`. All Promise
+runs used `--wait-slot 3600`. The values below are press-to-first-frame
+seconds on generated media, excluding the rights prompt. The host was
+busy in both runs. These times measure the sandbox playback checks only.
+
+| Configuration | Main | Delayed Chrome | Delayed WebKit |
+|---|---:|---:|---:|
+| Deadline engine, greedy and race enabled | 4.53 | 15.70 | 14.12 |
+| Defaults, flags off | 5.19 | 13.54 | 11.74 |
+
+**Round 4 merged with 315784a6 (#626).** The Promise results above
+belong to 82d4e7b5 before the merge. The combined TV player retains
+the account-specific resume key and session generation from #626.
+The D-pad harness uses named scenarios for pending playlists and
+encoder exits alongside the existing save and clock cases. Run
+`node --test tests/d39_tv_player_dpad_browser.cjs` with Chrome.
+All 33 cases passed, including credential refresh and pending writes
+across Back, account changes and reconnects. The isolated TV suite
+passed 472 checks with 12 browser skips. All nine targeted player
+checks passed on the combined code.
+
+The first combined TV bundle was 6 bytes over its Brotli limit.
+Both the restart decision and queued events now use the same
+`inactive()` check, and the one-minute skip uses its unchanged value
+inline. The final TV bundle is 39,771 bytes gzip and 35,810 Brotli,
+81 bytes larger in each encoding than 315784a6. That leaves 82 and 4
+bytes respectively under the unchanged limits. Web is 171,070 bytes
+gzip and 142,884 Brotli. Run `python scripts/perf-budget.py` with
+Brotli installed.

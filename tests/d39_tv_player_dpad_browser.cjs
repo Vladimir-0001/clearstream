@@ -14,14 +14,14 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { launch, chrome, text } = require('./sheet_browser.js');
+const { launch, chrome, text, reply } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const WWW = path.join(__dirname, '..', 'apps', 'tv-web', 'www');
 const SHOTS = process.env.CS_TV_SHOTS || '';
 // The page reaches the app's own parts the way apps/tv-web/tests/tv_harness.js does (a hook added before boot).
 const BOOT_MARKER = '  // ---------- boot ----------';
-const HOOK = '  window.__tvHarness = { player: player, nav: nav, lib: lib };\n';
+const HOOK = '  window.__tvHarness = { player: player, nav: nav, lib: lib, account: account };\n';
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
 
 function files() {
@@ -47,7 +47,7 @@ function files() {
 
 const EP = (i) => ({ season: 1, episodes: [i], media: { id: 10 + i, title: `Sandbox Show S01E0${i}`, kind: 'video',
   rel_path: `Sandbox Show/Season 01/Sandbox Show S01E0${i}.mkv`, size: 1 } });
-const SHOW = { kind: 'series', name: 'Sandbox Show', title: { id: 'tt0000002', title: 'Sandbox Show' }, files: [EP(1), EP(2), EP(3)] };
+const SHOW = { kind: 'series', name: 'Sandbox Show', title: { id: 'tt0000002', title: 'Sandbox Show' }, files: [EP(1), EP(2)] };
 // Two audio tracks (Audio shows), a conversion the NAS can lower (Quality shows), text subtitles (Subtitles shows).
 const INFO = { mode: 'transcode', duration: 1320, audio: [{ language: 'eng', default: true }, { language: 'spa' }], convertible: true, downloading: null };
 const SUBS = [{ id: 's1', language: 'eng', title: 'English' }];
@@ -56,23 +56,43 @@ const SUBS = [{ id: 's1', language: 'eng', title: 'English' }];
 const never = () => new Promise(() => {});
 const PLAYLIST = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\nseg0.ts\n';
 
-async function tvPlayer() {
+async function tvPlayer(scenario) {
+  let pending = scenario === 'pending playlist', exits = scenario === 'encoder exits' ? 3 : 0;
   const hls = [];
   const answers = {
     ...files(),
+    '/static/episodes.js': text(fs.readFileSync(path.join(__dirname, "../app/static/episodes.js")), "text/javascript"),
     '/api/auth/session': { authenticated: true, username: 'viewer', csrf_token: 'x' },
     '/api/library': { items: [SHOW], total: 1 },
+    '/api/library/series/tt0000002/episodes': { title: SHOW.title, episodes: [
+      { season: 1, episode: 1, title: 'Arrival', status: 'ready', media_ids: [11] },
+      { season: 1, episode: 2, title: 'The crossing', status: 'ready', media_ids: [12] },
+      { season: 1, episode: 3, title: 'Beyond the ridge', status: 'missing' },
+      { season: 1, episode: 4, title: 'Home', status: 'upcoming' },
+      { season: 2, episode: 1, title: 'The river', status: 'upcoming' },
+    ] },
     '/api/playback': [], '/api/entertainment/watchlist': [], '/api/entertainment/recommendations': { rows: [] },
   };
   for (const ep of SHOW.files) {
     const id = ep.media.id;
-    answers[`/api/media/${id}/playback-info`] = INFO;
+    answers[`/api/media/${id}/playback-info`] = exits ? { ...INFO, downloading: { playable_seconds: 30 } } : INFO;
     answers[`/api/media/${id}/subtitles`] = SUBS;
-    answers[`/api/media/${id}/display`] = { kind: 'series', subtitle: `S1 E${id - 10}`, next: id < 13 ? { media_id: id + 1, season: 1, episode: id - 9 } : null };
+    answers[`/api/media/${id}/display`] = { kind: 'series', subtitle: `S1 E${id - 10}`, next: id === 11 ? { media_id: id + 1, season: 1, episode: id - 9 } : null };
     answers[`/api/media/${id}/hls`] = () => { hls.push(id); return { session: `s${id}`, playlist: `/api/media/hls/s${id}/index.m3u8`, start: 0, timeline: 'event' }; };
-    answers[`/api/media/hls/s${id}/index.m3u8`] = text(PLAYLIST, 'application/vnd.apple.mpegurl');
+    answers[`/api/media/hls/s${id}/index.m3u8`] = () => {
+      if (exits) {
+        exits--;
+        return reply(404, { detail: 'Playback session has ended' }, [{ name: 'X-Clearstream-Ended', value: 'encoder' }]);
+      }
+      if (!pending) return text(PLAYLIST, 'application/vnd.apple.mpegurl');
+      pending = false;
+      return reply(503, { reason: 'playlist_pending' });
+    };
     answers[`/api/media/hls/s${id}/seg0.ts`] = never;
-    answers[`/api/playback/${id}`] = { position: 0, duration: 0 };
+    const saved = scenario === 'resume episode' && id === 12;
+    answers[`/api/playback/${id}`] = scenario === 'fast clock' ? reply(503) : () => ({
+      position: saved ? 600 : 0, duration: saved ? INFO.duration : 0, server_time: Date.now() / 1000,
+    });
   }
   const b = await launch({ answers, staticDir: WWW, viewport: { width: 1920, height: 1080 },
     storage: { 'cs-tv:who': JSON.stringify({ user: 'viewer', at: Date.now() }) } });
@@ -81,6 +101,7 @@ async function tvPlayer() {
     await b.send('Page.navigate', { url: 'http://clearstream.test/?launcher=android' });
     await b.waitFor(() => window.__tvHarness && window.__tvHarness.lib.byMedia && window.__tvHarness.lib.byMedia[11], { what: 'the TV app to load its library' });
     await b.evaluate(() => { const H = window.__tvHarness, g = H.lib.byMedia[11]; H.player.open({ media: g.files[0].media, group: g }); });
+    if (answers['/api/media/11/playback-info'].downloading) return b;
     // Every control the episode has is shown before the walk: Audio, Subtitles, Quality, Next episode.
     await b.waitFor(() => {
       const row = document.querySelector('.player .osd-buttons');
@@ -116,7 +137,7 @@ async function shot(b, name) {
   const { data } = await b.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(data, 'base64'));
 }
-const ROW = ['Pause', 'Back 10 seconds', 'Forward 10 seconds', 'Start over', 'Audio', 'Subtitles', 'Quality', 'Next episode'];
+const ROW = ['Pause', 'Back 10 seconds', 'Forward 10 seconds', 'Start over', 'Episodes', 'Audio', 'Subtitles', 'Quality', 'Next episode'];
 // The row's names as the page gives them (Pause may read Play: the video never starts here).
 const named = (f) => (f ? f.name.replace(/^Play$/, 'Pause').replace(/^Back 10$/, 'Back 10 seconds').replace(/^Forward 10$/, 'Forward 10 seconds') : null);
 
@@ -186,4 +207,100 @@ test('D3: OK on Next episode and Subtitles works; Back closes the menu, then the
   } finally {
     await b.close();
   }
+});
+
+test('TV retries a pending event playlist with no page errors', { skip, timeout: 60000 }, async () => {
+  const b = await tvPlayer('pending playlist');
+  try {
+    await b.waitFor(() => performance.getEntriesByType('resource').some(r => r.name.endsWith('/seg0.ts'))
+      || performance.getEntriesByType('resource').filter(r => r.name.endsWith('/index.m3u8')).length >= 2,
+      { what: 'the same playlist requested again' });
+    assert.deepEqual(b.hls, [11]);
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+test('TV repeated encoder exits focus Try again without page errors', { skip, timeout: 60000 }, async () => {
+  const b = await tvPlayer('encoder exits');
+  try {
+    await b.waitFor(() => !!document.querySelector('.modal .is-focus') ||
+      performance.getEntriesByType('resource').filter(r => r.name.endsWith('/index.m3u8')).length >= 4,
+      { what: 'retry card or uncapped fourth start' });
+    assert.deepEqual(b.hls, [11, 11, 11]);
+    assert.equal(await b.evaluate(() => document.querySelector('.modal .is-focus')?.textContent), 'Try again');
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+require('./exit_save_browser.js')({ open: tvPlayer, tv: true, skip });
+
+// Measure each focused row after the real CSS transition, including the season selector.
+// The usual TV shadow extends past a button. A two-line episode needs the entire ring inside.
+async function checkEpisodeFocus(b, index) {
+  const layout = await b.evaluate(async () => {
+    const menu = document.querySelector('.player .menu');
+    const rows = [...menu.querySelectorAll('.menu-item')];
+    const focused = menu.querySelector('.is-focus');
+    await Promise.all(focused.getAnimations().map(a => a.finished));
+    const rect = node => {
+      const { top, bottom, height } = node.getBoundingClientRect();
+      return { top, bottom, height };
+    };
+    return { index: rows.indexOf(focused), shadow: getComputedStyle(focused).boxShadow,
+      menu: rect(menu), rows: rows.map(rect), text: rect(focused.lastElementChild) };
+  });
+  assert.equal(layout.index, index);
+  const { rows, menu, text, shadow } = layout;
+  const row = rows[index];
+  // Ignore commas inside rgb() but reject a second, outward shadow or a blurred ring.
+  const ring = shadow.replace(/rgba?\([^)]+\)/g, '').trim();
+  assert.ok(ring.includes('inset'), 'the ring is inside the row');
+  assert.equal(ring.replace('inset', '').trim(), '0px 0px 0px 4px', 'one 4px ring without an outer glow');
+  assert.equal(rows.length, 5);
+  assert.ok(rows.every(r => r.height === 96), 'equal heights including the season selector');
+  assert.ok(row.top >= menu.top && row.bottom <= menu.bottom, 'the whole ring is visible');
+  assert.ok(text.top > row.top + 4 && text.bottom < row.bottom - 4, 'both lines clear the ring');
+  if (index) assert.ok(row.top - rows[index - 1].bottom >= 10, 'gap above focus');
+  if (index + 1 < rows.length) assert.ok(rows[index + 1].top - row.bottom >= 10, 'gap below focus');
+}
+
+test('Episodes opens on the current row, changes season and hands Back to the row', { skip }, async () => {
+  const b = await tvPlayer('resume episode');
+  try {
+    await press(b, 'ArrowDown');
+    for (let i = 0; i < ROW.indexOf('Episodes'); i++) await press(b, 'ArrowRight');
+    assert.equal((await b.evaluate(focusNow)).name, 'Episodes');
+    assert.ok(!b.requests.some(r => r.path.endsWith('/episodes')));
+    await press(b, 'Enter');
+    await b.waitFor(() => document.querySelector('.menu [aria-current].is-focus'));
+    await checkEpisodeFocus(b, 1);
+    await shot(b, 'tv-episodes');
+    assert.match((await b.evaluate(focusNow)).name, /S1 E1.*Now playing/);
+    const expected = [/S1 E2.*Ready/, /S1 E3.*Get & play/, /S1 E4.*Not aired yet/];
+    for (const [i, label] of expected.entries()) {
+      assert.match((await press(b, 'ArrowDown')).name, label);
+      await checkEpisodeFocus(b, i + 2);
+    }
+    for (let i = 0; i < 4; i++) await press(b, 'ArrowUp');
+    await checkEpisodeFocus(b, 0);
+    await press(b, 'Enter');
+    await press(b, 'ArrowDown');
+    await press(b, 'Enter');
+    assert.match((await press(b, 'ArrowDown')).name, /S2 E1.*Not aired yet/);
+    assert.equal((await press(b, 'Escape')).name, 'Episodes');
+    await press(b, 'Enter');
+    await b.waitFor(() => document.querySelector('.menu [aria-current].is-focus'));
+    assert.match((await press(b, 'ArrowDown')).name, /S1 E2.*Ready/);
+    await press(b, 'Enter');
+    await b.waitFor(() => document.querySelector('.player .osd-top').textContent.includes('S1 E2'));
+    await b.waitFor(() => performance.getEntriesByType('resource').some(r => r.name.includes('/api/media/12/hls?')),
+      { what: 'E2 session request' });
+    const request = b.requests.find(r => r.path === '/api/media/12/hls');
+    assert.equal(new URLSearchParams(request.query).get('start'), '597.00', 'resume three seconds before the saved point');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
 });

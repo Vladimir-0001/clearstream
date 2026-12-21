@@ -1,30 +1,21 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AccessibilityInfo,
   Animated,
   Easing,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from "react-native";
 import Svg, { Path, Rect } from "react-native-svg";
-import { GlassView, isLiquidGlassAvailable } from "expo-glass-effect";
+import { GlassView } from "expo-glass-effect";
 import { Route } from "./navigation";
-import { DOCK, dockSurface, PLUG, Prim, selectedTab, TABS } from "./tabs";
+import { useSurface } from "./Glass";
+import { DOCK, PLUG, Prim, selectedTab, TABS } from "./tabs";
 
 // The site's mobile dock (src/tabs.ts has its measurements), floating over the page, in the real iOS Liquid Glass
 // material on iOS 26 and up and the web's own solid dock elsewhere. The page scrolls under it: the shell lets the
 // WebView run to the bottom edge, and the site's own padding (--tabbar-h) keeps the last row clear of it.
-const glassAvailable = (() => {
-  try {
-    return Platform.OS === "ios" && isLiquidGlassAvailable();
-  } catch {
-    return false;
-  }
-})();
-
 function Icon({
   prims,
   color,
@@ -63,40 +54,18 @@ function Icon({
   );
 }
 
-// Reduce Transparency and Increase Contrast are the person's own words: the glass gives way to a solid surface.
-function useSurface() {
-  const [reduce, setReduce] = useState(false);
-  const [contrast, setContrast] = useState(false);
-  useEffect(() => {
-    if (Platform.OS !== "ios") return;
-    AccessibilityInfo.isReduceTransparencyEnabled().then(setReduce, () => {});
-    AccessibilityInfo.isDarkerSystemColorsEnabled().then(setContrast, () => {});
-    const a = AccessibilityInfo.addEventListener(
-      "reduceTransparencyChanged",
-      setReduce,
-    );
-    const b = AccessibilityInfo.addEventListener(
-      "darkerSystemColorsChanged",
-      setContrast,
-    );
-    return () => {
-      a.remove();
-      b.remove();
-    };
-  }, []);
-  return dockSurface(glassAvailable, reduce, contrast);
-}
-
 // Signed out the page has no account menu and no dock: this small pill, in the dock's own material and place, opens
 // the Servers sheet so a person is never stranded on a server they can't sign in to (src/tabs.ts serversPillVisible).
 export function ServersPill({
   visible,
   bottomInset,
+  topInset,
   label,
   onPress,
 }: {
   visible: boolean;
   bottomInset: number;
+  topInset?: number;
   label: string;
   onPress: () => void;
 }) {
@@ -122,7 +91,12 @@ export function ServersPill({
   return (
     <View
       pointerEvents="box-none"
-      style={[s.pillWrap, { bottom: DOCK.float + bottomInset }]}
+      style={[
+        s.pillWrap,
+        topInset === undefined
+          ? { bottom: DOCK.float + bottomInset }
+          : { top: DOCK.float + topInset },
+      ]}
     >
       {surface.glass ? (
         <GlassView

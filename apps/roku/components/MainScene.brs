@@ -1,4 +1,6 @@
 sub init()
+    m.signal = m.top.findNode("signal")
+    m.intro = m.top.findNode("intro")
     m.screens = m.top.findNode("screens")
     m.toast = m.top.findNode("toast")
     m.toastTimer = m.top.findNode("toastTimer")
@@ -28,7 +30,22 @@ sub init()
     m.whoTimer.repeat = true
     m.whoTimer.observeField("fire", "onWhoTick")
     m.whoTimer.control = "start"
+    args = m.global.launchArgs
+    if args.contentId = invalid or args.contentId = "" then
+        m.signal.visible = true
+        m.intro.control = "start"
+        timer = m.top.findNode("signalEnd")
+        timer.observeField("fire", "dismissIntro")
+        timer.control = "start"
+    end if
     onDeepLink()
+end sub
+
+sub dismissIntro()
+    if m.signal.visible then
+        m.signal.visible = false
+        m.intro.control = "stop"
+    end if
 end sub
 
 function hasSignIn() as boolean
@@ -157,6 +174,7 @@ sub resetTo(name as string, params as object)
 end sub
 
 sub onAction(event as object)
+    dismissIntro()
     action = event.getData()
     if action = invalid or action.type = invalid then return
     if action.type = "open" then
@@ -204,6 +222,7 @@ sub onDeepLink()
     args = m.top.deepLink
     if args = invalid or args.Count() = 0 then args = m.global.launchArgs
     if args = invalid or args.contentId = invalid or args.contentId = "" then return
+    dismissIntro()
     if not hasSignIn() then return
     ' Day 22: a Roku asking who's watching plays nothing (the link may be the last person's film).
     if topName() = "WhosScreen" or topName() = "AddPersonScreen" then
@@ -227,6 +246,7 @@ end sub
 
 function onKeyEvent(key as string, press as boolean) as boolean
     if not press then return false
+    dismissIntro()
     if key = "back" then
         if m.stack.Count() > 1 then
             pop()

@@ -42,7 +42,7 @@ def test_the_file_has_the_stdout_line_minus_the_path(tmp_path, capsys):
     logging_setup.configure_logging("INFO", True, log_file=f)
     logging.getLogger("clearstream.access").info(
         "request", extra={"method": "GET", "path": "/api/titles/tt0111161", "_route": "/api/titles/{title_id}",
-                          "status": 503, "client": "192.168.1.9", "signed_in": False})
+                          "status": 503, "client": "192.168.1.15", "signed_in": False})
     assert logging_setup.flush_logging()
     out = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")][-1]
     on_disk = _lines(f)[-1]

@@ -114,8 +114,12 @@ def retire_owner(db: Any, username: str) -> int:
         # Desk review of the day 27 ownership rule: a name made again never inherits the old account's hidden
         # Downloads rows (``torrents._hide``'s audit rows), as it never inherits its downloads.
         # Day 28: every hide action (a pending pause, removal or removal with files) and a hold's end.
+        # Day 41 round 5 (desk P2): and Back's keeps (``kept-download``). Left on the name, the account made again
+        # ended the removed account's keep with a save in the file (``watch.note_played_again``), and the sweep took
+        # the kept copy for the new account's own.
         conn.execute("UPDATE audit SET username=? WHERE username=? AND action IN ('hide-download', "
-                     "'hide-pause-download', 'hide-remove-download', 'hide-delete-download', 'hide-ended') "
+                     "'hide-pause-download', 'hide-remove-download', 'hide-delete-download', 'hide-ended', "
+                     "'kept-download') "
                      "AND NOT EXISTS (SELECT 1 FROM users WHERE username=?)",
                      (RETIRED_PREFIX + username, username, username))
         return conn.execute(

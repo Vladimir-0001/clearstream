@@ -245,3 +245,60 @@ test('E5. a file still downloading starts again with the encoder\'s words, and i
   }
   assert.ok(t.requests.every((r) => !/force=true/.test(r.path)));
 });
+
+for (const apple of [false, true]) {
+  test((apple ? 'Apple' : 'web') + ': repeated encoder exits before the first frame stop at Try again', async () => {
+    let failing = true;
+    const t = encoderPlayer({ apple, info: { downloading: { playable_seconds: 300 } },
+      playlist: () => failing ? ended : { ok: true, status: 200 } });
+    await t.open();
+    await t.advance(600000);
+    assert.equal(t.requests.length, 3);
+    assert.deepEqual(t.card()?.buttons, ['Try again', 'Close']);
+    assert.doesNotMatch(t.card().text, /damage|broken|convert/i);
+    assert.equal(t.reports.filter(r => r.event === 'damaged').length, 0);
+    assert.ok(t.requests.every(r => !/force=true/.test(r.path)));
+    failing = false;
+    t.document.activeElement.attrs.onclick();
+    await t.flush();
+    await t.answer();
+    assert.equal(t.requests.length, 4);
+    assert.ok(apple ? t.elements.some(e => e.tag === 'video' && e.src) : t.client());
+  });
+}
+
+test('Apple: startup network errors after playlist preflight respect the terminal gate', async () => {
+  const t = encoderPlayer({ apple: true, info: { downloading: { playable_seconds: 300 } },
+    playlist: url => url.endsWith('/stats') ? ended : { ok: true, status: 200 } });
+  await t.open();
+  await t.answer();
+  const v = t.video();
+  for (let i = 0; i < 3; i++) {
+    assert.ok(v.src.includes('/s' + i + '/'), 'Apple has the successful playlist');
+    v.error = { code: 2 };
+    v.emit('error');
+    if (i === 2) v.emit('error'); // two notices for the last load need only one probe
+    await t.flush();
+    await t.advance(i === 2 ? 30000 : 1000);
+  }
+  assert.equal(t.requests.length, 3);
+  assert.deepEqual(t.card()?.buttons, ['Try again', 'Close']);
+  assert.equal(t.fetched.filter(url => url.endsWith('/stats')).length, 3);
+  assert.equal(t.reports.filter(r => r.event === 'damaged').length, 0);
+});
+
+for (const apple of [false, true]) {
+  test((apple ? 'Apple' : 'web') + ': Media Session cannot seek past the terminal gate', async () => {
+    const actions = {};
+    const t = encoderPlayer({ apple, info: { downloading: { playable_seconds: 300 } }, playlist: () => ended });
+    t.ctx.navigator.mediaSession = { setActionHandler(name, fn) { actions[name] = fn; } };
+    await t.open();
+    const seek = actions.seekto;
+    await t.advance(3000);
+    assert.deepEqual(t.card()?.buttons, ['Try again', 'Close']);
+    seek({ seekTime: 123 });
+    await t.advance(30000);
+    assert.equal(t.requests.length, 3);
+    assert.deepEqual(t.card()?.buttons, ['Try again', 'Close']);
+  });
+}

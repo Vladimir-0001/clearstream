@@ -10,6 +10,7 @@ import logging
 import re
 import sqlite3
 import time
+from functools import partial
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
@@ -21,8 +22,10 @@ from app.attribution import record, record_done, retire_owner
 from app.deps import AdminCsrfDep, AdminDep, StateDep
 from app.display import display_title
 from app.qbit import QbitError
+from app.routers.auth import DISK_BUSY, DISK_BUSY_RETRY_SECONDS
 from app.routers.torrents import invalidate_downloads_view
-from app.security import MIN_PASSWORD_LENGTH
+from app.security import MIN_PASSWORD_LENGTH, display_client
+from app.security import _busy as _locked
 from app.stepup import RecentAuthDep, require_recent_auth
 
 log = logging.getLogger(__name__)
@@ -221,6 +224,8 @@ def activity(
 
     def title(row: Any) -> str:
         action, target = row["action"], row["target"] or ""
+        if action == "signed-in-on" and row["detail"] == "app":
+            return display_client(target)
         if INFO_HASH.fullmatch(target):
             known = names.get(target.lower())
             return readable_release(known) if known else ""  # never show a bare hash
@@ -246,17 +251,59 @@ def _fold_ready_ahead(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def _disk_busy(what: str) -> HTTPException:
+    """Day 41, PT-111 (docs/SECURITY.md "Day 41: a queued save belongs to one account's lifetime"): another writer held
+    the database past the busy wait, and nothing changed. The retryable 503 with the disk-busy words, as playback's,
+    in place of a 500 from the escaped error."""
+    log.warning("%s not saved: the database stayed busy", what)
+    return HTTPException(503, DISK_BUSY, headers={"Retry-After": str(DISK_BUSY_RETRY_SECONDS)})
+
+
+def _after(what: str, step: Any) -> None:
+    """Day 41, PT-111: a follow-up of an account change that already committed. A busy database leaves it to the
+    next pass (account creation retires a deleted name's downloads again), never a failure of the change itself."""
+    try:
+        step()
+    except sqlite3.OperationalError as exc:
+        if not _locked(exc):
+            raise
+        log.warning("%s: a follow-up wasn't saved (the database stayed busy)", what)
+
+
+def _fresh_watching(state: Any, username: str) -> None:
+    """Day 41 review: a read of Continue watching still running (or kept for reuse) for this name was made for the
+    account just removed, or before this one was made: none is shared with the account made next (``_watching``
+    shares by name). Was: a name removed and made again got the old account's 700 s point from a read in flight."""
+    from app.routers.playback import _forget
+
+    _forget(state, username)
+
+
+def _forget_name(state: Any, username: str) -> None:
+    """``create_user``'s and ``delete_user``'s ``forget`` (day 41 rounds 7 and 8): only while that call holds the name
+    and has just confirmed its state (free before a create; removed by this delete), so it never runs late over an
+    account of the name made meanwhile (docs/SECURITY.md "Day 41 round 8")."""
+    _fresh_watching(state, username)
+    titleindex.forget(state, username)  # day 24: a name made again starts with no searched titles
+    ratings.forget(state, username)  # day 41 round 6: nor a level a removed account's request cached
+
+
 @router.post("/accounts", status_code=201)
 def create_account(body: NewAccount, state: StateDep, session: AdminCsrfDep) -> dict[str, str]:
-    if not state.auth.is_admin(body.username):
-        retire_owner(state.db, body.username)  # a name deleted before deletes retired it: start with nothing
-        invalidate_downloads_view()
     try:
-        state.auth.create_user(body.username, body.password)
+        # Day 41 round 6: create_user retires the name's records (attribution.retire_owner) itself, once the removed
+        # account of that name has no request running (docs/SECURITY.md "Day 41 round 6"). Round 7: and forgets what
+        # memory holds for the name before the account exists, not after: an administrator's level set a moment after
+        # it existed was saved, then forgotten here, and the account read as unrestricted until a restart.
+        state.auth.create_user(body.username, body.password, forget=partial(_forget_name, state))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    titleindex.forget(state, body.username)  # day 24: a name made again starts with no searched titles
-    record(state.db, session.username, "create-account", body.username)
+    except sqlite3.OperationalError as exc:
+        if not _locked(exc):
+            raise
+        raise _disk_busy("account creation") from exc
+    invalidate_downloads_view()  # a name deleted before deletes retired it: start with nothing
+    _after("account creation", partial(record, state.db, session.username, "create-account", body.username))
     return {"username": body.username}
 
 
@@ -331,16 +378,22 @@ def sign_out(username: Username, state: StateDep, session: AdminCsrfDep) -> Resp
 def delete_account(username: Username, state: StateDep, session: RecentAuthDep) -> Response:
     _not_admin(state, username)
     try:
-        state.auth.delete_user(username)
+        # Day 41 round 8: what memory holds for the name (Continue reads, searched titles, the level) goes inside the
+        # removal, while the name is still held as being removed: after it, a create waiting for the name could have
+        # made it again and had its level set, and this forget cleared that level from memory.
+        state.auth.delete_user(username, forget=partial(_forget_name, state))
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except sqlite3.OperationalError as exc:  # day 41, PT-111: rolled back whole; the account is still there
+        if not _locked(exc):
+            raise
+        raise _disk_busy("account removal") from exc
     # Their downloads stay on record as "Removed account", and a new account with the same name doesn't
-    # inherit the right to pause or remove them (round-2 security audit).
-    retire_owner(state.db, username)
-    titleindex.forget(state, username)  # day 24: a new account of the same name starts with none
-    ratings.forget(state, username)  # day 36: and with no level
+    # inherit the right to pause or remove them (round-2 security audit). Busy: create_account retires them first.
+    # Safe after the hold: ``retire_owner`` changes nothing while an account of the name exists.
+    _after("account removal", partial(retire_owner, state.db, username))
     invalidate_downloads_view()
-    record(state.db, session.username, "delete-account", username)
+    _after("account removal", partial(record, state.db, session.username, "delete-account", username))
     return Response(status_code=204)
 
 
@@ -395,7 +448,7 @@ class FamilyChange(BaseModel):
     show_adult: bool
 
 
-FAMILY_WORDS = ("Torrent indexes list a lot of adult releases. Clearstream leaves them out of every search, every "
+FAMILY_WORDS = ("Torrent indexes list a lot of adult releases. Static leaves them out of every search, every "
                 "version list and Get & play. Turn this on to see them in Sources search as an administrator. Members "
                 "never see them, whatever this says.")
 

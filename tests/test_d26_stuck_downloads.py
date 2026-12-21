@@ -188,3 +188,23 @@ def test_the_title_sheet_says_stuck_only_on_the_viewers_own_download(authed, fam
     mine = next(d for d in family.get(AVAILABILITY).json()["downloads"] if d["hash"] == MINE)
     assert mine["wait"]["stuck"] is True
     assert RELEASE not in str(theirs)
+
+
+def test_stuck_episode_recovery_uses_only_an_unambiguous_visible_series(authed, fake_qbit, monkeypatch):
+    from app.entertainment import Title
+    from app.releases import normalize
+
+    ana, ben = _two_members(authed)
+    title = Title(id="tt0000001", kind="series", title="Sandbox Show")
+    catalog = {normalize(title.title): [title]}
+    monkeypatch.setattr(torrents, "catalog_names", lambda state, username: catalog)
+    _download(fake_qbit, A_HASH, name="Sandbox.Show.S05E10.1080p", state="metaDL", progress=0, downloaded=0)
+    _submit(authed, "ana", A_HASH)
+    assert _rows(ana)[0]["retry"] == {"id": title.id, "kind": "series", "title": title.title, "season": 5, "episode": 10}
+    assert _rows(ben) == []
+    catalog[normalize(title.title)].append(title.model_copy(update={"id": "tt0000002"}))
+    assert _rows(ana)[0]["retry"] is None
+    catalog[normalize(title.title)].pop()
+    for name in ("Sandbox.Show.S05E09E10.1080p", "Sandbox.Show.S05.1080p"):
+        fake_qbit.torrents[A_HASH]["name"] = name
+        assert _rows(ana)[0]["retry"] is None

@@ -61,7 +61,7 @@ def test_a_playlist_that_already_says_where_to_start_is_left_alone():
 def _growing(tmp_path: Path, monkeypatch) -> tuple[Path, list[tuple[object, float]], list[object]]:
     src = tmp_path / "film.mkv"
     src.write_bytes(b"\0" * 4096)
-    def tracks(path, stored=None, stamp=None, keep=None, media_root=None, probe_ok=None):
+    def tracks(path, stored=None, stamp=None, keep=None, media_root=None, probe_ok=None, *, db=None, media_id=None):
         pytest.fail("no ffprobe: the stored streams answer")
 
     monkeypatch.setattr(subtitles, "tracks", tracks)
@@ -137,7 +137,9 @@ def test_a_finished_films_subtitles_are_unchanged(tmp_path, monkeypatch):
     src, reads, wholes = _growing(tmp_path, monkeypatch)
     monkeypatch.setattr(
         subtitles, "tracks",
-        lambda path, stored=None, stamp=None, keep=None, media_root=None, probe_ok=None: [{"id": "e0"}],
+        lambda path, stored=None, stamp=None, keep=None, media_root=None, probe_ok=None, *, db=None, media_id=None: [
+            {"id": "e0"}
+        ],
     )
 
     async def run():

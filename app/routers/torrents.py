@@ -29,6 +29,7 @@ from app import diskguard, family, greedy, legalhold, partial, race, ratings
 from app.attribution import record, record_done, shown_owner
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.display import catalog_names, download_match, download_poster, download_title, library_files
+from app.indexer import set_aside_download
 from app.providers import host_allowed
 from app.providers.base import ProviderError
 from app.qbit import ACCOUNT, QbitError, QbitReadOnly
@@ -48,6 +49,7 @@ from app.watch import (
     STAGES,
     _relative,
     forcing,
+    library_episodes,
     note_add_steps,
     note_asked_again,
     note_paused,
@@ -65,7 +67,16 @@ HASH_PATTERN = r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$"
 ATTEST_ERROR = "Confirm you have the right to download and share this content"
 
 
+class EpisodeRetry(BaseModel):
+    kind: str = "series"
+    id: str
+    title: str
+    season: int
+    episode: int
+
+
 class Torrent(BaseModel):
+    retry: EpisodeRetry | None = None
     hash: str
     name: str
     state: str
@@ -188,7 +199,7 @@ def _require_attestation(attest: bool) -> None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, ATTEST_ERROR)
 
 
-ADULT_REFUSED = ("Clearstream doesn’t add adult releases. An administrator can allow them for themselves under "
+ADULT_REFUSED = ("Static doesn’t add adult releases. An administrator can allow them for themselves under "
                  "Connections → “Show adult results”; members never can.")
 
 
@@ -406,6 +417,7 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
     finished ones (library files with Play), never others' in-progress internals; for rows they may not change
     there is no info hash, no account name and no save path (CONTRACTS.md "Members' view of downloads")."""
     raw, info = await asyncio.gather(state.qbit.torrents(), state.qbit.transfer_info())
+    raw = [t for t in raw if not set_aside_download(t)]
     last_scan = state.indexer.last_run or 0
     if any(float(t.get("progress", 0) or 0) >= 1 and float(t.get("completion_on", 0) or 0) > last_scan for t in raw):
         # Finished since the last library scan: make it playable now, not at the next interval.
@@ -443,6 +455,11 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         t.stuck = digest in stuck
         if t.stuck:
             t.label = STUCK_LABEL
+            show = download_match(t.name, catalog)
+            if show and show.kind == "series" and not show.adult:
+                season, episodes = library_episodes(t.name)
+                if season and len(episodes) == 1 and min(episodes) > 0:
+                    t.retry = EpisodeRetry(id=show.id, title=show.title, season=season, episode=min(episodes))
         # Day 26: ready-ahead paused this opening itself, so "Paused" claimed a press nobody made. A member sees the
         # words only on their own opening (rule 13), the administrator on everyone's, as the title sheet says it.
         if t.paused and ((me, digest) in view.primed or (admin and any(h == digest for _, h in view.primed))):
@@ -1574,8 +1591,11 @@ async def _select_when_listed(state: Any, info_hash: str, link: str) -> None:
     from app.watch import start_selection
 
     for _ in range(int(LIST_WAIT / LIST_POLL)):
-        if await _present(state, info_hash):
-            break
+        try:
+            if await _present(state, info_hash):
+                break
+        except HTTPException:  # set aside since the add
+            return
         await asyncio.sleep(LIST_POLL)
     start_selection(state, info_hash, link)
 
@@ -1724,9 +1744,13 @@ async def _present(state: Any, info_hash: str) -> bool:
     """Already in qBittorrent (fetched ahead, or added earlier)? Then Play joins it: qBittorrent refuses
     duplicates, and that refusal ended a live Play of a title ready-ahead had already fetched."""
     try:
-        return any(str(t.get("hash", "")).lower() == info_hash.lower() for t in await state.qbit.torrents())
+        torrent = await _find(state, info_hash)
     except QbitError:
         return False
+    if torrent and set_aside_download(torrent):
+        # False would ask qBittorrent to add the same hash again. Play tries another copy on 409.
+        raise HTTPException(status.HTTP_409_CONFLICT, "This copy is unavailable. Try another copy.")
+    return torrent is not None
 
 
 class WarmRequest(BaseModel):
@@ -2180,6 +2204,7 @@ async def restart(state: Any, username: str, info_hash: str) -> None:
     # else's Play leaves the owner's opening theirs. Claimed before the resume (day 26), so ready-ahead's pause
     # between the two can't stop a Play that has just started.
     await asyncio.to_thread(service(state).played, info_hash, username)
+    await service(state).unthrottle(info_hash)  # day 38: binge-ahead's whole episode at full speed for this Play
     await _restart_claimed(state, info_hash)
 
 
@@ -2212,6 +2237,7 @@ async def resume_watched(state: Any, username: str, info_hash: str) -> bool:
     if not await asyncio.to_thread(took_part, state, username, info_hash):
         return False
     await asyncio.to_thread(service(state).played, info_hash, username)
+    await service(state).unthrottle(info_hash)  # day 38: a player streaming binge-ahead's whole episode
     raw = await _find(state, info_hash)
     if raw is None or _finished(raw) or str(raw.get("state", "")) not in PAUSED_STATES:
         return False

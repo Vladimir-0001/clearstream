@@ -12,9 +12,9 @@
     "cooldown": 900,
     "per_hour": 2,
     "why": "it had no connection for {minutes} min",
-    "title": "Clearstream: outside access fixed itself",
+    "title": "Static: outside access fixed itself",
     "alert": "The watchdog restarted the Cloudflare tunnel: it had no connection for {minutes} min while the internet worked.",
-    "gave_up_title": "Clearstream: outside access still down",
+    "gave_up_title": "Static: outside access still down",
     "gave_up_alert": "Outside access is still down: the watchdog restarted it {per_hour} times this hour, and the auto-fix is paused by the hourly limit. The lead should look."
   },
   {
@@ -31,9 +31,9 @@
     "cooldown": 14400,
     "per_hour": 1,
     "why": "it was slow for {minutes} min (over 2 s to the first MB)",
-    "title": "Clearstream: outside access sped up",
+    "title": "Static: outside access sped up",
     "alert": "The watchdog restarted the Cloudflare tunnel: for {minutes} min it took over 2 s to deliver the first MB while the tailnet was fast. Nobody was using it from outside.",
-    "gave_up_title": "Clearstream: outside access still slow",
+    "gave_up_title": "Static: outside access still slow",
     "gave_up_alert": "The tunnel is still slow after a restart. The watchdog waits 4 h before the next; the lead should look."
   },
   {
@@ -47,9 +47,9 @@
     "cooldown": 21600,
     "per_hour": 1,
     "why": "the VPN reconnected more than 3 times in an hour",
-    "title": "Clearstream: the VPN keeps reconnecting",
+    "title": "Static: the VPN keeps reconnecting",
     "alert": "The VPN keeps reconnecting, so downloads keep pausing. Films already downloaded play as normal. On Wi-Fi, a wired connection usually fixes this. If it keeps happening on a wired connection, the VPN service itself may be having trouble.",
-    "gave_up_title": "Clearstream: the VPN keeps reconnecting",
+    "gave_up_title": "Static: the VPN keeps reconnecting",
     "gave_up_alert": "The VPN is still reconnecting often. On Wi-Fi, a wired connection usually fixes this. If it keeps happening on a wired connection, the VPN service itself may be having trouble."
   },
   {
@@ -64,9 +64,9 @@
     "cooldown": 21600,
     "per_hour": 1,
     "why": "the system disk was under 15 GB free",
-    "title": "Clearstream: cleared old build files",
+    "title": "Static: cleared old build files",
     "alert": "The system disk was under 15 GB free, so the watchdog cleared build cache older than 48 h (no images, rollback tags kept).",
-    "gave_up_title": "Clearstream: system disk still full",
+    "gave_up_title": "Static: system disk still full",
     "gave_up_alert": "The system disk is still under 15 GB free after clearing old build files. Worktrees, images or other files need the lead."
   },
   {
@@ -80,15 +80,15 @@
     "cooldown": 72000,
     "per_hour": 1,
     "why": "the beta's nightly build failed",
-    "title": "Clearstream: beta nightly failed",
+    "title": "Static: beta nightly failed",
     "alert": "Last night's beta build failed, so the beta is on an older version. The family's version isn't affected; an agent should look (journalctl --user -u clearstream-beta-nightly).",
-    "gave_up_title": "Clearstream: beta nightly failed",
+    "gave_up_title": "Static: beta nightly failed",
     "gave_up_alert": "The beta's nightly build is still failing."
   },
   {
     "name": "start-app-after-drive",
     "container": "clearstream-app",
-    "about": "Clearstream couldn't start because its media drive wasn't there yet; the drive is back now: start it.",
+    "about": "Static couldn't start because its media drive wasn't there yet; the drive is back now: start it.",
     "evidence": "Day 31 headless inventory and Jetson soak (docs/SELF-HEALING.md \"start-exited-container, its limits\"): production's film drive is ntfs-3g, nofail, 30 s device timeout; the compose binds it with create_host_path: false, so a late drive refuses the container, and Docker's restart policy only applies after a successful start: the app and qBittorrent stay Exited after the drive mounts.",
     "when": [{"signal": "mount_blocked", "container": "clearstream-app", "op": "==", "value": "ready"}],
     "action": "start-exited-container",
@@ -98,10 +98,10 @@
     "per_hour": 2,
     "per_day": 3,
     "why": "its media drive came back after the server started",
-    "title": "Clearstream: started after the drive came back",
-    "alert": "Clearstream couldn't start because its media drive wasn't there yet. The drive is back, so the watchdog started it.",
-    "gave_up_title": "Clearstream: still not starting",
-    "gave_up_alert": "Clearstream still doesn't start, and the watchdog has stopped trying for now (its hourly or daily limit). Check the media drive, then Settings → Health."
+    "title": "Static: started after the drive came back",
+    "alert": "Static couldn't start because its media drive wasn't there yet. The drive is back, so the watchdog started it.",
+    "gave_up_title": "Static: still not starting",
+    "gave_up_alert": "Static still doesn't start, and the watchdog has stopped trying for now (its hourly or daily limit). Check the media drive, then Settings → Health."
   },
   {
     "name": "start-downloads-after-drive",
@@ -117,9 +117,9 @@
     "per_hour": 2,
     "per_day": 3,
     "why": "its drive or the VPN was ready only after it tried to start",
-    "title": "Clearstream: downloads started after the drive came back",
+    "title": "Static: downloads started after the drive came back",
     "alert": "Downloads couldn't start because their drive or the VPN wasn't ready yet. Both are ready now, so the watchdog started them.",
-    "gave_up_title": "Clearstream: downloads still not starting",
+    "gave_up_title": "Static: downloads still not starting",
     "gave_up_alert": "Downloads still don't start, and the watchdog has stopped trying for now (its hourly or daily limit). Check the drive and the VPN on Settings → Health."
   },
   {
@@ -145,9 +145,9 @@
       "per_hour": 2,
       "per_day": 3,
       "why": "its drive or the VPN was ready only after it tried to start",
-      "title": "Clearstream: fast starts started after the drive came back",
+      "title": "Static: fast starts started after the drive came back",
       "alert": "Fast starts couldn't start because their drive or the VPN wasn't ready yet. Both are ready now, so the watchdog started them.",
-      "gave_up_title": "Clearstream: fast starts still not starting",
+      "gave_up_title": "Static: fast starts still not starting",
       "gave_up_alert": "Fast starts still don't start, and the watchdog has stopped trying for now (its hourly or daily limit). Films still start, more slowly. Check the drive and the VPN on Settings → Health."
   },
   {
@@ -164,9 +164,9 @@
     "cooldown": 1800,
     "per_hour": 2,
     "why": "it had 0 DHT nodes and no connection for {minutes} min while the VPN worked",
-    "title": "Clearstream: qBittorrent restarted",
+    "title": "Static: qBittorrent restarted",
     "alert": "The watchdog restarted qBittorrent: it had no network for {minutes} minutes while the VPN worked, so downloads were stuck. The VPN was left alone.",
-    "gave_up_title": "Clearstream: qBittorrent keeps losing the network",
+    "gave_up_title": "Static: qBittorrent keeps losing the network",
     "gave_up_alert": "The watchdog restarted qBittorrent as often as it may for now and stopped there. The VPN keeps dropping: check the connection and Settings → Health."
   },
   {
@@ -184,9 +184,9 @@
     "cooldown": 300,
     "per_hour": 3,
     "why": "the VPN made a new tunnel and qBittorrent didn't find the network on it",
-    "title": "Clearstream: qBittorrent restarted",
+    "title": "Static: qBittorrent restarted",
     "alert": "The watchdog restarted qBittorrent: the VPN reconnected and qBittorrent didn't find the network again. The VPN was left alone.",
-    "gave_up_title": "Clearstream: qBittorrent keeps losing the network",
+    "gave_up_title": "Static: qBittorrent keeps losing the network",
     "gave_up_alert": "The watchdog restarted qBittorrent as often as it may for now and stopped there. The VPN keeps dropping: check the connection and Settings → Health."
   },
   {
@@ -204,14 +204,14 @@
     "cooldown": 300,
     "per_hour": 3,
     "why": "the VPN container restarted and left it with no network",
-    "title": "Clearstream: qBittorrent restarted",
+    "title": "Static: qBittorrent restarted",
     "alert": "The watchdog restarted qBittorrent: the VPN container restarted and left it with no network. The VPN was left alone.",
-    "gave_up_title": "Clearstream: qBittorrent keeps losing the network",
+    "gave_up_title": "Static: qBittorrent keeps losing the network",
     "gave_up_alert": "The watchdog restarted qBittorrent as often as it may for now and stopped there. The VPN keeps dropping: check the connection and Settings → Health."
   },
   {
     "name": "drive-missing-at-start",
-    "about": "Clearstream can't start because its media drive isn't there: tell the owner. Runs nothing; the start-app-after-drive rule starts it when the drive is back.",
+    "about": "Static can't start because its media drive isn't there: tell the owner. Runs nothing; the start-app-after-drive rule starts it when the drive is back.",
     "evidence": "Day 31 headless inventory and Jetson soak (docs/SELF-HEALING.md \"start-exited-container, its limits\"): production's film drive is ntfs-3g, nofail, 30 s device timeout; the compose binds it with create_host_path: false, so a late drive refuses the container, and Docker's restart policy only applies after a successful start: the app and qBittorrent stay Exited after the drive mounts.",
     "when": [{"signal": "mount_blocked", "container": "clearstream-app", "op": "==", "value": "waiting"}],
     "checks": 5,
@@ -220,14 +220,14 @@
     "cooldown": 72000,
     "per_hour": 1,
     "why": "its media drive isn't there",
-    "title": "Clearstream: the media drive is missing",
-    "alert": "Clearstream can't start because its media drive isn't connected or mounted. Plug it in: Clearstream starts by itself within a couple of minutes.",
-    "gave_up_title": "Clearstream: the media drive is missing",
-    "gave_up_alert": "The media drive is still missing, so Clearstream is still off."
+    "title": "Static: the media drive is missing",
+    "alert": "Static can't start because its media drive isn't connected or mounted. Plug it in: Static starts by itself within a couple of minutes.",
+    "gave_up_title": "Static: the media drive is missing",
+    "gave_up_alert": "The media drive is still missing, so Static is still off."
   },
   {
     "name": "drive-unreadable-at-start",
-    "about": "Clearstream can't start because its media drive is there but can't be read (an I/O error, a dead mount): tell the owner. Runs nothing.",
+    "about": "Static can't start because its media drive is there but can't be read (an I/O error, a dead mount): tell the owner. Runs nothing.",
     "evidence": "Day 31 headless inventory and Jetson soak (docs/SELF-HEALING.md \"start-exited-container, its limits\"): production's film drive is ntfs-3g, nofail, 30 s device timeout; the compose binds it with create_host_path: false, so a late drive refuses the container, and Docker's restart policy only applies after a successful start: the app and qBittorrent stay Exited after the drive mounts.",
     "when": [{"signal": "mount_blocked", "container": "clearstream-app", "op": "==", "value": "unreadable"}],
     "checks": 5,
@@ -236,9 +236,46 @@
     "cooldown": 72000,
     "per_hour": 1,
     "why": "its media drive can't be read",
-    "title": "Clearstream: the media drive can't be read",
-    "alert": "Clearstream can't start because its media drive is connected but can't be read. Check the drive and its cable; it may need a repair or a reconnect.",
-    "gave_up_title": "Clearstream: the media drive can't be read",
-    "gave_up_alert": "The media drive still can't be read, so Clearstream is still off."
+    "title": "Static: the media drive can't be read",
+    "alert": "Static can't start because its media drive is connected but can't be read. Check the drive and its cable; it may need a repair or a reconnect.",
+    "gave_up_title": "Static: the media drive can't be read",
+    "gave_up_alert": "The media drive still can't be read, so Static is still off."
+  },
+  {
+    "name": "boot-heal-failed",
+    "about": "After a boot, the cold-boot self-heal couldn't mount the Projects drive or start Bitmagnet within 15 min: tell the owner. Runs nothing (the self-heal keeps retrying every 15 min itself).",
+    "evidence": "12-11 hard reset: the Projects NTFS drive came back dirty, ntfs3 refused it, and the drive, Bitmagnet's image mount and bitmagnet.service all stayed down until an agent mounted them by hand (docs/OPERATIONS.md \"Cold boot self-heal\").",
+    "when": [{"signal": "boot_heal", "op": "==", "value": "failed"}],
+    "checks": 1,
+    "span": 0,
+    "action": "alert",
+    "cooldown": 21600,
+    "per_hour": 1,
+    "why": "the cold-boot self-heal couldn't bring the Projects drive or Bitmagnet up",
+    "title": "Static: drive or search index didn't come back after a restart",
+    "alert": "After the server restarted, the Projects drive or Bitmagnet (the search index) didn't come back, even after 15 min of retries. Search may find less until it's fixed. Why: cat /run/clearstream-boot-heal/state.json; docs/OPERATIONS.md \"Cold boot self-heal\".",
+    "gave_up_title": "Static: still not back after a restart",
+    "gave_up_alert": "The Projects drive or Bitmagnet still isn't back after the restart (cat /run/clearstream-boot-heal/state.json).",
+    "recovered_title": "Static: back after the restart",
+    "recovered_alert": "The Projects drive and Bitmagnet are back: the self-heal brought them up."
+  },
+  {
+    "name": "bitmagnet-down",
+    "about": "Bitmagnet (the search index) or its database has been down 15 min while the VPN is healthy: tell the owner. Runs nothing. Quiet when neither container exists (not set up here, or removed on purpose).",
+    "evidence": "12-11: bitmagnet and bitmagnet-postgres stayed down about an hour after the hard reset and nothing said so; the vpn-reconcile and prewarm timers skip themselves while bitmagnet.service is inactive.",
+    "when": [{"signal": "bitmagnet", "op": "==", "value": "down"}],
+    "only_if": ["vpn_healthy"],
+    "checks": 15,
+    "span": 900,
+    "action": "alert",
+    "cooldown": 21600,
+    "per_hour": 1,
+    "why": "Bitmagnet has been down for {minutes} min",
+    "title": "Static: search index is down",
+    "alert": "Bitmagnet (the search index) has been down for {minutes} min, so search finds less. If someone stopped it on purpose, ignore this. Otherwise: sudo systemctl start bitmagnet.service (docs/OPERATIONS.md \"Cold boot self-heal\").",
+    "gave_up_title": "Static: search index still down",
+    "gave_up_alert": "Bitmagnet (the search index) is still down.",
+    "recovered_title": "Static: search index is back",
+    "recovered_alert": "Bitmagnet (the search index) is running again."
   }
 ]

@@ -130,7 +130,7 @@ test('the index names every card, a member\'s and the administrator\'s (one stil
   const root = h('div', { id: 'system-cards' },
     group('Your account', panel('x', 'Language & subtitles'), panel('x', 'Player')),
     group('Server', panel('x', 'Library health'), h('div', { class: 'panel sk', 'data-title': 'Connectors' })),
-    group('About', panel('x', 'Clearstream')));
+    group('About', panel('x', 'Static')));
   document.body.replaceChildren(root);
   index(h, root);
   const nav = root.querySelector('nav.settings-index');
@@ -138,7 +138,7 @@ test('the index names every card, a member\'s and the administrator\'s (one stil
   assert.ok(root.classList.contains('has-index'));
   assert.deepEqual(nav.querySelectorAll('p').map((p) => p.textContent), ['Your account', 'Server', 'About']);
   const buttons = nav.querySelectorAll('button');
-  assert.deepEqual(buttons.map((b) => b.textContent), ['Language & subtitles', 'Player', 'Library health', 'Connectors', 'Clearstream']);
+  assert.deepEqual(buttons.map((b) => b.textContent), ['Language & subtitles', 'Player', 'Library health', 'Connectors', 'Static']);
   buttons[2].fire('click');
   const health = root.querySelectorAll('.panel-title').find((t) => t.textContent === 'Library health');
   assert.equal(scrolled.at(-1), health, 'one press: the card\'s heading in view');

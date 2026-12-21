@@ -1,6 +1,8 @@
 # Scrub thumbnails (trickplay)
 
-Status: implemented 2026-11-16 (server, web player). TV clients still have to adopt it; see
+Status: implemented 2026-11-16 (server, web player). Day 40 (2026-12-12): the TV web app (LG, Samsung, and
+Android TV / Google TV / Fire TV through its WebView shell) shows the frame in its seek bubble, checked on the
+Nebula; the Roku channel sets the BIF, not yet run on a Roku. The Android phone's native seek bar has none yet. See
 [What each client changes](#what-each-client-changes).
 
 While someone drags the scrubber, or hovers over it with a mouse, the player shows the frame at that time in a
@@ -175,16 +177,27 @@ GPU path keeps the CPU free.
 
 ## What each client changes
 
-- **`apps/tv-web` (LG, Samsung)**: fetch `trickplay.json` when a film opens (it is same-origin, the cookie
-  applies); on `200`, put the tile for the OSD's seek target into the existing bubble with the same
-  `background-size`/`background-position` maths as `trickplayTile` in the web app (copy the function). On
-  `202`, try again next time the film opens. Preload the sheet around the current position when the OSD opens.
-- **`apps/roku`**: with a Bearer device session, set `content.HttpHeaders = ["Authorization: Bearer <token>"]` and
-  `content.hdBifUrl` (and `fhdBifUrl`, the same file) to the `bif` URL from `trickplay.json` (fetch the JSON with
-  the same header first; on `202` play without thumbnails). Roku's trickplay bar then shows the frames. Whether
-  every Roku OS version sends the content's `HttpHeaders` with the BIF request is unverified until a device test.
-- **`apps/android`**: ExoPlayer has no built-in sprite support; show the tile in the seek bar's preview (e.g. a
-  custom `TimeBar` listener drawing a `Bitmap` region of the sheet).
+- **`apps/tv-web` (LG, Samsung, Android TV) — done day 40.** The player asks for `trickplay.json` once per
+  viewing, 4 s after the picture first plays, so it never sits in front of Get & play or the first frame. It
+  does not ask for a download still in progress or when playback-info says `trickplay: false`. On `200`,
+  ◀/▶ put the tile for the seek target above the time in the existing bubble (`.scrub-bubble.with-thumb`,
+  288×162, `CS.trickplayTile`, the web player's maths). The sheet for the target and the next one in the
+  direction of travel load as `Image`s (at most 3 held, `CS.TrickplaySheets`). Opening the OSD preloads the
+  sheet around the current position. Until a sheet is in, the bubble keeps the last frame drawn, or shows no
+  picture. A `202`, `404` or `401` leaves the bubble exactly as before (a `401` here never signs out), and the
+  next opening asks again. Seeks are unchanged: the same session asks and positions with or without thumbnails
+  (`apps/tv-web/tests/trickplay40.test.js`, which renders the player and requires no console errors). Android
+  TV / Google TV / Fire TV get this through the WebView shell (`apps/android`, day 26). Checked on the Nebula
+  (Android TV, WebView): real frames for *Dazed and Confused* while scrubbing.
+- **`apps/roku` — done day 40, not yet run on a Roku.** After the first play, the channel asks for
+  `trickplay.json` once (`csRequestOnce`, so a `401` keeps the sign-in). On `200` it sets `content.hdBifUrl` and
+  `fhdBifUrl` (the same file) to the `bif` URL. The content's `HttpHeaders` already carry the session's
+  `Authorization: Bearer` or cookie (`csMediaAuthHeader`), and later sessions (reopens, track switches) keep the
+  BIF. A `202` or `404` changes nothing. Two things are unverified until a device test: whether Roku honours a BIF
+  URL set after playback has started, and whether every Roku OS version sends the content's `HttpHeaders` with the
+  BIF request.
+- **`apps/android` phone UI — still to do**: ExoPlayer has no built-in sprite support; show the tile in the seek
+  bar's preview (e.g. a custom `TimeBar` listener drawing a `Bitmap` region of the sheet).
 
 ## Limitations
 

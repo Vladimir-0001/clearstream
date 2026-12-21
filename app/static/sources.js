@@ -66,7 +66,7 @@ function wire() {
   // Connections are setup, not the home screen.
   // docs/SOURCES.md "Rackett": the recommended indexer in one calm line under the feed address (here, so a start's
   // index.html carries none of it). Any Torznab feed still works.
-  $("#catalog-url-hint").after(h("small", { class: "hint", id: "catalog-rackett" }, "No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your torrent sites. ",
+  $("#catalog-url-hint").after(h("small", { class: "hint", id: "catalog-rackett" }, "No indexer yet? Rackett is Static’s companion search source: one Torznab address for all your torrent sites. ",
     h("a", { href: "https://github.com/Vladimir-0001/rackett#quick-start", target: "_blank", rel: "noopener" }, "Set up Rackett")));
   $("#catalog-url").setAttribute("aria-describedby", "catalog-url-hint catalog-rackett");
   $("#catalog-mode").addEventListener("change", () => {

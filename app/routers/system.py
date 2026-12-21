@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import platform
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,8 +15,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app import __version__, connectors, diskguard, grab, healthnotes, qr, sourcehealth
-from app.deps import SessionDep, StateDep
-from app.logging_setup import log_file_note
+from app.deps import AdminDep, SessionDep, StateDep
+from app.logging_setup import error_tally, log_file_note
 from app.qbit import QbitError
 from app.storage import VolumeUsage, usage
 
@@ -22,7 +24,7 @@ router = APIRouter(tags=["system"])
 log = logging.getLogger(__name__)
 
 LEGAL_NOTICE = (
-    "Clearstream is your private movie and TV hub. Movie descriptions, posters and trailers are "
+    "Static is your private movie and TV hub. Movie descriptions, posters and trailers are "
     "provided by Cinemeta and their respective owners. Catalog listings do not imply that a title "
     "is available in your library or connected indexes. You are responsible for copyright permissions "
     "for files you download, stream or seed."
@@ -178,8 +180,8 @@ def app_hello() -> dict[str, str]:
 
 PAIR_WORDS = {
     "title": "Connect your phone",
-    "steps": ["Open the Clearstream app on your phone.", "Tap Scan QR and point the camera at this code.",
-              "Sign in there with your Clearstream account."],
+    "steps": ["Open the Static app on your phone.", "Tap Scan QR and point the camera at this code.",
+              "Sign in there with your Static account."],
     "note": "The code holds only this server's address, never a sign-in.",
 }
 
@@ -392,3 +394,36 @@ async def system_status(request: Request, state: StateDep, session: SessionDep) 
         release=page_release(request.app),
         downloading=active,
     )
+
+
+# Day 39 (docs/OPERATIONS.md "Report a problem"): Settings -> About -> Report a problem copies this, with the
+# browser's own details, and opens a new issue with it filled in. Only facts about the install and kinds of errors:
+# never a name, title, path, address, hash, key or log message, so the administrator can paste it in public.
+_BOOTED = time.time()
+
+
+def _in_container() -> bool:
+    return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+@router.get("/api/system/report")
+async def problem_report(request: Request, state: StateDep, _: AdminDep) -> dict[str, Any]:
+    s = state.settings
+    checked, failing = source_health(state)
+    downloads = grab.downloads_known(state)
+    return {
+        "version": __version__,
+        "release": page_release(request.app),
+        "python": platform.python_version(),
+        "os": platform.system(),
+        "arch": platform.machine(),
+        "container": _in_container(),
+        "uptime_hours": round((time.time() - _BOOTED) / 3600, 1),
+        "downloads": downloads if downloads in {"ok", "vpn", "down"} else "other",
+        "sources_checked": checked,
+        "sources_failing": len(failing),
+        "media_folders": len(s.media_dirs),
+        "log_file": "off" if not s.log_to_file else (log_file_note() or "ok"),
+        "recent_errors": error_tally.recent(),
+        "issues_url": s.issues_url or None,
+    }

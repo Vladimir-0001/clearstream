@@ -47,12 +47,13 @@ function fixture() {
 }
 
 // The NAS as far as this page asks: the watch point (kept as PUT sends it), the session ask, the session's files.
-function nas({ saved, files }) {
+function nas({ saved, files, pending = false, exits = 0 }) {
+  const event = pending || exits > 0;
   const point = { position: saved, duration: DURATION, updated_at: 1 };
   const puts = [], asks = [];
   const bytes = (file, type) => ({ [Object.getOwnPropertySymbols(reply(200))[0]]: true, status: 200, raw: fs.readFileSync(file), type });
   const answers = new Proxy({
-    '/api/media/1': MEDIA, '/api/media/1/playback-info': INFO,
+    '/api/media/1': MEDIA, '/api/media/1/playback-info': exits ? { ...INFO, downloading: { playable_seconds: 30 } } : INFO,
     '/api/playback/1': (req) => {
       if (req.method === 'PUT') { puts.push({ at: Date.now(), position: req.body.position }); Object.assign(point, { position: req.body.position, updated_at: req.body.observed_at }); return reply(204); }
       return { ...point, server_time: Date.now() / 1000 };
@@ -61,7 +62,7 @@ function nas({ saved, files }) {
       const start = Math.floor(Number(new URLSearchParams(req.query).get('start')) || 0);
       asks.push({ at: Date.now(), start });
       files.cut(start);
-      return { session: `s${start}`, playlist: `/api/media/hls/s${start}/index.m3u8`, start, timeline: 'vod' };
+      return { session: `s${start}`, playlist: `/api/media/hls/s${start}/index.m3u8`, start, timeline: event ? 'event' : 'vod' };
     },
   }, {
     get(target, route) {
@@ -70,6 +71,14 @@ function nas({ saved, files }) {
       if (!m) return undefined;
       if (!m[2]) return reply(204); // the session's DELETE
       if (m[2] === 'stats') return {};
+      if (exits && m[2] === 'index.m3u8') {
+        exits--;
+        return reply(404, { detail: 'Playback session has ended' }, [{ name: 'X-Clearstream-Ended', value: 'encoder' }]);
+      }
+      if (pending && m[2] === 'index.m3u8') {
+        pending = false;
+        return reply(503, { reason: 'playlist_pending', detail: 'Playback is still buffering' });
+      }
       const file = path.join(files.cut(Number(m[1])), m[2]);
       if (!fs.existsSync(file)) return reply(404, { detail: 'no' });
       return bytes(file, m[2].endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : m[2].endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment');
@@ -120,4 +129,42 @@ test('R2. a film played from the beginning is never saved as 0:00 by a reload', 
   for (const put of got.puts) assert.ok(put.position >= got.spot - 2, `a save at ${put.position.toFixed(1)} s after the reload began: the viewer was at ${got.spot.toFixed(1)} s`);
   // The next page takes the newest of its two points: the leave's checkpoint, unless it fell back to the start.
   assert.ok(got.asks.length >= 1 && got.asks[0].start >= Math.floor(got.spot) - 2, `the reopened player's session starts at ${got.asks[0]?.start} s: the viewer was at ${got.spot.toFixed(1)} s`);
+});
+
+test('a pending event playlist plays on the original session with no page errors', { skip, timeout: 60000 }, async () => {
+  const files = fixture();
+  const server = nas({ saved: 0, files, pending: true });
+  const b = await launch({ answers: server.answers });
+  try {
+    await b.open('#/watch/1');
+    await b.waitFor(() => document.querySelector('#player-dialog video'), { what: 'video element' });
+    await b.send('Runtime.evaluate', { expression: 'document.querySelector("#player-dialog video").play()', userGesture: true });
+    await b.waitFor(() => document.querySelector('#player-dialog video')?.currentTime > 0.3, { what: 'playing after 503' });
+    assert.equal(server.asks.length, 1, 'reuse the running encoder');
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+    files.drop();
+  }
+});
+
+test('repeated encoder exits show Try again and a click plays the download', { skip, timeout: 60000 }, async () => {
+  const files = fixture();
+  const server = nas({ saved: 0, files, exits: 3 });
+  const b = await launch({ answers: server.answers });
+  try {
+    await b.open('#/watch/1');
+    await b.waitFor(() => !!document.querySelector('.player-error') ||
+      performance.getEntriesByType('resource').filter(r => r.name.endsWith('/index.m3u8')).length >= 4,
+      { what: 'retry card or uncapped fourth start' });
+    assert.equal(server.asks.length, 3);
+    assert.equal(await b.evaluate(() => document.activeElement.textContent.trim()), 'Try again');
+    await b.send('Runtime.evaluate', { expression: 'document.activeElement.click()', userGesture: true });
+    await b.waitFor(() => document.querySelector('#player-dialog video')?.currentTime > 0.3, { what: 'picture after retry' });
+    assert.equal(server.asks.length, 4);
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+    files.drop();
+  }
 });

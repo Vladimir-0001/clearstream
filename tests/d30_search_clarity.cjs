@@ -45,7 +45,7 @@ function typeahead() {
   const failing = new Set();
   class Image { set src(v) { setImmediate(() => (failing.has(v) ? this.onerror() : this.onload())); } }
   const ctx = vm.createContext({
-    URLSearchParams, encodeURIComponent, AbortController, AbortSignal, h: dom.h, document: dom.doc, globalThis: {}, Image,
+    URLSearchParams, encodeURIComponent, artSrc: (u) => u, AbortController, AbortSignal, h: dom.h, document: dom.doc, globalThis: {}, Image,
     $$: (sel, root) => { const out = []; const walk = (e) => e.children.forEach((k) => { if (k.attrs.role === 'option') out.push(k); walk(k); }); walk(root); return out; },
     sessionGeneration: 0, typeaheadForget: new Set(), setTimeout: (fn, ms) => { if (ms !== 800) fn(); return 0; }, clearTimeout() {},
     icon: () => dom.h('svg', {}), state: { view: 'home' }, warmReleases: async () => {},
@@ -215,7 +215,7 @@ async function results(q, { items = [], corrected = '', library = [], movie = { 
   const ids = {};
   for (const id of ['search-results', 'global-q', 'search-page-q', 'search-heading']) ids[`#${id}`] = dom.h('div', {});
   const ctx = vm.createContext({
-    URLSearchParams, encodeURIComponent, AbortController, AbortSignal, h: dom.h, document: dom.doc, globalThis: {},
+    URLSearchParams, encodeURIComponent, artSrc: (u) => u, AbortController, AbortSignal, h: dom.h, document: dom.doc, globalThis: {},
     setTimeout: (fn) => { fn(); return 0; }, clearTimeout() {}, icon: () => dom.h('svg', {}), skeletons() {},
     routeSignal: () => new AbortController().signal, isAbort: () => false, report() {}, warmReleases: async () => {},
     titleCard: (t) => dom.h('div', { class: 'card' }, t.title), librarySearchCard: (g) => dom.h('div', { class: 'card' }, g.name),

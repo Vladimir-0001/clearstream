@@ -14,12 +14,14 @@ from dataclasses import dataclass, field
 STEP_S = 0.040  # stagger between consecutive opening deadlines, so libtorrent asks for them in order
 WINDOW_SECONDS = 60.0  # how far ahead of the read position pieces get a deadline
 DEFAULT_RATE = 600_000.0  # bytes/s assumed while the app has not said the file's bitrate
-# The file's end given a deadline before the app has said where its index is: the last 2 pieces. Day 28 round 4's
+# Before the app locates the index, guess two piece lengths by default. Day 28 round 4's
 # press 15 (a 2 GB MP4 whose moov started 3 pieces before the end) is the app's to place: it sends an MP4's tail past
 # mdat (app/partial.py moov_hint, focus_ranges) once the head is in. Merge desk review: an 8 MiB guess for every
 # ``index: []`` also delayed every file whose answer is "no index needed" (.ts, an MKV with nothing at its end) and
 # every MP4 or MKV until its head landed, by up to 6 MiB of tail before the opening, with Riptide on in production.
 TAIL_GUESS_PIECES = 2
+LARGE_PIECE = 8 * 1024 * 1024
+PACK_TAIL_BYTES = 2 * 1024 * 1024
 REFOCUS_EARLIER = 1.0  # a deadline moves only when the new one is this many seconds earlier
 DEFAULT_NEED = 8 * 1024 * 1024  # partial.MIN_START_BYTES
 FAST_NEED = 3 * 1024 * 1024  # partial.FAST_MIN_START_BYTES (Stage 1 pre-probe / initial-guess gate)
@@ -46,7 +48,7 @@ class Span:
 @dataclass
 class Focus:
     file: int
-    # File-relative byte ranges needed before playback opens: None = unknown (engine guesses 2 tail pieces);
+    # File-relative byte ranges needed before playback opens: None = unknown (engine guesses the tail);
     # [] = known no tail index needed (no tail guess).
     index: list[tuple[int, int]] | None = None
     need: int = DEFAULT_NEED
@@ -149,21 +151,33 @@ def _unique_pieces(span: Span, ranges: Sequence[tuple[int, int]]) -> list[int]:
     return order
 
 
-def index_pieces(span: Span, focus: Focus) -> list[int]:
-    """Tier-1 index pieces required before playback can open (or the 2-piece tail guess when ``focus.index`` is None).
+def index_pieces(span: Span, focus: Focus, have: Sequence[bool] = ()) -> list[int]:
+    """Tier-1 index pieces required before playback can open (or a tail guess when ``focus.index`` is None).
     An explicit empty list ``focus.index == []`` means known no tail index is needed (no tail guess)."""
     if focus.index is None:
         tail = TAIL_GUESS_PIECES * span.piece_length
+        # A straddled episode can spend three whole pieces (96 MiB at 32 MiB) on the guess before
+        # the head reveals the actual moov or SeekHead. Keep EOF in flight, including the previous
+        # piece if the final slice is tiny. Explicit hints below always replace the guess in full.
+        if (span.piece_length >= LARGE_PIECE and span.offset % span.piece_length
+                and not focus.playing and focus.position == 0 and not focus.positions):
+            # AVI has no missing-header hint, and a padded MP4 may exceed the hint limit.
+            # Once the first stage verifies, an unknown index needs the original wider guess
+            # before we can leave the opening gate. Use the same threshold at every need tier.
+            head = span.pieces(0, min(focus.need, FAST_NEED))
+            end = span.pieces(span.size - PACK_TAIL_BYTES, span.size)
+            if not all(p < len(have) and have[p] for p in (*head, *end)):
+                tail = PACK_TAIL_BYTES
         ranges: Sequence[tuple[int, int]] = [(max(0, span.size - tail), span.size)]
     else:
         ranges = focus.index
     return _unique_pieces(span, ranges)
 
 
-def opening(span: Span, focus: Focus) -> list[int]:
-    """The pieces Play waits for, in deadline order: the Tier-1 index (or the 2-piece tail guess when ``focus.index``
+def opening(span: Span, focus: Focus, have: Sequence[bool] = ()) -> list[int]:
+    """The pieces Play waits for, in deadline order: the Tier-1 index (or the tail guess when ``focus.index``
     is None), then the opening ``[0, focus.need)``. An explicit ``index: []`` means known no tail index is needed."""
-    order = index_pieces(span, focus)
+    order = index_pieces(span, focus, have)
     seen = set(order)
     for p in span.pieces(0, focus.need):
         if p not in seen:
@@ -176,13 +190,13 @@ def in_opening(span: Span, focus: Focus, have: Sequence[bool], now: float) -> bo
     """The actual read position is inside the opening, and some of its pieces (or the index's) are missing.
     Uses actual ``focus.position`` (never dead-reckoned ``focus.at(now)``) so high-bitrate 4K streams waiting on
     piece 0 do not cross ``need`` between 2 s Gate focus updates and thrash lookahead deadlines."""
-    return focus.position < focus.need and any(p < len(have) and not have[p] for p in opening(span, focus))
+    return focus.position < focus.need and any(p < len(have) and not have[p] for p in opening(span, focus, have))
 
 
 def _stage_pieces(span: Span, w: Focus, need: int, have: Sequence[bool]) -> list[int]:
-    staged = Focus(file=w.file, index=w.index, need=need, position=w.position,
+    staged = Focus(file=w.file, index=w.index, need=need, position=w.position, positions=w.positions,
                    position_at=w.position_at, bitrate=w.bitrate, playing=w.playing, guessed=w.guessed)
-    return [p for p in opening(span, staged) if 0 <= p < len(have)]
+    return [p for p in opening(span, staged, have) if 0 <= p < len(have)]
 
 
 def gate_pieces(windows: dict[int, Focus], spans: dict[int, Span], have: Sequence[bool], now: float) -> set[int] | None:
@@ -212,7 +226,7 @@ def gate_pieces(windows: dict[int, Focus], spans: dict[int, Span], have: Sequenc
                     break
         if staged:
             continue
-        keep.update(p for p in opening(span, w) if 0 <= p < len(have))
+        keep.update(p for p in opening(span, w, have) if 0 <= p < len(have))
     return keep or None
 
 
@@ -224,12 +238,12 @@ def plan(span: Span, focus: Focus, have: Sequence[bool], now: float) -> dict[int
         # libtorrent requests every deadline piece as time-critical, spread over all of them, so a window past the
         # opening shared the one seeder's speed with it: in the kit, 34-37 pieces past the 8 MiB head finished before
         # it, and the head was whole only at 5.3-5.8 s. The window follows once they are in (the next refresh).
-        order = opening(span, focus)
+        order = opening(span, focus, have)
         return {p: now + n * STEP_S for n, p in enumerate(order) if p < len(have) and not have[p]}
     deadlines: dict[int, float] = {}
     # Tier-1 index (e.g. moov/Tags) if still missing; during a mid-file seek (focus.position >= focus.need), never
     # compete [0, focus.need) at 0 ms against the seek target.
-    tier1 = index_pieces(span, focus)
+    tier1 = index_pieces(span, focus, have)
     for n, p in enumerate(tier1):
         deadlines[p] = now + n * STEP_S
     # Tier-2 seek_index (e.g. MKV Cues): prioritized right after opening completes (or during mid-file seeks) so
@@ -237,7 +251,7 @@ def plan(span: Span, focus: Focus, have: Sequence[bool], now: float) -> dict[int
     seek_order = _unique_pieces(span, focus.seek_index)
     for n, p in enumerate(seek_order):
         deadlines.setdefault(p, now + (len(tier1) + n) * STEP_S)
-    base = now + len(opening(span, focus)) * STEP_S if focus.position < focus.need else now
+    base = now + len(opening(span, focus, have)) * STEP_S if focus.position < focus.need else now
     for position in focus.all_at(now):
         for p in span.pieces(position, position + int(focus.bitrate * WINDOW_SECONDS)):
             byte = max(0, p * span.piece_length - span.offset)

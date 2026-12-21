@@ -27,7 +27,7 @@ const STATIC = process.env.CS_STATIC_DIR || path.join(__dirname, '..', 'app', 's
 const ORIGIN = 'http://clearstream.test';
 const REPLY = Symbol('reply');
 // An answer with its own status (a body alone is a 200).
-const reply = (status, json = null) => ({ [REPLY]: true, status, json });
+const reply = (status, json = null, headers = []) => ({ [REPLY]: true, status, json, headers });
 // A 200 that isn't JSON (round 11: a subtitle track's WebVTT), sent as it is with its own type.
 const text = (body, type = 'text/plain') => ({ [REPLY]: true, status: 200, raw: body, type });
 
@@ -149,7 +149,7 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
     const url = new URL(p.request.url);
     if (url.origin !== ORIGIN) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, session);
     const method = p.request.method, route = url.pathname, query = url.search;
-    let status = 200, body, type = 'application/json';
+    let status = 200, body, type = 'application/json', headers = [];
     // A file from app/static, unless the test answers it itself (a lazy page's file failing to load: #395's review).
     if (!(route in answers) && (route === '/' || route === '/index.html' || route.startsWith('/static/'))) {
       const file = path.join(staticDir, route === '/' ? 'index.html' : route.slice('/static/'.length));
@@ -158,6 +158,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       } else { status = 404; body = Buffer.from(''); }
     } else {
       const req = { method, path: route, query, body: p.request.postData ? safeJson(p.request.postData) : null };
+      // Headers ride along unseen (non-enumerable), so tests that deep-equal a whole request keep their shape (d36 R4).
+      Object.defineProperty(req, 'headers', { value: p.request.headers });
       requests.push(req);
       const found = answers[route + query] ?? answers[route] ?? (method === 'GET' ? DEFAULTS[route] : undefined);
       let got = typeof found === 'function' ? await found(req) : found;
@@ -169,9 +171,11 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       status = shaped ? got.status : 200;
       body = Buffer.from(status === 204 ? '' : shaped && got.raw != null ? got.raw : JSON.stringify(shaped ? got.json : got));
       if (shaped && got.type) type = got.type;
+      if (shaped && got.headers) headers = got.headers;
     }
+    if (!headers.some(h => h.name.toLowerCase() === 'cache-control')) headers = [{ name: 'Cache-Control', value: 'no-store' }, ...headers];
     return cdp.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: status,
-      responseHeaders: [{ name: 'Content-Type', value: type }, { name: 'Cache-Control', value: 'no-store' }],
+      responseHeaders: [{ name: 'Content-Type', value: type }, ...headers],
       body: body.toString('base64') }, session);
   };
   cdp.on('Fetch.requestPaused', (p) => { answer(p).catch((e) => { if (process.env.SB_DEBUG) console.error('ANSWER FAILED', p.request.url, String(e).slice(0, 200)); }); });
@@ -210,12 +214,19 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
     return r.result.value;
   };
   const waitFor = async (fn, { timeout: limit = timeout, what = String(fn) } = {}, ...args) => {
+    // The deadline holds: each evaluate races the time left, so a stalled page can't run past it and a true that
+    // comes back after it doesn't pass.
     const end = Date.now() + limit;
+    const late = () => new Error(`sheet_browser: timed out after ${limit} ms waiting for ${what.slice(0, 160)}`);
     for (;;) {
-      const got = await evaluate(fn, ...args);
+      let timer;
+      const left = end - Date.now();
+      if (left <= 0) throw late();
+      const got = await Promise.race([evaluate(fn, ...args), new Promise((_, fail) => { timer = setTimeout(() => fail(late()), left); })])
+        .finally(() => clearTimeout(timer));
+      if (Date.now() > end) throw late();
       if (got) return got;
-      if (Date.now() > end) throw new Error(`sheet_browser: timed out after ${limit} ms waiting for ${what.slice(0, 160)}`);
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, Math.max(0, Math.min(40, end - Date.now()))));
     }
   };
   const key = async (name, { shift = false } = {}) => {

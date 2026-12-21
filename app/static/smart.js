@@ -45,6 +45,8 @@ export default function row(box, { h, api, toast, sheet }) {
       asking ? h("div", {}, h("p", { class: "muted small" }, RIGHTS), buttons(h, () => put(true, true), () => draw(s), ["Turn on", "Cancel"]))
         : h("p", { class: "muted small" }, s.note || WORDS),
       s.line && !asking ? h("p", { class: "small smart-line", role: "status" }, s.line) : "");
+    // Day 38: ready-ahead's once-only offer (binge.js), never beside the question above
+    if (s.binge && !box.binge) box.binge = import("/static/binge.js").then((m) => m.default(box, { h, api, toast }));
   };
   load(true);
 }

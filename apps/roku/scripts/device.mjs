@@ -1,6 +1,6 @@
 // Sideload the built channel to a Roku in Developer Mode, or take a screenshot of it (roku-deploy).
-//   ROKU_HOST=192.168.1.50 ROKU_PASSWORD_FILE=~/.roku-dev-password node scripts/device.mjs deploy
-//   ROKU_HOST=192.168.1.50 ROKU_PASSWORD_FILE=~/.roku-dev-password node scripts/device.mjs screenshot out/shots
+//   ROKU_HOST=192.168.1.20 ROKU_PASSWORD_FILE=~/.roku-dev-password node scripts/device.mjs deploy
+//   ROKU_HOST=192.168.1.20 ROKU_PASSWORD_FILE=~/.roku-dev-password node scripts/device.mjs screenshot out/shots
 // Run scripts/build.sh first. The password is the one chosen when enabling Developer Mode (user "rokudev");
 // keep it in a file outside the repo.
 import { createRequire } from "node:module";

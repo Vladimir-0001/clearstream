@@ -368,6 +368,7 @@ function app({ inApp = true, hash = '', stored = {}, username = null, warm = tru
     launchDone: () => { calls.launched = (calls.launched || 0) + 1; },
     navigator: { onLine: true },
     // The session check's surroundings (startApp): the real ones are tested in their own files.
+    identitySeq: 0, setIdentity() {}, heard() {}, owedWipe() {}, // r10 LOW 4: an owed sign-out (d41 r10 tests it); day 32 r3: startApp installs the identity itself, once its ticket holds (r7: heard notes it)
     refreshSession: async () => { const a = ctx.sessionAnswer; if (a instanceof Error) throw a; return a; },
     enterApp: () => { calls.enter++; },
     showAuth: (setup) => { calls.auth.push(setup); ctx.forgetHomeSnapshot(); }, // as the real one starts
@@ -385,9 +386,11 @@ function app({ inApp = true, hash = '', stored = {}, username = null, warm = tru
       return Object.assign(section, { label, h2 });
     },
     SCROLL_PREFIX: 'clearstream.scroll.',
+    sessionGeneration: 1, // day 41 r4: a card keeps its session's
     // The real Continue watching code (as tests/d16_upnext.cjs runs it).
     icon: (name) => new El('', `icon-${name}`),
     posterEl: () => new El('', 'poster'),
+    artAttrs: (src) => ({ src }), // Day 38: the resume card asks for the title's art first
     cardMenu: () => ({ more: new El(), close: () => {} }),
     attachCardPreview: () => {},
     openPlayer: (item, card, _x, opts) => calls.player.push({ item, opts }),
@@ -776,7 +779,7 @@ test('day 18, PT-59: a Continue answer landing after a sign-out, or another sign
       route: () => {}, // day 27 (PT-92): showAuth ends with route(), which, signed out, only clears the address
       typeaheadForget: new Set(), // day 23 review (B1): the search boxes' sign-out hook
       $: (sel, root) => own(sel, root) ?? el() });
-    Object.assign(a.ctx.state, { saved: new Map(), homeSeq: 0, accounts: [], browse: { seq: 0 } });
+    Object.assign(a.ctx.state, { saved: new Map(), homeSeq: 0, accounts: [], browse: { seq: 0 }, library: { seq: 0 } });
     vm.runInContext(slice('function showAuth(', '// What the sign-in forms say'), a.ctx);
     a.ctx.showAuth();
   };

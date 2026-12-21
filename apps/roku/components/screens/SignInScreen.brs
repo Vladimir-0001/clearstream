@@ -96,7 +96,7 @@ sub openKeyboard()
     dlg = CreateObject("roSGNode", "StandardKeyboardDialog")
     dlg.title = row.label
     if row.id = "server" then
-        dlg.message = ["For example 192.168.1.20:8000 (http:// is added for you) or https://name.example.ts.net"]
+        dlg.message = ["For example 192.168.1.17:8000 (http:// is added for you) or https://name.example.ts.net"]
     end if
     dlg.text = row.value
     dlg.buttons = ["OK", "Cancel"]

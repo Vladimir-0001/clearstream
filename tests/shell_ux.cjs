@@ -44,7 +44,8 @@ function myList(respond) {
   const ctx = vm.createContext({
     state: { saved: new Map(), view: 'home' },
     responses: new Map(),
-    savedKey: (t) => `${t.kind}:${t.id}`,
+    savedKey: (t) => `${t.kind}:${t.id}`, sessionGeneration: 0, // day 32 r3: an edit belongs to its account
+    asAccount: () => () => true, // day 32 r4: the account that started an edit (app.js asAccount)
     $$: () => [{ dataset: { watch: 'movie:tt1' } }],
     setWatchState: (_, saved) => states.push(saved),
     renderWatchlist: () => {},

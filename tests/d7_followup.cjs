@@ -268,8 +268,8 @@ const IPAD = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.
 const BUTTON = ''; // day 28: was "Picture in Picture starts from its button in the player, where this device offers it."
 
 test('P1. an iPhone Home Screen app: why there is no PiP, and to open Safari', () => {
-  assert.equal(pipLine({ userAgent: IPHONE, standalone: true }), 'Picture in Picture doesn’t work in a Home Screen app on iPhone. Open Clearstream in Safari to use it.');
-  assert.equal(pipLine({ userAgent: IPAD, standalone: undefined, displayStandalone: true }), 'Picture in Picture doesn’t work in a Home Screen app on iPad. Open Clearstream in Safari to use it.');
+  assert.equal(pipLine({ userAgent: IPHONE, standalone: true }), 'Picture in Picture doesn’t work in a Home Screen app on iPhone. Open Static in Safari to use it.');
+  assert.equal(pipLine({ userAgent: IPAD, standalone: undefined, displayStandalone: true }), 'Picture in Picture doesn’t work in a Home Screen app on iPad. Open Static in Safari to use it.');
 });
 
 // Day 28 (docs/UI.md): only the Home Screen line is left; everywhere else the PiP button or Chrome's checkbox

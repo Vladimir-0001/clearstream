@@ -24,8 +24,8 @@ from app.middleware import lan_http, secure_cookies
 from tests.conftest import ADMIN_PASSWORD
 
 PUBLIC = "https://nas.example.ts.net"
-LAN = "http://192.168.1.4:8002"  # production's direct port, as the TV writes it
-TV_ADDRESS = "192.168.1.114"  # the Samsung TV
+LAN = "http://192.168.1.12:8002"  # production's direct port, as the TV writes it
+TV_ADDRESS = "192.168.1.22"  # the Samsung TV
 # pragma: allowlist nextline secret
 MEMBER, MEMBER_PASSWORD = "rowan", "member-password-123"
 
@@ -214,7 +214,7 @@ def test_pt67_the_lan_exception_takes_only_the_configured_network(settings: Sett
     allowed = lan_settings.model_copy(update={"direct_allow": ["192.168.1.0/24"]})
     cases = [  # peer, (without the allow-list, with it)
         (TV_ADDRESS, True, True),
-        ("192.168.1.4", True, True),  # the NAS itself, at its LAN address
+        ("192.168.1.12", True, True),  # the NAS itself, at its LAN address
         ("172.18.0.1", True, False),  # a container through the app's bridge gateway (pentest 20 t1_containers)
         ("172.17.0.1", True, False),  # the default bridge
         ("192.168.55.1", True, False),  # the USB network
@@ -223,13 +223,13 @@ def test_pt67_the_lan_exception_takes_only_the_configured_network(settings: Sett
         ("203.0.113.9", False, False),
     ]
     for peer, before, after in cases:
-        request = _conn("http", "192.168.1.4:8002", peer)
+        request = _conn("http", "192.168.1.12:8002", peer)
         assert lan_http(request, lan_settings) is before, peer
         assert lan_http(request, allowed) is after, peer
         assert secure_cookies(request, allowed) is not after, peer
     # https never is; the flag off never is.
-    assert not lan_http(_conn("https", "192.168.1.4", TV_ADDRESS), allowed)
-    assert not lan_http(_conn("http", "192.168.1.4", TV_ADDRESS), allowed.model_copy(update={"allow_http_lan_login": False}))
+    assert not lan_http(_conn("https", "192.168.1.12", TV_ADDRESS), allowed)
+    assert not lan_http(_conn("http", "192.168.1.12", TV_ADDRESS), allowed.model_copy(update={"allow_http_lan_login": False}))
 
 
 def test_pt67_a_container_on_the_lan_port_gets_no_lan_session(app) -> None:
@@ -243,8 +243,8 @@ def test_pt67_a_container_on_the_lan_port_gets_no_lan_session(app) -> None:
 
 
 def test_pt67_the_allow_list_setting_reads_networks_and_refuses_typos(settings: Settings) -> None:
-    assert Settings(**{**settings.model_dump(), "direct_allow": "192.168.1.4/24, 192.168.1.20"}).direct_allow == [
-        "192.168.1.0/24", "192.168.1.20/32"]
+    assert Settings(**{**settings.model_dump(), "direct_allow": "192.168.1.12/24, 192.168.1.17"}).direct_allow == [
+        "192.168.1.0/24", "192.168.1.17/32"]
     assert settings.direct_allow == []
     with pytest.raises(ValidationError):
         Settings(**{**settings.model_dump(), "direct_allow": "192.168.1.0/33"})

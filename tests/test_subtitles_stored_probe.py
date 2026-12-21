@@ -67,13 +67,14 @@ def film(authed, media_root, monkeypatch):
 
 def test_the_plan_keeps_what_the_menu_needs_and_the_list_from_it_is_the_same_as_from_ffprobe(tmp_path, probes):
     kept = transcode.plan(RAW, "video/mp4")["subtitle_streams"]
+    flags = {"comment": 0, "lyrics": 0, "karaoke": 0}
     assert kept == [
         {"index": 2, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng", "title": "SDH"},
-         "disposition": {"default": 1, "forced": 0, "hearing_impaired": 0}},
+         "disposition": {**flags, "default": 1, "forced": 0, "hearing_impaired": 0}},
         {"index": 3, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "fre"},
-         "disposition": {"default": 0, "forced": 1, "hearing_impaired": 0}},
+         "disposition": {**flags, "default": 0, "forced": 1, "hearing_impaired": 0}},
         {"index": 4, "codec_type": "subtitle", "codec_name": "mov_text",
-         "tags": {"language": "spa", "title": "Latin America"}, "disposition": {"default": 0, "forced": 1,
+         "tags": {"language": "spa", "title": "Latin America"}, "disposition": {**flags, "default": 0, "forced": 1,
                                                                                  "hearing_impaired": 0}},
     ]
     src = tmp_path / "Film.mp4"

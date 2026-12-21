@@ -14,7 +14,9 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import re
+import threading
 import time
 import unicodedata
 from collections import OrderedDict
@@ -26,6 +28,7 @@ from typing import Any
 from app import diskguard, family, grab, health, race
 from app.attribution import RETIRED_PREFIX
 from app.entertainment import EntertainmentCatalog, Title
+from app.indexer import FAILED_RECHECK, pending_prunes, set_aside_download
 from app.middleware import note_held
 from app.providers import ProviderError, ProviderRegistry, SearchResult
 from app.providers.catalog import ASKING, CatalogProvider, SubIndexer
@@ -152,10 +155,44 @@ _BARE = re.compile(r"(?i)(?:^|[ ._]-[ ._]?|(?<=[a-z])-|\[|(?:^|(?<=[ ._\]]))e(?:
                    r"(?=$|[] ._\[(])")
 
 
+# A partial library can have just E07 and E09. In that case require both an explicit episode at
+# the start of the filename and a single season in its immediate, show-named folder.
+_PACK_SEASON = re.compile(r"(?i)(?<![a-z0-9])(?:season|s)[ ._-]*(\d{1,2})(?![a-z0-9])")
+_PACK_EPISODE = re.compile(r"(?i)^(?:s(\d{1,2})[ ._-]*)?e(?:p(?:isode)?)?[ ._-]*(\d{1,3})(?=$|[ ._\[(\]-])")
+
+
+def library_path(name: str) -> PurePosixPath:
+    """A parsing hint only. Show - Season 5 1080p/E07 Title.mp4 reads like Show S05E07 Title.mp4.
+    Leave the actual path, media ID and the download picker's pack-wide evidence alone."""
+    path = PurePosixPath(name)
+    episode = _PACK_EPISODE.match(path.name)
+    if not episode:
+        return path
+    folder = path.parent.name
+    season = _PACK_SEASON.search(folder)
+    if not season or _PACK_SEASON.search(folder, season.end()) or _FILE_SE.search(folder):
+        return path
+    show = folder[:season.start()].rstrip(" ._-([")
+    number = int(season[1])
+    if not show or (episode[1] and int(episode[1]) != number):
+        return path
+    if re.match(r"(?i)\s*(?:-|to|&|,)\s*\d{1,2}(?!\d)", folder[season.end():]):
+        return path
+    return path.with_name(f"{show} S{number:02d}E{int(episode[2]):02d}{path.name[episode.end():]}")
+
+
+def library_episodes(name: str) -> tuple[int | None, set[int]]:
+    """Episode numbers for indexed media, including partial named season folders."""
+    return _file_episodes(library_path(name))
+
+
 def file_episodes(name: str) -> tuple[int | None, set[int]]:
     """(season, episodes) a file in a pack holds, from its name, or (None, set()) when the name doesn't say.
     Also the library layout "Season 2/E03 - Title.mkv"."""
-    path = PurePosixPath(name)
+    return _file_episodes(PurePosixPath(name))
+
+
+def _file_episodes(path: PurePosixPath) -> tuple[int | None, set[int]]:
     for pattern, more in ((_FILE_SE, _FILE_SE_MORE), (_FILE_X, _FILE_X_MORE), (_FILE_S_DASH, None)):
         found = pattern.search(path.name)
         if not found:
@@ -467,7 +504,7 @@ class Search:
         except Exception:
             log.exception("release lookup failed")
             # Said, not swallowed: without it the answer read "None of your sources can supply this one".
-            self.errors.append({"provider": "Clearstream", "message": "The search stopped unexpectedly"})
+            self.errors.append({"provider": "Static", "message": "The search stopped unexpectedly"})
         finally:
             self.pending = {}
             self.finished = time.time()
@@ -1091,7 +1128,7 @@ _SPLIT_SE = re.compile(r"(?i)(?<![a-z0-9])(s\d{1,2})[ ._-]+(e\d{1,3})(?!\d)")
 
 
 def _local_match(rel_path: str, target: Target) -> Match | None:
-    path = PurePosixPath(rel_path)
+    path = library_path(rel_path)
     if target.kind == "series":
         path = path.with_name(_SPLIT_SE.sub(r"\1\2", path.name))
     candidates = [path.name, f"{path.parent.name} {path.name}"]
@@ -1146,7 +1183,8 @@ def _played(row: Any) -> dict[str, Any]:
     }
 
 
-def local_matches(db: Any, title: Title, target: Target, username: str) -> list[dict[str, Any]]:
+def local_matches(db: Any, title: Title, target: Target, username: str, *,
+                  roots: list[Path] | None = None) -> list[dict[str, Any]]:
     token = _key_token(title.title)
     with db.connect() as conn:
         sql = (
@@ -1164,8 +1202,13 @@ def local_matches(db: Any, title: Title, target: Target, username: str) -> list[
         # Day 31 P0 (docs/PLAY-NOW.md "Day 31: a copy that can't play"): a copy the server knows can't start, so Play
         # fetches a fresh one instead of opening it. Spots as this account's Library health shows them.
         broken = health.wont_start(conn, [row["id"] for row, _ in matched], username)
+        pending = pending_prunes(conn) if roots and matched else set()
     found = []
     for row, verdict in matched:
+        # A slow move can have landed while the row is still needed for Undo. Only stat pending copies.
+        if roots and row["id"] in pending and (row["root_index"] >= len(roots)
+                                                or not (roots[row["root_index"]] / row["rel_path"]).is_file()):
+            continue
         season = verdict.seasons[0] if verdict.seasons else None
         found.append(
             {
@@ -1193,6 +1236,49 @@ def torrent_files(db: Any, rel: str, username: str) -> list[Any]:
             "ORDER BY media.size DESC LIMIT 500",
             (username, rel, escaped + "/%"),
         ).fetchall()
+
+
+def download_path(raw: dict[str, Any], save_root: str) -> str:
+    """The same single-file path for playback, review and move reconciliation."""
+    name = str(raw.get("name") or "")
+    content = str(raw.get("content_path") or "")
+    if not content and raw.get("save_path"):
+        content = str(PurePosixPath(str(raw["save_path"])) / name)
+    return _relative(content, save_root, name).strip("/")
+
+
+def _available_files(state: Any, rel: str, username: str, digest: str,
+                     torrents: list[dict[str, Any]]) -> tuple[list[Any], int | None]:
+    """A move can land after the torrent list was read. Check again before joining by path.
+
+    A manual prune moves only a single file. Match its hash too, so a replacement download with
+    the same name stays playable. A held action belongs to its original media id, not a later
+    download of the same release.
+    """
+    rows = torrent_files(state.db, rel, username)
+    with state.db.connect() as conn:
+        action = conn.execute(
+            "SELECT state, json_extract(stamp, '$.media_id') FROM caretaker_actions "
+            "WHERE kind='prune' AND root_index=0 AND state IN ('moving','failed','held','purging') "
+            "AND rel_path=? AND json_valid(stamp) AND lower(json_extract(stamp, '$.hash'))=? "
+            "AND (state!='failed' OR at>?) ORDER BY id DESC LIMIT 1", (rel, digest, time.time() - FAILED_RECHECK),
+        ).fetchone()
+    if not action:
+        return rows, None
+    status, old_id = action
+    if not (state.settings.media_roots[0] / rel).is_file():
+        return [], old_id
+    if status in ("held", "purging"):
+        # A new id at this exact path overrides the hold only when no other hash claims it.
+        # Otherwise an old list entry could borrow a different download's replacement file.
+        if any(str(t.get("hash", "")).lower() != digest
+               and download_path(t, state.settings.qbit_save_path) == rel for t in torrents):
+            return [], old_id
+        # The replacement exists on disk before its first index. An empty result without a
+        # removed id lets availability report finishing and request the normal background scan.
+        if rows and not any(r["rel_path"] == rel and r["id"] > old_id for r in rows):
+            return [], old_id
+    return rows, None
 
 
 def _relative(content_path: str, save_root: str, name: str) -> str:
@@ -1599,7 +1685,11 @@ PERSON_PAUSED = "downloads.person_paused"  # settings table: the hashes a person
 KEPT_ASKED = "downloads.kept_asked"  # settings table: hash -> when Play or a player asked for a copy Back had kept
 PAUSE_GONE_ROUNDS = 3  # a person's pause is forgotten once that many real listings in a row lack its download
 SWEEP_TRIES = 3  # the sweep's starts of one download per hour; more means someone keeps stopping it outside Clearstream
+KEEP_GRACE = 30.0  # s after Back's keep: a Play poll or save then is still Back's own (a wait answers in 10 s)
+REST_SHARE = 0.10  # review m-c of #574: the shared pieces count only up to this share of a small file
+KEPT_LOOKBACK = 30 * 86400.0  # how far back a played file looks for its download's keep (an index-bounded read)
 _waking: set[asyncio.Task[None]] = set()  # running Play wake-ups, kept so they aren't collected
+_KEPT_LOCK = threading.Lock()  # review nit of #574: ``_kept_asked`` is changed from worker threads (resumes, saves)
 
 
 def resting(raw: dict[str, Any], files: list[dict[str, Any]]) -> bool:
@@ -1616,8 +1706,19 @@ def resting(raw: dict[str, Any], files: list[dict[str, Any]]) -> bool:
     if not 0 < len(left) < len(wanted):
         return False
     piece = _piece_bytes(files)
-    return all(float(f.get("progress", 0) or 0) * int(f.get("size", 0) or 0)
-               <= max(REST_BEGUN * int(f.get("size", 0) or 0), REST_PIECES * piece) for f in left)
+    return all(float(f.get("progress", 0) or 0) * int(f.get("size", 0) or 0) <= _not_begun(files, f, piece)
+               for f in left)
+
+
+def _not_begun(files: list[dict[str, Any]], f: dict[str, Any], piece: float) -> float:
+    """The bytes a file may have without having begun: REST_BEGUN of it, or (review m-c of #574) the pieces it shares
+    with a finished neighbour, at most REST_SHARE of it: a 40 MiB file next to 16 MiB pieces is not "not begun" at
+    80%. Only a neighbour that finished shares its end pieces; the files' order is qBittorrent's (the torrent's)."""
+    size = int(f.get("size", 0) or 0)
+    i = next((n for n, g in enumerate(files) if g is f), -1)
+    near = [files[n] for n in (i - 1, i + 1) if 0 <= n < len(files) and i >= 0]
+    shared = REST_PIECES * piece if any(float(g.get("progress", 0) or 0) >= 1 for g in near) else 0.0
+    return max(REST_BEGUN * size, min(shared, REST_SHARE * size))
 
 
 def _piece_bytes(files: list[dict[str, Any]]) -> float:
@@ -1672,18 +1773,24 @@ def _kept_asked(state: Any) -> dict[str, float]:
     return asked
 
 
-def note_asked_again(state: Any, digest: str) -> None:
+def note_asked_again(state: Any, digest: str, kept_at: float | None = None) -> None:
     """A resume (Play's press, Downloads, a player: ``torrents._restart_claimed``) of a copy Back kept: a fresh ask, so
-    the keep no longer holds it (``kept_held``). Remembered in the settings table; only kept copies are written."""
+    the keep no longer holds it (``kept_held``). Remembered in the settings table; only kept copies are written.
+
+    Day 41 round 6 (desk P2): ``kept_at``, the keep this ask ends (``note_played_again``: the saving account's own).
+    The ask is then remembered as just after that keep, not as now: a newer keep of the same copy (another account's,
+    or a new account's of the same name) stays held, however the two interleave."""
     digest = digest.lower()
     if not _kept_at(state.db, {digest}):
         return
-    asked = _kept_asked(state)
-    asked[digest] = time.time()
-    while len(asked) > 256:
-        asked.pop(min(asked, key=asked.__getitem__))
-    with contextlib.suppress(Exception):  # never fails the resume it follows
-        state.db.set_setting(KEPT_ASKED, json.dumps(asked))
+    with _KEPT_LOCK:
+        asked = _kept_asked(state)
+        ended = math.nextafter(kept_at, math.inf) if kept_at is not None else None  # just after that keep
+        asked[digest] = time.time() if ended is None else max(asked.get(digest, 0.0), ended)
+        while len(asked) > 256:
+            asked.pop(min(asked, key=asked.__getitem__))
+        with contextlib.suppress(Exception):  # never fails the resume it follows; in the lock: last write wins in order
+            state.db.set_setting(KEPT_ASKED, json.dumps(asked))
 
 
 def kept_held(state: Any, digests: set[str]) -> set[str]:
@@ -1691,8 +1798,50 @@ def kept_held(state: Any, digests: set[str]) -> set[str]:
     Play press (its /resume) or a player does, and that ends the keep (``note_asked_again``). Review B1 of #574: a
     Play wait's poll still in flight at Back restarted the copy Back had just kept."""
     kept = _kept_at(state.db, digests)
-    asked = _kept_asked(state)
+    with _KEPT_LOCK:
+        asked = dict(_kept_asked(state))
     return {h for h, at in kept.items() if asked.get(h, 0.0) <= at}
+
+
+def kept_lately(state: Any, digests: set[str], now: float | None = None) -> set[str]:
+    """The copies Back kept less than KEEP_GRACE ago: a Play poll or a save now is still Back's own."""
+    now = time.time() if now is None else now
+    return {h for h, at in _kept_at(state.db, digests).items() if now - at < KEEP_GRACE}
+
+
+def note_played_again(state: Any, username: str, media_id: int, at: float, generation: int | None = None) -> None:
+    """Lead's M3 (review F1 of #574): a keep from Back holds until the person plays that title again. A save of a
+    point (``routers/playback.save``) in a file of a download this account kept, observed KEEP_GRACE after the keep
+    (Back's own last save is not playing again), ends the keep: ready-ahead's next episode in that pack may start
+    it, and Play's wait may wake it. The file is the download's when it sits in its folder (the keep's ``target`` is
+    the download's name; a one-file download's name is the file's). Runs in the save's thread, after its commit.
+
+    #581 review: the file must sit at the top of the downloads folder under that name (``media.root_index`` 0, as
+    ``file_stream`` maps a download's files), not under any folder of that name: a keep of a pack named like a
+    generic "Season 1" ended at a save in another show's "Season 1". Most saves meet no keep at all: the indexed
+    audit lookup comes first and the save is done when it finds none.
+
+    Day 41 round 5 (desk P2): only for the account generation that saved (``generation``; None outside a request, and
+    the administrator, who has no ``users`` row): a save let in before its account was removed and made again never
+    ends the new account's keep. The removed account's own keeps were retired with it (``attribution.retire_owner``)."""
+    with state.db.connect() as conn:
+        kept = conn.execute(
+            "SELECT lower(detail) AS h, target, created_at FROM audit WHERE action='kept-download' AND created_at>? "
+            "AND username=? AND detail IS NOT NULL AND created_at<=?", (at - KEPT_LOOKBACK, username, at - KEEP_GRACE)
+        ).fetchall()
+        if not kept:
+            return
+        if generation is not None and username != state.settings.admin_username and conn.execute(
+                "SELECT 1 FROM users WHERE username=? AND generation=?", (username, generation)).fetchone() is None:
+            return
+        media = conn.execute("SELECT rel_path FROM media WHERE id=? AND root_index=0", (media_id,)).fetchone()
+    if media is None:
+        return
+    rel = str(media["rel_path"])
+    for r in kept:
+        target = str(r["target"] or "").strip("/")
+        if target and (rel == target or rel.startswith(target + "/")) and r["h"] in kept_held(state, {r["h"]}):
+            note_asked_again(state, r["h"], float(r["created_at"]))  # day 41 round 6: this keep, not a newer one
 
 
 def note_paused(state: Any, digests: Collection[str], paused: bool) -> None:
@@ -1782,7 +1931,7 @@ async def sweep_resting(state: Any) -> list[str]:
     listed = {str(r.get("hash", "")).lower(): r for r in torrents}
     if not listed:  # review M1 of #574: an empty (or unreadable) list is qBittorrent away or reloading, never "gone"
         return []
-    _forget_gone_pauses(state, set(listed))
+    await asyncio.to_thread(_forget_gone_pauses, state, set(listed))  # review nit of #574: its write, off the loop
     stopped = {h for h, r in listed.items() if h and str(r.get("state", "")) in PAUSED_STATES and not _finished(r)}
     if not stopped or diskguard.service(state).low:
         return []
@@ -1845,7 +1994,7 @@ def _may_try(state: Any, digest: str) -> bool:
     return True
 
 
-def wake_for_play(state: Any, username: str, digest: str) -> None:
+def wake_for_play(state: Any, username: str, digest: str, *, again: bool = False) -> None:
     """Play's wait found its own copy stopped: started again in the background, as its /resume does (``restart``:
     a member's resume of a download they joined gives them no pause or removal of it, PT-1). At most every
     WAKE_GAP per download."""
@@ -1858,12 +2007,20 @@ def wake_for_play(state: Any, username: str, digest: str) -> None:
     woken[digest] = now
     while len(woken) > 256:
         woken.pop(next(iter(woken)))
-    _background(_play_wake(state, username, digest), _waking)
+    _background(_play_wake(state, username, digest, again=again), _waking)
 
 
-async def _play_wake(state: Any, username: str, digest: str) -> None:
+async def _play_wake(state: Any, username: str, digest: str, *, again: bool = False) -> None:
+    """Review m-a of #574: Back may come between the wait's poll and this wake, which then leaves the copy Back kept.
+    ``again`` (m-b): the poll came KEEP_GRACE after the keep, a new press's wait; only a keep since then holds it."""
     from app.routers import torrents as t
 
+    if again:
+        if await asyncio.to_thread(kept_lately, state, {digest}):
+            return
+    elif (_play_stages(state).get(digest) or {}).get("released") or await asyncio.to_thread(
+            kept_held, state, {digest}):
+        return
     await t.restart(state, username, digest)
     await asyncio.to_thread(t._audit_others, state, username, "resumed-download", digest)
     _said_resting(state, digest, "play")
@@ -2072,11 +2229,9 @@ async def file_stream(
             return None
         if pf.piece_size > 0:
             note_piece_size(pf.info_hash, pf.piece_size)
-        # The same opening a single file's stream asks for (partial.stream_option): with the torrent's speed, and
-        # the warm-up probe that lowers it from 24 MB to about 15 s of the episode (round 5, docs/PLAY-NOW.md). The
-        # plain readiness read used here before kept every pack episode at 24 MB.
+        # A pack must fill the selected episode's own cache, just like a standalone film.
         found = await partial.opening(state, pf, float(torrent.get("dlspeed", 0) or 0), focus=focus,
-                                      username=username, carried=partial.row_carried(torrent))
+                                      username=username, carried=partial.row_carried(torrent), full_cache=True)
         ready, fraction, need = found["ready"], found["head_fraction"], found.get("need_bytes")
         held, share = found.get("held", False), found.get("opening")
     stream = {
@@ -2345,14 +2500,14 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     downloads: list[dict[str, Any]] = []
     downloads_error = None
     try:
-        torrents = await state.qbit.torrents()
+        torrents = [t for t in await state.qbit.torrents() if not set_aside_download(t)]
     except QbitError:
         torrents = []
         downloads_error = "Download status is unavailable right now."
     # Read torrents first, then snapshot in-flight delete-with-files paths before local_matches so a concurrently
     # deleted partial download (e.g. an orphaned race partner) is never returned as a finished library file.
     deleting = deleting_snapshot(state)
-    local = await asyncio.to_thread(local_matches, state.db, title, target, username)
+    local = await asyncio.to_thread(local_matches, state.db, title, target, username, roots=state.settings.media_roots)
     owners = await asyncio.to_thread(Attribution.load, state.db, torrents, state.settings.qbit_save_path)
     done = await finished_files(state, torrents, {m["media"]["rel_path"] for m in local if m["root_index"] == 0})
     local = [
@@ -2383,12 +2538,16 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         if progress >= 1 or status.endswith("UP"):
             # Resolve the finished download to library files by path, not by name, so a tracked
             # download becomes playable even when its file names don't spell out the title.
-            rel = _relative(str(raw.get("content_path") or ""), state.settings.qbit_save_path, name)
+            rel = download_path(raw, state.settings.qbit_save_path)
             known = {m["media"]["id"]: m for m in local}
             # Day 29: a pack cut down to some episodes (``parked``) holds only its finished files; with no file list
             # (qBittorrent didn't answer), all of them, as before
             fetched = await _finished_in(state, raw, state.settings.qbit_save_path) if parked(raw) else set()
-            for row in await asyncio.to_thread(torrent_files, state.db, rel, username):
+            rows, removed = await asyncio.to_thread(_available_files, state, rel, username, digest, torrents)
+            if removed is not None:
+                local = [m for m in local if m["media"]["id"] != removed]
+                continue  # neither a playable row nor an unindexed download waiting to finish
+            for row in rows:
                 if is_deleting({"root_index": 0, "rel_path": row["rel_path"]}, deleting):
                     continue
                 if fetched and row["rel_path"] not in fetched:
@@ -2478,9 +2637,16 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         # joined copy's add only fronts it), unless the disk guard holds it, which the wait then says (``held``).
         held = await held_by_clearstream(state, set(stopped), play=True)
         stages = _play_stages(state)
+        kept = {h for h in stopped if held.get(h) == "kept"}
+        lately = await asyncio.to_thread(kept_lately, state, kept) if kept else set()
         for digest, index in stopped.items():
             if held.get(digest) == "disk" or diskguard.service(state).low:
                 downloads[index]["wait"]["held"] = "disk"
+            elif digest in kept and digest not in lately:
+                # Review m-b of #574: a poll KEEP_GRACE after Back's keep is a new press's wait (Back's own poll still
+                # in flight answers within AVAILABILITY_WAIT_MAX): it starts the copy and ends the keep, as the
+                # press's /resume does, rather than wait on a copy held with no reason said
+                wake_for_play(state, username, digest, again=True)
             elif digest not in held and not (stages.get(digest) or {}).get("released"):
                 # Review B1 of #574: never from a wait Back let go of (``released``); a new press resumes itself
                 wake_for_play(state, username, digest)
@@ -2766,8 +2932,11 @@ def note_play_wait(state: Any, username: str, result: dict[str, Any]) -> None:
         waits = state._play_waits = {}
     now = time.monotonic()
     mine = {i: until for i, until in waits.get(username, {}).items() if until > now}
+    fresh = not mine and bool(result.get("downloads"))
     mine.update({str(d["hash"]): now + PLAY_WAIT_SECONDS for d in result.get("downloads") or []})
     waits[username] = dict(sorted(mine.items(), key=lambda kv: kv[1])[-PLAY_WAIT_IDS:])
+    if fresh and getattr(ahead := getattr(state, "_ready_ahead", None), "yielding", False):
+        ahead.poke()  # day 38: binge-ahead's whole episode yields to this press now, not at its next look (10 s)
 
 
 def play_waiting(state: Any, username: str, download_id: str) -> bool:

@@ -44,7 +44,7 @@ no rule runs. `install.sh` checks it before installing.
 runs it against the fake host. A rule that needs a new signal or action needs a code change in the helper, with its
 own review.
 
-## The rules that run (day 30, day 31)
+## The rules that run (day 30, day 31, day 39)
 
 | Rule | Signal and threshold | Action | Cool-down, cap | Evidence |
 |---|---|---|---|---|
@@ -56,6 +56,8 @@ own review.
 | `start-downloads-after-drive` (day 31) | the same, for qBittorrent, **or** qBittorrent stopped with "cannot join network namespace" (it started before Gluetun: the soak's reboot-order left it Exited for good); **requires** `vpn_healthy` (Gluetun running and healthy: qBittorrent lives in its network), read again when it acts | `start-exited-container` | 10 min, 2 an hour, 3 a day | as above |
 | `vpn-storm` (day 37) | more than 3 new VPN tunnels in the last hour (`vpn_tunnel_changes_1h`, read from the host's `/proc`, never inside Gluetun) | `alert` (runs nothing; never acts on Gluetun) | 6 h, 1 an hour | the 11-21 storm (4 reconnects in 44 min) and the 11-19 outage (2,055 restarts) alert; 11-20's (at most 2 an hour), 11-24's and 11-27's stay quiet. See "Day 37: the VPN tunnel-storm alert". |
 | `drive-missing-at-start` (day 31) | the app is Exited with that error and the path is still missing or empty, 5 checks over ≥ 5 min | `alert` ("the media drive is missing; plug it in and Clearstream starts by itself") | 20 h, 1 an hour | as above |
+| `boot-heal-failed` (day 39) | the cold-boot self-heal's verdict (`/run/clearstream-boot-heal/state.json`, signal `boot_heal`) is `failed`: after 15 min of tries the Projects drive isn't mounted or `bitmagnet.service` isn't active; 1 check | `alert` (runs nothing; the self-heal itself retries every 15 min), with its reason; "back after the restart" once a run is `fine` or `healed` | 6 h, 1 an hour | the 12-11 boot: Projects dirty after a hard reset, ntfs3 refused it, `mnt-bitmagnet.mount` and Bitmagnet failed "dependency" and stayed down until an agent mounted them by hand. See OPERATIONS.md "Cold boot self-heal (day 39)". |
+| `bitmagnet-down` (day 39) | `bitmagnet` or `bitmagnet-postgres` not running (signal `bitmagnet`: `down`; quiet when neither is installed or Docker doesn't answer), 15 checks over ≥ 15 min; only while `vpn_healthy` | `alert` ("search index is down" / "…is back") | 6 h, 1 an hour | as above: nothing said Bitmagnet was down on 12-11; the Health page shows search's source, but nobody was looking |
 
 **`start-exited-container`, its limits (day 31; lead decision 2026-12-04, an allowlist change: SECURITY.md "Day 31:
 start-exited-container").**
@@ -163,11 +165,11 @@ Times are UTC.
 | 6 | Stuck or paused downloads | 10 of 17 kept copies paused since 11-25 (fixed in code 12-02); 3 dead swarms (12-03); 6 stale paused engine torrents (12-03) | paused, or 0 peers for > 1 h | code; clean-up by hand still open | B or C | an alert with counts only (ledger line 240's wish). Removing a download is the family's choice. |
 | 7 | Artwork failures, re-fetches | 84 in 10 h (11-28/29); ~0.8 GB a night of logo re-fetches | `artwork unavailable` | code (connectors) | C | none |
 | 8 | OpenSubtitles failures and quota | every search failed 12-02 23:13 → 12-03 01:56; credentials 12-02; quota 12-03 12:06 | errors on every search | code (#338, #346), the owner's keys | C | an error-rate alert (> 10 in 10 min) needs an app-side signal |
-| 9 | Reboot fallout | 11-26 22:16 (beta restart-looped); 12-02 ~11:10-11:41 | the boot list; `/dev/shm` wiped | code (beta.sh) | C | none |
+| 9 | Reboot fallout | 11-26 22:16 (beta restart-looped); 12-02 ~11:10-11:41; **12-10/12-11: 3 hard resets, Projects drive dirty, Bitmagnet and ssh down**; **12-12 19:43Z: an 11.4 h stop, the boot self-heal `healed` Bitmagnet, keyring locked so headless Chrome hangs ([Day 40](days/DAY-40.md))** | the boot list; `/dev/shm` wiped | code (beta.sh); **day 39: `deployment/boot-heal/` (systemd, owner install)** | boot self-heal + alert (day 39: **built**, `boot-heal-failed`) + C | the owner's install step and the next real reboot (OPERATIONS.md "Cold boot self-heal") |
 | 10 | Beta sessions lost on refresh | 12-03 17:03, ~20:10 | the owner signs in again | queued for day 31 | C | none |
 | 11 | Postdeploy check and the 90 s watch | 46 deploys, 21 of 21 checks each time, the watch always clean, 0 rollbacks | none | already in the deploy scripts | leave | none |
 | 12 | The engine's "0 files" after a restart or tunnel change | no restart by hand found | none | fixed in code (2cdd4298, `_with_info`, in the default branch) | C (done) | the rules card's "known live bug until #211 ships" note looks out of date |
-| 13 | Bitmagnet down, app unhealthy | neither found; one config miss on 11-29 (a hostname) | none | a compose fix | C | the Health page shows both |
+| 13 | Bitmagnet down, app unhealthy | one config miss on 11-29 (a hostname); **12-11 after the hard reset (its image's drive didn't mount)** | none | a compose fix; **day 39: the cold-boot self-heal starts it** | alert (day 39: **built**, `bitmagnet-down`) + C | the Health page shows both |
 
 **Day 31 progress on the table:**
 - **#3:** tier 2 is a "Clean up" press (above).
@@ -196,6 +198,18 @@ Times are UTC.
   in every new Gluetun container, so a recreate can make `tun-handled` look stale (production 12-09: 4 against 3, a
   false fast restart pending; the desk set it to 3). The helper's key, Gluetun's StartedAt with the index, covers this
   where the VPN fixes are on (#542 review).
+
+## Day 39: after a power cut (`boot-heal-failed`, `bitmagnet-down`)
+
+Three hard resets on 12-10 and 12-11 left the Projects NTFS drive dirty. ntfs3 refused it, and Bitmagnet (its image
+lives there) stayed down for the rest of the boot, with no signal. The fix is a boot-time self-heal outside the helper
+(`deployment/boot-heal/`, systemd units installed by the owner; OPERATIONS.md "Cold boot self-heal (day 39)"). The
+helper only reads its verdict and Bitmagnet's containers:
+- signal `boot_heal`: `state` from `/run/clearstream-boot-heal/state.json` (`CLEARSTREAM_HELPER_BOOT_HEAL` points it
+  elsewhere; tests use a missing file), `None` when there is none, so a box without the self-heal stays quiet;
+- signal `bitmagnet`: `running` when both containers run, `down` when either exists and doesn't, `absent` when
+  neither exists, `None` when Docker doesn't answer.
+Both rules are `alert` only. The self-heal does the starting; the helper never touches a mount or Bitmagnet.
 
 ## Day 37: the VPN tunnel-storm alert (`vpn-storm`)
 
@@ -1185,9 +1199,10 @@ free." "Check again" (`recheck`, fresh) still measures everything on the call, a
 status's quick reading. The watchdog's own disk rule, a separate process,
 still measures when its kept reading has expired.
 
-Tests: `tests/test_d37_status_answers_at_once.py`. The first status after start answers in under 0.75 s while each slow
-command takes 1.5 s, the slow commands run only on the background thread, and the next status has the figures. An
-expired reading is answered as last saved and measured again behind. Only one background reading runs at a time.
+In `tests/test_d37_status_answers_at_once.py`, the first status after startup must answer in under 0.75 s.
+An event holds the background readings until the test checks that response. The test then releases the worker,
+waits for it to finish and checks the figures on the next status. When readings expire, status returns the
+last saved figures and refreshes them in the background. Only one refresh runs at a time.
 "Check again" still measures. `test_status_measures…` in `tests/test_d30_host_helper.py` now reads the build cache on
 the second status.
 
@@ -1348,3 +1363,39 @@ stopped. If a primed opening was started, its ready_ahead row was not `fetching`
   its selection already wants, and the next ask that finds the episode missing pauses it again.
 - A person's pause from before this release was not recorded. Such a download could only be resting if it was also
   past its finished files, and that pause would have shown as stopped mid-file anyway.
+
+### Day-38 follow-ups (the desk's #574 review and the lead's M3, shipped in the binge-ahead PR)
+
+Code: `app/watch.py`, `app/routers/playback.py`. Tests: `tests/test_d38_keep_followups.py`,
+`tests/test_d38_binge_ahead.py` (m-c). All three keep tests fail on the base `a1d10231` for the right reasons.
+- **M3 / F1 (lead, FINAL): a keep from Back holds until the person plays that title again.** `note_played_again`
+  runs after each committed save (`routers/playback.save`): a save by the keeper in a file of the download they kept
+  (the file sits under the keep's `target`, the download's name), observed `KEEP_GRACE` (30 s) or more after the
+  keep, ends it (`note_asked_again`). Then ready-ahead's next-episode selection in that pack, and Play's wait, may
+  start it again. Back's own last save, at the keep, and other accounts' saves don't count. The audit lookup is
+  bounded to `KEPT_LOOKBACK` (30 days).
+- **m-a: Back racing a queued wake.** `_play_wake` checks again before it starts anything: a copy Back released
+  (`released`) or kept (`kept_held`) since the wait's poll is left alone.
+- **m-b: a Play wait meeting a copy kept earlier said nothing.** A poll `KEEP_GRACE` after the keep is a new press's
+  wait: the availability loop wakes the copy with `again=True`, which ends the keep as the press's /resume does. A
+  poll inside the grace is still Back's own and leaves it.
+- **m-c: `REST_PIECES` too generous on small files.** The shared-piece allowance counts only when a neighbouring file
+  has finished, and at most `REST_SHARE` (10%) of the file (`_not_begun`): a 40 MiB file next to 16 MiB pieces at 70%
+  is begun.
+- **Nits.** `_forget_gone_pauses` runs in a thread (its settings write was on the event loop); `_kept_asked` is read
+  and changed under `_KEPT_LOCK` (resumes and saves touch it from worker threads).
+
+**Known limits.** A save that matches a keep only through a renamed folder (the keep's `target` no longer in the
+file's path) doesn't end the keep; a new press does.
+
+#### Round 2 (the desk's #581 r1 review)
+- *A keep ends only at its own download's files.* `note_played_again` matched the keep's `target` (the download's
+  name) as any folder in the saved file's path, so a pack named like a generic "Season 1" ended its keep at a save in
+  another show's "Season 1". Now the file must be the download itself or sit under it at the top of the downloads
+  folder (`media.root_index` 0 and `rel_path == target` or `target/…`, as `file_stream` maps a download's files).
+  Test: `tests/test_d38_keep_followups.py::test_a_save_in_another_shows_folder_of_the_same_name_leaves_the_keep`
+  (fails on `8df99933`).
+- *Most saves pay nothing.* The audit lookup (indexed by action and time; only keeps older than `KEEP_GRACE`) runs
+  first, and a save that meets no keep returns before reading the media row (review minor 7).
+- *The asked-again snapshot is written inside `_KEPT_LOCK`*, so two threads cannot write their snapshots out of order
+  (review minor 9).

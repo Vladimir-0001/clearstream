@@ -158,3 +158,46 @@ test('a catalog show whose episode list hasn\'t come yet: words, never its file 
   await t.toEnd();
   assert.equal(t.opened.length, 0);
 });
+
+test('after an idle hour the question persists through the end until an explicit choice', async () => {
+  const t = await episode({ status: status('missing', null), credits: 1700, remembered: true });
+  const now = t.ctx.Date.now;
+  t.ctx.Date.now = () => now() + 3_600_000;
+  await t.at(1700);
+  assert.equal(byClass(t, 'upnext-label').textContent, 'Still watching?');
+  await t.at(1717);
+  await t.toEnd();
+  assert.equal(t.endNext(), 'Still watching?');
+  assert.equal(t.played.length, 0);
+  byClass(t, 'player-end-go').emit('click', { detail: 1 });
+  await t.flush();
+  assert.equal(t.played.length, 1);
+  assert.equal(t.ctx.state.unattended, 0);
+});
+
+test('a real tap resets the idle hour, pointer drift does not', async () => {
+  for (const type of ['pointerdown', 'pointermove']) {
+    const t = await episode({ status: status('downloading', 4, 0.4), credits: 1700 });
+    const now = t.ctx.Date.now;
+    t.ctx.Date.now = () => now() + 3_500_000;
+    t.ctx.$('#player-dialog').emit(type, { type });
+    t.ctx.Date.now = () => now() + 3_600_000;
+    await t.at(1700);
+    await t.at(1717);
+    assert.equal(t.played.length, type === 'pointerdown' ? 1 : 0);
+  }
+});
+
+test('an idle local episode waits even if the player jumps straight to ended', async () => {
+  const t = await episode({ status: status('downloading', 4, 0.5), library: true });
+  const now = t.ctx.Date.now;
+  t.ctx.Date.now = () => now() + 3_600_000;
+  await t.toEnd();
+  assert.equal(t.endNext(), 'Still watching?');
+  assert.equal(t.opened.length, 0);
+  const next = byClass(t, 'player-end-go');
+  assert.equal(next.hidden, false);
+  next.emit('click', { detail: 1 });
+  await t.flush();
+  assert.deepEqual(t.opened.map((args) => args[0].id), [4]);
+});

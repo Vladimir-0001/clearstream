@@ -148,4 +148,4 @@ def test_the_android_tv_app_s_sign_in_is_named_for_the_tv(client: TestClient) ->
     assert resp.status_code == 200, resp.text
     client.headers["X-CSRF-Token"] = resp.json()["csrf_token"]
     devices = client.get("/api/auth/devices", headers={"User-Agent": ANDROID_TV}).json()
-    assert [d["client"] for d in devices] == ["Clearstream app on Android TV"]
+    assert [d["client"] for d in devices] == ["Static app on Android TV"]

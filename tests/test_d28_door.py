@@ -135,8 +135,8 @@ def _served(app) -> serve.ProxyPortOnly:
     ("http://nas.example.ts.net:8000", ("127.0.0.1", 40000), "tailnet"),
     ("http://127.0.0.1:8000", ("127.0.0.1", 40000), "local"),
     ("http://localhost:8000", ("127.0.0.1", 40000), "local"),
-    ("http://192.168.1.4:8002", ("192.168.1.114", 40000), "lan"),  # the Samsung TV on the LAN port
-    ("http://nas.local:8002", ("192.168.1.114", 40000), "lan"),
+    ("http://192.168.1.12:8002", ("192.168.1.22", 40000), "lan"),  # the Samsung TV on the LAN port
+    ("http://nas.local:8002", ("192.168.1.22", 40000), "lan"),
 ])
 def test_an_access_line_says_which_door(app, access_lines, base: str, client: tuple[str, int], expected: str) -> None:
     door = TestClient(_served(app), base_url=base, client=client)  # not entered: the app's lifespan already ran
@@ -148,7 +148,7 @@ def test_an_access_line_says_which_door(app, access_lines, base: str, client: tu
 def test_the_door_follows_the_listener_and_host_never_a_header(app, access_lines) -> None:
     """A guard: Cloudflare's headers (a client can send them on any door) and forwarded headers change nothing."""
     forged = {"Cf-Ray": "8e0c1a2b3c4d5e6f-IAD", "Cf-Connecting-Ip": "203.0.113.9", "X-Forwarded-Host": "x.ts.net"}
-    lan = TestClient(_served(app), base_url="http://192.168.1.4:8002", client=("192.168.1.114", 40000))
+    lan = TestClient(_served(app), base_url="http://192.168.1.12:8002", client=("192.168.1.22", 40000))
     assert lan.get("/api/auth/session", headers=forged).status_code == 200
     tailnet = TestClient(_served(app), base_url="http://nas.example.ts.net:8000",
                          client=("127.0.0.1", 40000))

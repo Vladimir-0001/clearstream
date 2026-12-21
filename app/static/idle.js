@@ -43,7 +43,7 @@
     var rootEl = el("div", "idle" + (still ? " is-still" : ""));
     var layers = [], shown = -1, cursor = 0, timer = 0, active = false, from = null, ended = false;
     rootEl.setAttribute("role", "img");
-    rootEl.setAttribute("aria-label", "Clearstream is resting. Press any key to come back.");
+    rootEl.setAttribute("aria-label", "Static is resting. Press any key to come back.");
     rootEl.style.setProperty("--idle-fade", fadeMs + "ms");
     rootEl.style.setProperty("--idle-drift", Math.round(slideMs + fadeMs * 2) + "ms");
     var brand = el("img", "idle-brand"); brand.alt = ""; brand.src = "/static/brand/wordmark.svg";

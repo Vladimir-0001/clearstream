@@ -120,4 +120,4 @@ def test_a_title_cinemeta_lacks_is_a_plain_404(authed, upstream):
     for route in (f"/api/entertainment/title/movie/{NEW}", f"/api/entertainment/availability/movie/{NEW}"):
         answer = authed.get(route)
         assert answer.status_code == 404
-        assert answer.json()["detail"] == "Clearstream’s catalog has no details for this title yet."
+        assert answer.json()["detail"] == "Static’s catalog has no details for this title yet."

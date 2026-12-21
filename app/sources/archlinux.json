@@ -12,7 +12,7 @@
         "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
         "statement": "Official installation image published by the Arch Linux project for free redistribution via BitTorrent. Arch Linux and its logo are trademarks of their owners. Verify the signature/checksum from archlinux.org/download before installing.",
         "evidence_url": "https://archlinux.org/download/",
-        "reviewed_by": "Clearstream maintainers (bundled default)",
+        "reviewed_by": "Static maintainers (bundled default)",
         "reviewed_on": "2026-09-30"
       },
       "media_types": ["software"],

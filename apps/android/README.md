@@ -1,4 +1,7 @@
-# Clearstream for Android (phones, tablets, Android TV / Google TV, Fire TV)
+# Static for Android (phones, tablets, Android TV / Google TV, Fire TV)
+
+For the TV-only Google Play candidate, use the [TV store procedure](../../docs/TV-STORES.md).
+The normal sideload build below retains the household preset. Keep it out of the public store.
 
 Native Kotlin app for the Clearstream server: one APK with a phone launcher entry and an Android TV
 (`LEANBACK_LAUNCHER`) entry with a banner. It signs in, browses the library (home rows, search, title pages
@@ -29,7 +32,7 @@ The APK is not in Git. A signed release build is kept on nas at
 1. Get the APK onto the phone: Taildrop (`tailscale file cp clearstream-android-0.1.0.apk <phone>:`), or
    USB with `adb install clearstream-android-0.1.0.apk`, or any file share you already use.
 2. Open the file. Android asks to allow installs from that app (Files, Chrome…): allow it once, install.
-3. Open Clearstream, type the same server address you use for the web app (for example
+3. Open Static, type the same server address you use for the web app (for example
    `nas.example.ts.net:8450`; `https://` is tried first, then `http://`), your username and
    password. Tailscale must be on. You stay signed in: the app signs in again by itself when the server's
    12-hour session ends.
@@ -41,9 +44,29 @@ The APK is not in Git. A signed release build is kept on nas at
 - Or with a computer on the same network: on the TV enable Developer options (Settings → System → About →
   press "Android TV OS build" 7 times) → USB/Network debugging, then
   `adb connect <tv-ip>:5555` and `adb install clearstream-android-0.1.0.apk`.
-- Signing in on a TV: the sign-in screen shows an address like `http://192.168.1.23:8732/ab3k9x`. Open it on
+- Signing in on a TV: the sign-in screen shows an address like `http://192.168.1.18:8732/ab3k9x`. Open it on
   a phone on the same Wi-Fi and type the server, username and password there (the phone's keyboard instead of
   the remote). The remote form works too.
+
+**Waking the test projector and recovering adb (Nebula P1i, `192.168.1.24:5555`)**
+- When the Nebula sleeps, it drops off the network and adb fails. Wake-on-LAN works, but only as a **unicast**
+  magic packet to the projector's own address on UDP ports 9 and 7. A broadcast to `192.168.1.255` alone did
+  nothing (day 39, 2026-12-11). The MAC is `00:7f:1d:4a:ac:ba` (read with `ip neigh show 192.168.1.24`).
+  ```sh
+  python3 - <<'PY'
+  import socket
+  mac = bytes.fromhex("007f1d4aacba"); pkt = b"\xff" * 6 + mac * 16
+  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  for port in (9, 7):
+      s.sendto(pkt, ("192.168.1.24", port))
+  PY
+  ping -c 5 192.168.1.24   # answered 24 of 25 after the unicast packet
+  ```
+- If `adb devices` keeps showing `192.168.1.24:5555 offline` after the projector wakes, wait until the stale
+  entry is gone from `adb devices`, then run `adb connect 192.168.1.24:5555`. It came straight back as `device`.
+  Running `adb disconnect` + `connect` and `adb reconnect offline` while the entry was stuck did not clear it.
+  **Never run `adb kill-server`.** The T3 device hub shares that adb server.
+- After a test, leave the projector reachable, not in deep sleep, so the next team doesn't need Wake-on-LAN.
 
 **Fire TV (Stick / Cube)**
 - Settings → My Fire TV → Developer options → "Install unknown apps" → allow **Downloader** (from the Amazon
@@ -296,8 +319,9 @@ behaviour is not yet measured.
   (event HLS) path, the direct-stream path, D-pad use of the budget slider. Subtitle switching was, on day 24
   ([Day 24 P0](#day-24-p0-subtitles-without-a-reload)).
 - Fire TV has no Watch Next row; Fire TV launcher integration would need Amazon's own catalog integration.
-- No Cast (Media3 Cast extension + a receiver that can reach the tailnet), no scrubbing thumbnails, no
-  recommendations row, no server discovery.
+- No Cast (Media3 Cast extension + a receiver that can reach the tailnet), no scrubbing thumbnails in the phone's
+  native player (the Android TV entry has them since day 40, through the web TV app), no recommendations row, no
+  server discovery.
 - Download is one request at a time (server rule), so throughput is one TCP stream; files that need video
   re-encoding keep the server's encoder busy until the film is stored.
 - Phone sign-in on TV sends the password over the home network to the TV in plain HTTP (same trust as typing
@@ -538,9 +562,9 @@ already is. The **phone entry stays native**, unchanged.
 **How it works** (`shell/TvShellActivity.kt`, its logic in `shell/Shell.kt`):
 - `LEANBACK_LAUNCHER` now opens `TvShellActivity`; `MainActivity` keeps only the phone `LAUNCHER` (and the old
   `clearstream://play` link). The shell runs in its own task.
-- **The address, once.** The first launch shows "Server address" with `http://192.168.1.4:8002` filled in and Connect
+- **The address, once.** In the household build, the first launch shows "Server address" with `http://192.168.1.12:8002` filled in and Connect
   focused, so one OK connects. ▲ reaches the field; OK opens the TV's on-screen keyboard. Typing follows the Samsung
-  launcher's rule (`192.168.1.4:8002/tv/` becomes `http://192.168.1.4:8002`). The address is remembered only once the page
+  launcher's rule (`192.168.1.12:8002/tv/` becomes `http://192.168.1.12:8002`). The address is remembered only once the page
   has shown, then every launch goes straight to `SERVER/tv/?launcher=android`.
 - **One full-screen WebView.** JavaScript, DOM storage, media playback without a gesture, the page's 1920-wide
   viewport scaled to the screen, text zoom fixed at 100 %, hardware acceleration. The session cookie is the server's
@@ -554,7 +578,7 @@ already is. The **phone entry stays native**, unchanged.
   Full-screen requests (`onShowCustomView`) fill the screen, and Back closes them. The screen stays on while a
   `<video>` plays (checked every 30 s) and only then, so the TV's screensaver still starts on an idle Home.
 - **It fails in one line.** A main-frame network error, an HTTP error (a 404 is a server without `/tv/`) or a load
-  still not shown after 20 s says "Clearstream isn't answering at 192.168.1.4:8002. Check the address.", with **Retry**
+  still not shown after 20 s says "Clearstream isn't answering at 192.168.1.12:8002. Check the address.", with **Retry**
   (focused) and **Change address**.
 - **Out of memory.** Android can end the WebView's renderer when memory runs out. An app that doesn't handle
   `onRenderProcessGone` is killed with it, which looks exactly like a random exit. The shell drops that WebView and
@@ -605,7 +629,7 @@ ANDROID_HOME=~/Android/Sdk GRADLE_USER_HOME=~/.cache/clearstream-apps/android/gr
   -I ../../scripts/sandbox/gradle-tmpfs.init.gradle assembleRelease; ./gradlew --stop
 ~/Android/Sdk/build-tools/36.0.0/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
 #   certificate SHA-256 must be 70a75a01…e66f (above), or the TV refuses the update
-adb -s 192.168.1.230:5555 install -r app/build/outputs/apk/release/app-release.apk
+adb -s 192.168.1.25:5555 install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 It installs over the existing release app (same package, same key). The native app's sign-in, settings and stored
@@ -618,11 +642,14 @@ TV: open Clearstream, OK on Connect, sign in on the web TV app's screen once (or
     Before, `Nas.Local:8002` loaded, but none of its pages counted as the server's, and the 20 s watchdog blanked the
     working page.
   - Fixed: an address with userinfo (`…@host`) is refused.
-  - Accepted, with no iframes in tv-web today:
-    - the bridge is injected into every frame, and it checks the main frame's URL, not the caller's;
-    - `shouldOverrideUrlLoading` doesn't see POST navigations.
-    The most either could do is an unwanted exit or address prompt. The fix, if tv-web ever embeds a frame:
-    `WebViewCompat.addWebMessageListener` with an origin rule, and an `onPageStarted` guard.
+  - Fixed in cycle 33 (PT-89, docs/SECURITY.md "PT-89: the TV shell's bridge answers the TV page only"): the bridge
+    is still injected into every frame, but every method, `planeCaps()` included, answers only while the main frame
+    is `SERVER/tv` (`ShellAddress.onTvPage`), and the server gives that page `frame-src 'none'`, so no other origin's
+    frame exists where the bridge answers. Before, the gate was "the main frame is on the server", which the main
+    site's trailer frame passed. Takes effect on the TVs with the next APK install.
+    `WebViewCompat.addWebMessageListener` with `isMainFrame` stays the next step (a new androidx.webkit dependency,
+    and the TVs' WebView versions are unknown).
+  - Accepted: `shouldOverrideUrlLoading` doesn't see POST navigations; the most it could do is an address prompt.
 - Not run on a device or an emulator (the freeze, and the lead installs after review). What is unverified on hardware:
   that the Hisense's WebView turns DPAD_CENTER into Enter (Chromium's mapping says it does), the remote's media keys
   reaching the activity, the renderer revival, the screensaver rule, and press-to-picture.
@@ -679,6 +706,365 @@ None were needed for this version. Useful later (for the lead to schedule):
    and the password on the TV, and the 12-hour re-login.
 2. **`#EXT-X-INDEPENDENT-SEGMENTS`** in the VOD playlist (`app/vod.py`): the app adds it itself today; every
    fragment already starts on a keyframe with its own init section.
-3. **Trickplay / scrub thumbnails** (a sprite per film) for preview while scrubbing.
+3. ~~**Trickplay / scrub thumbnails**~~ — the server has served them since 2026-11-16, and the Android TV entry
+   shows them since day 40 (web TV app). The phone's native seek bar still needs a preview
+   ([docs/TRICKPLAY.md](../../docs/TRICKPLAY.md#what-each-client-changes)).
 4. **Position saves under load**: `PUT /api/playback` waited 20 s and failed with `database is locked` on the
    test server while the host was saturated; worth checking against production write contention.
+
+## Day 38: the native video plane
+
+**Problem.** On the Nebula P1i projector (Google TV, Android 14, 1.86 GB RAM) full-quality 1080p buffered every
+5–10 s. Cause: Chromium (WebView) works out a decoder's maximum height as
+`getSupportedHeightsFor(supportedWidths.upper = 4096).upper`, which is **544** for `OMX.MS.AVC.Decoder`. It skips
+that hardware decoder for 1080p and falls back to `c2.android.avc.decoder` (software, about 13 fps against the 24 the
+film needs). The same hardware decoder answers `isSizeSupported(1920, 1080)` = true and decodes 1080p at about
+190 fps for a native player.
+
+**Decision.** A native video plane, rather than lowering quality or forcing a decoder:
+- `shell/NativePlane.kt`: a Media3 ExoPlayer (HLS, OkHttp carrying the WebView's cookies) in a `PlayerView` at root
+  index 0, behind the WebView. The WebView turns transparent (`html.native-plane` in `tv.css`).
+- tv-web keeps its whole player UI. `CS.nativePlane` (`core.js`) overrides the `<video>` element's `play`/`pause`/
+  `currentTime`/`paused`/`duration`/`readyState`/events, sending each to the bridge (`planeLoad/Play/Pause/Seek/Stop`).
+  The shell reports back through `window.__csPlane({c,ev,t,d,p,e,r,b,err})`, and every report echoes the command
+  number.
+- `shell/VideoCaps.kt` → `ClearstreamShell.planeCaps()` = `{"web": <Chromium's height>, "hw": <native height>}`.
+  `CS.planeWanted` (mirrored by `shell/PlaneRules.kt`) turns the plane on when `web < 1080 && hw >= 1080`. A strong TV
+  keeps the WebView player.
+- Settings → **Android player** (Auto / On / Off, `localStorage cs-tv:plane`) shows only when `hw > 0`.
+- The plane stops on Back, at the end of the film, on a page reload or render-process crash, on a server change and
+  in `onDestroy`. `onStop` pauses it.
+- LoadControl buffers 15–50 s (1.5 s to start, 3 s after a rebuffer) with a 64 MB target, sized for 2 GB devices.
+
+**Limits.** The plane plays the server's HLS playlist through ExoPlayer. In plane mode the tv-web greedy feed (the
+hls.js segment loader that reads ahead into storage, docs/GREEDY-CACHE.md) and stored films, which are hls.js-only,
+are not used. Riptide's warm-ups run on the server and are unaffected. Subtitles and audio switches go through the
+same page code, but ExoPlayer, not hls.js, carries the tracks; this was not re-checked on device on day 38.
+
+**Device results (2026-12-11).**
+| Device | caps | Auto | Result |
+|---|---|---|---|
+| Emulator (Android TV 14, x86_64) | `hw 0` | off, row hidden | WebView player as before |
+| Hisense (Android 11) | `web 2304, hw 2160` | off (correct: the WebView already gets hardware) | Forced **On**: sandbox 1080p test title plays through `OMX.MS.AVC.Decoder` hardware, picture shows through the WebView, pause/play/seek ±, end of film returns to the title page with the background restored |
+| Nebula P1i | `web 544, hw 1080` | on | 10-minute run (review notes below): `OMX.MS.AVC.Decoder` hardware at 1920x1080, no stall or rebuffer over 716 s, but only about **10 fps reach the screen** (ExoPlayer drops about 80% of frames as late) |
+
+Tests: `PlaneRulesTest` (5), `apps/tv-web/tests/plane38.test.js` (6); `./gradlew testDebugUnitTest` 475 pass,
+`npm test` 414/414.
+
+**Review notes (2026-12-11).**
+- *Downloading films got 403.* The server's plain-HTTP LAN guard (`app/middleware.py` `_unproven_on_plain_http`)
+  refuses a cookie request whose User-Agent starts with `Mozilla/` and that has no Origin/Referer naming the origin,
+  unless it carries a playback token. The plane sent the WebView's UA with no Referer. A finished film's VOD playlist
+  carries a playback token and passed; a downloading film's event playlist does not, so ExoPlayer got 403 on the LAN
+  port the TVs use (8002). Fix: the plane's OkHttp source sends `Referer: <playlist origin>/`
+  (`PlaneRules.referer`, tested in `PlaneRulesTest`), which `names_this_origin(page=True)` accepts. The guard is
+  unchanged.
+- *Get & play first frame with the plane* (Hisense, plane forced on, probe account, a sandbox film downloading at
+  30%): cold, first frame about 10 s after Select, including the cold event-session start; warm, 2.4–3.2 s against
+  about 3 s for the WebView player on the same film. Decoder `OMX.MS.AVC.Decoder` (hardware), 0 guard refusals,
+  playback started at 0 and advanced at 1x.
+- *Binge-ahead (#581) is unaffected.* #581 changes only server, static web and docs files, nothing in `apps/tv-web` or
+  `apps/android`. It triggers from the saved `user_playback` position and duration. tv-web saves those with
+  `PUT /api/playback/<id>` from the `<video>` element's time, which the plane supplies: 10 of 10 saves returned 204
+  during the plane run above. Next-episode starts go through the same load path.
+
+- *Nebula 10-minute run (2026-12-11, 06:54–07:07 UTC, projector room empty, speakers held at 0).* Debug
+  side-by-side install (`com.clearstream.android.debug`), probe account, sandbox p38, Settings → Android player on
+  Auto. The film was the sandbox's 12-minute 1080p H.264 test film (kit source `mkv-subs`, media 80917: 1920x1080
+  High profile, 24 fps, about 3 Mb/s, AAC). Results:
+  - `planeCaps` = `{"web":544,"hw":1080}`, so `planeWanted` is true and the plane turns on without a setting change.
+  - `html.native-plane` was set 2.2 s after Select, and the first frame (first `currentTime` > 0) came at about
+    11.4 s. The server side was cold.
+  - logcat: `OMXStore: makeComponentInstance(OMX.MS.AVC.Decoder)` and `MediaCodec: [OMX.MS.AVC.Decoder]` in the debug
+    app's process, at 1920x1080. Audio used `c2.android.aac.decoder`.
+  - Clock: `readyState` stayed 4 and the video never paused. Position went from 3.03 to 718.8 s over 715.7 s of wall
+    time, with no sample slower than 0.8x. That means no stall, no rebuffer and no buffering spinner.
+  - Frames (`dumpsys media.metrics`, this codec instance, 726 s lifetime): the decoder produced all 17,245 frames
+    (24.1/s, it keeps up). But `frames-dropped` = 13,716 (released unrendered because they were late),
+    `frames-released` = 7,305, `frames-rendered` = 3,356, `frames-skipped` = 9,809, `framerate-actual` = **10.0** against
+    `framerate-content` = 23.8, `freeze-count` = 2,412 (average 258 ms, longest 3.2 s), `judder-count` = 74.
+    Decode latency averaged 133 ms (max 1.25 s). The display is 1920x1080 at 60 Hz. logcat showed no audio-timestamp,
+    underrun or decoder warnings.
+  - Verdict: the plane fixes the *buffering* (the old symptom: a pause every 5–10 s), and decoding is now hardware.
+    But motion is not smooth: about 10 frames per second are shown, which is no better than the software path's about
+    13. The owner's goal (smooth full quality) is **not met yet on the Nebula**. The cause of the late frames is not
+    known: the frame release and audio clock, the decoder's output timing (latency spikes), and composing the
+    transparent WebView over the video surface are all candidates.
+
+**Next.** On the Nebula, find out why ExoPlayer judges most decoded frames late, and test candidates one at a time
+against the `framerate-actual` and `frames-dropped` metrics above (debug install, probe account, speakers at 0). For
+example: the same film in a bare ExoPlayer activity with no WebView on top; `SurfaceView` vs `TextureView`; disabling
+late-frame dropping or setting the video frame-rate hint. Then, if useful, add the greedy feed to the plane.
+
+## Day 38: the plane control experiment (Nebula)
+
+**Purpose.** Locate where the Nebula product run loses frames (10 fps shown against 23.8) before changing anything in
+the product. Evidence only.
+
+**Lab.** `app/src/debug/java/com/clearstream/android/lab/PlaneLabActivity.kt` (debug build only, never in release). agent-device opens
+`cslab://play?url=<hls>&surface=surface|texture&overlay=none|webview|js|hidden|busy&rate=seamless|off&drop=on|off&tunnel=off|on&secs=150`.
+It plays one HLS URL in a bare Media3 1.5.1 ExoPlayer `PlayerView` (default LoadControl, default HTTP source) and logs
+`PlaneLab` lines with ExoPlayer's `DecoderCounters` every 10 s plus a `FINAL` line, then releases the codec so
+`dumpsys media.metrics` writes the codec's render-quality entry.
+- `surface=texture` inflates `res/layout/plane_lab_texture.xml` (`surface_type="texture_view"`).
+- `overlay=webview` puts a static transparent WebView on top (the product's layering). `js` adds the product's
+  250 ms `evaluateJavascript` report (`NativePlane.TICK_MS`) with no DOM change; `hidden` also repaints a scrub bar
+  and time text at opacity 0; `busy` shows them.
+- `rate=off` sets `VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF` (default: only if seamless). `drop=off` installs a video
+  renderer that never drops late output buffers. `tunnel=on` enables tunnelled playback.
+
+Source: the same 12-minute 1080p H.264 24 fps test film as the product run (media 80917), remuxed with stream copy to
+fMP4 HLS (6 s segments) on the desktop, served by `python3 -m http.server` on the `appdir port clearstream-planelab`
+port and reached through `adb reverse`. So the lab removes the server, the network and OkHttp as well as the page.
+
+**How to read media.metrics (Android 14).** `frames-skipped` = decoded frames the app released without rendering
+(ExoPlayer judged them late); `frames-released` = frames sent to the display; `frames-rendered` = frames that reached
+the screen; `frames-dropped` = frames that did not reach the screen (appears to include the skipped ones);
+`framerate-actual` reads -2 when the tracker cannot decide (it does decide with tunnelling), so fps below is
+`rendered / 150 s`. TextureView entries carry no render metrics (frames go through a SurfaceTexture), so for those
+read ExoPlayer's counters.
+
+**Results (2026-12-11, 07:37–07:58 UTC, speakers muted, 150 s each).**
+| # | Variant | rendered (fps) | skipped | dropped | freezes | judder | decode latency avg |
+|---|---|---|---|---|---|---|---|
+| product run | plane + live tv-web page, server HLS, 726 s | 3,356 (**10.0**) | 9,809 | 13,716 | 2,412 (avg 258 ms) | 74 | 133 ms |
+| v1 | SurfaceView, no overlay | 3,569 (23.8) | 0 | 0 | 0 | 400 | 289 ms |
+| v2 | TextureView, no overlay | Exo log lost; codec n = 3,573 | – | – | – | – | 227 ms |
+| v3 | SurfaceView + static WebView (product layering) | 3,518 (23.5) | 0 | 3 | 2 (81 ms) | 323 | 289 ms |
+| v4 | TextureView + static WebView | Exo 3,573 (23.8), 0 dropped | – | – | – | – | 225 ms |
+| v5 | SurfaceView, frame-rate switch off | 3,571 (23.8) | 0 | 0 | 0 | 439 | 290 ms |
+| v6 | SurfaceView, late-drop off | 3,566 (23.8) | 0 | 0 | 0 | 488 | 290 ms |
+| v7 | SurfaceView, tunnelled | 3,569 (23.8, `framerate-actual` 23.64) | 0 | 0 | 0 | **2** | – |
+
+Each lab run also logged a short first codec instance (about 18 s, 370–450 frames, 0–1 dropped) before the main one;
+the table counts the main instance.
+
+**Reading.**
+- The decoder, the SurfaceView/TextureView path, the frame-rate hint and a static transparent WebView on top all hold
+  about 24 fps on the Nebula. None of them explains the product's 10 fps. Decode latency is higher in the lab than in
+  the product, so it is not the cause either.
+- The product loses frames twice: ExoPlayer skipped 9,809 decoded frames as late, and about half of the 7,305 it did
+  release never reached the screen. What differs from v3 is the live tv-web page (250 ms reports, `timeupdate`-driven
+  OSD repaints, subtitles) and the source (server HLS over the LAN through OkHttp with the product LoadControl).
+- Tunnelling is the only variant that changes anything measurable: judder drops from 323–488 to 2. It is a smoothness
+  candidate on its own, but it changes how audio and video are synced, so it needs its own product test (seeks,
+  audio switches, subtitles) before it can be used.
+
+**Batch 2 (page load on top, 08:06–08:15, local HLS).** `overlay=js` 3,571 rendered (23.8 fps), `hidden` 3,575
+(23.8), `busy` 3,576 (23.8); 0 skipped, 0 dropped in each. The product's 250 ms report and a visible, repainting OSD
+cost nothing.
+
+**Batch 3 (the server's HLS, 08:23–08:32).** The lab plays a playlist from a sandbox server (image without the plane,
+media 80919, probe member's cookie pushed into the lab's `files/cookie` with `run-as`, never in an intent or a log):
+| # | Variant | rendered (fps) | skipped | dropped | freezes |
+|---|---|---|---|---|---|
+| v12 | server HLS, default source | 3,513 (23.5) | 0 | 1 | 0 |
+| v13 | server HLS, `src=product` (OkHttp + cookie + Referer + product LoadControl) | 3,565 (23.8) | 1 | 1 | 1 |
+| v14 | `src=product` + `overlay=busy` | 3,556 (23.7) | 0 | 1 | 0 |
+
+So by 08:32 nothing in the plane's own chain (decoder, surface, frame-rate hint, late drops, overlay, reports, server,
+OkHttp, LoadControl) explained 10 fps.
+
+**The variable we were not controlling: the screen mirror (08:34 onwards).** At 08:33:59 the shared T3 device hub
+started a scrcpy mirror of the Nebula (1280 px, up to 60 fps) for a Device panel. It encodes with
+`c2.android.avc.encoder`, the *software* H.264 encoder: `media.swcodec` ran at 70–140 % CPU even with nothing
+playing, load average stayed near 60, and swap was 98 % full. From then on every ExoPlayer run lost frames:
+| run (time) | what | rendered | fps | skipped | freezes |
+|---|---|---|---|---|---|
+| P1 (08:54) | product plane, this branch's page on a sandbox, `cs-tv:plane=on`, media 80917 | 636 in 107 s | 10.1 (`framerate-actual`) | 2,191 | 455 |
+| P3 (08:57) | P1 with the page body hidden and its animations paused | 745 in 122 s | about 6 | 2,164 | 513 |
+| v17 (09:07) | the lab (`src=product`, `overlay=busy`), the same server HLS | 877 (Exo 1,556) | 10.4 | 1,989 | 550 |
+
+v17 is the same APK and configuration as v14, which played at 23.7 fps 35 minutes earlier. The media is not the
+variable: the 80917 and 80919 segments are byte-identical (H.264 Constrained Baseline, 1080p, 24 fps). The WebView
+path is less sensitive: with the mirror running, the page's own `<video>` played 1080p at 24 fps with 0 dropped frames
+(Chromium's `getVideoPlaybackQuality`). Day 38's product run (10 fps) was also measured with a Device panel open.
+
+**planeCaps changed after the reboot.** After the privacy reboot (personalDNSfilter, 2026-12-11) `planeCaps().web`
+reads 1088 on the Nebula, against 544 on day 38, and the WebView decodes 1080p in hardware at full rate. With
+`web = 1088` the Auto rule (`web < 1080 && hw >= 1080`) no longer picks the plane on the Nebula. Whether 544 comes back
+after another reboot is not known yet.
+
+**Causation check: the mirror stopped (09:11).** With the lead's go-ahead the hub's scrcpy stream (host `adb shell`
+for scid 3839dc2a) was stopped; the on-device server exited with it, `media.swcodec` left the top list and the CPU went
+from about 8 % idle to 200 % idle (of 400). The same product run, nothing else changed:
+| run | mirror | rendered | fps | skipped | dropped | freezes |
+|---|---|---|---|---|---|---|
+| P1 (08:54) | on | 636 in 107 s | 10.1 | 2,191 | 3,126 | 455 (avg 305 ms) |
+| P4 (09:14) | **off** | 3,896 in 162 s | **24.0** | 3 | 3 | 1 (16 ms) |
+| lab v14 (08:31) | off | 3,556 | 23.7 | 0 | 1 | 0 |
+| lab v17 (09:07) | on | 877 (Exo 1,556) | 10.4 | 1,989 | 2,664 | 550 |
+
+**Conclusion.** The plane plays 1080p at the film's full 24 fps on the Nebula. The 10 fps on day 38 and this morning
+came from the measuring rig: a Device panel's scrcpy mirror, which on this TV encodes in software and starves
+ExoPlayer's render loop (the WebView player held 24 fps under the same load, so the two players are not comparable
+while a mirror runs). No product change was needed and none was made.
+
+**Rule for device measurements:** never measure fps with a Device panel / scrcpy mirror open on the TV (software encoder).
+Day 39 corrections: the T3 `device_screenshot` call starts the hub's mirror (even when it returns an error);
+`device_open` alone does not; `device_close` can leave the host-side `adb shell` child running. The on-device server
+runs as `app_process`, so `ps -A | grep scrcpy` misses it: check `adb shell 'ps -A -o ARGS | grep -c [s]crcpy.Server'`
+is 0 on the TV and `ps -ef | grep -i [s]crcpy` is empty on the host before every mirror-off run.
+
+**Auto on the Nebula after the reboot (decision).** On this boot `planeCaps()` is `{"web":1088,"hw":1080}`, Chromium
+answers `mediaCapabilities.decodingInfo` for 1080p AVC with `powerEfficient: true, smooth: true`, and the page's own
+`<video>` decoded through `OMX.MS.AVC.Decoder` at 1920x1080 and 24 fps with 0 dropped frames. That is the case the rule
+exists for ("a strong TV keeps the WebView player"): the WebView gets the hardware decoder, and it keeps the greedy
+feed and stored films, which the plane does not use. So Auto keeping the WebView here is correct and the rule was not
+changed. The signal follows what Chromium does on the current boot, so if the decoder reads 544 again (day 38), Auto
+turns the plane on again without a setting. Why the reading changed across the reboot is not known (not investigated:
+no reboot was available); the On setting forces the plane if a person prefers it.
+
+**Next.** (1) Re-read `planeCaps` after the next Nebula reboot and note whether 544 comes back. (2) Tunnelling (v7) is
+still the only smoothness candidate (judder 2 against hundreds); it needs its own product test (seeks, audio switches,
+subtitles) before use.
+
+## Day 39: was it really the mirror, and can the Nebula show 4K? (2026-12-11)
+
+The owner asked: "make sure it's actually the mirror and i can watch true full 4k on it". Short answers:
+
+- **The mirror is the trigger, but not the whole story.** The 10 fps needs two things together: a scrcpy mirror
+  (software H.264 encoder on the TV) **and** the sandbox's CPU-encoded stream. Production's GPU stream plays at the
+  full 24 fps even with a mirror running. With no mirror, every stream we tried played at full rate with no buffering,
+  in the lab and in the real app. The VPN (personalDNSfilter) makes no difference.
+- **True 4K is not possible on this projector.** The panel is 1920x1080, and the video decoders stop at 1920x1088.
+  The server already sends 1080p, which is the most the screen can show. The ways to a sharper picture are listed below.
+
+### Setup
+
+- **Device:** Nebula P1i, Wi-Fi 5 GHz (5220 MHz, RSSI -64, link 468 Mbps). CPU at 73 °C with thermal status 0 in
+  every run. Volume muted during runs and set back to 19 afterwards.
+- **Runs:** each is 150 s of PlaneLab (`cslab://play`, `overlay=busy`, surface output, late-frame drop on). Mirror on
+  and mirror off runs alternate.
+- **"Mirror on" means:** the hub's scrcpy mirror was running, shown by a non-zero `scrcpy.Server` count on the TV.
+- **"Mirror off" means:** `device_close`, then the host child was stopped, then 0 counted on both the host and the TV.
+- **CPU:** `media.swcodec` is the CPU share of the TV's software codec process, sampled during each run.
+- **Streams:**
+  - **L:** a local fixture file (1080p High).
+  - **S:** a server HLS stream from a sandbox (media 80917 at 1800 s). The sandbox has no GPU, so it encodes on the
+    CPU with libx264 `ultrafast`/`zerolatency`. x264 then writes Constrained Baseline: no CABAC, no B-frames,
+    no 8x8dct, 2 slices.
+  - **N:** the same film encoded on the host GPU with production's exact NVENC arguments (`h264_nvenc -preset p6 -tune
+    hq -rc vbr -cq 25 -bf 0 -spatial-aq 1 -profile:v high -level:v 4.1`), giving High profile at about 5.2 Mbit/s.
+    The production container has `/dev/nvidia*`, so production uses this NVENC path and not the CPU path.
+
+### A/B results
+
+| run | stream | mirror | rendered | dropped | fps | media.swcodec CPU |
+|---|---|---|---|---|---|---|
+| L-off2 | local High | off | 3,574 | 0 | 23.8 | low |
+| L-on2 | local High | on | 3,557 | 0 | 23.7 | 65 % |
+| L-off3 | local High | off | 3,574 | 0 | 23.8 | 8 % |
+| L-on3 | local High | on | 3,566 | 0 | 23.8 | 8 % (mirror idle) |
+| S-on1 | sandbox HLS (CPU Baseline) | on | 1,679 | 1,776 | **11.2** | 83 % |
+| S-off1 | sandbox HLS | off | 3,491 | 0 | 23.3 | 12 % |
+| S-on2 | sandbox HLS | on | 1,706 | 1,774 | **11.4** | 53 % |
+| S-off2 | sandbox HLS | off | 3,502 | 0 | 23.3 | 10 % |
+| S-on3 | sandbox HLS | on | 1,695 | 1,795 | **11.3** | 46 % |
+| S-off3 | sandbox HLS | off | 3,502 | 0 | 23.3 | 9 % |
+| N-off1 | production NVENC High | off | 3,566 | 0 | 23.8 | 7 % |
+| N-on1 | production NVENC High | on | 3,546 | 0 | 23.6 | 55 % |
+| N-on2 | production NVENC High | on | 3,557 | 0 | 23.7 | 56 % |
+| N-off2 | production NVENC High | off | 3,573 | 0 | 23.8 | 7 % |
+
+The sandbox stream runs at 23.3 fps rather than 23.8 because its segments start and end at slightly different points
+in the film. It played with 0 dropped frames.
+
+### Single-variable checks
+
+| check | result |
+|---|---|
+| X1: local file sent through the product path (`src=product`), mirror on | 3,562 rendered, 0 dropped, 23.7 fps |
+| X2: sandbox HLS with the lab's default source path, mirror on | 1,703 / 1,783 dropped, 11.4 fps |
+| D: sandbox HLS, mirror on, late-frame drop **off** | 1,746 rendered, 0 dropped, 11.6 fps: the decoder itself falls behind, so this is not a drop-policy effect |
+| V: sandbox HLS, mirror off, **VPN off** | 3,497 rendered, 0 dropped, 23.3 fps (same as VPN on) |
+| W: real app, WebView player, sandbox film, mirror off, 5 min | 7,397 frames, 3 dropped, 0 waiting/stalled events |
+| P: real app, plane forced on, mirror off, 5 min | position advanced steadily, 0 waiting/stalled events |
+
+**Cold vs warm:** the first run after each mirror change matched the later runs. **Background apps:** not varied
+separately: the TV stayed in its everyday state (launcher, personalDNSfilter, the debug app) for every run, so the
+mirror was the only thing that changed between paired runs.
+
+**Verdict:**
+
+- The mirror caused day 38's 10 fps, but it is not the only cause. The stream had to be the sandbox's CPU-encoded
+  Baseline H.264 as well (all of day 38's runs used a sandbox). With both together, the TV's decoder falls behind:
+  the D run drops nothing and still only reaches 11.6 fps.
+- The production NVENC High stream, the local High file and the local file through the product path all stay at
+  24 fps with the mirror on.
+- Without a mirror, nothing drops below full rate, and the real app does not buffer on either player.
+- Product and production need no change.
+
+### 4K: what the Nebula can do
+
+| fact | value |
+|---|---|
+| Panel | 1920x1080 at 60 Hz (`dumpsys display`) |
+| Hardware decoders | `OMX.MS.AVC/HEVC.Decoder`, maximum 1920x1088 |
+| Plane, 4K HEVC Main10 SDR (3840x1606) | "Format exceeds selected codec's capabilities", then `OMX.MS.HEVC.Decoder ERROR(0x90000001)`, 0 frames |
+| Plane, 4K HEVC Main10 HDR10 (3832x1600) | the same error, 0 frames |
+| WebView `decodingInfo`, AVC High 1080p / 2160p | supported and power-efficient / **not supported** |
+| WebView `decodingInfo`, HEVC Main 1080p / Main10 2160p | supported and power-efficient / **not supported** |
+| WebView `decodingInfo`, AV1 10-bit 2160p | "supported", but software decode only (`powerEfficient: false`) |
+| WebView screen | 960x540 CSS at DPR 2 (1080p); `(dynamic-range: high)` is false |
+| Wi-Fi throughput (adb push, 102 MB) | 4.06 s and 3.81 s, about 190–205 Mbit/s: not the limit |
+
+So "true full 4K" can't reach this screen: it has 1080 rows of pixels and no hardware decoder that accepts a 4K
+frame. The server already turns 4K sources into 1080p (1920x802 for a 2.39:1 film), which is the correct choice.
+
+**HDR.**
+
+- `app/` does no HDR tone mapping. An HDR10 or Dolby Vision 4K source (tested with media 70654, using the production
+  image on the GPU) becomes 8-bit H.264 1920x802 that is still tagged BT.2020/PQ.
+- On the plane, SurfaceFlinger hands that layer to the display as `BT2020_ITU_PQ`. It played 700 frames in 30 s with
+  0 dropped, the same as a 10-bit HEVC PQ file and a tone-mapped SDR file.
+- Whether this projector then shows PQ correctly (rather than washed out) was not judged by eye.
+- The WebView path was not tested. The page's CSP (`media-src 'self' blob:`, `connect-src 'self'`) and the shell's
+  "server pages only" rule block test files from another origin, which is correct for the product.
+
+**Sharpest picture on this projector (follow-ups for the lead, not changed here):**
+
+1. Keep 1080p and spend the bits on quality instead. Options: a lower NVENC `cq` or a higher bitrate cap for TV
+   clients, and B-frames (`-bf 0` is set today). The decoder plays High profile at full rate.
+2. Handle HDR sources deliberately. Either tone map to SDR BT.709 for screens that report SDR, or send 1080p HEVC
+   Main10 HDR10 to devices whose plane accepts it. The Nebula's plane decoded a 1080p HEVC Main10 PQ file at full
+   rate (700 frames / 30 s, 1 dropped).
+3. Don't send 4K to this class of TV: it costs bandwidth and the decoder refuses it.
+
+**Other notes:**
+
+- `planeCaps` still reads `{"web":1088,"hw":1080}` on this boot (no reboot happened), so Auto keeps the WebView player.
+- No code change was made, so there is no PR. The only change is this section.
+
+## Day 40: the Static intro on Android TV (2026-12-16)
+
+**Why.** The owner saw that the Nebula (Google TV) opens Static with no launch screen. The phone app plays the native
+`StaticIntro` on a cold start, but the TV shell only loads `SERVER/tv/?launcher=android`, and the web intro
+(`app/static/intro.js`) gives up if the page is not running within 1800 ms. A slow Wi-Fi start on a projector misses that.
+
+**What.** `TvShellActivity` now draws the same `StaticIntro` (same wordmark, same `#060609` black, 1960 ms, self-ending)
+on top of the WebView. The page starts loading first, under the intro, so startup is never delayed.
+
+- **When it plays:** `ShellIntro.wanted` (in `Shell.kt`). It plays only on a cold launch from the launcher: first create,
+  `ACTION_MAIN`, no link data, a saved server address, and system animations on (`ANIMATOR_DURATION_SCALE > 0`).
+  A warm resume, a restored activity, a home-row deep link, the first-run address prompt and "Remove animations" all skip it.
+- **What ends it at once:** every remote key, Back included (the key still does its job), any touch
+  (`onUserInteraction`), a new link while open (`onNewIntent`), a load error, the address prompt, the failure screen,
+  a crashed renderer, a film starting (fullscreen video or the native plane, so playback is never hidden), and leaving
+  the app (`onStop`, `onDestroy`).
+- **The splash:** `Theme.Clearstream.TvShell` gives the window the intro's black. On Android 12+ (`values-v31`) the
+  system splash uses the same black and a transparent icon, so there is no boxed launcher icon and no flash between
+  splash, intro and page.
+- **No double intro:** the bridge gains `ClearstreamShell.drawsIntro()`. It is gated by `ShellAddress.onTvPage(pageUrl,
+  server)` like every other bridge call (PT-89), so it answers `true` only on our `/tv/` route. `intro.js` asks only on
+  the TV page and skips its own intro when the answer is exactly `true`. Older APKs have no such method, the call
+  throws, and the web intro runs as before. Nothing about auth or the bridge checks changed.
+
+**Tests.** `TvShellIntroTest` (JVM) covers the `wanted` rules, that every end path calls `endIntro()`, that the key is
+still passed on, that `drawsIntro` is gated by `onTvPage`, and the manifest/theme/splash colours. `Pt89BridgeTest`
+covers the new bridge method too. `tests/static_intro.cjs` covers the page side: a shell answering `true` skips the web
+intro; `{}`, `false`, a throw or the string `"true"` still show it; the phone/web site never asks.
+
+**Limits.** Not checked on a TV or emulator (none allowed for this change); the first device look should be on the
+Nebula. Until the new `intro.js` is deployed, a new APK on an older server can show the two intros back to back for a
+moment. The 608 px wordmark is scaled up on a 1080p screen, so it may look slightly soft; a larger asset is a follow-up.

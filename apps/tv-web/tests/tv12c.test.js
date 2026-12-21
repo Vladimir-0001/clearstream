@@ -135,7 +135,9 @@ test("D12-16 core: filmRate and slowNeed", () => {
 function computed(classes) {
   const css = fs.readFileSync(path.join(__dirname, "..", "www", "css", "tv.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const vars = {};
-  for (const m of css.matchAll(/(--[\w-]+):\s*([^;]+);/g)) vars[m[1]] = m[2].trim();
+  // Home and the profile picker have local inks. Neither is an ancestor of the player.
+  const root = css.match(/:root\s*\{([^}]*)\}/)[1];
+  for (const m of root.matchAll(/(--[\w-]+):\s*([^;]+);/g)) vars[m[1]] = m[2].trim();
   const won = {};
   let order = 0;
   for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {

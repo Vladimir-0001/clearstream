@@ -39,13 +39,13 @@ function makeDom() {
     }
     contains(n) { while (n) { if (n === this) return true; n = n.parent; } return false; }
     all() { return this.children.flatMap((k) => [k, ...k.all()]); }
-    getAttribute(name) { return this.attrs[name] ?? null; }
+    get ariaLabel() { return this.attrs['aria-label'] ?? null; }
     querySelectorAll(sel) {
-      if (sel === 'button[aria-label]') return this.all().filter((e) => e.tag === 'button' && e.attrs['aria-label']);
+      if (sel === 'button:enabled') return this.all().filter((e) => e.tag === 'button' && !e.disabled);
       throw new Error(`unsupported selector ${sel}`);
     }
     querySelector(sel) {
-      if (sel === '.primary-slot button') return this.all().find((e) => e.tag === 'button' && e.parent?.classes.has('primary-slot')) ?? null;
+      if (sel === '.primary-slot button:enabled') return this.all().find((e) => e.tag === 'button' && !e.disabled && e.parent?.classes.has('primary-slot')) ?? null;
       if (sel === '.dialog-close') return this.all().find((e) => e.classes.has('dialog-close')) ?? null;
       throw new Error(`unsupported selector ${sel}`);
     }
@@ -80,10 +80,11 @@ function makeDom() {
 function context(dom, extra = {}) {
   const calls = [];
   const ctx = vm.createContext({
-    document: dom.doc, console,
+    document: dom.doc, console, getComputedStyle: () => ({ visibility: "visible" }),
     artImages: new Set(),
     window: { scrollY: 0, scrollTo: (x, y) => calls.push(['scrollTo', y]) },
-    $: dom.$, $$: () => [dom.sheet, dom.player],
+    $: (sel, root) => root ? root.querySelector(sel) : dom.$(sel),
+    $$: (sel, root) => root ? root.querySelectorAll(sel) : [dom.sheet, dom.player],
     parseHash: () => ({ params: new URLSearchParams('title=movie/tt1') }),
     showOverlay: (k) => calls.push(['overlay', k]),
     state: { sheet: { key: 'movie/tt1' }, view: 'home', titleSeq: 0 },
@@ -92,7 +93,7 @@ function context(dom, extra = {}) {
     loadContinue: () => calls.push(['loadContinue']),
     loadNewEpisodes: () => calls.push(['loadNewEpisodes']),
     refreshAvailability: () => Promise.resolve(),
-    setTimeout,
+    setTimeout, requestAnimationFrame: fn => queueMicrotask(fn),
     ...extra,
   });
   vm.runInContext(slice('function presentPlayer(dialog) {', '// `known` ({ title, subtitle })'), ctx);
@@ -155,13 +156,34 @@ test('focus comes back to the rebuilt Play button when the sheet refresh replace
   assert.equal(dom.doc.activeElement, replaced);
 });
 
+test('Escape restores focus after the final sheet action replacement before paint', async () => {
+  const dom = makeDom();
+  dom.sheet.open = true;
+  const frames = [];
+  const { ctx } = context(dom, { requestAnimationFrame: fn => frames.push(fn) });
+  dom.player._opener = dom.play;
+  ctx.presentPlayer(dom.player);
+  dom.player.close();
+  await new Promise(resolve => setImmediate(resolve));
+  const action = new dom.El('button', { label: 'Play' });
+  dom.slot.replaceChildren(action);
+  assert.equal(dom.doc.activeElement, dom.root.body);
+  for (const frame of frames) frame();
+  assert.equal(dom.doc.activeElement, action);
+});
+
 test('a relabelled replacement (Play became Resume) falls back to the sheet main action, then its close button', () => {
   const dom = makeDom();
   const { ctx } = context(dom);
   const gone = new dom.El('button', { label: 'Play' });
+  const episode = new dom.El('button', { label: 'Play episode 2' });
+  dom.sheet.append(episode);
+  assert.equal(ctx.sheetFocusTarget(dom.sheet, new dom.El('button', { label: episode.ariaLabel })), episode);
   dom.play.attrs['aria-label'] = 'Resume';
   assert.equal(ctx.sheetFocusTarget(dom.sheet, gone), dom.play, 'primary slot button');
   assert.equal(ctx.sheetFocusTarget(dom.sheet, dom.play), dom.play, 'a connected opener is kept');
+  dom.play.disabled = true;
+  assert.equal(ctx.sheetFocusTarget(dom.sheet, dom.play), dom.close, 'disabled Play cannot take focus');
   dom.slot.replaceChildren();
   assert.equal(ctx.sheetFocusTarget(dom.sheet, gone), dom.close);
   assert.equal(ctx.sheetFocusTarget(dom.sheet, null), dom.close, 'a reloaded watch link has no opener');
@@ -226,4 +248,77 @@ test('CSS: the player spinner animates only while it is shown (it kept the compo
   const base = rule('.player-spinner');
   assert.match(base, /animation:\s*player-spin [^;]*\bpaused;/);
   assert.match(rule('.player-stage.is-loading .player-spinner'), /animation-play-state:\s*running/);
+});
+
+test('Escape waits out hidden frames and retries if visible Play did not receive focus', async () => {
+  for (const outcome of ['visible', 'moved', 'another title', 'still hidden']) {
+    const dom = makeDom(), frames = [];
+    dom.sheet.open = true;
+    let visibility = 'hidden', attempts = 0;
+    const { ctx } = context(dom, {
+      requestAnimationFrame: fn => frames.push(fn),
+      getComputedStyle: () => ({ visibility }),
+    });
+    const focus = dom.play.focus.bind(dom.play);
+    dom.play.focus = () => { if (++attempts > 1 && visibility === 'visible') focus(); };
+    dom.player._opener = dom.play;
+    ctx.presentPlayer(dom.player);
+    dom.player.close();
+    await new Promise(resolve => setImmediate(resolve));
+    const paint = () => frames.splice(0).forEach(fn => fn());
+    paint(); paint();
+    assert.equal(attempts, 0, 'do not try to focus a hidden action');
+    if (outcome === 'moved') dom.close.focus();
+    if (outcome === 'another title') ctx.state.sheet = { key: 'movie/tt2' };
+    if (outcome !== 'still hidden') visibility = 'visible';
+    for (let i = 0; i < 30 && frames.length; ++i) paint();
+    assert.equal(frames.length, 0, 'bounded retries');
+    assert.equal(dom.doc.activeElement, outcome === 'visible' ? dom.play : outcome === 'moved' ? dom.close : dom.root.body, outcome);
+  }
+});
+
+for (const scenario of ['visible on frame 9', 'briefly focused before hiding', 'moved to Close']) {
+  test('Escape settles on the sheet when Play is ' + scenario, async () => {
+    const dom = makeDom(), frames = [];
+    dom.sheet.open = true;
+    let visibility = scenario === 'visible on frame 9' ? 'hidden' : 'visible';
+    const { ctx } = context(dom, {
+      requestAnimationFrame: fn => frames.push(fn),
+      getComputedStyle: () => ({ visibility }),
+    });
+    dom.player._opener = dom.play;
+    ctx.presentPlayer(dom.player);
+    dom.player.close();
+    await new Promise(resolve => setImmediate(resolve));
+    for (let frame = 1; frame <= 30; ++frame) {
+      if (frame === 3 && scenario !== 'visible on frame 9') {
+        assert.equal(dom.doc.activeElement, dom.play);
+        visibility = 'hidden';
+        dom.doc.activeElement = dom.root.body;
+        if (scenario === 'moved to Close') dom.close.focus();
+      }
+      if (frame === 9) visibility = 'visible';
+      const batch = frames.splice(0);
+      assert.ok(batch.length <= 1, 'one focus retry per paint');
+      batch.forEach(fn => fn());
+    }
+    assert.equal(frames.length, 0);
+    assert.equal(dom.doc.activeElement, scenario === 'moved to Close' ? dom.close : dom.play);
+  });
+}
+
+test('a late availability redraw restores Play once after the paint retries finish', async () => {
+  const dom = makeDom();
+  dom.sheet.open = true;
+  let finish;
+  const { ctx } = context(dom, { refreshAvailability: () => new Promise(done => { finish = done; }) });
+  dom.player._opener = dom.play;
+  ctx.presentPlayer(dom.player);
+  dom.player.close();
+  await new Promise(resolve => setImmediate(resolve));
+  const replacement = new dom.El('button', { label: 'Play' });
+  dom.slot.replaceChildren(replacement);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dom.doc.activeElement, replacement);
 });

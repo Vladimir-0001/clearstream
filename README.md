@@ -1,23 +1,24 @@
 <div align="center">
 
-<img src="docs/images/hero.png" alt="Clearstream: your own films, playing in a second, on every screen" width="880">
+# Static
 
-### A self-hosted media server for your own library: fast starts, and pick up on any screen where you left off.
+A self-hosted media server for your own films and shows. Start on your phone and pick up on your TV.
 
 [![Checks](https://github.com/Vladimir-0001/clearstream/actions/workflows/ci.yml/badge.svg)](https://github.com/Vladimir-0001/clearstream/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-38bdf8.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/Vladimir-0001/clearstream?color=5eead4)](https://github.com/Vladimir-0001/clearstream/releases)
 
-**[Quick start](#-quick-start)** · **[Features](#-what-you-get)** · **[Compared with Jellyfin and Plex](#-clearstream-jellyfin-and-plex)** · **[FAQ](#-faq)** · **[Found a problem? Tell us](#-found-a-problem-tell-us)**
+**[Quick start](#-quick-start)** · **[Features](#-what-you-get)** · **[Compared with Jellyfin and Plex](#-static-jellyfin-and-plex)** · **[FAQ](#-faq)** · **[Found a problem? Tell us](#-found-a-problem-tell-us)**
 
 </div>
 
 ---
 
-Clearstream runs on your own computer or NAS and streams the films and shows you already have to a browser, a phone,
-a TV or a desktop app. It is built for people who aren't technical: press Play and it plays, stop on the phone and the
-TV offers to carry on from the same second, with the same audio and subtitles. No cloud account, no tracking, no
-subscription.
+Static runs on your computer or NAS. Watch in a browser or use a phone, TV or desktop app. Each viewer can
+resume at the same second with their own audio and subtitle choices. No cloud account, tracking or subscription.
+
+Static was formerly called Clearstream. The [GitHub repository](https://github.com/Vladimir-0001/clearstream),
+folder names and setup commands still use `clearstream`.
 
 ## 🚀 Quick start
 
@@ -28,14 +29,21 @@ subscription.
 
 ```bash
 git clone https://github.com/Vladimir-0001/clearstream.git && cd clearstream
-docker compose up -d --build                     # the one command: builds and starts Clearstream
+docker compose up -d --build
+# Wait until docker compose ps shows the app as healthy before reading the token.
 cat volumes/config/clearstream/bootstrap-token   # open http://localhost:8000 and paste this to create your account
 ```
 
-No `.env` file and no folders to make first. The setup guide in the app walks you through adding your films. Step by
-step, including opening it from another computer: [docs/SETUP.md](docs/SETUP.md).
+The first start creates the folders for you. You can leave `.env` alone. Follow the in-app guide to add your
+films, or see the [setup guide](docs/SETUP.md) for access from another computer.
 
-That's expected and doesn't affect playing your own library.
+`docker compose ps` shows one optional helper container as `Restarting` until you configure it
+for [optional downloads](docs/SETUP.md#6-downloads-optional-needs-a-vpn). Your own library still plays.
+
+**Running on a separate VPS?** Start with empty volumes and create a new administrator account. Never copy home
+sessions, cookies, databases or configuration. Keep the app on loopback (`127.0.0.1:8000`) behind an HTTPS reverse
+proxy. Keep credentials and the bootstrap token private and out of Git, screenshots and issue reports. If you
+enable downloads, register a fresh VPN device with its own key for the VPS.
 
 ## ✨ What you get
 
@@ -53,12 +61,13 @@ That's expected and doesn't affect playing your own library.
 **Where it plays:** any modern browser, iPhone, Android, Android TV and Fire TV, LG and Samsung TVs, Roku, and desktop
 apps for Windows, macOS and Linux ([apps/README.md](apps/README.md)).
 
-## 🏁 Clearstream, Jellyfin and Plex
+<a name="-clearstream-jellyfin-and-plex"></a>
 
-Jellyfin and Plex are mature, excellent media servers that do far more than Clearstream. Clearstream is deliberately
-narrow: it is for a household that wants Play to feel instant and screens to hand off to each other without thinking.
+## 🏁 Static, Jellyfin and Plex
 
-| | Clearstream | Jellyfin | Plex |
+Static focuses on quick playback and resuming across screens. Here is how all three performed in a small local test.
+
+| | Static | Jellyfin | Plex |
 | --- | ---: | ---: | ---: |
 | Play → first frame, same file and browser (median of 3, ms) | **38** | 395 | 141 |
 | Seek → next frame (median of 3, ms) | 113 | 116 | 124 |
@@ -71,7 +80,7 @@ different on your own hardware, [tell us](#-found-a-problem-tell-us), good or ba
 
 **Is it a replacement for Jellyfin or Plex?** For some households. If you want plugins, music, live TV or a huge
 device catalogue, those are better choices. If you want a small, quiet server that plays your own films fast on every
-screen, try Clearstream; it can sit next to the one you already run.
+screen, you can try Static alongside the one you already run.
 
 **Do I need an account somewhere?** No. Accounts live on your server. Nothing is sent to us; there is no telemetry.
 
@@ -81,17 +90,16 @@ screen, try Clearstream; it can sit next to the one you already run.
 **Can I reach it away from home?** Yes, through your own Cloudflare Tunnel or Tailscale, set up in Settings →
 Connectors ([docs/CONNECTORS.md](docs/CONNECTORS.md)).
 
-**Where do films come from?** From your own folders.
+**Where do films come from?** From your own folders. See [optional downloads](docs/SETUP.md#6-downloads-optional-needs-a-vpn) for VPN setup.
 
 **How do I update?** Pull the latest release and run the same `docker compose up -d --build`
 ([docs/SETUP.md](docs/SETUP.md)). The public repository follows tested releases only.
 
 ## 🐞 Found a problem? Tell us
 
-**We want to hear about it.** The point of publishing Clearstream is to find what breaks on hardware and screens we
-don't own. Slow starts count as bugs.
+**We want to hear about it.** Your reports help us find problems on devices we don’t own. Slow starts count as bugs.
 
-1. In Clearstream, an admin can press **Settings → About → Report a problem**. It opens a new issue with the version,
+1. In Static, an admin can press **Settings → About → Report a problem**. It opens a new issue with the version,
    platform, browser and the kinds of recent errors already filled in (never titles, names or addresses), and copies
    the same text. You read it before anything is sent.
 2. Or pick a form:
@@ -118,6 +126,7 @@ don't own. Slow starts count as bugs.
 | 🤖 What it looks after by itself | [docs/HEADLESS.md](docs/HEADLESS.md) |
 | 📊 Playback stats in the player | [docs/PLAYBACK-STATS.md](docs/PLAYBACK-STATS.md) |
 | 🚀 Load time and responsiveness measurements | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
+| 🔎 Optional downloads | [VPN setup](docs/SETUP.md#6-downloads-optional-needs-a-vpn) |
 
 ## 🤝 Contributing and governance
 

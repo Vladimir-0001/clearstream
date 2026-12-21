@@ -84,7 +84,7 @@ async def _door(state: Any, session: Any, name: str, action: str, **taken: Any) 
     outside, never one Clearstream can't see). State is written only once the helper took it (S3); a helper with no
     Compose file here answers with the command to run by hand (only ever for a door the card knows is off)."""
     if action.split("-")[0] not in (await _card(state, name))["actions"]:
-        raise HTTPException(409, "Clearstream didn’t set this up, or can’t see it from here, so it leaves it alone.")
+        raise HTTPException(409, "Static didn’t set this up, or can’t see it from here, so it leaves it alone.")
     try:
         answer = await _ask(state, action)
     except Refused as exc:
@@ -264,8 +264,8 @@ async def _vpn_apply(change: Apply, state: StateDep, session: AdminCsrfDep) -> d
         # is never switched, and no command to recreate it is offered.
         if card.get("off") and not card.get("outside"):  # #528 r2 follow-up 1: the helper's VPN switch is off
             raise HTTPException(409, card["off"])
-        raise HTTPException(409, "This VPN was set up outside Clearstream, or can’t be checked from here, so "
-                                 "Clearstream won’t switch it.")
+        raise HTTPException(409, "This VPN was set up outside Static, or can’t be checked from here, so "
+                                 "Static won’t switch it.")
     if not card["switch_ready"]:  # #378 re-review 6: only a passing test of the set-up as saved now
         raise HTTPException(409, "Test this set-up first: Switch goes ahead only after it passed.")
     watching = await asyncio.to_thread(_watching, state)

@@ -27,7 +27,7 @@ sys.modules["vpn_migrate"] = vpn_migrate
 _spec.loader.exec_module(vpn_migrate)
 
 KEY = "JSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSU=\n"  # made up, a WireGuard key's shape
-ADDRESS = "10.99.1.2/32\n"
+ADDRESS = "10.99.0.11/32\n"
 IMAGE_DEFAULTS = {"VPN_SERVICE_PROVIDER": "pia", "VPN_TYPE": "openvpn", "SERVER_CITIES": "",
                   "VPN_PORT_FORWARDING": "off", "VPN_PORT_FORWARDING_LISTENING_PORT": "0"}
 
@@ -91,7 +91,7 @@ def test_production_s_gluetun_migrates_into_gluetun_env_and_0600_files(tmp_path:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(dest.stat().st_mode) == 0o700
     said = capsys.readouterr()
-    assert KEY.strip() not in said.out + said.err and "10.99.1.2" not in said.out + said.err
+    assert KEY.strip() not in said.out + said.err and "10.99.0.11" not in said.out + said.err
     assert KEY.strip() not in env  # the env file names files, never values
     # Only non-secret variables' values were ever asked for; secrets were streamed, never returned to the script.
     assert not set(docker.read_values) & {"WIREGUARD_PRIVATE_KEY", "WIREGUARD_ADDRESSES", "OPENVPN_PASSWORD",
@@ -251,7 +251,7 @@ def test_nothing_in_the_vpn_namespace_has_another_way_out() -> None:
 def test_the_app_s_own_gluetun_env_passes_the_guard(tmp_path: Path) -> None:
     from app import access
 
-    config = access.vpn_config({"provider": "mullvad", "fields": {"private_key": KEY.strip(), "addresses": "192.168.1.2"}})
+    config = access.vpn_config({"provider": "mullvad", "fields": {"private_key": KEY.strip(), "addresses": "192.168.1.10"}})
     text = access.env_text(access.gluetun_env(config)[0])
     assert run_guard(tmp_path, text, "1").stdout.strip() == "STARTED"
     assert "CLEARSTREAM_VPN=1" in text.splitlines()
@@ -290,7 +290,7 @@ def test_gluetun_env_can_never_weaken_the_firewall() -> None:
 
     for pid in access.PROVIDERS:
         spec = access.PROVIDERS[pid]
-        fields = ({"private_key": KEY.strip(), "addresses": "192.168.1.2"} if spec.types[0] == "wireguard"
+        fields = ({"private_key": KEY.strip(), "addresses": "192.168.1.10"} if spec.types[0] == "wireguard"
                   else {"user": "u", "password": "p"})
         text = access.env_text(access.gluetun_env(access.vpn_config({"provider": pid, "fields": fields}))[0])
         assert not re.search(r"^(FIREWALL|FIREWALL_ENABLED|FIREWALL_OUTBOUND|DNS_KEEP|WIREGUARD_ALLOWED)", text, re.M)

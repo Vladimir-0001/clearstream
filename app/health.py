@@ -33,11 +33,12 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
 from app import jobs, legalhold
+from app.security import display_client
 
 log = logging.getLogger("clearstream.health")
 
@@ -198,6 +199,11 @@ def not_downloaded(path: Path) -> bool:
         st = os.stat(path)
     except OSError:
         return False
+    return sparse(st)
+
+
+def sparse(st: os.stat_result) -> bool:
+    """The same allocation check when a library review already has the file's stat."""
     return (stat.S_ISREG(st.st_mode) and st.st_size >= NOT_DOWNLOADED_MIN
             and st.st_blocks * 512 < NOT_DOWNLOADED_SHARE * st.st_size)
 
@@ -684,6 +690,31 @@ START_SECONDS = 30  # damage this close to the start: the copy can't start (a sp
 WONT_START = ("empty", "unreadable", "no_video", "not_downloaded")  # the check's issues that leave nothing to play
 
 
+# Day 42 follow-up (docs/STREAMING.md "Day 42: Play from the Library card"): the narrower rule playback-info refuses by.
+# Only Library health's own scan of the file as it is now, and only nothing to play: unreadable, empty, no picture, or
+# stopping within SCAN_START_SECONDS (beta's never-fetched episode: truncated at 0.6 s). Never a player's report (one
+# account's unconfirmed "couldn't start" is kept 90 days) and never a generic bad spot further in (wont_start's 30 s).
+SCAN_START_SECONDS = 2.0
+SCAN_CANT_START = ("empty", "unreadable", "no_video")
+# playback-info's row lookup joins this (no extra connection): the current scan's verdict, only when it is bad
+SCAN_JOIN = (f"LEFT JOIN media_health h ON h.media_id = m.id AND {_CURRENT} AND h.status IN ('unreadable', 'bad')")
+
+
+def scan_cant_start(status: str | None, result: str | None) -> bool:
+    """Whether a current scan verdict (``SCAN_JOIN``'s status and result) says the file has nothing to start."""
+    if status == "unreadable":
+        return True
+    if status != "bad":
+        return False
+    try:
+        issues = json.loads(result or "{}").get("issues") or []
+    except (ValueError, AttributeError):
+        return False
+    return any(i.get("severity") == "bad" and (i.get("code") in SCAN_CANT_START or (
+        i.get("code") == "truncated" and isinstance(i.get("at_seconds"), int | float)
+        and i["at_seconds"] <= SCAN_START_SECONDS)) for i in issues if isinstance(i, dict))
+
+
 def wont_start(conn: Any, media_ids: Collection[int], viewer: str | None = None) -> set[int]:
     """Which of these files can't start, as far as the server knows: Library health's current verdict is unreadable,
     an empty file or no picture, or a bad issue within START_SECONDS of the start, or a player couldn't play through
@@ -1021,7 +1052,7 @@ def player_reports(db: Any, limit: int = REPORTS_SHOWN, per_account: int = 5) ->
     for r in rows:
         shown[r["username"]] = shown.get(r["username"], 0) + 1
     rows = sorted(rows, key=lambda r: r["last_at"], reverse=True)
-    return [{"account": r["username"], "device": r["device"], "left_reload": int(r["left_reload"]),
+    return [{"account": r["username"], "device": display_client(r["device"]), "left_reload": int(r["left_reload"]),
              "pip_refused": int(r["pip_refused"]), "first_at": r["first_at"], "last_at": r["last_at"],
              "hidden": int(r["devices"]) - shown[r["username"]]} for r in rows]
 
@@ -1087,7 +1118,7 @@ def start_medians(db: Any, limit: int = REPORTS_SHOWN, per_account: int = 5,
         devices.setdefault((r["username"], r["device"]), []).append(r)
     found = []
     for (account, device), starts in devices.items():
-        entry: dict[str, Any] = {"account": account, "device": device, "starts": len(starts),
+        entry: dict[str, Any] = {"account": account, "device": display_client(device), "starts": len(starts),
                                  "last_at": max(r["at"] for r in starts)}
         for name in START_TIMINGS:
             values = [r[name] for r in starts if r[name] is not None]
@@ -1111,6 +1142,8 @@ class HealthMonitor:
         self._poke = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._retry: dict[int, float] = {}  # media id -> monotonic time before which it is skipped
+        self.recheck_pass: Callable[[], Awaitable[int]] | None = None
+        self._fit_retry: dict[Path, tuple[float, tuple[int, int, int] | None]] = {}
         self.current: int | None = None
         self.cleared: int | None = None  # results of unfinished files removed at this start (None: not run yet)
 
@@ -1237,7 +1270,8 @@ class HealthMonitor:
                 self._retry[int(row["id"])] = now + RETRY_FAILED
             await asyncio.sleep(PAUSE_SECONDS)
         await self.find_pass()
-        await self.fit_pass()
+        if not await self.fit_pass() and self.recheck_pass is not None:
+            await self.recheck_pass()
         return done
 
     async def fit_pass(self) -> int:
@@ -1249,14 +1283,28 @@ class HealthMonitor:
         from app.routers import media
 
         done = 0
+        now = time.monotonic()
+        self._fit_retry = {p: retry for p, retry in self._fit_retry.items() if retry[0] > now}
         for media_id, srt in await asyncio.to_thread(fit_candidates, self.state):
-            while (reason := await asyncio.to_thread(busy, self.state)) is not None:
-                log.debug("health check waiting", extra={"reason": reason})
-                await asyncio.sleep(BUSY_WAIT)
+            # Capture the attempted identity before even the first fallible record read.
+            # An exception must not charge a replacement for its predecessor's failure.
+            identity = None
             try:
+                identity = await asyncio.to_thread(subsync.identity, srt)
+                if srt in self._fit_retry:
+                    if identity == self._fit_retry[srt][1]:
+                        continue
+                    del self._fit_retry[srt]
+                # Keep metadata I/O inside the per-track backoff. A failed read is never permission
+                # to overwrite an exact match or to scan its soundtrack.
+                if not await asyncio.to_thread(subsync.needs_fit, srt):
+                    continue
+                while (reason := await asyncio.to_thread(busy, self.state)) is not None:
+                    log.debug("health check waiting", extra={"reason": reason})
+                    await asyncio.sleep(BUSY_WAIT)
                 path, _row = await asyncio.to_thread(media._resolve, self.state, media_id)
                 # Round 4 (the desk): a read stops when someone starts watching, as the health checks wait
-                await jobs.run(subsync.align, path, srt, None, lambda: busy(self.state) is not None)
+                await jobs.run(subsync.align, path, srt, None, lambda: busy(self.state) is not None, identity)
                 done += 1
             except subsync.Deferred:
                 log.info("subtitle fit deferred", extra={"media_id": media_id})
@@ -1265,9 +1313,19 @@ class HealthMonitor:
                 continue  # a new Find replaced it: the next pass fits that one
             except Exception as exc:  # noqa: BLE001 - round 4: any failure is recorded, never read again each pass
                 log.info("subtitle fit skipped", extra={"media_id": media_id, "reason": type(exc).__name__})
-                with contextlib.suppress(OSError):
-                    await asyncio.to_thread(subsync.note, srt, status="unverified", fitted_at=time.time(),
-                                            why=type(exc).__name__)
+                try:
+                    if isinstance(exc, OSError) or identity is None:
+                        raise
+                    await asyncio.to_thread(subsync.failed, srt, type(exc).__name__, identity)
+                except subsync.Changed:
+                    continue
+                except OSError:
+                    # A failed publication cannot reliably mark itself tried on the same disk.
+                    if isinstance(exc, subsync.RecordError):
+                        identity = exc.installed
+                    self._fit_retry[srt] = (time.monotonic() + RETRY_FAILED, identity)
+                    log.warning("subtitle fit storage error, retry deferred",
+                                extra={"media_id": media_id, "retry_seconds": RETRY_FAILED})
             media._subtitle_tracks.clear()
             await asyncio.sleep(PAUSE_SECONDS)
         return done
@@ -1394,22 +1452,23 @@ def _mark_folder(path: Path, media_id: int) -> None:
     from app import subfinder
 
     where = subfinder.folder(path)
-    if where is not None and where.is_dir():
-        (where / MEDIA_MARK).write_text(str(media_id))
+    if where is not None and subfinder.plain(where):
+        with subfinder.pinned(where) as fd:
+            subfinder.replace_bytes(fd, MEDIA_MARK, str(media_id).encode())
 
 
 def fit_candidates(state: Any) -> list[tuple[int, Path]]:
-    """Day 30: the found subtitles still to fit to their file's speech (``subsync.needs_fit``), with their media ids,
-    read from the app's own folder (``MEDIA_MARK``), never the library disk. A folder from before day 30 has no mark:
+    """Found subtitles and their media ids. The monitor checks eligibility after applying storage backoff.
+    Read from the app's own folder (``MEDIA_MARK``), never the library disk. A folder from before day 30 has no mark:
     the video rows are matched to folders by path once (``safe_join``, as ``media._resolve``) and the marks written.
     Blocking."""
-    from app import subfinder, subsync
+    from app import subfinder
     from app.paths import UnsafePathError, safe_join
 
     root = subfinder._ROOT
-    if root is None or not root.is_dir():
+    if root is None or root.is_symlink() or not root.is_dir():
         return []
-    folders = [d for d in root.iterdir() if d.is_dir()]
+    folders = [d for d in root.iterdir() if subfinder.plain(d)]
     unmarked = {d.name for d in folders if not (d / MEDIA_MARK).exists()}
     if unmarked:
         roots = state.settings.media_roots
@@ -1421,7 +1480,11 @@ def fit_candidates(state: Any) -> list[tuple[int, Path]]:
             except (IndexError, UnsafePathError, OSError):
                 continue
             if where is not None and where.name in unmarked:
-                (where / MEDIA_MARK).write_text(str(row["id"]))
+                try:
+                    with subfinder.pinned(where) as fd:
+                        subfinder.replace_bytes(fd, MEDIA_MARK, str(row["id"]).encode())
+                except OSError:
+                    continue
                 unmarked.discard(where.name)
     out = []
     for d in folders:
@@ -1429,7 +1492,7 @@ def fit_candidates(state: Any) -> list[tuple[int, Path]]:
             media_id = int((d / MEDIA_MARK).read_text())
         except (OSError, ValueError):
             continue
-        out += [(media_id, srt) for srt in sorted(d.glob("??.srt")) if subsync.needs_fit(srt)]
+        out += [(media_id, srt) for srt in sorted(d.glob("??.srt"))]
     return out
 
 

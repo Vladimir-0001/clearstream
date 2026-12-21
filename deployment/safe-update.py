@@ -298,7 +298,7 @@ class Install:
                 self._services = json.loads(out)["services"]
                 self._app = self._services["app"]
             except (ValueError, KeyError, TypeError):
-                raise Refused("The Compose file has no app service; pass --compose with Clearstream's.") from None
+                raise Refused("The Compose file has no app service; pass --compose with Static's.") from None
             if not self._app.get("image"):
                 raise Refused("The Compose file's app has no image name, so there is nothing to tag or go back to.")
         return self._app
@@ -543,7 +543,7 @@ class Install:
             self.up()
             self.verify(before)
         except (Failed, Refused) as exc:
-            notes.append(f"The way back didn't check out either ({exc}). Clearstream may be down: run `docker compose "
+            notes.append(f"The way back didn't check out either ({exc}). Static may be down: run `docker compose "
                          "ps` and `docker compose logs app`, or ask for help.")
             return {"ok": False, "restored": restored, "words": " ".join(notes), "why": why}
         return {"ok": True, "restored": restored, "why": why}
@@ -574,7 +574,7 @@ class Install:
             rec.update(current=st["head"][:12], available=st["available"][:12], behind=st["behind"],
                        update=st["behind"] > 0)
             rec["words"] = (f"An update is ready: {st['behind']} new change(s) ({st['head'][:7]} → "
-                            f"{st['available'][:7]})." if st["behind"] else "Clearstream is up to date.")
+                            f"{st['available'][:7]})." if st["behind"] else "Static is up to date.")
         else:
             self.room(info)
             self.run(self.dc("pull", "app"), "pull")
@@ -584,7 +584,7 @@ class Install:
                 # version; `update` pulls again (the layers are here by now) and checks it.
                 self.run(["docker", "tag", running, self.image], "docker")
             rec.update(current=(running or "")[7:19], available=(new or "")[7:19], update=bool(new and new != running))
-            rec["words"] = ("An update is downloaded and ready." if rec["update"] else "Clearstream is up to date.")
+            rec["words"] = ("An update is downloaded and ready." if rec["update"] else "Static is up to date.")
         probe = self.probe(cid) if cid else None
         if probe and isinstance(probe.get("watching"), int):
             rec["watching"] = probe["watching"]
@@ -643,11 +643,11 @@ class Install:
         cid = self.container()
         info = self.inspect(cid) if cid else None
         if not cid or not info:
-            raise Refused("Clearstream's app container isn't there, so there's nothing to update or go back to. Start "
+            raise Refused("Static's app container isn't there, so there's nothing to update or go back to. Start "
                           "it first (docker compose up -d). Nothing was changed.")
         state = info.get("State") or {}
         if not state.get("Running"):  # #404 review N3: no working version to come back to, so nothing starts
-            raise Refused(f"Clearstream's app is stopped ({state.get('Status') or 'not running'}, exit "
+            raise Refused(f"Static's app is stopped ({state.get('Status') or 'not running'}, exit "
                           f"{state.get('ExitCode')}). Start it first (docker compose up -d app) so there's a working "
                           "version to come back to, then update. Nothing was changed.")
         self.not_the_owners_host(info)
@@ -714,7 +714,7 @@ class Install:
             lost = (f" The new version had changed the database, so the copy taken at "
                     f"{time.strftime('%H:%M UTC', time.gmtime(now))} was put back: anything saved in the last few "
                     "minutes (a resume point, a setting) was lost." if back["restored"] else "")
-            rec["words"] = (f"The {verb} failed its check ({exc}), so Clearstream went back to the version it had "
+            rec["words"] = (f"The {verb} failed its check ({exc}), so Static went back to the version it had "
                             f"before, by itself.{lost}" if back["ok"] else
                             f"The {verb} failed its check ({exc}), and going back failed too. {back.get('words', '')}")
             rec["stages"] = self.stages
@@ -804,7 +804,7 @@ class Install:
                 st = self.checkout()
                 old_rev = st["head"]
                 if not st["behind"]:
-                    ctx["words"] = "Clearstream is up to date: nothing to do."
+                    ctx["words"] = "Static is up to date: nothing to do."
                     return None
             ctx["old_rev"] = old_rev or None
             self.room(ctx["info"])
@@ -829,13 +829,13 @@ class Install:
                               "was changed.") from None
             new_rev = self.git_out("rev-parse", "HEAD") if self.builds else ""
             if self.image_id(self.image) == ctx["old_image"]:
-                ctx["words"] = (f"Clearstream's code moved to {new_rev[:7]}, but the app's image is the same, so "
-                                "nothing needed restarting." if self.builds else "Clearstream is up to date.")
+                ctx["words"] = (f"Static's code moved to {new_rev[:7]}, but the app's image is the same, so "
+                                "nothing needed restarting." if self.builds else "Static is up to date.")
                 return None
-            ctx["question"] = (f"Update Clearstream from {old_rev[:7]} to {new_rev[:7]}?" if self.builds else
-                               "Update Clearstream to the downloaded version?")
+            ctx["question"] = (f"Update Static from {old_rev[:7]} to {new_rev[:7]}?" if self.builds else
+                               "Update Static to the downloaded version?")
             moved = f" from {old_rev[:7]} to {new_rev[:7]}" if old_rev else ""
-            ctx["done"] = lambda rec: (f"Updated Clearstream{moved}. Health and the smoke check passed (library "
+            ctx["done"] = lambda rec: (f"Updated Static{moved}. Health and the smoke check passed (library "
                                        f"{rec.get('library')}). The version before is kept as {ctx['rollback_tag']}: "
                                        "Undo last update goes back.")
             return {"rev": new_rev or None}
@@ -860,7 +860,7 @@ class Install:
                     if rc == 0 and head.strip() != target["rev"]:
                         self.run(self.git("reset", "--keep", target["rev"]), "git")
                         fixed.append("the checkout")
-                ctx["words"] = ("Clearstream already runs the version before the last update" +
+                ctx["words"] = ("Static already runs the version before the last update" +
                                 (f"; put {' and '.join(fixed)} back on it (an interrupted update had moved them)."
                                  if fixed else "."))
                 ctx["repaired"] = bool(fixed)

@@ -1,0 +1,16 @@
+.screens-list{display:grid;gap:10px;padding:0;margin:0;list-style:none}
+.screen-row{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2);overflow-wrap:anywhere}
+.screen-pick,.screen-meta,.screen-source{display:flex;gap:12px;align-items:center}
+.screen-pick,.screen-meta{width:100%;padding:14px;text-align:left;border-radius:inherit}
+.screen-info{display:grid;grid-template-columns:minmax(0,1fr);gap:3px;flex:1;min-width:0}
+.screen-now,.screen-source{font-size:var(--fs-sm);font-variant-numeric:tabular-nums;color:var(--text-2)}
+.screens .icon{flex:none}
+.screen-pick .icon,.screen-source .icon{color:var(--accent)}
+.screen-pick{border:0;background:transparent;min-height:60px}
+.screen-pick:is(:hover,:focus-visible){background:#ffffff0d}
+.screen-row[aria-busy=true]{opacity:.65}
+.screen-acts{display:flex;flex-wrap:wrap;gap:8px;padding:0 12px 12px}
+.screen-acts .btn{min-height:44px}
+.screen-acts .btn-secondary{width:44px;padding:0}
+.screen-acts .btn-primary{flex:auto}
+.screens-status:empty{display:none}

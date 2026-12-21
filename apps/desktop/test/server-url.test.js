@@ -5,7 +5,7 @@ const s = require('../src/lib/server-url');
 
 test('a bare host tries HTTPS first, then HTTP', () => {
   assert.deepEqual(s.candidates('nas.tail1234.ts.net'), ['https://nas.tail1234.ts.net', 'http://nas.tail1234.ts.net']);
-  assert.deepEqual(s.candidates(' 192.168.1.5:8000 '), ['https://192.168.1.5:8000', 'http://192.168.1.5:8000']);
+  assert.deepEqual(s.candidates(' 192.168.1.13:8000 '), ['https://192.168.1.13:8000', 'http://192.168.1.13:8000']);
 });
 test('a full URL is kept to its origin; paths and hashes are dropped', () => {
   assert.deepEqual(s.candidates('https://nas.example.ts.net/#/library?x=1'), ['https://nas.example.ts.net']);

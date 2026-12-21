@@ -90,7 +90,7 @@ def test_the_11_21_storm_alerts_once_and_touches_nothing(tmp_path: Path, gluetun
     alerted = _replay(tmp_path, gluetun, "2026-11-21 14:30", "2026-11-21 18:00",
                       ["2026-11-21 15:04", "2026-11-21 15:13", "2026-11-21 15:32", "2026-11-21 15:48"])
     assert alerted == ["11-21 15:48"]
-    assert [t for t, _ in gluetun.notes] == ["Clearstream: the VPN keeps reconnecting"]
+    assert [t for t, _ in gluetun.notes] == ["Static: the VPN keeps reconnecting"]
     words = gluetun.notes[0][1]
     assert "On Wi-Fi, a wired connection usually fixes this" in words and "Gluetun" not in words and "tun0" not in words
     assert "If it keeps happening on a wired connection, the VPN service itself may be having trouble" in words  # 11-19

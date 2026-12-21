@@ -98,7 +98,7 @@ def test_pt20_the_answer_deletes_every_copy_the_browser_could_hold(authed) -> No
     secure = https.get("/api/auth/session", headers={"Cookie": f"cs_session={admin}; cs_session={theirs}"})
     assert secure.headers.get_list("set-cookie") and all("Secure" in v for v in secure.headers.get_list("set-cookie"))
     by_ip = _raw(authed).get("/api/auth/session", headers={
-        "Cookie": f"cs_session={admin}; cs_session={theirs}", "Host": "192.168.1.20:8000"})
+        "Cookie": f"cs_session={admin}; cs_session={theirs}", "Host": "192.168.1.17:8000"})
     assert {d for _, d in _deleted(by_ip)} == {None}
     one = _raw(authed).get("/api/auth/session", headers={"Cookie": f"cs_session={admin}", "Host": TAILNET_HOST})
     assert "set-cookie" not in one.headers

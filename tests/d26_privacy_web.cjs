@@ -78,18 +78,20 @@ function page(t) {
   const els = new Map();
   const $ = (sel) => {
     if (!els.has(sel)) els.set(sel, { value: '', textContent: '', hidden: false, open: false, dataset: {},
-      focus() {}, close() { this.open = false; }, matches: () => false, hidePopover() {} });
+      focus() {}, replaceChildren() {}, close() { this.open = false; }, matches: () => false, hidePopover() {} });
     return els.get(sel);
   };
   const seen = [];
   const store = new Map();
   const ctx = vm.createContext({
     Map, Set, Promise, Date, Math, Number, String, JSON, URLSearchParams, Object, structuredClone, globalThis: {},
-    location: t.location, history: t.history,
+    AbortSignal, // round 9 of #625: the sign-in line's time limit (authApi)
+    location: t.location, history: t.history, sessionGeneration: 0,
+    identitySeq: 0, localOp: 0, unshown: null, checking: 0, heard() {}, announceSwitch() {}, ownsPage: () => true, opLost() {}, // #648 r6-r7: identity tickets, notices, the local-op rule
     localStorage: { get length() { return store.size; }, key: (i) => [...store.keys()][i] ?? null,
       getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    document: { title: 'Clearstream', body: { dataset: {} } },
+    document: { title: 'Static', body: { dataset: {} } },
     state: { csrf: null, username: null, admin: false, view: null, pageKey: null, saved: new Map(), homeSeq: 0, accounts: [],
       browse: { seq: 0, q: '', genre: '', skip: 0 }, library: { page: 1 }, sheet: null },
     $, $$: () => [], h: (_tag, attrs) => ({ value: attrs?.value }),
@@ -108,13 +110,14 @@ function page(t) {
     loadSearch: (q) => {
       seen.push([ctx.state.username, 'search', q]);
       $('#global-q').value = $('#search-page-q').value = q;
-      ctx.document.title = q ? `${q} · Search · Clearstream` : 'Search · Clearstream';
+      ctx.document.title = q ? `${q} · Search · Static` : 'Search · Static';
     },
     openTitle: (title) => { seen.push([ctx.state.username, 'title', `${title.kind}/${title.id}`]); $('#title-dialog').open = true; },
   });
   vm.runInContext(between('const OVERLAYS', 'history.scrollRestoration'), ctx);
   vm.runInContext(between('function showAuth(', '// What the sign-in forms say'), ctx);
   vm.runInContext(between('function forgetAudioPicks(', '$("#logout-btn")'), ctx);
+  vm.runInContext(between('function authApi(', '// One controller per rendered page'), ctx); // round 8: sign-out goes through it
   t.listen(() => ctx.route());
   const signIn = (username) => { // authenticate(): setIdentity, then enterApp's route()
     Object.assign(ctx.state, { csrf: `csrf-${username}`, username });

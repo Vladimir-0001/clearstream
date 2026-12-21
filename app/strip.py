@@ -88,10 +88,13 @@ def _apart(before: str, after: str, number: bool) -> bool:
     return before in _OPERATOR_CHARS and after in _OPERATOR_CHARS
 
 
+# Day 41 (review of #637 r4): U+2028 and U+2029 end a line for JS as LF does (ASI, "//" comments), so each is a line
+# break here too, and a block comment holding any line terminator becomes one. CR is never lexed: ``strip`` serves a
+# file with one as written.
 _JS = re.compile(r"""
  (?P<ws>[ \t]+)
-|(?P<nl>\n)
-|(?P<line>//[^\n]*)
+|(?P<nl>[\n\u2028\u2029])
+|(?P<line>//[^\n\u2028\u2029]*)
 |(?P<block>/\*[\s\S]*?\*/)
 |(?P<word>[A-Za-z_$][\w$]*)
 |(?P<num>\.?[0-9][\w.]*)
@@ -101,19 +104,26 @@ _JS = re.compile(r"""
 |(?P<punct>\+\+|--|[{}()\[\];,<>=!+\-*%&|^~?:.@\#])
 """, re.X | re.ASCII)
 _TEMPLATE = re.compile(r"(?:[^`\\$]|\\[\s\S]|\$(?!\{))*")
-_REGEX = re.compile(r"/(?:[^/\\\[\n]|\\[^\n]|\[(?:[^\]\\\n]|\\[^\n])*\])+/([A-Za-z]*)")
+_REGEX = re.compile(r"/(?:[^/\\\[\n\u2028\u2029]|\\[^\n\u2028\u2029]"
+                    r"|\[(?:[^\]\\\n\u2028\u2029]|\\[^\n\u2028\u2029])*\])+/([A-Za-z]*)")
+_TERMINATOR = re.compile("[\n\r\u2028\u2029]")
 # A "/" after one of these words starts a regex literal; after any other word or a value it divides.
 _BEFORE_REGEX = {"return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do", "else",
                  "yield", "await"}
 _CONTROL = {"if", "while", "for", "with"}  # a ")" closing their condition can be followed by a regex
+# Review of #637 r5 (P1-a, r4's guard back): "yield" and "await" are names in some code ("var await = 4; await / 2")
+# and operators in other code, so a "/" after either is not sure either way.
+_EITHER = {"yield", "await"}
 
 
 def strip_js(text: str) -> str:
     out, i, n = _Out(tight=True), 0, len(text)
     prev, prev_value = "", ""  # the last lexeme's kind ("word", "value", "punct") and text; "" at the start
-    regex_after_paren = False  # what the last ")" allows
+    regex_after_paren: bool | None = False  # what the last ")" allows; None: not sure
     braces: list[str] = []  # "{" or "${" (a template substitution) for each open brace
-    parens: list[bool] = []  # for each open "(", whether it is a control statement's condition
+    # for each open "(": whether it is a control statement's condition; None after "await", where it may be "for
+    # await (", whose ")" a regex follows, or "await (x)", whose ")" a "/" divides (review of #637 r5, P1-b)
+    parens: list[bool | None] = []
     while i < n:
         m = _JS.match(text, i)
         if not m:
@@ -126,7 +136,7 @@ def strip_js(text: str) -> str:
         elif kind == "line":
             out.gap()
         elif kind == "block":
-            out.newline() if "\n" in lexeme else out.gap()
+            out.newline() if _TERMINATOR.search(lexeme) else out.gap()
         elif kind == "word":
             word_is_name = prev_value in {".", "#"}
             out.emit(lexeme)
@@ -140,6 +150,10 @@ def strip_js(text: str) -> str:
         elif kind == "slash":
             if text.startswith("/*", i - 1):
                 raise Unsure(f"unterminated comment at {i - 1}")
+            if prev == "word" and prev_value in _EITHER:
+                raise Unsure(f"'/' after {prev_value!r} at {i - 1}")
+            if prev_value == ")" and regex_after_paren is None:
+                raise Unsure(f"'/' after the ')' of 'await (' at {i - 1}")
             if prev == "value" and prev_value in {"of", "default", "extends"}:
                 # Review (day 27): a regex may follow these, and each is also a name ("of / 2"), so neither reading
                 # is sure; read as division, the regex's spaces would go (``for (m of /a b/.exec(s))``)
@@ -153,6 +167,11 @@ def strip_js(text: str) -> str:
                 i, prev, prev_value = r.end(), "value", r[0]
             elif prev_value in {"}", "++", "--"}:
                 raise Unsure(f"'/' after {prev_value!r} at {i - 1}")
+            elif not out.content:
+                # Review of #637 (r4, P1): JS reads division across a line break unless the line above can't go on
+                # ("break", "continue", "let x", an import's "from" string, ...), and then it reads a regex. Rather
+                # than list those, a line that starts with a dividing "/" serves the file as written.
+                raise Unsure(f"'/' starting a line at {i - 1}")
             else:
                 out.emit("/")
                 prev, prev_value = "punct", "/"
@@ -170,7 +189,8 @@ def strip_js(text: str) -> str:
                     prev, prev_value = ("punct", "${") if text[i - 1] == "{" else ("value", "`")
                     continue
             elif lexeme == "(":
-                parens.append(prev == "word" and prev_value in _CONTROL)
+                parens.append(None if prev == "word" and prev_value == "await" else
+                              prev == "word" and prev_value in _CONTROL)
             elif lexeme == ")":
                 if not parens:
                     raise Unsure(f"unbalanced ')' at {i - 1}")

@@ -110,8 +110,10 @@ This keeps the rule "no automatic clean-up deletes a file the library points at"
   - A copy qBittorrent moved goes with its download (`delete_files=True`), but only while that download's file is the
     one in the holding folder.
   - A root that isn't mounted is left for later.
-- A remux's Undo puts the original back over the remuxed file. It does this only if that file is still the one the
-  caretaker left there (its size and mtime, `stamp`). Otherwise it says "Another file is in its place now."
+- Undo checks the destination before and after claiming the action. A new arrival leaves the held copy
+  available for another try. Only a remux may have a file in the way. The caretaker verifies the recorded
+  file version, moves it to a private name and verifies it again before discarding it. An old stamp with
+  only size and modification time cannot authorize deleting the output or purging its held original.
 
 ### Never what someone is watching (`kept_because`)
 
@@ -270,7 +272,7 @@ from qBittorrent and then failed the rename with EROFS. Round 2 therefore moves 
   3. the original leaves first and is held, so Undo exists;
   4. then the fresh file is renamed in;
   5. any failure puts the original back;
-  6. at start-up, `reconcile` returns a copy left `moving` and deletes a leftover temporary file.
+  6. at start-up, `reconcile` returns a copy left `moving` and removes only a verified remux temporary file.
 
   `test_a_remux_swap_that_fails_puts_the_original_back` (ENOSPC) and `test_reconcile_after_a_kill_puts_a_moved_copy_back`.
 - **S2** (`_route`, `Leave`, `_skip_once`): qBittorrent moves its own files and nothing is removed from it; the move
@@ -287,7 +289,7 @@ from qBittorrent and then failed the rename with EROFS. Round 2 therefore moves 
     - the purge skips a root that isn't there;
     - the purge uses today's `keep_days`, as the card says;
     - "Freed" counts only purged copies, and held copies are a separate number;
-    - the killed-remux temporary file is deleted at start-up, and the fresh file is fsynced;
+    - a verified remux temporary file is removed at start-up, and the fresh file is fsynced,
     - the replace limit is kept in the database;
     - the half-hour offset uses JS rounding;
     - `utc_offset` is sent again after a clock change;
@@ -381,8 +383,9 @@ torrent still points at the held file; nothing restarts qBittorrent. Open:
   The purge does the same for an expired copy whose download is gone on a read-only root.
   `test_undo_after_its_download_was_removed_answers_at_once` (with a 600 s `MOVE_WAIT`, it answers in under 30 s).
 - **S-c** (`settle`, `_remux_in_place`): a held remux original whose library place is empty is put back, and the row
-  is failed. The purge deletes a remux's original only while the remuxed file it made (`made`) is in place. A crash
-  after the swap but before its stamp gets `made` filled in, so Undo works.
+  is failed. The purge deletes a remux's original only while the remuxed file it made (`made`) is in place.
+  The caretaker records a checked temporary output before the swap and its published version just after
+  the swap. A crash between publication and recording leaves both files for inspection.
   `test_a_crash_between_the_remux_renames_puts_the_original_back`.
 - **S-d** (`Caretaker._facts`, `Caretaker._decided`): probes are kept by (id, size, mtime). A group that can't be
   tidied (another cut, no whole copy, left alone, a pack, two downloads, the same file, can't be set aside here) is
@@ -1105,3 +1108,115 @@ aside, the restored copy stays and the group settles. Test:
 `test_a_three_copy_group_with_one_copy_left_alone_settles_and_never_touches_it`. A pack file ("part of a season
 download") is likewise never a loser. A restored copy that now outranks the copy kept before it makes that copy the
 loser on the next pass (its set-aside moves its points back by the same rule).
+
+## Day 40: in use and Free up space
+
+**Library → Manage library** opens an administrator-only review. Each film or show has one line with the
+size and the household's use. Expand a show for seasons, then episodes. Search by title, sort by size,
+watch date, use or title, and combine the minimum size, last watch and use filters. A check beside a show
+or season selects its eligible files. The range picker includes only whole files within the range. A file
+holding multiple episodes stays together. Review shows the exact choices, including choices from another
+filter, before **Set aside**. No item is selected when the review opens.
+
+**Settings → Library caretaker** offers one **Free up** suggestion when there are eligible titles. It opens
+the same review, limited to those titles. A title must have gone 183 days without a watch, addition or
+index change to any copy. That also excludes new additions with old modification times. A single in-use or
+protected file excludes the whole title. The suggestion never schedules work or changes the quiet-hours
+passes. A person can still choose an eligible episode separately in Manage library.
+
+**Undo** is available in the review's **Set aside** list for every held file from this feature, including
+older files beyond Settings' eight recent actions. Each move uses the caretaker's existing route, holding
+folder and retention setting. The space is still occupied until the caretaker runs its normal purge after
+the Undo interval. A slow move may finish on a later caretaker check. The full Undo interval starts
+when the copy becomes available to put back. Switching the caretaker off pauses purge. Checks still
+finish manual moves and Undo requests. Putting a copy back leaves it alone until **Tidy again**. The existing protection for season downloads applies even when a pack has finished. An
+episode inside one cannot be moved independently.
+
+### How the review works
+
+- The two new handlers use the caretaker's administrator and CSRF dependencies, including the TV and LAN
+  limits. GET `/api/caretaker/library?summary=true` returns only title count and bytes. GET without that
+  parameter returns the review tree, held actions and retention settings. Neither Home nor the normal
+  Library request builds this tree. Only the administrator's button imports `library-use.js`.
+- `app/library_use.py` groups video rows using the Library's identity, cached matches and folder splits.
+  It never asks an external catalog or builds everyone's Continue cards. It uses indexed reads of saved
+  points and successful player starts by media id, and the title index of My List. Only request-local
+  sets distinguish people across files. Answers contain counts, whole UTC days and household flags. No
+  names, save positions, devices, list payloads, attribution, paths or per-person histories are carried
+  over from those records.
+- Finished means reaching playback's finish line. For a show or season it means finishing every distinct
+  episode held locally. Continue and review both check whether a download has actually finished the file,
+  including an individual episode in a pack. While the file is incomplete a point at its full duration
+  cannot advance the show. A stop just short of the end still counts as partway through. When one
+  episode could displace another's next card, review uses Continue's two queries for that viewer.
+  Both reads exclude unreachable saves, merge ordinary progress with stops near the end of an
+  unfinished download and take the newest 50. Even a single-title recheck includes films in that
+  limit. Older partial saves still protect their own files. A person with progress on a subset
+  counts once as partway through. Even a hidden
+  positive save below the finish line protects its file. A brief peek below Continue watching’s threshold
+  or a hidden partial does not replace the latest finish. For recent provisional episode points the
+  review runs Continue’s reachability check with the same download list. A point the viewer cannot
+  reach never displaces their next card. The review protects both the finish that supplies a card and
+  the next episode itself. Continue and review use the same catalog or local episode ordering rule.
+  A missing catalog episode can still have a next card. List matches use the known
+  title id or a conservative normalized name match. Same-name titles may be kept together.
+- A review checks `kept_because` with one snapshot of active players, pending saves, recent playback and
+  indexed download paths. Unknown downloads protect the downloads root. POST `/api/caretaker/library`
+  rechecks one file at a time under the caretaker locks, including its reviewed fingerprint, current
+  household facts, download state and the file on disk. The original suggestion must still qualify when
+  selected there. A stale choice is refused. A slow move can still be moving when the request returns.
+- The review checks physical file identity across titles and roots before limiting a move to one title.
+  It applies the caretaker’s device and inode check and Library health’s sparse-file threshold. An alias,
+  a hard link, an unreadable path or a never-downloaded file has no pick and contributes no suggested bytes.
+  A nested root can be the only one listing an extra. The caretaker resolves its path against the
+  downloads root and checks the downloader’s content path or save folder and name. A file managed
+  by the downloader cannot be renamed through the nested root, even if that root is writable.
+- A manual move is recorded as `prune`. A lost downloader reply leaves the move pending until a check
+  can confirm the outcome on disk. The indexer leaves the media id for the caretaker to remove during
+  a move or the recovery period for a previous failed move. Get & play checks the original path of
+  those pending copies and omits one that has already moved. When matching a finished download by
+  path, it checks the action and hash again. A stale download list cannot bring back the missing media
+  id or leave Play waiting for it to be indexed. If a download is removed and the same release is
+  downloaded again, Play requests a scan when the replacement exists at the original path and has
+  no index entry yet. The next poll after indexing can play the new media id even with the same hash.
+  If another hash also claims that path, the older held download cannot borrow the replacement's file.
+  Partial indexes on caretaker actions keep these lookups separate from the full action history.
+  Saving the points and removing the library
+  row share a transaction with respect to account deletion. The private Undo stamp preserves the
+  provisional flag even without a surviving duplicate. Older stamps without this flag restore unverified
+  points. The existing deletion scrub and Undo checks still apply. The stamp is never sent to the page.
+- The downloader keeps a finished copy in `.clearstream-removed` until Undo or expiry. Get & play and
+  Downloads omit it even if the request tracks its exact hash. Adding that hash returns 409 so Play
+  can try a different copy. Undo moves the file back and makes the download usable again. If the
+  downloader reports only the save folder and name, both playback and the caretaker combine them
+  for the same path check. A lost move reply invalidates the downloader client's cached reads, including
+  any in flight when the move began. Undo stays in `restoring` until the disk and downloader
+  agree. The next check restores progress after a successful move or offers Undo again if the file
+  stayed set aside. The audit write for a manual move runs on a worker thread.
+
+### Resolving file conflicts during recovery and Undo
+
+A slow move or restart can put a different file at a familiar path. Only remux actions create temporary
+outputs. Each reserves a unique hidden sibling. The caretaker records its name, device, inode, size and
+nanosecond modification and change times. It keeps a descriptor open while FFmpeg writes and records
+the resulting version from that descriptor. A prune never tries to clean up a remux output.
+
+Local cleanup, remux Undo, local expiry and the hard-link move fallback share one deletion helper.
+It checks the full version and keeps the file open so its inode cannot be recycled. It then renames
+the file to a random `.clearstream.quarantine.*` name in the same directory. Linux changes the change
+time on link and rename. The helper checks all five fields against the open file again after each
+operation and requires the other four fields to match the original record throughout. Only a verified
+private name can be unlinked. If verification fails, the helper tries to restore the name without
+overwriting another arrival. It logs a conflict and keeps the file if restoration is unsafe.
+
+An interrupted write, an older incomplete stamp or a change to the file can prevent verification.
+Inspect any retained hidden sibling before moving it. When an unverified output occupies the library
+path, move it somewhere safe before retrying Undo. The caretaker keeps the held original in the meantime.
+
+If another file arrives while Undo claims its action, the request returns 409 and leaves the original
+held. Move the other file out of the way before trying Undo again. On Linux local renames use
+`renameat2(RENAME_NOREPLACE)`, so a later arrival also wins without losing either file. The downloader
+has its own move operation. A conflict detected after the claim prevents sending the move to it.
+
+Setup uses the normal app deployment and database initialization. No new service or configuration is
+needed. See [the Day 40 receipt](days/day40-library-in-use.md) for checks and remaining limits.

@@ -14,14 +14,19 @@ password are never logged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
+import secrets
 import shutil
+import stat
 import struct
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -126,6 +131,62 @@ def folder(path: Path) -> Path | None:
 
 
 SIZE = ".size"
+
+
+def plain(folder: Path) -> bool:
+    """Skip an entire track directory if any entry, including a dangling part, is linked."""
+    try:
+        return stat.S_ISDIR(folder.lstat().st_mode) and all(
+            stat.S_ISREG(item.lstat().st_mode) for item in folder.iterdir()
+        )
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def pinned(folder: Path) -> Iterator[int]:
+    """Open both components without following links. Keep the descriptor across the read."""
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    root = os.open(folder.parent, flags)
+    try:
+        fd = os.open(folder.name, flags, dir_fd=root)
+    finally:
+        os.close(root)
+    try:
+        if not plain(folder) or not os.path.samestat(folder.lstat(), os.fstat(fd)):
+            raise OSError("subtitle folder changed")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def stage_bytes(fd: int, body: bytes) -> Iterator[str]:
+    name = ".recheck-" + secrets.token_hex(16)
+    part = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(part, "wb") as stream:
+            stream.write(body)
+        yield name
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=fd)
+
+
+def replace_bytes(fd: int, name: str, body: bytes) -> None:
+    with stage_bytes(fd, body) as part:
+        os.replace(part, name, src_dir_fd=fd, dst_dir_fd=fd)
+
+
+def timing_plans(media_id: int, language: str, playable: tuple[int, ...], record: tuple[int, ...],
+                 size: int, mtime: float, movie: tuple[int, ...]) -> tuple[str, str, str]:
+    """Cache key and the two possible timing verdicts for this exact set of inputs.
+
+    Older entries held only the generation. They establish neither verdict.
+    """
+    key = json.dumps(["sub-recheck-v2", media_id, language])
+    generation = [playable, record, size, mtime, movie]
+    return key, json.dumps([*generation, True]), json.dumps([*generation, False])
 
 
 def fetched(path: Path) -> list[Path]:
@@ -360,13 +421,10 @@ def _keep(target: Path, body: bytes, size: int, facts: dict[str, Any] | None = N
     (target.parent / SIZE).write_text(str(size))  # the copy they were found for (forget_replaced)
     from app import subsync
 
-    target.with_name(f"{target.stem}.orig.srt").unlink(missing_ok=True)  # an earlier find's, before its fit
-    subsync.record_path(target).unlink(missing_ok=True)
-    if facts is not None:
-        subsync.note(target, **facts)
-    part = target.with_suffix(".part")
-    part.write_bytes(body)
-    part.replace(target)
+    with subsync.publication:
+        part = target.with_suffix(".part")
+        part.write_bytes(body)
+        subsync.install(target, part, facts, find=True)
 
 
 class OpenSubtitles:

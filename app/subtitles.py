@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -213,7 +214,7 @@ def _release_like(text: str) -> bool:
 
 _FORMAT_TAG = re.compile(r"\s*[\[(]\s*(?:srt|subrip|pgs|sup|ass|ssa|vobsub|vob|idx|webvtt|vtt|utf-?8|text)\s*[\])]\s*",
                          re.IGNORECASE)
-# Mixed-case ripper/encoder handles (e.g. "GuiVGA", "SubsPlease", "Reelsmith", "RARBG") that are not a language or variant.
+# Mixed-case encoder handles (e.g. "GuiVGA", "SubsPlease", "Reelsmith", "RARBG") that are not a language or variant.
 _CAMEL_HANDLE = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
 _KEEP_VARIANT = frozenset({
     "sdh", "cc", "hi", "forced", "full", "signs", "songs", "commentary", "castellano", "latino", "latin",
@@ -236,7 +237,7 @@ def _looks_like_ripper_tag(text: str) -> bool:
     return bool(re.search(r"[a-z][A-Z]|[A-Z]{2,}[a-z]|[a-zA-Z]\d|\d[a-zA-Z]", token))
 
 
-OUT_OF_SYNC = "may be out of sync"  # day 30: a found track whose timing fit stood out nowhere (app/subsync.py)
+OUT_OF_SYNC = "may appear too early or too late"
 
 
 def _label(language: str, title: str | None, forced: bool, hearing: bool) -> str:
@@ -391,24 +392,42 @@ def _embedded_tracks(streams: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
             pictures.append({"id": f"i{index}", "language": "", "forced": False, "default": False,
                              "label": f"{label} – {PICTURE_NOTE}", "unavailable": PICTURE_NOTE})
             continue
+        partial = (hearing or any(disposition.get(k) for k in transcode.PARTIAL_SUBTITLES)
+                   or re.search(r"\b(?:signs?|songs?|lyrics|karaoke|commentary|commentaries)\b", str(title), re.I))
         out.append({"id": f"e{index}", "language": language, "forced": forced,
-                    "default": bool(disposition.get("default")), "label": label})
+                    "default": bool(disposition.get("default")), "label": label, "_partial": bool(partial)})
     return out, pictures
 
 
 _probe_runs = threading.BoundedSemaphore(PROBE_RUNS)  # tracks() runs in threads (the route's, the probe pool)
 
 
+def _confirmed(side: Path, movie: os.stat_result, db: Any, media_id: int | None) -> bool:
+    """A provider match identifies a release. Only the speech check can confirm timing."""
+    with contextlib.suppress(OSError, sqlite3.Error):
+        with subsync.publication:
+            if db is None or media_id is None:
+                return False
+            key, confirmed, _ = subfinder.timing_plans(media_id, side.stem, subsync.identity(side),
+                                                       subsync.identity(subsync.record_path(side)),
+                                                       movie.st_size, movie.st_mtime,
+                                                       (movie.st_dev, movie.st_ino, movie.st_ctime_ns))
+        with db.connect() as conn:
+            return conn.execute("SELECT 1 FROM probe_cache WHERE cache_key=? AND plan=?",
+                                (key, confirmed)).fetchone() is not None
+    return False
+
+
 def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[int, float] | None = None,
            keep: Callable[[dict[str, Any]], None] | None = None,
            media_root: Path | None = None,
-           probe_ok: list[bool] | None = None) -> list[dict[str, Any]]:
+           probe_ok: list[bool] | None = None, *, db: Any = None, media_id: int | None = None) -> list[dict[str, Any]]:
     """Offerable text subtitle tracks: embedded ones (``e<n>``, n = subtitle stream index) and
     sidecar files (``s<n>``). Then embedded picture tracks (``i<n>``), only so the menu can say they can't be
     shown: they carry ``unavailable`` (the reason) and no language, so no player picks one by itself.
 
     ``stored``: the subtitle streams the playback probe kept for the version ``stamp`` (``transcode.subtitle_streams``),
-    used when the file on disk is that version, so the list runs no ffprobe (round 4: 4-10 s cold on the library disk).
+    used when the file on disk is that version and the summary covers all flags needed for automatic selection.
     Otherwise ffprobe runs as before, and ``keep`` is handed its output when the file is that version (to store).
     Raises Busy when PROBE_RUNS other ffprobes kept it waiting PROBE_QUEUE_WAIT seconds."""
     streams: list[dict[str, Any]] | None = None
@@ -417,6 +436,11 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
         st = path.stat()
     except OSError:
         st = None
+    fetched = subfinder.fetched(path)
+    # Refresh a legacy playback summary only when a download could be
+    # displaced. A fresh probe also updates both variants of the stored plan.
+    if fetched and not transcode.current_subtitle_summary(stored):
+        stored = None
     if st is not None and stored is not None and _same_version(st, stamp):
         streams = stored
         probed = True
@@ -438,6 +462,8 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
     if probe_ok is not None:
         probe_ok.append(probed)
     out, pictures = _embedded_tracks(streams or [])
+    # Keep partial streams on the menu, never promote them as full dialogue.
+    full = {t["id"] for t in out if not t.pop("_partial") and not t["forced"]}
     if st is not None and streams is not None:
         # The track list the player fetched first also answers vtt()'s question, so the press that follows runs no
         # second ffprobe (a cold one took 1.6-9.8 s on the loaded library disk, round 3).
@@ -447,12 +473,24 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
         # Never the file's own name (it is the release name): its language, else "Subtitles".
         out.append({"id": f"s{i}", "language": language, "forced": forced, "default": False,
                     "label": _label(language, None, forced, hearing)})
-    for side in subfinder.fetched(path):  # day 28: found for it (app/subfinder.py), keyed by the path: no stat
+    for side in fetched:
         label = _label(side.stem, None, False, False)
-        if subsync.record(side).get("status") == "unverified" and "fitted_at" in subsync.record(side):
-            label = f"{label} ({OUT_OF_SYNC})"  # day 30: made for another copy, and no fit stood out
+        uncertain = st is None or not _same_version(st, stamp) or not _confirmed(side, st, db, media_id)
+        if uncertain:
+            label = f"{label} ({OUT_OF_SYNC})"
         out.append({"id": _found_id(side), "language": side.stem, "forced": False, "default": False,
-                    "label": label})
+                    "label": label, "timing_unverified": uncertain})
+    for track in out:
+        if track.get("timing_unverified"):
+            # An embedded text stream shares the movie clock. A loose sidecar,
+            # picture or forced translation cannot replace full captions.
+            other = max((t for t in out if t["language"] == track["language"]
+                         and (t["id"] in full or t.get("timing_unverified") is False)),
+                        key=lambda t: t["default"], default=None)
+            if other:
+                track["prefer"] = other["id"]
+            else:
+                track["warning"] = f"Subtitles {OUT_OF_SYNC}."
     return _distinct(out + pictures)
 
 

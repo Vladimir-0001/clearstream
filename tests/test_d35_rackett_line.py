@@ -11,7 +11,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 QUICK_START = "https://github.com/Vladimir-0001/rackett#quick-start"
-LINE = ("No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your "
+LINE = ("No indexer yet? Rackett is Static’s companion search source: one Torznab address for all your "
         "torrent sites. ")
 
 

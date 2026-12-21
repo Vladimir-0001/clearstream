@@ -40,7 +40,7 @@ $('cancel-btn').addEventListener('click', () => api.retry());
 function showOffline() {
   $('connect').hidden = true;
   $('offline').hidden = false;
-  $('offline-text').textContent = current ? `${current} didn’t answer.` : 'Clearstream didn’t answer.';
+  $('offline-text').textContent = current ? `${current} didn’t answer.` : 'Static didn’t answer.';
   let left = 10;
   const tick = () => {
     $('countdown').textContent = `in ${left} s`;

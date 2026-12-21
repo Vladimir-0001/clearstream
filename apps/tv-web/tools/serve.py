@@ -10,12 +10,19 @@ CSRF header work exactly as in the web app. This is what the proposed server cha
 (README, "Server requests": mount www/ at /tv/) does inside the server; until then it lets a
 TV, or the tests, use the app. /tv/ responses carry the server's CSP so the tests catch
 anything the real mount would block.
+
+The server refuses sign-in and other writes whose Origin is not its own ("This request came
+from another site"). The browser's Origin is this proxy's (http://127.0.0.1:PORT), so for a
+browser on this machine, and only then, the proxy states the upstream's origin instead
+(local_origin below). Every other request (a TV on the LAN, another port, another site, a
+name that is not a loopback address) goes upstream as sent, and the server's check stays strict.
 """
 
 from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import mimetypes
 import posixpath
 import socketserver
@@ -35,13 +42,48 @@ mimetypes.add_type("image/svg+xml", ".svg")
 mimetypes.add_type("font/woff2", ".woff2")
 
 
+def _loopback(name: str) -> bool:
+    if name.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
+
+
+def local_origin(client: str, host: str, origin: str | None, referer: str | None,
+                 upstream: urllib.parse.SplitResult) -> dict[str, str]:
+    """Origin/Referer to send upstream in place of the browser's, or {} to send them as they are.
+
+    Only a page this proxy served, to a browser on this machine, at a loopback address: the
+    client is loopback, the Host the browser used is a loopback address or localhost (a DNS
+    name pointing at 127.0.0.1 is not enough), and Origin is exactly http://<that Host>.
+    """
+    if not host or not origin or not _loopback(client):
+        return {}
+    try:
+        name = urllib.parse.urlsplit("//" + host).hostname or ""
+    except ValueError:
+        return {}
+    own = "http://" + host
+    if not _loopback(name) or origin != own:
+        return {}
+    there = f"{upstream.scheme}://{upstream.netloc}"
+    out = {"Origin": there}
+    if referer and referer.startswith(own + "/"):
+        out["Referer"] = there + referer[len(own):]
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     upstream: urllib.parse.SplitResult
 
     def log_message(self, fmt: str, *args: object) -> None:  # quiet: one line per error only
         if args and str(args[1] if len(args) > 1 else "").startswith(("4", "5")):
-            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+            sys.stderr.write(f"{self.address_string()} {fmt % args}\n")
 
     def do_GET(self) -> None:
         self._dispatch()
@@ -74,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         rel = posixpath.normpath(urllib.parse.unquote(path[len("/tv/"):]) or "index.html").lstrip("/")
         target = (WWW / rel).resolve()
-        if rel.startswith("..") or WWW not in target.parents and target != WWW or not target.is_file():
+        if rel.startswith("..") or (WWW not in target.parents and target != WWW) or not target.is_file():
             self.send_error(404)
             return
         body = target.read_bytes()
@@ -93,6 +135,12 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else None
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         headers["Host"] = self.upstream.netloc
+        swap = local_origin(self.client_address[0], self.headers.get("Host") or "", self.headers.get("Origin"),
+                            self.headers.get("Referer"), self.upstream)
+        for name in swap:
+            for k in [k for k in headers if k.lower() == name.lower()]:
+                del headers[k]
+        headers.update(swap)
         conn_cls = http.client.HTTPSConnection if self.upstream.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(self.upstream.netloc, timeout=120)
         try:

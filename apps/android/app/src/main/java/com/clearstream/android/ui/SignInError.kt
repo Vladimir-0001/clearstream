@@ -11,7 +11,7 @@ object SignInError {
     fun words(status: Int, message: String?): String? = when (status) {
         401 -> "That username and password didn't work."
         429 -> "Too many attempts. Wait a minute and try again."
-        503 -> message?.takeIf { it.isNotBlank() && !it.startsWith("HTTP ") } ?: "Your Clearstream server is busy. Try again in a moment."
+        503 -> message?.takeIf { it.isNotBlank() && !it.startsWith("HTTP ") } ?: "Your Static server is busy. Try again in a moment."
         else -> null
     }
 }

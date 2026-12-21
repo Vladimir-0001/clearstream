@@ -390,7 +390,8 @@ function libraryPage(items) {
     collectionShow: (g) => h('article', { class: 'show' }, g.name), collectionMovie: (g) => h('article', { class: 'film' }, g.name),
     emptyState() {}, clearLibraryFilters() {}, isAbort: () => false, report() {}, icon: () => h('svg'), fmtBytes: (n) => `${n} B`,
   });
-  vm.runInContext(`${between('function libraryFiltersActive(', 'function clearLibraryFilters(')}
+  vm.runInContext(`${between('function plural(', '// A season pack')}
+    ${between('function libraryFiltersActive(', 'function clearLibraryFilters(')}
     ${between('function librarySummary(', 'function libraryFiltersActive(')}
     ${between('const LIBRARY_NEXTS_MS', 'async function openCompletionPlan(')}
     ${between('function continueCards(', 'async function loadContinue(')}
@@ -462,6 +463,7 @@ function devices(rows) {
     api: async (url, opts) => { asked.push([opts?.method ?? 'GET', url]); return url === '/api/auth/devices' && !opts ? JSON.parse(JSON.stringify(rows)) : null; },
     panel: (_icon, title, ...kids) => h('section', { class: 'panel' }, h('h2', {}, title), ...kids),
     toast: (m) => toasts.push(m), formDialog: (o) => { dialogs.push(o); }, signOut() {},
+    state: { generation: 0, username: 'sbx' }, ours: () => () => true, // day 32 r5: settings.js's account guard
   });
   const dialogs = [];
   vm.runInContext(`${between('const DATE_FORMAT = ', '// A small modal form')}
@@ -474,53 +476,53 @@ const signIn = (id, client, kind, ago, current = false) => ({ id, kind, client, 
 
 test('S. U21-8: one row per browser, with how many sign-ins; a group signs out its older sign-ins, or all of them after a confirmation', async () => {
   const rows = [signIn(1, 'Chrome on Windows', 'web', 10, true)];
-  for (let i = 0; i < 8; i++) rows.push(signIn(10 + i, 'Clearstream app on iPhone', 'web', 60 * (i + 1)));
+  for (let i = 0; i < 8; i++) rows.push(signIn(10 + i, 'Static app on iPhone', 'web', 60 * (i + 1)));
   for (let i = 0; i < 5; i++) rows.push(signIn(30 + i, 'Chrome on Windows', 'web', 120 * (i + 1)));
   const d = devices(rows);
   await flush();
   const list = d.panel.querySelectorAll('.device-row');
   assert.equal(list.length, 3, 'before: 14 rows');
-  assert.deepEqual(list.map((r) => words(r.querySelector('strong'))), ['Chrome on Windows This device', 'Clearstream app on iPhone', 'Chrome on Windows']);
+  assert.deepEqual(list.map((r) => words(r.querySelector('strong'))), ['Chrome on Windows This device', 'Static app on iPhone', 'Chrome on Windows']);
   assert.match(words(list[1]), /Last used 1 min ago · 8 sign-ins/);
   assert.match(words(list[2]), /· 5 sign-ins/);
   // Day 21 review fix 2: the group's main action ends its older sign-ins and keeps the newest (two "Chrome on Windows"
   // laptops are one row: before, one Sign out signed both out with no question).
   const [out, all] = list[1].querySelectorAll('button');
   assert.equal(words(out), 'Sign out 7 older sign-ins');
-  assert.equal(out.getAttribute('aria-label'), 'Sign out 7 older sign-ins of Clearstream app on iPhone, keeping the newest');
+  assert.equal(out.getAttribute('aria-label'), 'Sign out 7 older sign-ins of Static app on iPhone, keeping the newest');
   out.click();
   await flush();
   const deletes = () => d.asked.filter(([m]) => m === 'DELETE').map(([, u]) => u);
   assert.deepEqual(deletes(), rows.slice(2, 9).map((r) => `/api/auth/devices/${r.id}`), 'the older ones, never the newest or this device');
-  assert.equal(d.toasts[0], 'Signed out 7 older sign-ins of Clearstream app on iPhone. The newest stays signed in.');
+  assert.equal(d.toasts[0], 'Signed out 7 older sign-ins of Static app on iPhone. The newest stays signed in.');
   // All of them: only after a confirmation that names the count.
   assert.equal(words(all), 'Sign out all');
   all.click();
   await flush();
   assert.equal(deletes().length, 7, 'nothing more before the confirmation');
-  assert.equal(d.dialogs[0].title, 'Sign out all 8 sign-ins of Clearstream app on iPhone?');
+  assert.equal(d.dialogs[0].title, 'Sign out all 8 sign-ins of Static app on iPhone?');
   assert.equal(d.dialogs[0].text, 'Each will need to sign in again, including the one used most recently.'); // day 22: the title has the count; no "Every browser"
   await d.dialogs[0].submit();
   assert.deepEqual(deletes().slice(7), rows.slice(1, 9).map((r) => `/api/auth/devices/${r.id}`), 'every sign-in it counted, never this device');
-  assert.equal(d.toasts[1], 'Clearstream app on iPhone signed out (8 sign-ins).');
+  assert.equal(d.toasts[1], 'Static app on iPhone signed out (8 sign-ins).');
   assert.match(devicesCode(), /\(\$\{count\} \$\{count === 1 \? "sign-in" : "sign-ins"\}\)/,
     '"Sign out everywhere else" counts sign-ins, which is what the server signs out');
 });
 
 test('S. review fix 2: two TVs with the same name are a row each, and Sign out signs out only that one; a single browser keeps its plain Sign out', async () => {
-  const rows = [signIn(1, 'Chrome on Windows', 'web', 10, true), signIn(40, 'Clearstream TV (tizen)', 'device', 30),
-    signIn(41, 'Clearstream TV (tizen)', 'device', 90), signIn(50, 'Safari on Mac', 'web', 200)];
+  const rows = [signIn(1, 'Chrome on Windows', 'web', 10, true), signIn(40, 'Samsung TV', 'device', 30),
+    signIn(41, 'Samsung TV', 'device', 90), signIn(50, 'Safari on Mac', 'web', 200)];
   const d = devices(rows);
   await flush();
   const list = d.panel.querySelectorAll('.device-row');
-  assert.deepEqual(list.map((r) => words(r.querySelector('strong'))), ['Chrome on Windows This device', 'Clearstream TV (tizen)', 'Clearstream TV (tizen)', 'Safari on Mac'],
+  assert.deepEqual(list.map((r) => words(r.querySelector('strong'))), ['Chrome on Windows This device', 'Samsung TV', 'Samsung TV', 'Safari on Mac'],
     'before: the two TVs were one row of "2 sign-ins"');
   assert.ok(!list.some((r) => /sign-ins/.test(words(r))), 'no counts');
   assert.deepEqual(list.slice(1).map((r) => r.querySelectorAll('button').map(words)), [['Sign out'], ['Sign out'], ['Sign out']]);
   list[2].querySelector('button').click();
   await flush();
   assert.deepEqual(d.asked.filter(([m]) => m === 'DELETE'), [['DELETE', '/api/auth/devices/41']], 'only the TV pressed');
-  assert.equal(d.toasts[0], 'Clearstream TV (tizen) signed out.');
+  assert.equal(d.toasts[0], 'Samsung TV signed out.');
   assert.equal(d.dialogs.length, 0);
 });
 

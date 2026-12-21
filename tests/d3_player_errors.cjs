@@ -581,3 +581,15 @@ test('R7. the wait’s live region is in the page, empty, before its first words
     key('HD · 800 KB/s · 31% of the opening, the rest in about 20 s · 2 copies at once'));
   assert.notEqual(key('HD · 150 KB/s · 30% of the opening · 2 copies at once'), key('HD · 150 KB/s · 30% of the opening · copy 2 of 3'));
 });
+
+test('a pending first playlist retries the same event session without a reconnect', async () => {
+  let asks = 0;
+  const t = player({ playlist: () => ++asks === 1 ? { ok: false, status: 503 } : { ok: true, status: 200 } });
+  await t.open();
+  await t.answer();
+  await t.advance(1100);
+  assert.equal(t.requests.length, 1);
+  assert.equal(asks, 2);
+  assert.equal(t.clients.length, 1);
+  assert.ok(!t.alert());
+});

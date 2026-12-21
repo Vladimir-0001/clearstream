@@ -1,5 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#38bdf8"/></linearGradient><mask id="s"><rect width="64" height="64" fill="#fff"/><path d="M0 37.5C14 33.5 26 41.5 44 36.5M0 44C14 40 26 48 44 43" stroke="#000" stroke-width="2.8" fill="none"/></mask></defs>
-  <rect width="64" height="64" rx="14" fill="#0b0b0f"/>
-  <g transform="translate(32 32) scale(1.1) translate(-32 -32)"><path fill="url(#g)" mask="url(#s)" d="M34.4 9C24.1 9 16.9 16.7 16.9 31.9C16.9 47.6 24 55 34.2 55C39.9 55 44.2 52.2 47.1 49.1L41.8 42.6C39.5 44.4 37.9 45.7 35.4 45.7C31.7 45.7 29.7 42 29.7 31.9C29.7 21.8 31.6 17.9 35.5 17.9C37.7 17.9 39.4 19.1 41.2 20.7L46.7 14.1C43.5 10.9 39.5 9 34.4 9Z"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
+  <title>Static</title>
+  <defs>
+    <clipPath id="tile"><rect width="180" height="180" rx="38"/></clipPath>
+    <clipPath id="screen">
+      <path d="M23 90C23 67 24 50 32 44C39 39 61 38 90 38S141 39 148 44C156 50 157 67 157 90S156 130 148 136C141 141 119 142 90 142S39 141 32 136C24 130 23 113 23 90Z"/>
+    </clipPath>
+    <linearGradient id="case" x2=".3" y2="1">
+      <stop stop-color="#2d2b2d"/><stop offset=".45" stop-color="#141315"/><stop offset="1" stop-color="#0c0b0c"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#e7c788" stop-opacity=".32"/><stop offset="1" stop-color="#e7c788" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rose">
+      <stop stop-color="#ff9b91" stop-opacity=".31"/><stop offset="1" stop-color="#ff9b91" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glass" r=".65">
+      <stop stop-color="#fffaf1" stop-opacity=".15"/><stop offset=".6" stop-color="#fffaf1" stop-opacity="0"/>
+      <stop offset="1" stop-color="#0c0b0c" stop-opacity=".27"/>
+    </radialGradient>
+    <pattern id="scan" width="1" height="2" patternUnits="userSpaceOnUse">
+      <path d="M0 0H1V.75H0Z" opacity=".24"/>
+    </pattern>
+    <filter id="grain" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".82" numOctaves="3" seed="47"/>
+      <feColorMatrix type="matrix" values="1 1 1 0 -1  1 1 1 0 -1  1 1 1 0 -1  0 0 0 0 1"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#tile)">
+    <g id="housing">
+      <rect width="180" height="180" fill="url(#case)"/>
+      <ellipse cx="59" cy="90" rx="78" ry="80" fill="url(#light)"/>
+      <ellipse cx="134" cy="90" rx="64" ry="74" fill="url(#rose)"/>
+      <rect width="180" height="180" filter="url(#grain)" opacity=".045"/>
+    </g>
+    <g clip-path="url(#screen)">
+      <path fill="#0c0b0c" d="M20 34H160V145H20Z"/>
+      <path fill="#f7f4ed" d="M20 35H51V109H20Z"/>
+      <path fill="#e7c788" d="M49 35q-3 37 0 74H78V35Z"/>
+      <path fill="#a6d6b1" d="M76 35q-1 37 0 74H106V35Z"/>
+      <path fill="#a6c9db" d="M104 35q1 37 0 74H134V35Z"/>
+      <path fill="#ff9b91" d="M131 35q3 37 0 74H160V35Z"/>
+      <path fill="#a6c9db" d="M20 109H49V121H20Z"/>
+      <path fill="#fffaf1" d="M76 109H104V121H76ZM50 121H76V145H50Z"/>
+      <path fill="#e7c788" d="M131 109H160V121H131Z"/>
+      <path fill="#2d2b2d" d="M76 121H104V145H76Z"/>
+      <path fill="#1b1a1b" d="M104 121H131V145H104Z"/>
+      <path stroke="#fffaf1" opacity=".3" d="M26 126h4m2 6h6m-1-10h1m2 5h5m10-12h2m6 3h7m2-4h3m6 14h4m6 8h6m4-6h1m5-15h2m3 17h6m3-13h3m0 17h5m4-7h2m5-4h5m-1 6h4"/>
+      <rect width="180" height="180" fill="url(#scan)"/>
+      <rect width="180" height="180" filter="url(#grain)" opacity=".145"/>
+      <rect x="23" y="38" width="134" height="104" fill="url(#glass)"/>
+    </g>
+  </g>
 </svg>

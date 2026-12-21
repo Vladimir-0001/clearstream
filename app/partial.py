@@ -21,7 +21,7 @@ import secrets
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -37,7 +37,9 @@ PIECES_TTL = 1.0  # seconds a piece map is reused
 WAIT_POLL = 0.25  # a reader waiting on a missing piece looks again this often, with a piece map this fresh
 WAIT_SECONDS = 1800.0  # a reader waits this long for a missing piece before giving up
 TOKENS_MAX = 64
-# How much of the opening "Play now" needs (docs/PLAY-NOW.md, "Streaming threshold"; docs/OPENING-ENGINE.md,
+# Get & play reserves READY_BYTES (or the entire shorter file), plus any larger known first segment and the
+# index. The adaptive engine estimate below is for warm-up and diagnostics. See docs/GET-AND-PLAY.md.
+# Adaptive estimate (docs/PLAY-NOW.md, "Streaming threshold"; docs/OPENING-ENGINE.md,
 # "Riptide Neon v2 Slice 1"). Without a bitrate (neither container header nor ffprobe), or while the download runs
 # slower than the film plays, the old fixed cushion: READY_BYTES. On a fast opening-engine swarm (>= FAST_MIN_PEERS
 # peers and steady speed >= FAST_SPEED_MARGIN * rate), a tighter adaptive floor (FAST_START_SECONDS, min
@@ -334,12 +336,14 @@ def _track_end(buf: bytes, stbl: tuple[int, int], timescale: int, until: float |
 
 
 def first_segment_bytes(pf: PartialFile, pieces: list[int]) -> int:
-    """Day 27b (docs/GET-AND-PLAY.md "Day 27: the partner copy, held state and the add's force start", item 4): how
+    """Matroska AVC uses verified block headers below. Day 27b (docs/GET-AND-PLAY.md, item 4): how
     much of an MP4 a copied HLS start reads before its first playlist: through the first video keyframe at
     HLS_SEGMENT_SECONDS or later (the copied segment ends only there) and the sound up to it, from the moov. 0 when not
     known (not an MP4, its moov not on disk yet, an index this can't read). Production press 5 read "ready" with 8 MiB
     on disk and its piece 2 missing; the playlist then answered 503 for 8 s. In the CI image, a 20 s GOP MP4 did the
     same (8 MiB: 503; 12 MiB: the playlist in 1.6 s): "ready" counted 15 s at the average bitrate, not the GOP."""
+    if pf.path.suffix.lower() in MKV_SUFFIXES:
+        return _mkv_first_segment(pf, pieces)
     if pf.path.suffix.lower() not in MP4_SUFFIXES:
         return 0
     key = (str(pf.path), pf.size)
@@ -577,6 +581,115 @@ def _vint(buf: bytes, at: int, *, marker: bool = False) -> tuple[int, int] | Non
     if not marker and value == (1 << (7 * length)) - 1:
         return -1, length
     return value, length
+
+
+_MKV_START_SCAN = 128 * 1024 * 1024
+_MKV_START_ELEMENTS = 4096
+
+
+def _mkv_first_segment(pf: PartialFile, pieces: list[int]) -> int:
+    """A copied AVC segment closes on the next video keyframe at least HLS_SEGMENT_SECONDS in.
+    Walk SimpleBlock headers in the verified prefix only, skipping payloads. Never require Cues.
+    If the prefix ends mid-GOP, focus one more piece and check again. No speculative result is cached.
+    Unsupported layouts, malformed elements and exhausted scan budgets keep the ordinary opening floor.
+    """
+    from app import transcode
+
+    limit = min(pf.size, _MKV_START_SCAN)
+    head = contiguous(pf, pieces, 0, limit)
+    if head < min(PROBE_START_BYTES, pf.size) or head == pf.size:
+        return 0
+    raw_probe = transcode.partial_raw(pf.key)
+    if raw_probe and not transcode.plan(raw_probe, "video/x-matroska")["copy_video"]:
+        return 0  # e.g. High 10 AVC, where the encoder can force a keyframe
+    remaining = _MKV_START_ELEMENTS
+    clipped = False
+    scale = 1_000_000
+    video = audio = first_video = first_audio = None
+
+    def elements(at: int, stop: int) -> Iterator[tuple[int, int, int, bytes]]:
+        nonlocal remaining, clipped
+        while at < stop and remaining:
+            remaining -= 1
+            if at >= head:
+                clipped = True
+                return
+            raw = _read_at(fh, at, min(32, stop - at, head - at))
+            tag = _vint(raw, 0, marker=True)
+            size = _vint(raw, tag[1]) if tag else None
+            if not tag or not size:
+                if at + len(raw) == head and len(raw) < 16:
+                    clipped = True  # the verified prefix can split even the next Cluster's header
+                return
+            start = at + tag[1] + size[1]
+            end = stop if size[0] == -1 and tag[0] == _SEGMENT else start + size[0]
+            if end < start or end > stop:
+                return
+            yield tag[0], start, end, raw[start - at:end - at]
+            at = end
+
+    try:
+        with pf.path.open("rb") as fh:
+            top = elements(0, pf.size)
+            if (ebml := next(top, None)) is None or ebml[0] != _EBML:
+                return 0
+            segment = next(top, None)
+            if segment is None or segment[0] != _SEGMENT:
+                return 0
+            for kind, start, stop, _ in elements(segment[1], segment[2]):
+                if kind == _INFO:
+                    for field, a, b, value in elements(start, stop):
+                        if field == _TIMESTAMPSCALE and 0 < b - a == len(value) <= 8:
+                            scale = int.from_bytes(value, "big") or scale
+                elif kind == 0x1654AE6B:  # Tracks
+                    for tag, a, b, _ in elements(start, stop):
+                        if tag != 0xAE:  # TrackEntry
+                            continue
+                        fields = {k: v for k, lo, hi, v in elements(a, b)
+                                  if k in (0x83, 0x86, 0xD7) and hi - lo == len(v)}
+                        kind_id = int.from_bytes(fields.get(0x83, b""), "big")
+                        number = int.from_bytes(fields.get(0xD7, b""), "big")
+                        if kind_id == 1:
+                            if video or not number or fields.get(0x86) != b"V_MPEG4/ISO/AVC":
+                                return 0  # ambiguous selection or a possible transcode
+                            video = number
+                        elif kind_id == 2:
+                            if audio or not number:
+                                return 0  # the user's audio selection is unknown here
+                            audio = number
+                elif kind == _CLUSTER and video:
+                    base = None
+                    for tag, a, b, value in elements(start, stop):
+                        if tag == 0xE7 and 0 < b - a == len(value) <= 8:  # Timestamp
+                            base = int.from_bytes(value, "big")
+                        elif tag == 0xA0:  # BlockGroup references need a different keyframe check
+                            return 0
+                        elif tag == 0xA3 and base is not None:
+                            track = _vint(value, 0)
+                            if not track or len(value) < track[1] + 3:
+                                return 0
+                            tick, flags = struct.unpack_from(">hB", value, track[1])
+                            timestamp = base + tick
+                            if track[0] == audio and first_audio is None:
+                                first_audio = timestamp
+                            if track[0] != video or not flags & 0x80:
+                                continue
+                            if first_video is None:
+                                first_video = timestamp
+                                continue
+                            # FFmpeg counts from the earlier stream, but cuts only on video keyframes.
+                            if audio and first_audio is None and first_video > 0:
+                                return 0  # don't demand another piece with unknown audio timing
+                            origin = min(first_video, first_audio) if first_audio is not None else first_video
+                            if (timestamp - origin) * scale >= transcode.HLS_SEGMENT_SECONDS * 1_000_000_000:
+                                return min(pf.size, b + SEGMENT_MARGIN) if b <= limit else 0
+            if audio and first_audio is None:
+                return 0
+            if first_video is not None and clipped and head < limit and remaining:
+                return min(limit, (pf.piece(head) + 1) * pf.piece_size - pf.offset)
+    except OSError:
+        return 0
+    return 0
 
 
 def _seek_entries(body: bytes) -> list[tuple[int, int]]:
@@ -905,7 +1018,7 @@ def start_bytes(
     ``fast_speed`` (audit item 1): the speed the fast tier judges, the swarm's current one (``current_speed``), None
     for no current evidence (only a capped warm's carried rate): then never the fast tier. Left out: ``speed``.
 
-    Leaving ``speed`` out (playback-info, which follows the availability answer) never asks for more than the answer
+    Leaving ``speed`` out of the adaptive estimate never asks for more than the answer
     with it did: it honors a recent Tier-1 fast qualification for ``pf.key``."""
     from app import transcode
 
@@ -954,8 +1067,7 @@ def opening_bytes(
     warm_grace: bool = False,
     fast_speed: float | None = SAME_SPEED,
 ) -> int:
-    """The opening Play waits for (``readiness``'s ``need_bytes``): ``start_bytes``, and for an MP4 never less than its
-    first copied segment (``first_segment_bytes``, day 27b), so "ready" and the HLS start agree."""
+    """Keep the adaptive floor and any larger verified first-segment requirement for MP4 or Matroska."""
     return max(
         start_bytes(pf, speed, engine=engine, peers=peers, seeds=seeds, head_bytes=head_bytes, warm_grace=warm_grace,
                     fast_speed=fast_speed),
@@ -973,8 +1085,9 @@ def readiness(
     seeds: int | None = None,
     warm_grace: bool = False,
     fast_speed: float | None = SAME_SPEED,
+    full_cache: bool = False,
 ) -> dict[str, Any]:
-    """Downloaded share of the file from its start, and whether playback can begin: the opening (``start_bytes``)
+    """Playback requires the opening (full cache or adaptive estimate)
     plus whatever else ffmpeg reads while opening the file (``index_ranges``). Reads a few header bytes from disk:
     call it from a worker thread. ``probe_ready``: enough is on disk for ffprobe to read the header without
     waiting (the gate's warm-up probe)."""
@@ -985,13 +1098,18 @@ def readiness(
     index_ready = ranges is not None and all(contiguous(pf, pieces, a, b) == b - a for a, b in ranges)
     if _probed_byte_rate(pf, transcode.partial_raw(pf.key)) is None:
         container_byte_rate(pf, pieces)
-    need = opening_bytes(pf, pieces, speed, engine=engine, peers=peers, seeds=seeds, head_bytes=head,
-                         warm_grace=warm_grace, fast_speed=fast_speed)
+    if full_cache:
+        # Swarm speed, even on a just-adopted warm, cannot stand in for verified contiguous bytes.
+        need = min(pf.size, max(READY_BYTES, first_segment_bytes(pf, pieces)))
+    else:
+        need = opening_bytes(pf, pieces, speed, engine=engine, peers=peers, seeds=seeds, head_bytes=head,
+                             warm_grace=warm_grace, fast_speed=fast_speed)
     probe_ready = index_ready and head >= min(pf.size, PROBE_START_BYTES) and _has_data(pf)
-    ready = head >= need and index_ready
+    ready = head >= need and index_ready and (not full_cache or probe_ready)
     return {"ready": ready, "head_bytes": head,
             "head_fraction": head / pf.size if pf.size else 0.0, "index_ready": index_ready, "need_bytes": need,
-            "probe_ready": probe_ready, "opening": 100 if ready else opening_share(pf, pieces, head, need, ranges)}
+            "probe_ready": probe_ready,
+            "opening": 100 if ready else opening_share(pf, pieces, head, need, ranges, settled=full_cache)}
 
 
 def opening_share(pf: PartialFile, pieces: list[int], head: int, need: int,
@@ -1037,6 +1155,15 @@ NUDGE_INTERVAL = 600.0  # at most one nudge per torrent in ten minutes (was a mi
 NUDGE_SLOWER = 4.0  # a piece is stuck once it took this many times as long as a piece takes at the torrent's speed
 
 
+class _MapLock:
+    """One generation covers ordinary map updates until a 404 or a new add revokes it."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+        self.generation = 0
+
+
 class Pieces:
     """qBittorrent piece maps, cached briefly so many readers poll it once.
 
@@ -1052,7 +1179,7 @@ class Pieces:
         self.qbit = qbit
         self.automation = automation  # False (beta, CLEARSTREAM_QBIT_AUTOMATION): never restarts a torrent itself
         self._cache: dict[str, tuple[float, list[int]]] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: dict[str, _MapLock] = {}
         self._first_gap: dict[str, tuple[int, float]] = {}
         self._nudged: dict[str, float] = {}
         self._failed: dict[str, tuple[float, Exception]] = {}  # qBittorrent's last unanswered map ask, by torrent
@@ -1077,18 +1204,57 @@ class Pieces:
             return False
         return True
 
+    def _map_lock(self, info_hash: str) -> _MapLock:
+        if info_hash not in self._locks:
+            self._locks[info_hash] = _MapLock()
+        return self._locks[info_hash]
+
+    @contextlib.asynccontextmanager
+    async def _locked(self, info_hash: str) -> AsyncIterator[_MapLock]:
+        # Count waiters before acquiring. Lock.locked() is false between release and the next task waking.
+        entry = self._map_lock(info_hash)
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield entry
+        finally:
+            entry.users -= 1
+            if not entry.users and info_hash not in self._cache:
+                del self._locks[info_hash]
+
+    def invalidate(self, info_hash: str) -> None:
+        """Drop stale coverage immediately, including reads that already calculated a contiguous run."""
+        self._cache.pop(info_hash, None)
+        if entry := self._locks.get(info_hash):
+            entry.generation += 1
+            if not entry.users:
+                del self._locks[info_hash]
+
+    async def _read_map(self, info_hash: str, entry: _MapLock) -> list[int]:
+        from app.qbit import QbitTorrentGone
+
+        generation = entry.generation
+        try:
+            pieces = await self.qbit.piece_states(info_hash)
+        except QbitTorrentGone:
+            self.invalidate(info_hash)
+            raise
+        if entry.generation != generation:
+            raise QbitTorrentGone("piece map superseded during lookup")
+        return pieces
+
     async def get(self, info_hash: str, first_piece: int = 0, max_age: float = PIECES_TTL) -> list[int]:
         """``first_piece``: where the file being played starts; only gaps from there on can hold
         playback up (another file in the same torrent may be missing pieces nobody waits for).
         ``max_age``: a reader waiting on a missing piece asks for a fresher map (WAIT_POLL)."""
-        from app.qbit import QbitError, QbitUnavailable
+        from app.qbit import QbitError, QbitTorrentGone, QbitUnavailable
 
         cached = self._cache.get(info_hash)
         if cached and cached[0] > time.monotonic() - max_age:
             pieces = cached[1]
         else:
             asked = time.monotonic()
-            async with self._locks.setdefault(info_hash, asyncio.Lock()):
+            async with self._locked(info_hash) as entry:
                 cached = self._cache.get(info_hash)
                 failed = self._failed.get(info_hash)
                 if cached and cached[0] > time.monotonic() - max_age:
@@ -1099,7 +1265,7 @@ class Pieces:
                     raise failed[1]
                 else:
                     try:
-                        pieces = await self.qbit.piece_states(info_hash)
+                        pieces = await self._read_map(info_hash, entry)
                     except QbitError as exc:
                         self._failed[info_hash] = (time.monotonic(), exc)
                         if isinstance(exc, QbitUnavailable):  # not answering (not a torrent it doesn't know)
@@ -1108,7 +1274,11 @@ class Pieces:
                     self._failed.pop(info_hash, None)
                     self._frozen_at = None
                     self._cache[info_hash] = (time.monotonic(), pieces)
+        entry = self._map_lock(info_hash)
+        generation = entry.generation
         await self._unstick(info_hash, pieces, first_piece)
+        if entry.generation != generation:
+            raise QbitTorrentGone("piece map revoked during restart")
         return pieces
 
     def landed(self, info_hash: str) -> int | None:
@@ -1128,20 +1298,22 @@ class Pieces:
         """Bring the shared map to at most ``max_age`` old, so the next ``get`` of any reader sees it. No stuck-piece
         check (``get`` runs it with the reader's own first piece): an availability ask held until the opening is on
         disk (``watch.held_availability``) only wants to notice it within ``max_age``."""
+        from app.qbit import QbitTorrentGone
+
         cached = self._cache.get(info_hash)
         if cached and cached[0] > time.monotonic() - max_age:
             return
-        lock = self._locks.setdefault(info_hash, asyncio.Lock())
-        try:
-            async with lock:
-                cached = self._cache.get(info_hash)
-                if not cached or cached[0] <= time.monotonic() - max_age:
-                    self._cache[info_hash] = (time.monotonic(), await self.qbit.piece_states(info_hash))
-                    self._frozen_at = None
-        finally:
-            # A hash qBittorrent doesn't know (its piece map failed) leaves no lock behind (day-2 review).
-            if info_hash not in self._cache and self._locks.get(info_hash) is lock and not lock.locked():
-                del self._locks[info_hash]
+        async with self._locked(info_hash) as entry:
+            cached = self._cache.get(info_hash)
+            if not cached or cached[0] <= time.monotonic() - max_age:
+                asked = time.monotonic()
+                try:
+                    pieces = await self._read_map(info_hash, entry)
+                except QbitTorrentGone:
+                    log.info("partial-file gate: piece map missing during refresh")
+                    raise
+                self._cache[info_hash] = (asked, pieces)
+                self._frozen_at = None
 
     async def _unstick(self, info_hash: str, pieces: list[int], first_piece: int = 0) -> None:
         """Restart the torrent only when a restart can help (docs/PLAY-NOW.md "Stuck, queued and slow copies"). The
@@ -1490,7 +1662,7 @@ class Gate:
 
     def warm(self, pf: PartialFile) -> asyncio.Task[None] | None:
         """Probe ``pf`` through the gate in the background (``transcode.probe_partial``), once its opening is on
-        disk: the answer sets how much of it Play needs (``start_bytes``), and Play's own probe then answers at once
+        disk. The answer informs the adaptive estimate. Play can reuse the probe at once
         instead of running ffprobe (2.4 s measured live). Returns the running probe, or None when there is nothing
         to do (already probed, failed a moment ago, or ffprobe missing)."""
         from app import transcode
@@ -1714,7 +1886,7 @@ class Gate:
         (``focus``, every FOCUS_EVERY while it reads or waits)."""
         import httpx
 
-        from app.qbit import QbitAuthError, QbitError, QbitReadOnly
+        from app.qbit import QbitAuthError, QbitError, QbitReadOnly, QbitTorrentGone
 
         fh = await asyncio.to_thread(pf.path.open, "rb")
         try:
@@ -1734,6 +1906,17 @@ class Gate:
                     try:
                         ready = contiguous(pf, await self.pieces.get(pf.info_hash, pf.piece(0), age), position, end)
                         qbit_errors = 0
+                    except QbitTorrentGone:
+                        # The holder may have changed during the ask. The old map is already invalid.
+                        # Ask through the router again, with the same two retries as other transient misses.
+                        qbit_errors += 1
+                        if qbit_errors > 2 or time.monotonic() > deadline:
+                            log.info("partial-file gate: torrent removed (pieceStates 404)")
+                            return
+                        self._wait_at(pf, position)
+                        age = WAIT_POLL
+                        await asyncio.sleep(WAIT_POLL)
+                        continue
                     except QbitError as exc:
                         # Day-21 review (docs/STREAMING.md "Day 21: review fixes"): qBittorrent didn't answer (a host
                         # freeze). Pieces only arrive, so what the last map shows downloaded is on disk: served from
@@ -1770,8 +1953,21 @@ class Gate:
                 stop = position + ready
                 if (waited := self._waits.get(pf.key)) is not None and position <= waited[0] < stop:
                     del self._waits[pf.key]  # that spot is served now
-                while position < stop:
+                # A 404 in a concurrent reader revokes this entire range, even during disk I/O
+                # or writer backpressure. Recheck the current map at the first unsent byte.
+                entry = self.pieces._map_lock(pf.info_hash)
+                generation = entry.generation
+                # A retry may verify a newly added copy at the same path. Its map cannot
+                # authorize reads from the unlinked file still open on this response.
+                try:
+                    if not await asyncio.to_thread(os.path.samefile, fh.fileno(), pf.path):
+                        return
+                except FileNotFoundError:
+                    return
+                while position < stop and entry.generation == generation:
                     chunk = await asyncio.to_thread(_read_at, fh, position, min(CHUNK, stop - position))
+                    if entry.generation != generation:
+                        break
                     if not chunk:
                         return  # file shorter than qBittorrent says: let the reader see the end
                     writer.write(chunk)
@@ -1859,7 +2055,7 @@ async def stream_option(
 
     peers, seeds = _torrent_peers(torrent)
     ready = await opening(state, pf, float(torrent.get("dlspeed", 0) or 0), focus=focus, username=username,
-                          peers=peers, seeds=seeds, carried=row_carried(torrent))
+                          peers=peers, seeds=seeds, carried=row_carried(torrent), full_cache=True)
     stream: dict[str, Any] = {
         "media": _item(row).model_dump(),
         "position": row["position"] or 0,
@@ -1888,9 +2084,9 @@ def _torrent_peers(torrent: dict[str, Any] | None) -> tuple[int | None, int | No
 
 async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, focus: bool = False,
                   username: str | None = None, peers: int | None = None, seeds: int | None = None,
-                  carried: bool | None = None) -> dict[str, Any]:
+                  carried: bool | None = None, full_cache: bool = False) -> dict[str, Any]:
     """``readiness`` for an availability answer, starting the gate's warm-up probe as soon as the header is on disk
-    and waiting up to PROBE_WAIT for it: Play is then offered as soon as START_SECONDS are there, in this poll.
+    without holding a full-cache poll. Only the adaptive estimate can change with a probe, so only it waits.
     ``focus``: Play's own wait for this account's copy (``watch.availability`` with ``play``): the opening engine is
     told this file's index ranges and opening (``Gate.focus``) unless the gate is already playing it, whose reads say
     where the window goes. Another account's poll never moves the window of a download it didn't add or join.
@@ -1919,6 +2115,8 @@ async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, fo
     pieces = await gate.pieces.get(pf.info_hash, pf.piece(0))
 
     def _check_ready() -> dict[str, Any]:
+        if full_cache:
+            return readiness(pf, pieces, full_cache=True)
         if held:
             return readiness(pf, pieces, speed, engine=True, peers=peers, seeds=seeds, warm_grace=warm_grace,
                              fast_speed=fast_speed)
@@ -1927,7 +2125,7 @@ async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, fo
     found = await asyncio.to_thread(_check_ready)
     # Started even when the opening is already enough (a large file whose first 1 % is in): Play's probe then joins it.
     task = gate.warm(pf) if found["probe_ready"] else None
-    if not found["ready"] and task is not None:
+    if not full_cache and not found["ready"] and task is not None:
         await asyncio.wait({task}, timeout=PROBE_WAIT)
         found = await asyncio.to_thread(_check_ready)  # the probed need (reads the moov: off the loop)
     if found.get("opening") is None and pf.key in gate._probe_failed:
@@ -1955,10 +2153,9 @@ async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, fo
     if focus and engine_holds(state.qbit, pf.info_hash) and pf.index not in gate.reading(pf.info_hash):
         from app import transcode
 
-        # While unprobed (and probe hasn't failed), focus MIN_START_BYTES (8 MiB) instead of READY_BYTES (24 MiB)
-        # so the opening focus gate stays concentrated on the pieces needed for probe & first frame.
+        # For Get & play request the whole cache on the first poll. Only adaptive probes start smaller.
         unprobed = byte_rate(pf, transcode.partial_raw(pf.key)) is None and pf.key not in gate._probe_failed
-        if unprobed:
+        if not full_cache and unprobed:
             first_seg = await asyncio.to_thread(first_segment_bytes, pf, pieces)
             focus_need = min(found["need_bytes"], max(MIN_START_BYTES, first_seg))
         else:
@@ -1978,7 +2175,7 @@ def forget(state: Any, info_hash: str) -> None:
     it no longer holds. Production press 27: a copy cancelled with its files and added again an hour later read
     ``held`` 3.5 s after the new add, because its opening's "grew" time (``opening``) was the old copy's and its head
     was 0 both times; Play then started a needless second copy. The stuck-piece clock, the piece map and the probe
-    failures go too. Nobody can be reading the hash (it wasn't in qBittorrent), so no one else's state changes."""
+    failures go too. Revoke any outstanding map response or read from the previous add."""
     digest = info_hash.lower()
     prefix = digest + ":"
     with _state_lock:
@@ -1991,7 +2188,8 @@ def forget(state: Any, info_hash: str) -> None:
         return
     gate.openings.pop(digest, None)
     gate._probe_failed = {k: t for k, t in gate._probe_failed.items() if not k.startswith(prefix)}
-    for kept in (gate.pieces._cache, gate.pieces._first_gap, gate.pieces._nudged, gate.pieces._failed):
+    gate.pieces.invalidate(digest)
+    for kept in (gate.pieces._first_gap, gate.pieces._nudged, gate.pieces._failed):
         kept.pop(digest, None)
 
 

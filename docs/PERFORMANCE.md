@@ -880,10 +880,12 @@ User team U8-8: in a sandbox playback, qBittorrent's `pieceStates` call timed ou
 logged it at ERROR, with a 60-line traceback ("partial-file gate request failed"), though the viewer saw nothing.
 - **Change** (`app/partial.py`, `Gate._handle`): a `QbitUnavailable` (qBittorrent timed out, unreachable or
   restarting) is now a WARNING without a traceback: "partial-file gate request failed: qBittorrent didn't answer",
-  with the reason in `error`. Any other exception keeps ERROR with its traceback.
+  with the reason in `error`. A `pieceStates` 404 revokes the map at once. A read retries through the current
+  holder up to twice before ending at INFO. A background refresh logs a missing map at INFO.
+  Unexpected errors still log at ERROR with a traceback.
 - **When reading logs:** a few of these warnings during heavy IO are expected. Many in a row mean qBittorrent itself
   is struggling (see OPERATIONS.md "qBittorrent watchdog"). An ERROR from the gate is still a bug.
-- **Tests:** `tests/test_d8_words.py` (2) reads through a real gate whose piece map ask fails. The timeout test fails
+- **Tests:** `tests/test_d8_words.py` reads through a real gate whose piece map ask fails. The timeout test fails
   on 3b37e3c (ERROR with exc_info); the RuntimeError test passes before and after (ERROR with its traceback kept).
   Both pass on the 3.10 venv and in `clearstream-nas:release-ae38a2b` (Python 3.12), with `tests/test_partial.py`
   (9 passed).

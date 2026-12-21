@@ -11,7 +11,7 @@ const { launch, chrome } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const QUICK_START = 'https://github.com/Vladimir-0001/rackett#quick-start';
-const LINE = 'No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your torrent sites. Set up Rackett';
+const LINE = 'No indexer yet? Rackett is Static’s companion search source: one Torznab address for all your torrent sites. Set up Rackett';
 const ADMIN = { authenticated: true, setup_required: false, username: 'sbx-admin', csrf_token: 'x', admin: true, language: 'en', languages: ['en'] };
 const STEPS = ['account', 'library', 'sources', 'downloads', 'outside', 'keys', 'ready'].map((id, i) => ({ id, title: `Title ${id}`, text: `Text ${i}` }));
 const GUIDE = () => ({ steps: STEPS, pending: true, libraries: [], downloads: { state: 'ok', words: 'Connected.' }, vpn: null, outside: [], keys: [],

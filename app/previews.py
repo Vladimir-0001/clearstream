@@ -11,7 +11,10 @@ import contextlib
 import hashlib
 import os
 import shutil
+import subprocess
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from app import jobs, transcode
@@ -19,6 +22,15 @@ from app import jobs, transcode
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 RENDER_TIMEOUT = 20
 _render_slots = asyncio.Semaphore(1)
+# Day 38 (docs/ARTWORK.md "Day 38: no black resume pictures"): the picture was the frame at min(30 s, 10 %), and that is
+# black in many films (a studio card's fade, a black opening: Ferris Bueller's Day Off is black from 12 s to 40 s).
+# 68 of production's 256 cached pictures were near black. Now a few points are measured first (a 16x9 grey frame each,
+# the same measure as app/artsource.py luma) and the first one brighter than DARK_FRAME is used, else the brightest.
+DARK_FRAME = 28.0  # mean luma (0-255) under which a frame reads as black on a phone
+PICK_POINTS = (0.15, 0.25, 0.4, 0.55)  # of the running time, after the old point
+PICK_BUDGET = 10.0  # seconds of measuring at most; a slow disk keeps the best point found so far
+PROBE_TIMEOUT = 6
+CACHE_VERSION = "v2"  # v1: the fixed point (old files are left alone; the cache's own size prune ages them out)
 
 
 class PreviewUnavailable(RuntimeError):
@@ -50,11 +62,49 @@ def _publish(output: Path, destination: Path) -> bool:
     return True
 
 
+def _frame_luma(path: Path, at: float) -> float | None:
+    """Mean brightness (0-255) of the frame at ``at`` seconds (a worker thread), or None if ffmpeg can't say."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        out = subprocess.run(  # noqa: S603 - fixed arguments; the path is a resolved library file
+            [*jobs.low_priority(), ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "1",
+             "-ss", f"{at:.3f}", "-protocol_whitelist", "file", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+             "-vf", "scale=16:9,format=gray", "-f", "rawvideo", "pipe:1"],
+            capture_output=True, timeout=PROBE_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sum(out.stdout) / len(out.stdout) if out.returncode == 0 and out.stdout else None
+
+
+async def pick_point(path: Path, duration: float,
+                     measure: Callable[[Path, float], float | None] = _frame_luma) -> float:
+    """Where the picture is taken: the old point (min(30 s, 10 %)) unless it is black, then the first later point
+    that is not, else the brightest one measured. A file whose length is unknown keeps the old point."""
+    start = min(30.0, duration * 0.1)
+    if duration <= 0:
+        return start
+    points = [start, *(duration * f for f in PICK_POINTS)]
+    best, best_luma = start, -1.0
+    began = time.monotonic()
+    for at in points:
+        value = await asyncio.to_thread(measure, path, at)
+        if value is not None and value >= DARK_FRAME:
+            return at
+        if value is not None and value > best_luma:
+            best, best_luma = at, value
+        if time.monotonic() - began > PICK_BUDGET:
+            break
+    return best
+
+
 async def render(path: Path, mime: str, directory: Path, *, clip: bool = False) -> Path:
     if not transcode.available():
         raise PreviewUnavailable("Video previews require ffmpeg on the server")
     stat = await asyncio.to_thread(path.stat)
-    key = hashlib.sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}:v1".encode()).hexdigest()
+    key = hashlib.sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}:{CACHE_VERSION}".encode()).hexdigest()
     destination = directory / f"preview-{key}.{'mp4' if clip else 'jpg'}"
     # Published previews need no encoder slot; an unrelated cache miss may be rendering.
     if await asyncio.to_thread(destination.is_file):
@@ -70,7 +120,7 @@ async def render(path: Path, mime: str, directory: Path, *, clip: bool = False) 
         if not info.get("video"):
             raise PreviewUnavailable("This file has no readable video track")
         duration = float(info.get("duration") or 0)
-        start = min(30.0, duration * 0.1)
+        start = await pick_point(path, duration)
         output = await asyncio.to_thread(_temporary, directory, destination.suffix)
         args = [
             *jobs.low_priority(), shutil.which("ffmpeg") or "ffmpeg",

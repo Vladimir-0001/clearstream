@@ -322,6 +322,13 @@ class SmartGet:
         on = await asyncio.to_thread(self.effective, username, title.id, row)
         out = {"available": cfg["enabled"], "account": who["on"], "asked": who["asked"], "on": on, "line": "",
                "note": ""}
+        from app.readyahead import service as ready_ahead
+
+        # Day 38 (docs/GET-AND-PLAY.md "Binge-ahead"): ready-ahead's once-only offer rides on this answer (smart.js
+        # loads binge.js for it), so a sheet costs no extra request
+        with contextlib.suppress(Exception):
+            if await asyncio.to_thread(ready_ahead(self.state).offer, username, title):
+                out["binge"] = True
         if (who["on"] or (row and row["chosen"])) and (row is None or row["enabled"]) and await asyncio.to_thread(
                 self.dismissed, username, title.id):
             out["note"] = "You marked this show Not interested, so it stays off."

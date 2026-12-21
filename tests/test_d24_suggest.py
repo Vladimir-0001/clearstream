@@ -10,15 +10,20 @@ from __future__ import annotations
 import asyncio
 import json
 import statistics
+import threading
 import time
 
 import httpx
+import pytest
 
 from app import titleindex
 from app.titleindex import TitleIndex
 from tests.conftest import login
+from tests.helpers import wait_until
 from tests.test_accounts import create, member
 from tests.test_d18_security import _until
+
+pytestmark = pytest.mark.usefixtures("fixture_account_cost")
 
 ARRIVAL = {"id": "tt2543164", "name": "Arrival", "releaseInfo": "2016",
            "poster": "https://images.metahub.space/poster/small/tt2543164/img"}
@@ -276,18 +281,30 @@ def test_d24_a_name_deleted_mid_search_and_made_again_is_offered_none_of_the_old
     create(authed)
     old = member(authed)
     _shrek(upstream)
-    state, made = authed.app.state.cs, []
+    state, made, makers = authed.app.state.cs, [], []
+    who = SimpleNamespace(username=state.settings.admin_username)
 
-    def answer(request):  # Cinemeta answers only once the name has been deleted and made again (the real routes)
-        if not made:
-            who = SimpleNamespace(username=state.settings.admin_username)
+    def make_again() -> None:
+        admin.create_account(admin.NewAccount(username="rowan", password=MEMBER_PASSWORD), state, who)
+        made.append(True)
+
+    def answer(request):  # Cinemeta answers only once the name has been deleted and is being made again (real routes)
+        if not makers:
+            # Day 41 round 6 (docs/SECURITY.md "a name is drained before it is used again"): the administrator's
+            # create is a request of its own, which waits for this ended search to let go of the name. Made here, on
+            # the search's own thread, it waited for itself until NAME_DRAIN_SECONDS and was refused. Listed before
+            # the removal, which ends this search: its 401 can reach the test before this callback goes on.
+            makers.append(threading.Thread(target=make_again, name="made-again", daemon=True))
             admin.delete_account("rowan", state, who)
-            admin.create_account(admin.NewAccount(username="rowan", password=MEMBER_PASSWORD), state, who)
-            made.append(True)
+            makers[0].start()
         return httpx.Response(200, json={"metas": [{"id": "tt9999901", "name": "Obscurity Diaries"}]})
 
     upstream.routes["v3-cinemeta.strem.io/catalog/movie/top/search=obscurity diaries.json"] = answer
-    _search(old, "obscurity diaries")
+    resp = old.get("/api/entertainment/catalog", params={"kind": "movie", "q": "obscurity diaries"})
+    assert resp.status_code == 401, resp.text  # was 200 until day 41 round 5's response guard (middleware.AccountGuard)
+    assert makers, "the search never reached Cinemeta"
+    assert wait_until(lambda: makers[0].ident is not None, timeout=30), "the removal never ended"
+    makers[0].join(30)
     assert made, "the name was made again while the search waited"
     assert _suggest(member(authed), "obsc")["movie"] == [], "before: the new account was offered the old one's search"
 

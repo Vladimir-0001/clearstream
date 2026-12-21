@@ -71,7 +71,7 @@ test("the idle slides reach the shared engine with their certification as the se
   const t = await tv({ library: [film(1)], answers: { "/api/entertainment/idle": { slides } } });
   await t.advance(46000);
   t.ctx.ClearstreamIdle = engine;
-  for (const s of t.document.head.children.filter((n) => n.localName === "script")) if (s.onload) s.onload();
+  for (const s of t.document.head.children.filter((n) => n.localName === "script")) s.emit("load");
   await t.flush();
   assert.equal(made.length, 1);
   assert.deepEqual(made[0].slides.map((s) => s.certification), ["PG", ""], "the engine draws the badge from this, only when set");

@@ -12,5 +12,24 @@
     <Group id="screens" />
     <Label id="toast" translation="[0,1000]" width="1920" horizAlign="center" color="0xE6E6EAFF" font="font:SmallSystemFont" visible="false" />
     <Timer id="toastTimer" duration="4" />
+    <!-- Local nodes keep cold launch independent of Home and the video decoder. -->
+    <Group id="signal" visible="false">
+      <Rectangle width="1920" height="1080" color="0x060609FF" />
+      <Group id="bars" translation="[960,540]">
+        <Rectangle translation="[-115,-87]" width="46" height="174" color="0xFFFAF1FF" />
+        <Rectangle translation="[-69,-87]" width="46" height="174" color="0xF2C476FF" />
+        <Rectangle translation="[-23,-87]" width="46" height="174" color="0x8FD5A4FF" />
+        <Rectangle translation="[23,-87]" width="46" height="174" color="0x88C8EDFF" />
+        <Rectangle translation="[69,-87]" width="46" height="174" color="0xFF887BFF" />
+      </Group>
+      <Poster id="signalMark" uri="pkg:/images/wordmark.png" translation="[550,486]" width="820" height="108" opacity="0" />
+    </Group>
+    <Animation id="intro" duration="1.96" easeFunction="linear">
+      <Vector2DFieldInterpolator fieldToInterp="bars.scale" key="[0,0.07,0.17,0.28,0.42,1]" keyValue="[[0.01,0.02],[1,0.02],[1,1],[1,1],[4,0.025],[4,0.025]]" />
+      <FloatFieldInterpolator fieldToInterp="bars.opacity" key="[0,0.4,0.46,1]" keyValue="[1,1,0,0]" />
+      <FloatFieldInterpolator fieldToInterp="signalMark.opacity" key="[0,0.4,0.56,1]" keyValue="[0,0,1,1]" />
+      <FloatFieldInterpolator fieldToInterp="signal.opacity" key="[0,0.82,1]" keyValue="[1,1,0]" />
+    </Animation>
+    <Timer id="signalEnd" duration="2" />
   </children>
 </component>

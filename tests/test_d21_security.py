@@ -20,7 +20,7 @@ from app.routers import media
 from tests.conftest import ADMIN_PASSWORD
 
 PUBLIC = "https://nas.example.ts.net"
-TV_ADDRESS = "192.168.1.114"  # the Samsung TV
+TV_ADDRESS = "192.168.1.22"  # the Samsung TV
 # pragma: allowlist nextline secret
 MEMBER, MEMBER_PASSWORD = "rowan", "member-password-123"
 PROXY_PORT = 8000  # production's PORT: only the host's HTTPS proxies connect to it
@@ -74,7 +74,7 @@ def link(phone: TestClient, tv: TestClient, *, token: bool = False) -> dict:
 # ----- PT-70: the listener decides, not Host
 
 
-@pytest.mark.parametrize("host", ["nas.local:8002", "nas:8002", "192.168.1.4:8002"])
+@pytest.mark.parametrize("host", ["nas.local:8002", "nas:8002", "192.168.1.12:8002"])
 def test_pt70_the_administrators_password_is_refused_on_the_lan_port_by_any_name(app, host: str) -> None:
     tv = lan_port(app, host)
     resp = tv.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
@@ -115,15 +115,15 @@ def test_pt70_no_administrator_access_on_the_lan_port_by_hostname(app) -> None:
 
 
 def test_pt70_the_samsung_tv_at_its_address_is_unchanged(app) -> None:
-    # http://192.168.1.4:8002: a member's password sign-in and the code sign-in both work there, LAN-only, as on day 20.
-    tv = lan_port(app, "192.168.1.4:8002")
+    # http://192.168.1.12:8002: a member's password sign-in and the code sign-in both work there, LAN-only, as on day 20.
+    tv = lan_port(app, "192.168.1.12:8002")
     resp = tv.post("/api/auth/login", json={"username": MEMBER, "password": MEMBER_PASSWORD})
     assert resp.status_code == 200
     cookie(resp, "cs_session")
     assert tv.get("/api/media").status_code == 200
     phone = phone_signed_in(app)
-    linked = link(phone, lan_port(app, "192.168.1.4:8002"), token=True)
-    bearer = lan_port(app, "192.168.1.4:8002")
+    linked = link(phone, lan_port(app, "192.168.1.12:8002"), token=True)
+    bearer = lan_port(app, "192.168.1.12:8002")
     bearer.headers["Authorization"] = f"Bearer {linked['token']}"
     assert bearer.get("/api/media").status_code == 200
     # And by name: the same TV, the same session.
@@ -135,7 +135,7 @@ def test_pt70_the_samsung_tv_at_its_address_is_unchanged(app) -> None:
 def test_pt70_the_proxy_port_is_never_the_lan_exception(app) -> None:
     # The proxy port is the HTTPS proxies' (published on 127.0.0.1): a LAN address in its Host header makes nothing
     # LAN HTTP there, and the administrator signs in through it as ever.
-    host = TestClient(served(app), base_url=f"http://192.168.1.4:{PROXY_PORT}", client=("192.168.1.9", 50000))
+    host = TestClient(served(app), base_url=f"http://192.168.1.12:{PROXY_PORT}", client=("192.168.1.15", 50000))
     resp = host.post("/api/auth/login", json={"username": MEMBER, "password": MEMBER_PASSWORD})
     assert resp.status_code == 200 and "__Host-cs_session" in resp.headers["set-cookie"]
     with app.state.cs.db.connect() as conn:
@@ -171,10 +171,10 @@ def test_pt70_lan_http_follows_the_listener_tag(settings: Settings) -> None:
     s = settings.model_copy(update={"allow_http_lan_login": True, "direct_allow": ["192.168.1.0/24"]})
     direct, proxy = {serve.LISTENER_KEY: "direct"}, {serve.LISTENER_KEY: "proxy"}
     assert lan_http(_request(direct, "nas.local:8002"), s)
-    assert lan_http(_request(direct, "192.168.1.4:8002"), s)
-    assert not lan_http(_request(proxy, "192.168.1.4:8002"), s)  # the proxy port: never the LAN exception
+    assert lan_http(_request(direct, "192.168.1.12:8002"), s)
+    assert not lan_http(_request(proxy, "192.168.1.12:8002"), s)  # the proxy port: never the LAN exception
     assert not lan_http(_request({}, "nas.local:8002"), s)  # no listener (tests, uvicorn by hand): Host
-    assert lan_http(_request({}, "192.168.1.4:8002"), s)
+    assert lan_http(_request({}, "192.168.1.12:8002"), s)
     off = s.model_copy(update={"allow_http_lan_login": False})
     assert not lan_http(_request(direct, "nas.local:8002"), off)
 

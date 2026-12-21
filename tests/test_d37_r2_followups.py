@@ -72,7 +72,7 @@ def test_an_outside_vpn_keeps_its_own_words_with_the_switch_off(authed: TestClie
     authed.put("/api/admin/access/vpn", json={"provider": "protonvpn", "type": "wireguard", "forward": True,
                                               "fields": {"private_key": WG_A}})
     switched = authed.post("/api/admin/access/vpn/apply", json={"confirm": True})
-    assert switched.status_code == 409 and "set up outside Clearstream" in switched.json()["detail"]
+    assert switched.status_code == 409 and "set up outside Static" in switched.json()["detail"]
     # Desk (early review, minor 1): Test, like Switch, doesn't blame the off switch for an outside VPN.
     fake.answers["access-status"]["live_vpn"] = {"type": "wireguard"}  # its key can't be fingerprinted (switch off)
     card = _vpn(authed)

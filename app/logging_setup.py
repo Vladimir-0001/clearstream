@@ -11,6 +11,7 @@ import os
 import queue
 import re
 import sys
+import threading
 import time
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -326,6 +327,42 @@ def log_file_note() -> str | None:
     return _file_note
 
 
+class ErrorTally(logging.Handler):
+    """Day 39 (docs/OPERATIONS.md "Report a problem"): counts of the server's recent warnings and errors, for the
+    administrator's problem report. Each kind is the logger's module name, the level, the code line that logged it and
+    the exception's class name; never a message, an argument, a path, a name or a title. At most ``limit`` kinds are
+    kept (the least recently seen goes first), so it never grows."""
+
+    def __init__(self, limit: int = 40) -> None:
+        super().__init__(logging.WARNING)
+        self.limit = limit
+        self._kinds: dict[tuple[str, str, str, str], list[float]] = {}
+        self._lock = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        exc = record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else ""
+        key = (record.name, record.levelname, f"{record.module}:{record.lineno}", exc)
+        with self._lock:
+            seen = self._kinds.pop(key, [0, 0.0])
+            seen[0] += 1
+            seen[1] = record.created
+            self._kinds[key] = seen
+            while len(self._kinds) > self.limit:
+                self._kinds.pop(next(iter(self._kinds)))
+
+    def recent(self, window: float = 24 * 3600) -> list[dict[str, Any]]:
+        """The kinds seen in the last ``window`` seconds, newest first."""
+        since = time.time() - window
+        with self._lock:
+            kinds = [(k, list(v)) for k, v in self._kinds.items() if v[1] >= since]
+        return [{"logger": k[0], "level": k[1], "where": k[2], "error": k[3] or None, "count": int(v[0]),
+                 "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(v[1]))}
+                for k, v in sorted(kinds, key=lambda kv: -kv[1][1])]
+
+
+error_tally = ErrorTally()
+
+
 def configure_logging(level: str = "INFO", json_output: bool = True, *, log_file: Path | None = None,
                       file_max_bytes: int = 25 * 1024 * 1024, file_backups: int = 7,
                       file_keep_days: int = FILE_KEEP_DAYS) -> None:
@@ -383,6 +420,7 @@ def configure_logging(level: str = "INFO", json_output: bool = True, *, log_file
         _uvicorn_tap = _FileQueueHandler(_file_queue)
         _uvicorn_tap.setFormatter(PersistedFormatter())
         uvicorn_errors.addHandler(_uvicorn_tap)
+    handlers.append(error_tally)  # day 39: the problem report's counts of recent error kinds
     root.handlers[:] = handlers
     root.setLevel(level.upper())
     # Our middleware emits access logs with request IDs; silence the duplicate uvicorn ones.

@@ -54,6 +54,11 @@ TOKEN_FILE = Path(os.environ.get("CLEARSTREAM_HELPER_TOKEN_FILE", HOME / ".confi
 NODE = os.environ.get("NODE", str(HOME / ".local/bin/node"))
 NOTIFY = HOME / "<private checkout>"
 QBIT_WATCHDOG_STATE = HOME / ".local/state/clearstream/qbit-watchdog"  # deployment/qbit-watchdog's last restart
+# Day 39: the cold-boot self-heal's verdict (deployment/boot-heal, root-run, world-readable; gone after a reboot until
+# its first run, 90 s in). Rule boot-heal-failed. CLEARSTREAM_HELPER_BOOT_HEAL, read at each check, moves it (tests:
+# tests/conftest.py points it away from the host's real one).
+BOOT_HEAL_STATE = Path("/run/clearstream-boot-heal/state.json")
+BOOT_HEAL_STATES = ("fine", "healed", "skipped", "failed")
 
 # The parts, by the names production uses (docs/OPERATIONS.md). Fixed here: a request can't name a container.
 APP, ENGINE, QBIT, GLUETUN = "clearstream-app", "clearstream-engine", "clearstream-qbittorrent", "clearstream-gluetun"
@@ -383,7 +388,7 @@ ACTIONS: dict[str, tuple[str, bool, bool]] = {
     "status": ("checked the parts", False, False),
     "recheck": ("checked every part again", False, False),
     "job-status": ("checked a connector action", False, False),  # params {"job": its id}
-    "restart-app": ("restarted Clearstream", True, True),
+    "restart-app": ("restarted Static", True, True),
     "restart-engine": ("restarted the engine that starts films fast", True, True),
     "restart-downloads": ("restarted downloads", True, True),
     "restart-vpn": ("restarted the VPN and downloads", True, True),
@@ -883,6 +888,17 @@ class Host:
         # Re-review blocker A: only what Docker said. A container it didn't answer for (a timeout, a stall, an error)
         # is "unknown", never "missing": a failed reading must never look like a broken part.
         return {name: found.get(name, {"status": "unknown", "health": None, "since": None}) for name in CONTAINERS}
+
+    def boot_heal(self) -> str | None:
+        """The cold-boot self-heal's last verdict: "fine" | "healed" | "skipped" | "failed"; None while there's none
+        (not installed, not run yet since boot, still running, or unreadable)."""
+        try:
+            path = Path(os.environ.get("CLEARSTREAM_HELPER_BOOT_HEAL") or BOOT_HEAL_STATE)
+            found = json.loads(_read_small(path, 65536))
+        except (OSError, ValueError):
+            return None
+        state = found.get("state") if isinstance(found, dict) else None
+        return state if state in BOOT_HEAL_STATES else None
 
     def tunnel(self) -> dict[str, Any]:
         _, out = self.runner.run(["systemctl", "--user", "show", TUNNEL_UNIT, "-p", "ActiveState", "-p", "LoadState",
@@ -1595,7 +1611,7 @@ class Host:
         rc, _ = self.runner.run(["docker", "start", name], timeout=120)
         if rc != 0:
             return False, f"docker start {name} failed (exit {rc})"
-        return True, (f"started {({APP: 'Clearstream', QBIT: 'downloads', ENGINE: 'fast starts'})[name]} once what it "
+        return True, (f"started {({APP: 'Static', QBIT: 'downloads', ENGINE: 'fast starts'})[name]} once what it "
                       "needed was back")
 
     def refresh_slow_later(self) -> None:
@@ -1925,7 +1941,7 @@ class Helper:
             self.host._snapshot = None
             log(f"{action}: {why}")
             # The owner hears of every press too, so restarts nobody pressed (a compromised app) can't go unnoticed.
-            self.host.runner.notify(f"Clearstream: {ACTIONS[action][0]} (Fix it)",
+            self.host.runner.notify(f"Static: {ACTIONS[action][0]} (Fix it)",
                                     f"Settings → Health {ACTIONS[action][0]}: {why}.")
             return {"ok": ok, "accepted": True, "words": ACTIONS[action][0], "why": why}
         finally:
@@ -2084,6 +2100,18 @@ def _vpn_tunnel_new_s(r: Reading) -> float | None:
     return r.host.clock() - last
 
 
+def _bitmagnet(r: Reading) -> str | None:
+    """Day 39: "running" (both containers) | "down" (either isn't) | "absent" (neither exists: not set up here, or
+    removed on purpose). None while Docker didn't answer for either."""
+    found = r.get("containers")
+    db, app = found[BITMAGNET_DB]["status"], found[BITMAGNET]["status"]
+    if "unknown" in (db, app):
+        return None
+    if db == app == "missing":
+        return "absent"
+    return "running" if db == app == "running" else "down"
+
+
 def _qbit_orphaned(r: Reading) -> bool | None:
     """qBittorrent started before the Gluetun that runs now: it kept the old container's network namespace, which has
     no network at all (deployment/qbit-watchdog, day 31). None while either start time is unknown."""
@@ -2112,6 +2140,9 @@ SIGNALS: dict[str, Callable[[Reading, dict[str, Any]], Any]] = {
     "qbit_up_s": lambda r, c: None if _running_since(r, QBIT) is None else r.host.clock() - _running_since(r, QBIT),
     "vpn_tunnel_new_s": lambda r, c: _vpn_tunnel_new_s(r),
     "qbit_orphaned": lambda r, c: _qbit_orphaned(r),
+    # Day 39: the cold-boot self-heal (deployment/boot-heal) and Bitmagnet's two containers
+    "boot_heal": lambda r, c: r.get("boot_heal"),
+    "bitmagnet": lambda r, c: _bitmagnet(r),
 }
 GUARDS: dict[str, Callable[[Reading], bool]] = {
     # Stopped on purpose, or failed (systemd's Restart=on-failure has it): not the watchdog's to start.

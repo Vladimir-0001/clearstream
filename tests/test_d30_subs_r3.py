@@ -212,7 +212,8 @@ def test_the_sweep_fits_a_found_subtitle_once_even_one_found_before_today(
     (where / "en.srt").write_bytes(_srt([(1, 2)]))
     fitted: list[Path] = []
 
-    def align(path_: Path, srt: Path, facts: Any = None, stop: Any = None) -> dict[str, Any]:
+    def align(path_: Path, srt: Path, facts: Any = None, stop: Any = None,
+              expected: Any = None) -> dict[str, Any]:
         fitted.append(srt)
         return subsync.note(srt, status="aligned", a=1.0, b=0.0, fitted_at=time.time())
 
@@ -418,7 +419,8 @@ def test_a_failing_fit_is_recorded_and_the_pass_goes_on(authed: TestClient, medi
         folders.append(where)
     tried: list[Path] = []
 
-    def align(path: Path, srt: Path, facts: Any = None, stop: Any = None) -> dict[str, Any]:
+    def align(path: Path, srt: Path, facts: Any = None, stop: Any = None,
+              expected: Any = None) -> dict[str, Any]:
         tried.append(srt)
         if len(tried) == 1:
             raise ValueError("negative shift count")

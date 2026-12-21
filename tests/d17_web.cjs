@@ -137,6 +137,7 @@ function sheetPage({ title, local, downloads = [], display = () => ({ title: tit
   vm.runInContext(`const responses = new Map(); let sessionGeneration = 0; const warmed = new Map(); const warmedPlayback = new Map();
     const state = { admin: false, titleSeq: 0, username: 'ana', tracked: new Map() };
     ${between('const savedKey = ', '// Public release searches are expensive')}
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('const epShort = ', '\n')}
     ${between('function fmtClock(', 'function sheetFor(')}
     ${between('const DAY_FORMAT = ', '\n}\n')}\n}
@@ -390,7 +391,7 @@ function continueRow() {
     libraryCard: () => { const c = new Node('button', { class: 'card' }); c.append(new Node('span', { class: 'card-meta' })); return c; },
     nextUpCard: () => new Node('button', { class: 'card' }),
     cardMenu: () => ({ more: new Node('button'), close() {} }),
-    api: async () => {}, toast() {}, document: { activeElement: null },
+    api: async () => {}, toast() {}, document: { activeElement: null }, sessionGeneration: 1, asAccount: () => () => true, // Day 41 r4 + day 32 r5
     setTimeout: (fn, ms) => { timers.push({ fn, due: clock + ms }); return timers.length; },
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
   });

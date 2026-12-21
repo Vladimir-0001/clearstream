@@ -69,7 +69,7 @@ test('the sheet header and Availability read one count', () => {
   assert.deepEqual({ ...ctx.libraryEpisodes({ local, partial: true, summary: null }) }, { episodes: 26, specials: 1 });
   // Day 28 round 2 (docs/UI.md): the count is said in one place now, the sheet header while downloads are checked;
   // Availability no longer repeats it ("125 episodes ready").
-  assert.equal(source.match(/const onDisk = libraryEpisodes\(sheet\.avail\)/g)?.length, 1);
-  assert.doesNotMatch(source, /`\$\{episodeCount\(onDisk\.episodes, onDisk\.specials\)\} ready`/);
-  assert.match(source, /`\$\{episodeCount\(onDisk\.episodes, onDisk\.specials\)\} in your library`/);
+  assert.equal(source.match(/const { episodes, specials } = libraryEpisodes\(sheet\.avail\)/g)?.length, 1);
+  assert.doesNotMatch(source, /`\$\{episodeCount\(episodes, specials\)\} ready`/);
+  assert.match(source, /`\$\{episodeCount\(episodes, specials\)\} in your library`/);
 });

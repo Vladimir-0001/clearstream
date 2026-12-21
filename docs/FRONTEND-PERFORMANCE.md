@@ -1304,7 +1304,7 @@ whenever the package was importable; production's image never had it, so every b
   `"v-gzip"`, `"v"`) and 304s as `/static/`. The gzip middleware sees `Content-Encoding` and passes it through, so it no
   longer gzips 350 KB of hls.js on each TV load. A plain body leaves `Vary` to the middleware (it adds its own; two
   were sent on day 18 for `/sw.js`). Fonts are sent as they are.
-- **What the TVs get:** the LG and Samsung TVs open `http://192.168.1.4:8002/tv/` (docs/OPERATIONS.md "Direct LAN
+- **What the TVs get:** the LG and Samsung TVs open `http://192.168.1.12:8002/tv/` (docs/OPERATIONS.md "Direct LAN
   sign-in"). Chromium offers `br` only on secure origins, so on that plain-HTTP port they keep getting gzip; a TV or
   phone on the https address gets Brotli. Nothing to change for that: gzip is still stored for every file.
 
@@ -2124,3 +2124,98 @@ app.js back to the #508 payback mark, 169,163 served; styles.css under its pre-#
       `[]`). Run on #557's sheet_browser.js: C4–C6 pass 10/10. With a `close()` that throws on any leftover error,
       C1–C7 pass 5/5. "No dialog" is checked as no `dialog[open]`: the dialog closes at once, but its element only
       goes on its `close` event a task later, which had made C4 flaky under load.
+
+## Day 41: lean (2026-12-14)
+
+#626 (the exit toast "Saved on this device", nine rounds) added 1,306 B to app.js's served gzip. The lead accepted it
+on the condition that the bytes came back through the stripper, without touching app.js's source. #637 tried to do
+that by joining lines. **Review cut line-joining after three rounds on the same bug class**, so #637 ships the
+stripper's hardening and the checks it grew, and it claws back nothing. The 1,306 B are still owed.
+
+**Why line-joining was cut.** r1 joined the line after `{`, `(`, `[` or `,` in served JS (app.js 11,954 → 8,902
+lines, −1,289 B gzip). Each line join leans on the lexer knowing where a statement ends, and the lexer doesn't follow
+automatic semicolon insertion (ASI). Every review round found another place where it read a regex as division and
+then rewrote text inside a template or string, with no `Unsure`:
+- r2: after `for await (...)`.
+- r3: after `let x`, `var x`, `debugger`, `export let x`, `import 'm'`.
+- r4: after `break`, `continue` or `let x` when the line break was U+2028 or U+2029 inside a block comment
+  (`for (;;) { break/*\u2028*//[//]/; ...` was served as `for(;;){break /[}`).
+
+Each fix listed more cases, and the class stayed open, so the desk's rule applied: the join comes out, and smaller code
+is the point.
+
+r5 dropped two r4 guards along with the join, and review blocked it on both (r6 puts them back, no new parsing):
+- P1-a: `yield` and `await` are names in a classic script, so `var await = 4; await⏎/ "file:///tmp".length;` divides.
+  r5 read a regex and served `await\n/ "file:/`, the rest gone as a `//` comment.
+- P1-b: `for await (const x of xs) /a + b/.test(x);` on one line. r5 read the `/` after the header's `)` as division
+  and served `/a+b/`; `/[//]/` came out unparseable.
+
+**The rule for this file from here on:** if the stripper can't be sure, it raises `Unsure` and the file is served
+unstripped. A few bytes lost is fine; changed code is not.
+
+**What ships (r6).**
+- **`app/strip.py`:**
+  - U+2028 and U+2029 end a line for JS as LF does, so the stripper treats them as line breaks too. They count in
+    code and they end a `//` comment, and a block comment holding any line terminator becomes one newline. CR is
+    never lexed: `strip` serves a file containing one as written, as before.
+  - A line that starts with a `/` the lexer would read as division raises `Unsure`, and the file is served as
+    written. Whether JS reads division or a regex there depends on whether the line above can go on, which is ASI's
+    call. One rule replaces the r3/r4 lists, so `break`, `continue`, `let x`, `import 'm'`, `for await (...)`,
+    `yield` and `await` at a line's start are all covered.
+  - A `/` right after `yield` or `await` (not a property name) raises `Unsure` (r4's guard, restored for r5's P1-a).
+  - A `/` right after the `)` of a `(` that follows `await` raises `Unsure` (r5's P1-b). That `)` may close
+    `for await (...)`, which a regex follows, or `await (x)`, which a `/` divides; the lexer doesn't tell them apart.
+  - The base before #637 had this bug with LF too (`for(;;){break\n/[\nb}`). No served file triggered it.
+  - The day-29 closer join (a line holding only `}`, `)` or `]` joins the line above) and the day-27 space removal
+    are unchanged.
+- **`app/assets.py` `STATIC_NAMES` (r2, P1-b):** the list of files `Assets` strips is module-level, and
+  `strip23.test.js` reads it with Python's `ast`. The acorn proof therefore covers every stripped JS file: the 13 web
+  modules, sw.js and the two TV scripts. 11 of those modules were missing before.
+- **Raw rows for files sent as written (r2, P2):** `/static/` files outside `STATIC_NAMES` go through
+  `StaticFiles` unstripped and uncompressed, and `AppGZipMiddleware` skips `/static/`. The eleven rows that priced
+  them as served gzip/Brotli now count raw bytes, at raw + 50 B. Those files are poster-glow, rating-card, binge,
+  smart, health, report, dayone, free, idle.js, idle.css and quickplay. `test_perf_budget.py` checks that every
+  `app/static` row is measured the way the server sends that file.
+
+**Bytes.** All 16 stripped JS files and both CSS files serve byte-identical to the base stripper, with no `Unsure`.
+The merged tree (default 6e7e8aee, #634) measures:
+- app.js: **171,058 gzip / 142,879 Brotli**.
+- TV app.js: 39,771 / 35,810.
+- TV core.js: 20,894 / 19,429.
+
+The line-join rows are gone, and three rows with more than 50 B of room sit at measured + 50: app.js 171,108 /
+142,929 and TV app.js gzip 39,821.
+
+**Tests.**
+- `tests/test_d41_lean.py` covers:
+  - The desk's repro with LF, U+2028 and U+2029 after `break`, `continue` and `let x`. The line break sits in a
+    block comment, bare, or ending a `//` comment, and a backtick payload follows. Every case is served as written.
+  - Every terminator stays a line break, including `return⏎a`.
+  - `-->` after any terminator raises `Unsure`.
+  - Only the day-29 joins remain.
+  - Line-leading division and regex cases are served as written.
+  - r5's P1s: `await`/`yield` as names before `/ "file:///tmp".length`, on one line and after LF, U+2028 and
+    U+2029, and `for await (...)` before `/a + b/` or `/[//]/` on one line. They fail on r5 and pass on r6.
+  - Slashes that are certain still strip: a `/` ending a line, a regex after `)` or `=`, `o.continue / 2`, and
+    `(await g()) / 2`.
+  - On r4, the U+2028/U+2029 cases fail with the wrong output (the desk's `for(;;){break /[b}`). On the base, the
+    LF cases fail too.
+- `apps/tv-web/tests/strip23.test.js` is acorn's proof:
+  - Every token of every stripped file stays, values included (a template's cooked text, a regex's body and flags).
+    Only the day-29 closer join may remove a line break.
+  - A generated corpus covers 97 statement ends × 11 next lines that start with `/` and hold a backtick, a quote or
+    `//`, four of which also parse as division (r6 adds `/ "file:///tmp".length;`). The ends include bare control headers (`if (a)`, `while (a)`,
+    `for (;;)`, `for (... of ...)`, `with (o)`, `for await (...)`) and the desk's U+2028/U+2029/LF comment and bare
+    breaks, and r5's P1s (`var await = 4; await` and `yield` across each terminator and on one line, and a
+    same-line `for await (...)`). 789 cases parse, and 132 of them are stripped. Each must tokenize exactly as the source or be served as
+    written.
+  - On r4 the corpus fails: acorn rejects `for(;;){break /[}` and its kin. On r5 it fails on the P1 cases
+    (`var await=4;await\n/ "file:/`, `for await(const y of z) /[`).
+- `test_d23_strip.py`, `test_d27_lean.py` and `test_d29_lean.py` are back to the base's pinned strings.
+
+**Limits and follow-ups.**
+- #626's 1,306 B claw-back is still owed. It needs a source-side trim or a stripper change that doesn't depend on
+  ASI.
+- A file with a line starting with a dividing `/` is served unstripped. None of the served files has one today.
+- Serve the raw lazy files through `Assets` so they are stripped and compressed too.
+- The `perf-budget.py` substitution gap stays in the backlog.

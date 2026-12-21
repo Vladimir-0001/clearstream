@@ -378,6 +378,7 @@ function apiCtx(responses, prompt) {
   const response = (status, body, headers = {}) => ({ status, ok: status < 400, headers: { get: (k) => headers[k] ?? null }, json: async () => body });
   const ctx = vm.createContext({
     state: { csrf: 't' }, console: { warn() {} }, JSON, DOMException, HOME_WRITES: /^$/, forgetHome() {}, takePrefetch: () => null,
+    sessionGeneration: 1, // day 41 r4: api() keeps each request to its session
     showAuth() {}, reauthPrompt: async () => { calls.push('prompt'); return prompt; },
     fetch: async (path, init) => { calls.push(`${init.method} ${path}`); const [s, b, h] = responses.shift(); return response(s, b, h); },
   });

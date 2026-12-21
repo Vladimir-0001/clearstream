@@ -19,7 +19,13 @@ class El {
   get className() { return this.attrs.class ?? ''; }
   set textContent(v) { this.nodes = [String(v)]; }
   get textContent() { return this.nodes.map((n) => (typeof n === 'string' ? n : n.textContent)).join(''); }
-  append(...cs) { for (const c of cs) if (c != null) this.nodes.push(c); }
+  append(...cs) { for (const c of cs) if (c != null) { this.nodes.push(c); if (c instanceof El) c.parentNode = this; } }
+  replaceWith(next) {
+    const siblings = this.parentNode.nodes;
+    siblings.splice(siblings.indexOf(this), 1, next);
+    next.parentNode = this.parentNode;
+    this.parentNode = null;
+  }
   replaceChildren(...cs) { this.nodes = []; this.append(...cs); }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   fire(type, extra = {}) { for (const fn of this.listeners[type] ?? []) fn({ target: this, currentTarget: this, ...extra }); }
@@ -36,25 +42,56 @@ function page() {
     ${part('function h(', '// Icons come from')}
     ${part('const ART_WIDTHS', 'const WIDE_CARD_SIZES')}
     const WIDE_CARD_SIZES = "(max-width: 600px) 75vw, 340px";
-    const icon = () => new Node("svg"), hueFor = () => 1, TYPE_ICON = {};
+    const icon = (name) => h("svg", { name }), hueFor = () => 1, TYPE_ICON = {};
     ${part('function posterEl(', 'function rating(')}
-    this.h = h; this.artAttrs = artAttrs; this.posterEl = posterEl;`, ctx);
+    this.h = h; this.artAttrs = artAttrs; this.artSrc = artSrc; this.posterEl = posterEl;`, ctx);
   return ctx;
 }
 
 const POSTER = 'https://images.metahub.space/poster/small/tt0133093/img';
 const at = (u, w) => `/api/entertainment/art?u=${encodeURIComponent(u)}&w=${w}`;
 
-test('a poster card and h()\'s plain pictures load direct, as before (round 4: strictly not slower)', () => {
-  // Guard: round 3 sent every picture h() made through the NAS, and a cold Home's 2nd load lost ~300 ms on the hero
-  // (docs/ARTWORK.md "Measured"). The lead: posters and small pictures stay direct until the NAS path is measured on
-  // HTTP/2 (ROADMAP, day 30).
-  const { h, posterEl } = page();
+test('a poster card and an episode picture come through the NAS; h() leaves a src as it is', () => {
+  // Day 38 (the owner: the screens talk to the LAN only; docs/ARTWORK.md "Day 38"): round 4 kept posters direct after
+  // a cold Home's 2nd load lost ~300 ms when h() rewrote every picture. A miss is now streamed through, not a 307 hop,
+  // and the cold Home was measured again before this (the table under "Day 38").
+  const { h, posterEl, artSrc } = page();
   const img = posterEl('The Matrix', POSTER, 'movie').find((n) => n.tag === 'img');
-  assert.equal(img.getAttribute('src'), POSTER);
+  assert.equal(img.getAttribute('src'), at(POSTER, 1280));
+  assert.equal(artSrc('https://image.tmdb.org/t/p/w300/s1e1.jpg'), at('https://image.tmdb.org/t/p/w300/s1e1.jpg', 1280));
+  assert.equal(artSrc('https://image.tmdb.org/t/p/w1280/b.jpg', 480), at('https://image.tmdb.org/t/p/w1280/b.jpg', 480));
+  for (const url of ['/api/media/3/thumbnail?v=1', null, undefined]) assert.equal(artSrc(url), url, String(url));
   for (const url of ['https://image.tmdb.org/t/p/w300/s1e1.jpg', '/api/media/3/thumbnail?v=1']) {
     assert.equal(h('img', { src: url }).getAttribute('src'), url, url);
   }
+  assert.match(source, /: artSrc\(ep\.still\);/, 'an episode without a file of ours');
+});
+
+test('the rendered continuity card falls back from NAS backdrop to file poster, frame and film icon', () => {
+  const ctx = page();
+  ctx.resumeLeft = () => '15 min left';
+  vm.runInContext(part('function continuitySurface(', 'async function loadContinue('), ctx);
+  const backdrop = 'https://image.tmdb.org/t/p/w1280/resume.jpg';
+  const card = ctx.continuitySurface({
+    media: { id: 901, kind: 'video', has_poster: true, mtime: 1796680000 },
+    display: { title: 'Resume Film', backdrop }, position: 300, duration: 1200,
+  });
+  const thumb = card.find((n) => n.className === 'continuity-thumb');
+  const picture = () => thumb.find((n) => n.tag === 'img');
+  const first = picture();
+  assert.equal(first.getAttribute('src'), at(backdrop, 1280));
+  assert.equal(first.getAttribute('sizes'), '128px');
+  assert.deepEqual(first.getAttribute('srcset').split(/,\s*/), [480, 828, 1280, 1920].map((w) => at(backdrop, w) + ' ' + w + 'w'));
+  first.fire('error');
+  for (const src of ['/api/media/901/poster', '/api/media/901/thumbnail?v=1796680000']) {
+    const img = picture();
+    assert.equal(img.getAttribute('src'), src);
+    assert.equal(img.getAttribute('srcset'), null);
+    img.fire('error');
+  }
+  assert.equal(picture(), undefined);
+  assert.equal(thumb.find((n) => n.tag === 'svg').getAttribute('name'), 'film');
+  assert.equal(thumb.find((n) => n.className === 'resume-bar').nodes[0].style.width, '25%');
 });
 
 test('backdrops and logos come through the NAS: any outside picture artAttrs gets, Fanart.tv\'s too', () => {
@@ -66,22 +103,39 @@ test('backdrops and logos come through the NAS: any outside picture artAttrs get
   assert.deepEqual({ ...artAttrs('/api/media/3/thumbnail?v=1', '100vw') }, { src: '/api/media/3/thumbnail?v=1' });
 });
 
-test('the press\'s waiting picture, also the video\'s poster, comes from the NAS', () => {
-  const open = part('async function openPlayer(', '// The start\'s retry budget');
-  assert.match(open, /if \(\/\^https\?:\/i\.test\(art\)\) art = `\/api\/entertainment\/art\?u=\$\{encodeURIComponent\(art\)\}&w=1280`;/);
+test('Play keeps the sheet image even while pending and uses NAS URLs without a matching sheet', async () => {
+  const ctx = page();
+  const selected = 'https://clearstream.test' + at(POSTER, 828);
+  const image = { nodeType: 1, dataset: { src: POSTER }, currentSrc: selected };
+  const sheet = { title: { backdrop: POSTER }, avail: {} };
+  Object.assign(ctx, {
+    state: {}, primeVideo() {}, localFor: () => null,
+    $: selector => selector === '.title-art, .prep-art' ? image : null,
+    downloadFor: () => ({ stream: { ready: true, media: { id: 1 } } }),
+    openPlayer: (media, opener, series, options) => options.art,
+  });
+  vm.runInContext(part('async function pressPlay(', 'function renderTitle('), ctx);
+  assert.equal(await ctx.pressPlay(sheet), image);
+  image.currentSrc = '';
+  assert.equal(await ctx.pressPlay(sheet), image);
+  image.currentSrc = selected;
+  sheet.title = { poster: POSTER + '/next' };
+  assert.equal(await ctx.pressPlay(sheet), at(sheet.title.poster, 1280));
+  sheet.title = { backdrop: '/art/local.jpg' };
+  assert.equal(await ctx.pressPlay(sheet), '/art/local.jpg');
 });
 
 test('the title page shows the logo over the name, which stays the heading\'s text for a reader and if the logo fails', () => {
   const header = part('h("h2", { id: "title-dialog-heading" }', 'metaLine(title)');
   // Day 33: through logoArt, a box that holds the name from the first frame (tests/d33_title_logos.cjs, tests/d30_area9.cjs).
   assert.match(header, /title\.logo \? logoArt\("title-logo", title\.logo, title\.title\) : title\.title/);
-  assert.match(source, /const logoArt = \(cls, logo, name\) => \{\n  const img = h\("img", \{ alt: "", src: artAttrs\(logo\)\.src \}\)/);
+  assert.match(source, /const logoArt = \(cls, logo, name\) => \{\n  const img = h\("img", \{ alt: "", crossorigin: "anonymous", src: artAttrs\(logo\)\.src \}\)/); // Day 38: crossorigin, to measure a dark logo
   // The sticky bar takes the heading's text: the name is in it whether or not the logo has loaded.
   assert.match(source, /\$\("#title-bar-title"\)\.textContent = heading\.textContent;/);
 });
 
-test('an episode without a file of ours shows TMDB\'s picture of it', () => {
-  assert.match(source, /const thumbUrl = have \? `\/api\/media\/\$\{have\.media\.id\}\/thumbnail\?v=\$\{encodeURIComponent\(have\.media\.mtime\)\}` : ep\.still;/);
+test('an episode without a file of ours shows TMDB\'s picture of it, through the NAS (day 38)', () => {
+  assert.match(source, /const thumbUrl = have \? `\/api\/media\/\$\{have\.media\.id\}\/thumbnail\?v=\$\{encodeURIComponent\(have\.media\.mtime\)\}` : artSrc\(ep\.still\);/);
 });
 
 test('only the administrator loads Connectors; a member\'s page never asks for it', () => {

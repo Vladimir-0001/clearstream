@@ -48,7 +48,7 @@ from app.middleware import direct_port, lan_http
 from app.paths import RangeNotSatisfiable, UnsafePathError, parse_range, safe_join
 from app.qbit import ACCOUNT, QbitError, QbitUnavailable
 from app.ratelimit import RateLimiter
-from app.security import MEMBER_VIEW
+from app.security import MEMBER_VIEW, display_client
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 log = logging.getLogger(__name__)
@@ -301,9 +301,14 @@ def _root_answers(root: Path) -> bool:
     except OSError:
         return False
 
-def _resolve(state: StateDep, media_id: int, *, poster: bool = False) -> tuple[Path, dict[str, object]]:
+def _resolve(state: StateDep, media_id: int, *, poster: bool = False, scan: bool = False,
+             ) -> tuple[Path, dict[str, object]]:
+    """``scan``: the row also carries ``scan_status``/``scan_result``, Library health's current bad verdict, if any
+    (``health.SCAN_JOIN``, day 42 follow-up), read in the same query."""
     with state.db.connect() as conn:
-        row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        row = conn.execute(
+            f"SELECT m.*, h.status AS scan_status, h.result AS scan_result FROM media m {health.SCAN_JOIN} "  # noqa: S608
+            "WHERE m.id = ?" if scan else "SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found")
     r = dict(row)
@@ -1020,6 +1025,18 @@ async def _catalog_title(state: StateDep, named: dict[str, Any]) -> Any:
         return None
 
 
+def next_regular(title: Any, current: tuple[int, int],
+                 local: Iterable[tuple[int, int]]) -> tuple[tuple[int, int] | None, Any]:
+    """The next regular episode for Continue and library review. The catalog can name a missing episode."""
+    if title is not None and title.episodes:
+        episode = min((e for e in title.episodes
+                       if e.season > 0 and e.episode > 0 and (e.season, e.episode) > current),
+                      key=lambda e: (e.season, e.episode), default=None)
+        return ((episode.season, episode.episode), episode) if episode else (None, None)
+    # display.episodes_after and the review supply local files in watch order.
+    return next((pair for pair in local if pair[0] > 0 and pair > current), None), None
+
+
 async def _next_status(state: StateDep, named: dict[str, Any], after: list[tuple[dict[str, Any], int, list[int]]],
                        unfinished: set[int], title: Any, torrents: list[dict[str, Any]],
                        username: str, unfetched: Collection[int] = ()) -> dict[str, object] | None:
@@ -1030,7 +1047,8 @@ async def _next_status(state: StateDep, named: dict[str, Any], after: list[tuple
     - "ready": a library file of it has finished (``media_id``);
     - "downloading": a library file of it is still coming (``media_id``: the first copy this account may play now,
       PT-13's rule, ``_hidden_from``; else None. Day 16, D16b-2), or, catalog shows only, a download matches it with
-      no file indexed yet (``media_id`` None). ``progress``: 0-1, the file's own in a pack (qBittorrent's file list),
+      no file indexed yet (``media_id`` None), except a visible abandoned zero-byte start.
+      ``progress``: 0-1, the file's own in a pack (qBittorrent's file list),
       else the download's;
     - "missing" (aired, nowhere on the NAS), "upcoming" (airs later: ``released``) or "unknown" (no air date), as the
       title page's episode list (``library.episode_inventory``).
@@ -1045,17 +1063,8 @@ async def _next_status(state: StateDep, named: dict[str, Any], after: list[tuple
     season, last = named.get("season"), named.get("episode")
     if not season or last is None:
         return None
-    episode = None
-    if title is not None and title.episodes:
-        episode = min((e for e in title.episodes
-                       if e.season > 0 and e.episode > 0 and (e.season, e.episode) > (season, last)),
-                      key=lambda e: (e.season, e.episode), default=None)
-        if episode is None:
-            return None  # the catalog's last episode: nothing is coming
-        wanted = (episode.season, episode.episode)
-    elif after:
-        wanted = (after[0][1], after[0][2][0])
-    else:
+    wanted, episode = next_regular(title, (season, last), ((s, eps[0]) for _, s, eps in after))
+    if wanted is None:
         return None
     status: dict[str, object] = {"season": wanted[0], "episode": wanted[1], "title": episode.title if episode else "",
                                  "state": "unknown", "media_id": None, "progress": None,
@@ -1084,13 +1093,27 @@ async def _next_status(state: StateDep, named: dict[str, Any], after: list[tuple
         return status | {"state": "downloading", "media_id": int(mine["id"]) if mine is not None else None,
                          "progress": await download_progress(state, str(shown["rel_path"]), torrents)}
     if episode is not None:
+        from app.routers.torrents import _shown, downloads_view
+        from app.watch import wait_facts
+
         target = target_for(title)
+        view = None
         for raw in torrents:
             if float(raw.get("progress", 0) or 0) >= 1:
                 continue
             match = match_release(str(raw.get("name", "")), target, strict=False)
             if isinstance(match, Match) and ((wanted[0] in match.seasons and wanted[1] in match.episodes)
                                              if match.episodes else (not match.seasons or wanted[0] in match.seasons)):
+                # A fileless request can suppress the entire countdown. Ignore only the viewer's
+                # visible, empty dead starts. Another transfer can still win, then the air date decides.
+                facts = wait_facts(raw)
+                if (username and facts["stage"] in {"metadata", "stalled"} and facts["stuck"]
+                        and facts["age"] and not facts["connected"] and not raw.get("downloaded")
+                        and not raw.get("progress") and not raw.get("dlspeed")):
+                    if view is None:
+                        view = await asyncio.to_thread(downloads_view, state)
+                    if _shown(view, username, state.auth.is_admin(username), str(raw.get("hash", "")).lower(), False):
+                        continue
                 return status | {"state": "downloading", "progress": round(float(raw.get("progress", 0) or 0), 3)}
         aired = released_episode(episode)
         return status | {"state": "upcoming" if aired is False else "missing" if aired else "unknown"}
@@ -1163,7 +1186,8 @@ def _subtitle_listing(state: StateDep, path: Path, row: dict[str, object], kept:
     def keep(raw: dict[str, object]) -> None:
         kept.append(transcode.keep_subtitle_streams(path, stamp, mime, state.db, raw))
 
-    return subtitles.tracks(path, stored, stamp, keep, media_root=_media_root(state, row), probe_ok=probe_ok)
+    return subtitles.tracks(path, stored, stamp, keep, media_root=_media_root(state, row), probe_ok=probe_ok,
+                            db=state.db, media_id=int(row["id"]))
 
 
 def _media_root(state: StateDep, row: dict[str, object]) -> Path:
@@ -1241,7 +1265,9 @@ async def _subtitle_list_verified(media_id: int, state: StateDep
     for streams in kept:  # the in-memory plans change only on the loop, where probe() changes them too
         transcode.remember_subtitle_streams(path, (int(row["size"]), float(row["mtime"])), str(row["mime"]), streams)
     probed = bool(probe_ok and probe_ok[0])
-    if probed:
+    # A movie replaced with size and mtime preserved must not inherit a
+    # positive verdict from this path-only memo. Recheck its file identities.
+    if probed and not any(t.get("timing_unverified") is False for t in found):
         if len(_subtitle_tracks) > 1024:
             _subtitle_tracks.clear()
         _subtitle_tracks[key] = (time.monotonic() + SUBTITLE_TRACKS_TTL, found)
@@ -1321,10 +1347,23 @@ async def subtitle_file(media_id: int, track: str, request: Request, state: Stat
     # mark follows the header, so only the start is looked at (a whole track can be megabytes).
     partial = subtitles.PARTIAL_NOTE in body[:64].lstrip(b"\xef\xbb\xbf")
     pressed = request.path_params.get("track") == FIND_TRACK
-    cache = "no-store" if partial or pressed else "private, max-age=3600"
+    # The idle speech fit can replace a found track at the same URL. The disk cache keys on its mtime.
+    cache = "no-store" if partial or pressed or track.startswith("f") else "private, max-age=3600"
     headers = {"Cache-Control": cache}
     if pressed:  # day 38: the player swaps the press for the found track, so the menu and the show remember English
         headers["X-Subtitle-Track"] = track
+        # The first cue can precede the refreshed menu. Use the same verdict.
+        try:
+            listing = await _subtitle_list(media_id, state)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_503_SERVICE_UNAVAILABLE:
+                raise
+            # A busy probe queue cannot invalidate the cues already prepared.
+            listing = []
+        warning = next((t.get("warning") for t in listing if t["id"] == track),
+                       f"Subtitles {subtitles.OUT_OF_SYNC}.")
+        if warning:
+            headers["X-Subtitle-Warning"] = str(warning)
     if track.startswith("f") and not ahead and at is not None:
         _schedule_find_ahead(state, media_id)  # day 38: binge-ahead, the next episode's found subtitles too
     return Response(body, media_type="text/vtt; charset=utf-8", headers=headers)
@@ -1404,9 +1443,11 @@ async def _find_track(media_id: int, request: Request, state: StateDep, session:
     from app import health, subfinder
     from app.routers.health import _nothing_found, _title
 
+    began = time.time()  # A later pick (including Off) wins even if Find finishes last.
+
     admin = administers(request, session, state)
     if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Get subtitles from Clearstream itself")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Get subtitles from Static itself")
     if not pressed:  # round 4 (the desk's BLOCKER): a warm-ahead (``ahead``) or a fetch with no playhead isn't a press
         raise HTTPException(status.HTTP_409_CONFLICT, "Get subtitles runs only when picked")
     if not admin:
@@ -1449,7 +1490,8 @@ async def _find_track(media_id: int, request: Request, state: StateDep, session:
     from app.routers.playback import keep_tracks
 
     await asyncio.to_thread(keep_tracks, state.db, session.username, media_id, None,
-                            json.dumps({"id": f"f{pick}", "language": pick, "forced": False}))
+                            json.dumps({"id": f"f{pick}", "language": pick, "forced": False}),
+                            owner=(session.username == state.settings.admin_username, session.generation), before=began)
     return f"f{pick}"
 
 
@@ -2019,6 +2061,7 @@ ARRIVING_KEEP_S = 60.0  # looks kept per torrent; past this with no older look, 
 MOTION_LIST_WAIT = 1.0  # seconds playback-info waits for qBittorrent's torrent list, for `speed` only
 # Day 31 P0: said of a finished copy that can't be read once a press has listed it in Library health (report_played)
 UNPLAYABLE_LISTED = " It’s now listed in Library health, so it can be replaced."
+UNPLAYABLE_KNOWN = " It’s listed in Library health, so it can be replaced."  # day 42: its scan (health.scan_cant_start)
 INDEX_WAIT = 0.5  # day 29 P0: seconds playback-info waits for a direct MP4's index size (`index_bytes`)
 INDEX_BOXES = 16  # top-level boxes walked for it (a QuickTime file can have a few before its moov)
 
@@ -2101,7 +2144,8 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
     also says ``copy_refused`` (day 6): the ``copy_refused`` marks in force (``transcode.refused_marks``: when, whether
     for everyone, how many accounts' own), or None, for the title page's "Copy again for Apple"; the plan's own mark
     field is nobody else's business and is left out."""
-    path, row = await asyncio.to_thread(_resolve, state, media_id)
+    path, row = await asyncio.to_thread(_resolve, state, media_id, scan=True)
+    scanned = health.scan_cant_start(row.pop("scan_status"), row.pop("scan_result"))  # type: ignore[arg-type]
     mime = str(row["mime"])
     if not transcode.available():
         if mime in NEVER_DIRECT:  # the #543 review's nit 4: "direct" would hand the browser bytes it can't play
@@ -2138,7 +2182,7 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
                                     headers={"Retry-After": str(QBIT_SLOW_RETRY)}) from None
         else:
             unknown = True  # the map as last read: what's arriving now isn't known
-        ready = await asyncio.to_thread(partial.readiness, pf, pieces)
+        ready = await asyncio.to_thread(partial.readiness, pf, pieces, full_cache=True)
         if not ready["ready"]:
             # Day 27: a player that can't start until the start arrives. Review M1: only a player's ask says so
             # (``play``); Android's prefetch asks this of the first Continue watching card with no press.
@@ -2156,6 +2200,16 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
         except (QbitError, asyncio.TimeoutError):
             listed = None  # the speed isn't known; the answer is still the answer
         motion = _download_motion(state, pf, pieces, listed)
+    if scanned and pf is None and not unknown and row["kind"] == "video":
+        # Day 42 (docs/STREAMING.md "Day 42: Play from the Library card"): a copy Library health's current scan says
+        # has nothing to start (health.scan_cant_start: unreadable, empty, no picture, or stopping within 2 s), with
+        # no download writing it, is answered as one, from any Play: the Library show card opened the player on a
+        # never-fetched file whose first second probes fine, and it sat at 0:00 until "This copy ends early". The web
+        # player fetches a fresh copy (freshCopy), as the title sheet's Play does. Review: never a player's report
+        # (wont_start's, kept 90 days) nor a later bad spot. Before the probe, so a look (play=False: Android's
+        # prefetch, warm-ups) stores no plan and writes nothing. A copy still downloading never gets here (pf).
+        return {"mode": "unreadable", "reason": f"This copy can’t be played.{UNPLAYABLE_KNOWN}",
+                "still_downloading": False, "duration": None, "audio": [], "video": None, "convertible": False}
     try:
         info = await transcode.probe(path, mime, hevc=hevc, source=source, key=key,
                                      stamp=(int(row["size"]), float(row["mtime"])), db=state.db,
@@ -2771,7 +2825,7 @@ async def _replaced_note(state: StateDep, others: list[tuple[str, str]]) -> dict
         return {}
 
     def screens() -> list[dict[str, Any]]:
-        fallback = {"device": "TV", "app": "Clearstream app", "browser": "Browser"}
+        fallback = {"device": "TV", "app": "Static app", "browser": "Browser"}
         now = time.time()
         with state.db.connect() as conn:
             # namesakes: the account's sign-ins (this screen's included) that the devices list names alike.
@@ -2785,7 +2839,7 @@ async def _replaced_note(state: StateDep, others: list[tuple[str, str]]) -> dict
             if not row:
                 continue
             r = dict(row)
-            found.append({"name": r.get("client") or fallback.get(r.get("kind") or "", "Browser"),
+            found.append({"name": display_client(r.get("client") or fallback.get(r.get("kind") or "", "Browser")),
                           "namesakes": r.get("namesakes") or 1,
                           "signed_in": now - r["created_at"] if r.get("created_at") else None,
                           "times": transcode.stopped_screen(signin)})
@@ -2907,8 +2961,8 @@ async def screen_taken(request: Request, state: StateDep, session: SessionDep) -
     except Exception:  # noqa: BLE001 - a busy database costs only the name
         log.warning("could not name the screen that took this one's place", exc_info=True)
         row, alike, film = None, 0, None
-    fallback = {"device": "TV", "app": "Clearstream app", "browser": "Browser"}
-    name = (row["client"] or fallback.get(row["kind"] or "", "Browser")) if row else ""
+    fallback = {"device": "TV", "app": "Static app", "browser": "Browser"}
+    name = display_client(row["client"] or fallback.get(row["kind"] or "", "Browser")) if row else ""
     if len(name) > REPLACED_NAME_MAX:
         name = name[:REPLACED_NAME_MAX - 1].rstrip() + "…"
     holds = (any(s.signin == by and s.account == session.username for s in transcode._hls.values())
@@ -2970,7 +3024,10 @@ HLS_AUTH_TTL = 30.0
 # that ends (Settings -> Devices, sign-out, a TV jar's eviction, an account disabled: security's revoke_listeners)
 # leaves at once (_hls_forget), so a removed TV's stream stops within a segment or two, not HLS_AUTH_TTL later.
 # Day 23, PT-79: and whether that sign-in administers (deps.administers), since a trusted entry skips the sign-in.
-_hls_authorized: dict[str, tuple[float, str, str, bool]] = {}
+# Day 41 round 7 (docs/SECURITY.md "Day 41 round 7"): and the sign-in endings counted before that sign-in was read
+# (``AuthService.endings``) with the account's generation. A hit trusts the entry only while no sign-in ended since
+# and takes the request's hold on the name (``AuthService._hold``) as a read sign-in does.
+_hls_authorized: dict[str, tuple[float, str, str, bool, int, int]] = {}
 
 
 def _hls_forget(digests: set[str] | None) -> None:
@@ -2978,7 +3035,7 @@ def _hls_forget(digests: set[str] | None) -> None:
     if digests is None:
         _hls_authorized.clear()
         return
-    for key in [k for k, (_, _, digest, _) in list(_hls_authorized.items()) if digest in digests]:
+    for key in [k for k, entry in list(_hls_authorized.items()) if entry[2] in digests]:
         _hls_authorized.pop(key, None)
 
 
@@ -2997,8 +3054,18 @@ def _hls_access(session_id: str, request: Request, state: StateDep) -> str:
     lan = lan_http(request, state.settings)
     key = hashlib.sha256(f"{int(bearer)}:{int(lan)}:{token}".encode()).hexdigest() if token else ""
     now = time.monotonic()
-    until, account, _, admin = _hls_authorized.get(key, (0.0, "", "", False)) if key else (0.0, "", "", False)
+    miss = (0.0, "", "", False, -1, 0)
+    until, account, _, admin, noted, generation = _hls_authorized.get(key, miss) if key else miss
+    # Day 41 round 7 (desk, r5 item 3): an entry is published before its own worker checks the endings (below). A
+    # second worker that hit it inside that gap was trusted with neither the sign-in nor the name's hold, whatever
+    # ended meanwhile. Now a hit holds the name first (a removal waits for it), then trusts the entry only while no
+    # sign-in ended since it was read; anything else reads the sign-in again.
+    hold = getattr(state.auth, "_hold", None)
+    if until > now and not ((hold is None or hold(account, generation))
+                            and getattr(state.auth, "endings", 0) == noted):
+        until = 0.0
     if until <= now:
+        endings = getattr(state.auth, "endings", 0)  # day 41 round 6: noted before the sign-in is read
         signin = require_session(request, state)
         account = signin.username
         admin = administers(request, signin, state)  # day 23, PT-79: the administrator's TV is a member's screen
@@ -3009,7 +3076,13 @@ def _hls_access(session_id: str, request: Request, state: StateDep) -> str:
                 state.auth.park_listeners.append(_hls_forget)
             if len(_hls_authorized) > 4096:
                 _hls_authorized.clear()
-            _hls_authorized[key] = (now + HLS_AUTH_TTL, account, signin.digest, admin)
+            _hls_authorized[key] = (now + HLS_AUTH_TTL, account, signin.digest, admin, endings, signin.generation)
+            # Day 41 round 6 (desk P2): a sign-in that ended (or parked) after it was read above was forgotten by the
+            # listener before this entry existed. Something ended since then: drop the entry and read the sign-in
+            # again (401 when it was this one), so a revoked sign-in is never trusted for HLS_AUTH_TTL.
+            if getattr(state.auth, "endings", 0) != endings:
+                _hls_authorized.pop(key, None)
+                require_session(request, state)
     # Day 10 (PT-31, docs/SECURITY.md "Day 10: server"): a sign-in reads only its own account's session files (or the
     # administrator any); another's id answers as an ended one does, without its headers. The token is checked above.
     # Day 23, PT-79: no SessionDep here, so this sets the member view session_for would (the key has no listener: the
@@ -3198,6 +3271,14 @@ async def hls_file(session_id: str, name: str, request: Request, state: StateDep
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc),
                             headers={"Retry-After": str(exc.retry)}) from exc
     except transcode.TranscodePending as exc:
+        if name == "index.m3u8":
+            # The session exists, but its first complete playlist is not yet readable.
+            # Keep this encoder and retry the same URL. Segment loaders have separate retry rules.
+            request.state.refusal = type(exc).__name__
+            return JSONResponse({"detail": str(exc), "reason": "playlist_pending",
+                                 "request_id": getattr(request.state, "request_id", None)},
+                                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                headers={**headers, "Retry-After": "1"})
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), headers={"Retry-After": "1"}) from exc
     except transcode.TranscodeUnavailable as exc:
         # Day 9: a low the GPU couldn't convert says so, and which quality to ask for instead (docs/STREAMING.md).

@@ -28,7 +28,7 @@ const { clockLimit } = require('../../../tests/virtual_clock.js');
 const WWW = path.join(__dirname, '..', 'www', 'js');
 const BOOT_MARKER = '  // ---------- boot ----------';
 const HOOK = '  window.__tvHarness = { player: player, screens: screens, nav: nav, show: show, back: back, lib: lib, ' +
-  'cache: cache, currentScreen: currentScreen, stack: stack, setUser: function (u) { username = u; }, ' +
+  'cache: cache, currentScreen: currentScreen, stack: stack, setUser: function (u) { if (u !== username) newSession(); username = u; }, ' +
   'who: who, askWho: askWho, user: function () { return username; } };\n';
 let sources = null;
 function source() {
@@ -79,6 +79,7 @@ class Node {
   removeAttribute(k) { delete this.attrs[k]; }
   addEventListener(name, fn) { this.listeners.set(name, [...(this.listeners.get(name) || []), fn]); }
   removeEventListener(name, fn) { this.listeners.set(name, (this.listeners.get(name) || []).filter((f) => f !== fn)); }
+  dispatchEvent(event) { this.emit(event.type, event); return true; } // day 38: the native plane's events
   emit(name, event) { for (const fn of [...(this.listeners.get(name) || [])]) fn(Object.assign({ target: this, preventDefault() {} }, event)); }
   // Laid out and visible while attached to the document (the focus code asks offsetParent and the rect).
   get isConnected() { let x = this; while (x.parentNode) x = x.parentNode; return x === this.ownerDocument.documentElement; }
@@ -158,7 +159,9 @@ function hlsClass(clients) {
   return Hls;
 }
 
-function reply(status, body, headers = {}) { return { __reply: true, status, body, headers }; }
+// Round 5: `broken` answers with a body whose read fails (res.json()/res.text() reject), as a dropped connection does;
+// a promise: the read fails once it settles (the answer's head came, its body is cut later).
+function reply(status, body, headers = {}, broken = false) { return { __reply: true, status, body, headers, broken }; }
 
 // A film the library lists (one file), and a series with its episodes, in /api/library's shape.
 function film(id = 1, title = 'Sandbox Test Film', extra = {}) {
@@ -212,9 +215,10 @@ async function tv(options = {}) {
   };
   // Day 26: and the files still downloading this account may play (`downloading`, library.downloading_files).
   const ids = new Set(library.flatMap((it) => it.files.concat(it.downloading || []).map((f) => f.media.id)).concat(media));
-  const respond = (status, body, headers = {}) => ({
+  const respond = (status, body, headers = {}, broken = false) => ({
     status, ok: status >= 200 && status < 300, headers: { get: (k) => headers[k.toLowerCase()] ?? headers[k] ?? null },
-    json: async () => (typeof body === 'string' ? JSON.parse(body) : body), text: async () => (typeof body === 'string' ? body : JSON.stringify(body ?? null)),
+    json: async () => { if (broken) { await broken; throw new TypeError('body stream broken'); } return typeof body === 'string' ? JSON.parse(body) : body; },
+    text: async () => { if (broken) { await broken; throw new TypeError('body stream broken'); } return typeof body === 'string' ? body : JSON.stringify(body ?? null); },
   });
   const answerOf = session ?? ((r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`, start: +/start=([\d.]+)/.exec(r.query)[1], timeline: 'event' }));
   let playlists = 0;
@@ -225,7 +229,7 @@ async function tv(options = {}) {
     requests.push(req);
     let got = answers[`${p}?${q}`] ?? answers[p];
     if (typeof got === 'function') got = await got(req);
-    if (got !== undefined) return got && got.__reply ? respond(got.status, got.body, got.headers) : respond(200, got);
+    if (got !== undefined) return got && got.__reply ? respond(got.status, got.body, got.headers, got.broken) : respond(200, got);
     const media = /^\/api\/media\/(\d+)\/(\w[\w-]*)$/.exec(p);
     if (media && ids.has(+media[1])) {
       if (media[2] === 'hls') {
@@ -260,6 +264,7 @@ async function tv(options = {}) {
     setTimeout: (fn, ms) => schedule(fn, ms), clearTimeout: cancel, setInterval: (fn, ms) => schedule(fn, ms, Math.max(1, +ms || 1)), clearInterval: cancel,
     console, Promise, JSON, Math, Object, Array, Error, Map, Set, WeakMap, encodeURIComponent, decodeURIComponent, isFinite, parseFloat, parseInt, String, Number, Boolean, RegExp,
     addEventListener() {}, removeEventListener() {}, close() {},
+    Event: class { constructor(type) { this.type = type; } },
   };
   Object.assign(ctx, globals);
   ctx.window = ctx;

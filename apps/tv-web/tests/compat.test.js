@@ -10,7 +10,7 @@ const acorn = require("acorn");
 
 const ROOT = path.join(__dirname, "..");
 // Day 34: the idle screen's engine is the web app's own file (app/static/idle.js), loaded by this app once Home has sat idle.
-const SCRIPTS = ["www/js/core.js", "www/js/app.js", "www/vendor/hls.light.min.js", "launcher/launcher.js", "../../app/static/idle.js"];
+const SCRIPTS = ["www/js/core.js", "www/js/app.js", "www/vendor/hls.light.min.js", "launcher/launcher.js", "../../app/static/idle.js", "../../app/static/intro.js", "../../app/static/screens-listen.js"];
 
 for (const rel of SCRIPTS) {
   test(`${rel} parses as ES2016 (Chromium 53)`, () => {
@@ -34,7 +34,7 @@ const FORBIDDEN = [
   [/\.at\(-?\d/, "Array#at [92]"],
   [/preventScroll/, "focus({preventScroll}) [64]"],
 ];
-for (const rel of ["www/js/core.js", "www/js/app.js", "launcher/launcher.js", "../../app/static/idle.js"]) {
+for (const rel of ["www/js/core.js", "www/js/app.js", "launcher/launcher.js", "../../app/static/idle.js", "../../app/static/intro.js", "../../app/static/screens-listen.js"]) {
   test(`${rel} uses no APIs newer than Chromium 53`, () => {
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
     for (const [re, label] of FORBIDDEN) assert.ok(!re.test(src), `${rel}: ${label}`);

@@ -154,7 +154,7 @@ def test_member_account(client: TestClient) -> None:
 
 def test_opt_in_lan_login_retains_cookie_and_logout(make_client, settings: Settings) -> None:
     base = make_client(settings.model_copy(update={"cookie_secure": True, "allow_http_lan_login": True}))
-    local = TestClient(base.app, base_url="http://192.168.1.5:8000", client=("192.168.1.42", 12345))
+    local = TestClient(base.app, base_url="http://192.168.1.13:8000", client=("192.168.1.19", 12345))
     # Day 20, PT-65: a member (the administrator's password is refused over LAN HTTP: tests/test_d20_security.py)
     base.app.state.cs.auth.create_user("rowan", "member-password-123")
     response = local.post("/api/auth/login", json={"username": "rowan", "password": "member-password-123"})
@@ -175,16 +175,16 @@ def test_lan_exception_is_opt_in_and_does_not_apply_to_remote_or_https(settings:
     from app.routers.auth import _secure_cookie
 
     cases = [
-        ("http", "192.168.1.5", "192.168.1.42", True, False),
-        ("http", "192.168.1.5", "192.168.1.42", True, False),
-        ("http", "192.168.1.5", "192.168.1.42", False, True),
-        ("https", "192.168.1.5", "192.168.1.42", True, True),
-        ("https", "example.com", "192.168.1.42", True, True),
-        ("http", "example.com", "192.168.1.42", True, True),
-        ("http", "192.168.1.5", "203.0.113.42", True, True),
-        ("http", "192.168.1.5", "100.64.0.1", True, True),
-        ("http", "192.168.1.5", "testclient", True, True),
-        ("http", "203.0.113.5", "192.168.1.42", True, True),
+        ("http", "192.168.1.13", "192.168.1.19", True, False),
+        ("http", "192.168.1.13", "192.168.1.19", True, False),
+        ("http", "192.168.1.13", "192.168.1.19", False, True),
+        ("https", "192.168.1.13", "192.168.1.19", True, True),
+        ("https", "example.com", "192.168.1.19", True, True),
+        ("http", "example.com", "192.168.1.19", True, True),
+        ("http", "192.168.1.13", "203.0.113.42", True, True),
+        ("http", "192.168.1.13", "100.64.0.1", True, True),
+        ("http", "192.168.1.13", "testclient", True, True),
+        ("http", "203.0.113.5", "192.168.1.19", True, True),
     ]
     for scheme, host, peer, enabled, expected in cases:
         request = Request({"type": "http", "scheme": scheme, "path": "/", "query_string": b"",
@@ -206,14 +206,22 @@ def test_the_app_stays_signed_in_while_it_is_used(client: TestClient, monkeypatc
     resp = client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD, "app": True},
                        headers={"User-Agent": IPHONE_APP})
     assert resp.status_code == 200
-    assert "Max-Age=7776000" in resp.headers["set-cookie"], "the cookie lasts as long as the session"
+    # Day 32 r3 (docs/SECURITY.md "Day 32 r3", HIGH 4): the app's cookie lives until the 180-day cap, so no ordinary
+    # start has to renew it; the server's own 90-day expiry still slides and decides.
+    assert "Max-Age=15552000" in resp.headers["set-cookie"], "the cookie lasts until the session's cap"
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 80 * 86400)  # well past 12 h, still in use
     session = client.get("/api/auth/session")
     assert session.json()["authenticated"] is True
-    assert "Max-Age=7776000" in session.headers["set-cookie"], "each launch renews the cookie too"
+    assert "set-cookie" not in session.headers, "a launch needs no renewal: a held one could undo a switch"
     rows = client.get("/api/auth/devices").json()
-    assert rows[0]["kind"] == "app" and rows[0]["client"] == "Clearstream app on iPhone"
+    assert rows[0]["kind"] == "app" and rows[0]["client"] == "Static app on iPhone"
+    activity = client.get("/api/admin/activity").json()
+    event = next(row for row in activity if row["action"] == "signed-in-on" and row["detail"] == "app")
+    assert event["title"] == rows[0]["client"]
+    assert event["target"] == "Clearstream app on iPhone"
+    with client.app.state.cs.db.connect() as conn:
+        assert conn.execute("SELECT client FROM sessions WHERE kind = 'app'").fetchone()[0] == event["target"]
     assert rows[0]["expires_at"] > real() + 169 * 86400
     monkeypatch.setattr(time, "time", lambda: real() + 260 * 86400)  # unused for longer than 90 days
     assert client.get("/api/auth/session").json()["authenticated"] is False

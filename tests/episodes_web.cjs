@@ -12,6 +12,7 @@ const slice = (from, to) => {
   return source.slice(start, end);
 };
 const ctx = vm.createContext({});
+vm.runInContext(slice('function resumeLeft(', '// Hiding keeps the resume point'), ctx);
 vm.runInContext(slice('function isResumable(', 'function playButton('), ctx);
 vm.runInContext(slice('function primaryTarget(', 'function tag('), ctx);
 
@@ -74,7 +75,7 @@ test('every saved checkpoint goes through watchPoint, with the credits the end c
   const ckpt = slice('const writeCheckpoint = (force = false, at = null) => {', 'const flushProgress');
   assert.match(ckpt, /position: watchPoint\(at \?\? now\(\), end, p\.creditsAt\)/);
   assert.doesNotMatch(ckpt, /position: Math\.min\(now\(\), end\)/);
-  const next = slice('const playNext = async (auto = false) => {', 'nextBtn.addEventListener');
+  const next = slice('const playNext = async (auto = false, choice = upNext) => {', 'nextBtn.addEventListener');
   assert.match(next, /save\(true\);/); // moving on saves first, through the same checkpoint
 });
 

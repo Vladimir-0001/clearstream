@@ -15,6 +15,10 @@ val signingFile = file(
 )
 val signing = Properties().apply { if (signingFile.isFile) signingFile.inputStream().use { load(it) } }
 
+// Explicit Play TV opt-in. Never bake the household server into the public binary.
+val publicTv = providers.gradleProperty("publicTv").map { it.toBooleanStrict() }.orElse(false).get()
+val tvSuggestion = if (publicTv) "" else "http://192.168.1.12:8002"
+
 android {
     namespace = "com.clearstream.android"
     compileSdk = 35
@@ -24,11 +28,17 @@ android {
         applicationId = "com.clearstream.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = if (publicTv) 2 else 1
+        versionName = if (publicTv) "0.1.1" else "0.1.0"
+        buildConfigField("boolean", "PUBLIC_TV", publicTv.toString())
+        buildConfigField("String", "TV_SUGGESTION", "\"$tvSuggestion\"")
         // Day 34: the TV's own "Continue watching" row is built with -PhomeRow=true (README "Day 34"); off, the page's
         // publish/clear calls are ignored and nothing is written to the TV provider.
         buildConfigField("boolean", "HOME_ROW", (project.findProperty("homeRow") == "true").toString())
+    }
+    if (publicTv) {
+        require(project.findProperty("homeRow") != "true") { "Public TV and homeRow use different manifests" }
+        sourceSets.getByName("release").manifest.srcFile("src/publicTv/AndroidManifest.xml")
     }
     // ... and the row's clearstream://tv/play link comes with it, not in a build without the row
     if (project.findProperty("homeRow") == "true") {

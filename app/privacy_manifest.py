@@ -28,6 +28,7 @@ SCOPES = {"member", "household", "server", "none", "member-unproven"}
 
 D26 = "tests/test_d26_privacy_catalog.py::"
 D27 = "tests/test_d27_privacy_debt.py::"
+SCREENS = "tests/test_screens.py::"
 GREEDY = "tests/test_d27_greedy.py::"
 PRESENCE = "tests/test_d27_presence.py::"
 D29 = "tests/test_d29_connectors.py::"
@@ -46,10 +47,13 @@ STORES: dict[str, dict[str, object]] = {
     "app/routers/library.py:state.<LIBRARY_BUILDS in collection>": {
         "scope": "member",
         "test": ["tests/test_d37_library_typing_build.py::test_b_first_typed_search_costs_a_build_whether_or_not_a_typed",
-                 "tests/test_d37_library_typing_build.py::test_a_level_change_builds_again"],
+                 "tests/test_d37_library_typing_build.py::test_a_level_change_builds_again",
+                 "tests/test_d41_save_identity.py::test_r3_p1_a_typed_search_never_answers_the_name_made_again_from_the"
+                 "_old_accounts_build"],
         "reason": "#507 review m4: account -> its own library build (with its played marks and level filter) for "
                   "LIBRARY_Q_SECONDS, read back only by its own ?typing=1 search; keyed by account, level and admin, no "
-                  "cap, so no account's build evicts another's"},
+                  "cap, so no account's build evicts another's; day 41 r3: reused only for the same account generation "
+                  "and playback-change count, so a name made again never reads the removed account's build"},
     "state._title_bodies": {
         "scope": "member", "test": [D26 + "test_b_first_open_costs_the_same_work_whether_or_not_a_opened_it",
                                     D26 + "test_b_opens_never_evict_a_s_copies"],
@@ -129,6 +133,16 @@ STORES: dict[str, dict[str, object]] = {
         "reason": "failed encodes, by the same per-account key as _making"},
     "app/artwork.py:ArtCache._budget": {
         "scope": "server", "reason": "per-sign-in encode budget: timestamps only, one sign-in's never spends another's"},
+    "app/artwork.py:ArtCache._relays": {
+        "scope": "member", "test": "tests/test_artwork.py::test_concurrent_misses_share_one_upstream_fetch_streamed_as_it_arrives",
+        "reason": "upstream fetches running now, by (member's image key, canonical URL): a fetch "
+                                     "one member started is never another's shortcut (PT-88, day 38)"},
+    "app/artwork.py:ArtCache._kept": {
+        "scope": "member", "test": "tests/test_artwork.py::test_concurrent_misses_share_one_upstream_fetch_streamed_as_it_arrives",
+        "reason": "finished fetches kept a moment (RELAY_KEEP) under the same per-member key"},
+    "app/artwork.py:ArtCache._relay_failed": {
+        "scope": "member", "test": "tests/test_artwork.py::test_concurrent_misses_share_one_upstream_fetch_streamed_as_it_arrives",
+        "reason": "failed upstream fetches, by the same per-member key, until they may be retried"},
     "state._art_cache": {"scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
                          "reason": "the ArtCache itself (its files are named per account, PT-88)"},
     "state._art_members": {"scope": "member", "test": [D26 + "test_a_re_created_name_starts_with_no_images",
@@ -405,6 +419,9 @@ STORES: dict[str, dict[str, object]] = {
                                          "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
     "app/readyahead.py:ReadyAhead._missing": {
         "scope": "server", "reason": "hash -> when qBittorrent's list first left it out (the service's own bookkeeping)"},
+    "app/readyahead.py:ReadyAhead._trickled": {
+        "scope": "server", "reason": "day 38: info hashes binge-ahead held to YIELD_RATE, lifted when claimed or gone (the "
+                                     "service's own bookkeeping; never read by any response)"},
     "app/readyahead.py:ReadyAhead._progress_poked": {
         "scope": "server", "reason": "account -> (media_id, when) throttle for playback-progress pokes; never read by any response or another account"},
     "app/routers/library.py:_lookups": {
@@ -483,7 +500,8 @@ STORES: dict[str, dict[str, object]] = {
         "reason": "per download: which file holds a per-torrent engine's one window (item 9); never an answer"},
     "app/partial.py:Pieces._cache": {
         "scope": "household", "reason": "piece maps per download both may play: the same pieces for each"},
-    "app/partial.py:Pieces._locks": {"scope": "server", "reason": "one piece-map ask per download at a time"},
+    "app/partial.py:Pieces._locks": {
+        "scope": "server", "reason": "per-download map lock, queued user count and invalidation generation"},
     "app/partial.py:Pieces._first_gap": {"scope": "household", "reason": "per download: where its first gap is"},
     "app/partial.py:Pieces._nudged": {"scope": "server", "reason": "per download: when it was last restarted"},
     "app/partial.py:Pieces._failed": {"scope": "server", "reason": "qBittorrent's last unanswered piece-map ask"},
@@ -625,6 +643,10 @@ STORES: dict[str, dict[str, object]] = {
     "state._watching_gen": {
         "scope": "member", "reason": "account -> its Continue watching generation",
         "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
+    "state._watching_clock": {
+        "scope": "server", "reason": "day 41 round 4: (last change number, number of an account not listed) for "
+                                     "state._watching_gen; no account names",
+        "test": "tests/test_d41_save_identity.py::test_r4_watching_gen_starts_over_and_never_revives_a_kept_read"},
     "state._watching_kept": {
         "scope": "member", "reason": "(account, library) -> its Continue watching read in flight",
         "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
@@ -632,7 +654,7 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "member", "reason": "(account, library) -> its last Continue watching answer",
         "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
     "state._short_runs": {
-        "scope": "member", "reason": "day 30: (account, file) -> its run of short saves a kept place refused",
+        "scope": "member", "reason": "day 30: (account, generation, file) -> its run of short saves a kept place refused",
         "test": "tests/test_d30_resume_place.py::test_b_another_account_s_short_run_never_counts_toward_a_s_start_over"},
     "state._saves": {
         "scope": "member", "reason": "the resume-point writer, keyed by account and film",
@@ -653,6 +675,8 @@ STORES: dict[str, dict[str, object]] = {
     "app/trickplay.py:_bif_locks": {"scope": "server", "reason": "per-directory locks deduplicating concurrent build_bif() calls; no account"},
     "state._health": {"scope": "household", "reason": "the file health monitor itself (its parts are below)"},
     "app/health.py:HealthMonitor._retry": {"scope": "household", "reason": "[library file] files whose check is skipped"},
+    "app/health.py:HealthMonitor._fit_retry": {
+        "scope": "household", "reason": "[library file] subtitle path, file identity and retry deadline after a fit storage failure"},
     "app/health.py:_direct_streams": {"scope": "server", "reason": "active /stream direct-play reader counts by media id so health.busy() yields to direct play; no account"},
     "app/health.py:_play_waiters": {"scope": "server", "reason": "per-loop wakeup events notified when playback starts so background renders cancel immediately; no account"},
     "app/credits.py:_memory": {"scope": "household", "reason": "[library file] where a film's credits start"},
@@ -733,6 +757,14 @@ STORES: dict[str, dict[str, object]] = {
     "app/security.py:AuthService._legacy_open_until": {"scope": "server", "reason": "the plain-cookie window (PT-35)"},
     "app/security.py:AuthService.revoke_listeners": {"scope": "server", "reason": "callbacks on a sign-out"},
     "app/security.py:AuthService.park_listeners": {"scope": "server", "reason": "callbacks on a session being parked"},
+    "app/security.py:AuthService._held": {"scope": "server", "reason": "day 41 r6: username -> its running requests "
+                                          "(drained before the name is made again); no titles, emptied as they end"},
+    "app/security.py:AuthService._removed": {"scope": "server", "reason": "day 41 r6: username -> the last removed "
+                                             "account's generation; no titles"},
+    "app/security.py:AuthService._creating": {"scope": "server", "reason": "day 41 r6: usernames being made now"},
+    "app/security.py:AuthService._deleting": {"scope": "server", "reason": "day 41 r6: usernames being removed now"},
+    "app/security.py:_TRACKED_LOOPS": {"scope": "server", "reason": "day 41 r6: event loops whose worker threads carry "
+                                       "the request's lease; no keys"},
     "app/ratelimit.py:RateLimiter._hits": {
         "scope": "server", "reason": "buckets by the caller's key; each limiter's keys are classified where it lives"},
     "app/ratelimit.py:LoginGuard._pairs": {"scope": "server", "reason": "wrong passwords by (username, address)"},
@@ -753,6 +785,8 @@ STORES: dict[str, dict[str, object]] = {
     "state._status_items": {"scope": "server", "reason": "how many library files there are"},
     "state._volume_usage": {"scope": "server", "reason": "disk free space, 30 s"},
     "app/config.py:get_settings()": {"scope": "server", "reason": "the configuration"},
+    "app/config.py:Settings.providers_enabled": {"scope": "server",
+                                                "reason": "the configuration (day 39: the demo empties it at start-up)"},
     "app/grab.py:bundled_ids()": {"scope": "server", "reason": "the source ids the app ships (app/sources/*.json)"},
     "app/health.py:_low_priority()": {"scope": "server", "reason": "the low-priority command prefix"},
     "app/assets.py:_ENCODED": {"scope": "server", "reason": "compressed static files by digest"},
@@ -783,6 +817,7 @@ STORES: dict[str, dict[str, object]] = {
     "app/logging_setup.py:_file_tap": {"scope": "server", "reason": "feeds the file's queue with scrubbed lines (PersistedFormatter)"},
     "app/logging_setup.py:_uvicorn_tap": {"scope": "server", "reason": "copies uvicorn's own errors, scrubbed, to that file's queue"},
     "app/logging_setup.py:_file_note": {"scope": "server", "reason": "why the log file is off (an error class), for the administrator's status"},
+    "app/logging_setup.py:ErrorTally._kinds": {"scope": "server", "reason": "day 39: counts of recent warning/error kinds (module, level, code line, exception class; never a message, name, title or path) for the administrator's problem report, at most 40, admin-only: docs/OPERATIONS.md \"Report a problem\""},
     # ------------------------------------------------------------------ SQLite tables
     "table:users": {"scope": "server", "reason": "accounts (the administrator's to manage)"},
     "table:sessions": {"scope": "server", "reason": "sign-ins by token digest, looked up by the presented token only"},
@@ -855,8 +890,13 @@ STORES: dict[str, dict[str, object]] = {
                                      "administrator's Settings card (members get 403). Day 32: an action's stamp also holds "
                                      "each account's resume point on a copy set aside (``resume``: username, position), "
                                      "only so Undo can give it back; security.delete_user scrubs the account's entries "
-                                     "(security._forget_resume_points) and Undo gives back only to accounts that exist",
-        "test": ["tests/test_d32_caretaker_router.py::test_an_account_deleted_before_undo_gets_no_resume_point_back_nor_does_a_name_made_again",
+                                     "(security._forget_resume_points) and Undo gives back only to accounts that exist. Day 41: "
+                                     "each entry also holds the account's generation, and Undo gives back only to that "
+                                     "same generation (a name removed and made again gets nothing)",
+        "test": ["tests/test_d40_library_use.py::test_household_only",
+                 "tests/test_d40_library_use.py::test_review_rechecks_and_undo_restores_last_copy",
+                 "tests/test_d32_caretaker_router.py::test_an_account_deleted_before_undo_gets_no_resume_point_back_nor_does_a_name_made_again",
+                 "tests/test_d41_save_identity.py::test_undo_never_gives_a_deleted_accounts_point_to_the_name_made_again",
                  "tests/test_d32_caretaker_router.py::test_undo_gives_a_point_only_to_accounts_that_exist_even_if_the_stamp_still_names_a_deleted_one"]},
     "app/caretaker.py:Caretaker._skip": {"scope": "server", "reason": "media id -> when the caretaker looks at a file it "
                                          "couldn't read again; never answers a request"},
@@ -881,6 +921,23 @@ STORES: dict[str, dict[str, object]] = {
     # whoever asks, and every member sees the same list.
     "app/freefilms.py:state.<RUNS in runs>": {"scope": "server", "reason": "free-film fetches by film id: progress and "
                                               "failure words, no account in them (two presses are one fetch)"},
+    # Static Play on (docs/SCREENS-API.md): a member's open screens and the one command in flight to each, in memory
+    # for seconds. Every entry carries its account and generation and every read filters by both, so no member (nor
+    # the administrator) lists, reaches or acks another's screen; a command is never stored past its ~6 s answer.
+    "state._screens": {"scope": "member", "test": [SCREENS + "test_another_member_and_the_administrator_see_and_"
+                                                   "reach_nothing_of_each_other",
+                                                   SCREENS + "test_screens_privacy_scope_is_the_member"],
+                       "reason": "the relay holding each member's open screens (below)"},
+    "app/routers/screens.py:ScreenRelay.screens": {
+        "scope": "member", "test": [SCREENS + "test_another_member_and_the_administrator_see_and_reach_nothing_of_each_other",
+                                    SCREENS + "test_a_new_account_of_the_same_name_never_sees_the_old_ones_screens"],
+        "reason": "private screen id -> (account, generation, sign-in digest, generic name, what it plays and where); "
+                  "listed and reached only by that account's own sign-ins"},
+    "app/routers/screens.py:ScreenRelay.receipts": {
+        "scope": "member", "test": [SCREENS + "test_declined_ack_answers_409_and_only_the_target_may_ack",
+                                    SCREENS + "test_an_unacked_command_times_out_504_and_nothing_lingers"],
+        "reason": "receipt -> the one command in flight to a member's own screen; answered only by that screen, gone "
+                  "when answered or after ~6 s"},
 }
 
 # The member-unproven stores: follow-up work, each for its own PR (card rule 9), ranked by family harm (what one

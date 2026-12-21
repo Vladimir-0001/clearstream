@@ -1,11 +1,12 @@
 """Clearstream TV end to end in real Chrome at 1920x1080, driven only by remote keys.
 
-    python3 tests/e2e/tv_flow.py --base http://127.0.0.1:PORT --password-file FILE --out DIR [--ua webos]
+    python3 tests/e2e/tv_flow.py --base http://127.0.0.1:PORT --password-file FILE --out DIR [--user admin] [--ua webos]
 
 BASE serves the TV app at /tv/ on the same origin as a Clearstream server (tools/serve.py in front of
 tools/local-server.sh, or a server with the proposed /tv/ mount). The library must hold the synthetic
 media from tools/make-media.sh. Arrow keys, Enter and Back (webOS 461, Tizen 10009, Escape) simulate
-the remote; the on-screen keyboard is driven with arrows to type the password. Writes screenshots and
+the remote; the on-screen keyboard is driven with arrows to type the username (a fresh browser opens
+sign-in on Username; a TV that signed in before opens on Password) and the password. Writes screenshots and
 DIR/report.json with timings (press-to-picture, greedy download, instant seeks, reopen from storage).
 """
 
@@ -20,8 +21,10 @@ from pathlib import Path
 from playwright.sync_api import Page, sync_playwright
 
 UAS = {
-    "webos": "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36 WebAppManager",
-    "tizen": "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 TV Safari/537.36",
+    "webos": "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko)"
+        " Chrome/120.0 Safari/537.36 WebAppManager",
+    "tizen": "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko)"
+        " Chrome/120.0 TV Safari/537.36",
 }
 
 
@@ -48,11 +51,15 @@ class Flow:
             time.sleep(delay)
 
     def tv_key(self, code: int) -> None:
-        """A remote key that a desktop keyboard does not have (webOS Back 461, Tizen Back 10009)."""
+        """A remote key that a desktop keyboard does not have (webOS Back 461, Tizen Back 10009), pressed and released
+        like a remote does: without the keyup, the app's PressGate (core.js, day 24) takes the next Back within 750 ms
+        for this one held down and drops it."""
         self.page.evaluate("""code => {
-            const e = new KeyboardEvent('keydown', {bubbles: true, cancelable: true});
-            Object.defineProperty(e, 'keyCode', {get: () => code});
-            document.dispatchEvent(e);
+            for (const type of ['keydown', 'keyup']) {
+                const e = new KeyboardEvent(type, {bubbles: true, cancelable: true});
+                Object.defineProperty(e, 'keyCode', {get: () => code});
+                document.dispatchEvent(e);
+            }
         }""", code)
         time.sleep(0.25)
 
@@ -80,7 +87,8 @@ class Flow:
                 if (!els.length) return null;
                 if (els.indexOf(cur) >= 0) return {{done: true}};
                 const t = els[0].getBoundingClientRect(), c = cur.getBoundingClientRect();
-                return {{dx: (t.left + t.width / 2) - (c.left + c.width / 2), dy: (t.top + t.height / 2) - (c.top + c.height / 2)}};
+                return {{dx: (t.left + t.width / 2) - (c.left + c.width / 2),
+                        dy: (t.top + t.height / 2) - (c.top + c.height / 2)}};
             }}""")
             if target is None:
                 raise AssertionError(f"no element matches {predicate_js}")
@@ -120,7 +128,14 @@ class Flow:
             if v:
                 return v
             time.sleep(0.2)
-        raise AssertionError(f"timed out: {what or js}")
+        where = self.page.evaluate("""() => {
+            const a = document.querySelector('.screen.active'), f = document.activeElement;
+            const m = document.querySelector('.modal:not(.hidden)');
+            return {screen: a && a.className,
+                    focus: f && (f.className + ' ' + (f.textContent || '').slice(0, 40)).trim(),
+                    modal: m && (m.textContent || '').slice(0, 80)};
+        }""")
+        raise AssertionError(f"timed out: {what or js}; now {where}")
 
     def api(self, path: str) -> object:
         return self.page.evaluate("p => fetch(p, {credentials: 'same-origin'}).then(r => r.json())", path)
@@ -163,10 +178,12 @@ def run(args: argparse.Namespace) -> int:
         flow.report["network"] = flow_note
         page.on("console", lambda m: flow.report["console_errors"].append(m.text) if m.type == "error" else None)
         page.on("pageerror", lambda e: flow.report["console_errors"].append("pageerror: " + str(e)))
-        page.on("request", lambda r: fragment_requests.append(r.url) if "/api/media/hls/" in r.url and "/seg" in r.url else None)
+        page.on("request", lambda r: fragment_requests.append(r.url)
+            if "/api/media/hls/" in r.url and "/seg" in r.url else None)
         saves: list[dict] = []
         flow.report["progress_puts"] = saves
-        page.on("response", lambda r: saves.append({"t": round(time.time(), 1), "body": r.request.post_data, "status": r.status})
+        page.on("response",
+            lambda r: saves.append({"t": round(time.time(), 1), "body": r.request.post_data, "status": r.status})
                 if r.request.method == "PUT" and "/api/playback/" in r.url else None)
 
         # 1. Sign in with the on-screen keyboard
@@ -174,11 +191,19 @@ def run(args: argparse.Namespace) -> int:
         flow.wait("() => document.querySelector('.screen.signin.active .osk')", 20, "sign-in screen")
         flow.assert_focus_visible("sign-in")
         flow.shot("signin")
+        editing = "() => (document.querySelector('.screen.signin.active .field.editing .label') || {}).textContent"
+        if page.evaluate(editing) == "Username":
+            t0 = time.time()
+            flow.osk_type(args.user)
+            flow.step("typed username with the OSK", chars=len(args.user), seconds=round(time.time() - t0, 1))
+            flow.walk_to("el => el.classList.contains('osk-done')")  # "Next"
+            flow.key("Enter")
+            flow.wait(f"() => ({editing})() === 'Password'", 10, "password field")
         t0 = time.time()
         flow.osk_type(password)
         flow.step("typed password with the OSK", chars=len(password), seconds=round(time.time() - t0, 1))
-        flow.shot("signin-typed")
-        flow.walk_to("el => el.classList.contains('osk-done')")
+        flow.shot("signin-typed")  # the password field shows dots only
+        flow.walk_to("el => el.classList.contains('osk-done')")  # "Sign in"
         flow.key("Enter")
         flow.wait("() => document.querySelector('.screen.home.active .row .card')", 120, "home rows")
         # Start every run from zero: earlier runs left resume points on this test server.
@@ -199,7 +224,8 @@ def run(args: argparse.Namespace) -> int:
         flow.wait("() => document.querySelector('.screen.home.active .row .card')", 120, "home rows")
         time.sleep(1.5)
         flow.assert_focus_visible("home")
-        rows = page.evaluate("() => Array.from(document.querySelectorAll('.screen.home .row h2')).map(h => h.firstChild.textContent)")
+        rows = page.evaluate("() => Array.from(document.querySelectorAll('.screen.home .row h2'))"
+            ".map(h => h.firstChild.textContent)")
         flow.step("home", rows=rows)
         flow.shot("home")
 
@@ -227,7 +253,8 @@ def run(args: argparse.Namespace) -> int:
         # 4. Play: press-to-picture, greedy download
         flow.walk_to("el => el.classList.contains('btn') && /Play|Resume/.test(el.textContent)")
         flow.key("Enter")
-        flow.wait("() => window.__csTv && window.__csTv.last && document.querySelector('.screen.player.active')", 40, "first frame")
+        flow.wait("() => window.__csTv && window.__csTv.last && "
+            "document.querySelector('.screen.player.active')", 40, "first frame")
         st = flow.player_state()
         flow.step("press to picture", ms=st["last"]["pressToPicture"], engine=st["last"]["engine"])
         flow.report["press_to_picture_ms"] = st["last"]["pressToPicture"]
@@ -242,8 +269,10 @@ def run(args: argparse.Namespace) -> int:
         st = flow.player_state()
         flow.report["greedy_whole_film_s"] = round(time.time() - g0 + st["last"]["pressToPicture"] / 1000, 1)
         flow.report["greedy_stats"] = st["stats"]
-        flow.step("whole film on this TV", seconds=flow.report["greedy_whole_film_s"], fragments=st["segments"], stats=st["stats"])
-        storage = page.evaluate("() => (navigator.storage && navigator.storage.estimate ? navigator.storage.estimate() : Promise.resolve(null))")
+        flow.step("whole film on this TV", seconds=flow.report["greedy_whole_film_s"],
+            fragments=st["segments"], stats=st["stats"])
+        storage = page.evaluate("() => (navigator.storage && navigator.storage.estimate"
+            " ? navigator.storage.estimate() : Promise.resolve(null))")
         flow.report["storage_estimate"] = storage
         flow.report["cache_budget"] = page.evaluate("() => window.__csTvCache && window.__csTvCache.budget")
 
@@ -263,7 +292,8 @@ def run(args: argparse.Namespace) -> int:
         flow.step("3x right = one seek", before=round(before, 1), after=round(after, 1))
         assert 20 < after - before < 40, (before, after)
 
-        page.route("**/api/media/hls/**", lambda route: route.abort() if ("/seg" in route.request.url or "/init" in route.request.url) else route.continue_())
+        page.route("**/api/media/hls/**", lambda route: route.abort()
+            if ("/seg" in route.request.url or "/init" in route.request.url) else route.continue_())
         seg_before = len(fragment_requests)
         seeks = []
         for target in (200, 60):
@@ -271,8 +301,11 @@ def run(args: argparse.Namespace) -> int:
             presses_to(target)
             start = time.time()
             # commit after 0.7 s of no presses, then playback continues from storage
-            flow.wait(f"() => {{ const v = document.querySelector('.screen.player video'); return Math.abs(v.currentTime - {target}) < 12 && v.readyState >= 3 && !v.seeking; }}", 15, "seek done")
-            seeks.append({"from": round(t_from, 1), "to": round(flow.player_state()["t"], 1), "seconds_incl_0.7s_batch": round(time.time() - start, 2)})
+            flow.wait(f"() => {{ const v = document.querySelector('.screen.player video');"
+                f" return Math.abs(v.currentTime - {target}) < 12 && v.readyState >= 3 && !v.seeking; }}",
+                15, "seek done")
+            seeks.append({"from": round(t_from, 1), "to": round(flow.player_state()["t"], 1),
+                "seconds_incl_0.7s_batch": round(time.time() - start, 2)})
         flow.report["instant_seeks_server_blocked"] = seeks
         flow.report["fragment_requests_while_blocked"] = len(fragment_requests) - seg_before
         flow.step("seeks with server fragments blocked", seeks=seeks)
@@ -297,7 +330,8 @@ def run(args: argparse.Namespace) -> int:
         t_audio = flow.player_state()["t"]
         flow.walk_to("el => el.classList.contains('menu-item') && el.textContent.indexOf('French') >= 0")
         flow.key("Enter")
-        flow.wait(f"() => {{ const v = document.querySelector('.screen.player video'); return !v.paused && v.currentTime > {t_audio} - 5 && v.readyState >= 3; }}", 40, "playing French audio")
+        flow.wait(f"() => {{ const v = document.querySelector('.screen.player video');"
+            f" return !v.paused && v.currentTime > {t_audio} - 5 && v.readyState >= 3; }}", 40, "playing French audio")
         flow.step("audio switched to French", at=round(flow.player_state()["t"], 1))
         t_ff = flow.player_state()["t"]
         for _ in range(7):
@@ -327,7 +361,8 @@ def run(args: argparse.Namespace) -> int:
         flow.tv_key(461)  # webOS Back
         flow.wait("() => document.querySelector('.screen.home.active')", 10, "home via webOS Back")
         time.sleep(2)
-        rows = page.evaluate("() => Array.from(document.querySelectorAll('.screen.home .row h2')).map(h => h.firstChild.textContent)")
+        rows = page.evaluate("() => Array.from(document.querySelectorAll('.screen.home .row h2'))"
+            ".map(h => h.firstChild.textContent)")
         flow.step("home after watching", rows=rows)
         assert rows and rows[0] == "Continue watching", rows
         flow.shot("home-continue")
@@ -341,7 +376,8 @@ def run(args: argparse.Namespace) -> int:
         flow.walk_to("el => el.classList.contains('ep') && el.querySelector('b').textContent.indexOf('1.') === 0")
         flow.shot("series-episode-focus")
         flow.key("Enter")
-        flow.wait("() => window.__csTv.last && document.querySelector('.screen.player.active') && document.querySelector('.screen.player video').currentTime > 0.5", 150, "episode 1 playing")
+        flow.wait("() => window.__csTv.last && document.querySelector('.screen.player.active')"
+            " && document.querySelector('.screen.player video').currentTime > 0.5", 150, "episode 1 playing")
         first_media = page.evaluate("() => window.__csTv.last.media")
         flow.key("ArrowRight", 12, delay=0.05)  # +120 s of a 150 s episode, one seek
         flow.wait("() => !document.querySelector('.upnext').classList.contains('hidden')", 40, "up next card")
@@ -360,7 +396,8 @@ def run(args: argparse.Namespace) -> int:
         flow.key("Enter")
         flow.wait("() => document.querySelector('.screen.search.active .osk')", 10, "search")
         flow.osk_type("car")
-        flow.wait("() => Array.from(document.querySelectorAll('.screen.search .card')).some(c => (c.getAttribute('aria-label') || '').indexOf('Carnival') === 0)", 20, "search result")
+        flow.wait("() => Array.from(document.querySelectorAll('.screen.search .card'))"
+            ".some(c => (c.getAttribute('aria-label') || '').indexOf('Carnival') === 0)", 20, "search result")
         time.sleep(2)
         flow.shot("search")
 
@@ -391,7 +428,8 @@ def run(args: argparse.Namespace) -> int:
         st = flow.player_state()
         flow.report["reopen_press_to_picture_ms"] = st["last"]["pressToPicture"]
         flow.report["reopen_fragment_requests"] = len(fragment_requests) - seg_before
-        flow.step("reopen from storage", ms=st["last"]["pressToPicture"], network_fragments=len(fragment_requests) - seg_before,
+        flow.step("reopen from storage", ms=st["last"]["pressToPicture"],
+            network_fragments=len(fragment_requests) - seg_before,
                   engine=st["last"]["engine"])
         flow.shot("reopen")
         flow.key("Escape")
@@ -408,6 +446,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
     ap.add_argument("--password-file", required=True)
+    ap.add_argument("--user", default="admin", help="typed when sign-in opens on Username (a fresh browser)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ua", choices=sorted(UAS), default=None)
     ap.add_argument("--throttle", action="store_true", help="70 ms latency, 20 Mbit/s down")

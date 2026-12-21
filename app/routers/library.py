@@ -24,7 +24,7 @@ from app.providers import ProviderError
 from app.qbit import QbitError
 from app.releases import GOOD_SEEDERS, Match, match_release, normalize
 from app.routers.media import _hidden_from, _item, _member_name, download_progress
-from app.watch import _local_match, availability, catalog_episodes, file_episodes, target_for
+from app.watch import _local_match, availability, catalog_episodes, library_episodes, library_path, target_for
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 log = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ def adult_files(rows: Collection[dict[str, Any]]) -> bool:
 
 
 def file_identity(row: dict[str, Any]) -> tuple[str, str, str]:
-    path = PurePosixPath(row["rel_path"])
+    path = library_path(row["rel_path"]) if row["kind"] == "video" else PurePosixPath(row["rel_path"])
     name = re.sub(r"[._]+", " ", path.stem)
     marker = MARKER.search(name)
     season_folder = re.fullmatch(r"(?i)(?:season|s)[ ._-]*(\d{1,2})", path.parent.name)
@@ -190,7 +190,7 @@ def _folder_episodes(rows: list[dict[str, Any]]) -> dict[tuple[int, str], set[tu
     """The (season, episode) numbers each folder (``show_folder``) of these files holds, from the file names."""
     held: dict[tuple[int, str], set[tuple[int, int]]] = {}
     for row in rows:
-        season, episodes = file_episodes(str(row["rel_path"]))
+        season, episodes = library_episodes(str(row["rel_path"]))
         if season is not None:
             held.setdefault(show_folder(row), set()).update((season, episode) for episode in episodes)
     return held
@@ -446,7 +446,7 @@ async def downloading_files(state: Any, username: str, admin: bool, rows: list[d
         season = match.seasons[0] if match and match.seasons else None
         numbers = catalog_episodes(title, season, match.episodes, row["rel_path"]) if match and title else []
         if not title and file_identity(row)[0] == "series":
-            parsed_season, parsed = file_episodes(row["rel_path"])
+            parsed_season, parsed = library_episodes(row["rel_path"])
             season, numbers = (parsed_season, sorted(parsed)) if parsed_season is not None and parsed else (None, [])
         item = _item(row)
         holder = _holder(state, str(row["rel_path"]), torrents)
@@ -523,8 +523,12 @@ LIBRARY_NEXT_WAIT_SECONDS = 1.0
 # library build (a qBittorrent read, the grouping, the naming): production answered /api/library at p50 290 ms. Its
 # ``?typing=1&q=`` read reuses this account's own build for LIBRARY_Q_SECONDS, keyed by account, level and admin (never
 # shared: a member's titles, played marks and level filter are in it). Every other read builds afresh and refreshes it.
+# Day 41 round 3 (desk P1): keyed by the account's generation and its playback changes too (``playback._forget``'s
+# count: a save, Hide, Undo, or the account removed or made). Was: a name removed and made again within the window got
+# the old account's build, its hidden 815 s point included, back from a typed search; and a Hide stayed unshown there.
 LIBRARY_Q_SECONDS = 20.0
-LIBRARY_BUILDS = "_library_builds"  # state attribute: account -> (when, level, admin, build) (privacy_manifest.py)
+# state attribute: account -> (when, level, admin, build, generation, changes) (privacy_manifest.py)
+LIBRARY_BUILDS = "_library_builds"
 
 
 def finished_lately(local: list[dict[str, Any]]) -> bool:
@@ -560,7 +564,7 @@ def resume_target(kind: str, local: list[dict[str, Any]], coming: list[dict[str,
     ("Next: S2 E4 · Title"). Was None, so the Library's "watching" filter, its shelf's own cards and the installed apps'
     title pages had nothing after S2 E3 was watched to the end while Home said S2 E4. A next episode that no file plays
     for this account (missing, not aired, another account's download) has no file to name: None, as before."""
-    from app.routers.playback import FINISHED_AT, continuing_at
+    from app.routers.playback import CONTINUE_AFTER, CONTINUE_SHARE, FINISHED_AT, continuing_at, point_rank
 
     def edge(m: dict[str, Any]) -> bool:
         return bool(m["duration"]) and m["duration"] * FINISHED_AT <= m["position"] < m["duration"]
@@ -571,7 +575,20 @@ def resume_target(kind: str, local: list[dict[str, Any]], coming: list[dict[str,
         ended = max((m["played_at"] for m in local if m["season"] and m["duration"]
                      and m["position"] >= m["duration"] * FINISHED_AT), default=0.0)
         found = [m for m in found if not m["season"] or m["played_at"] >= ended]
-    best = max(found, key=lambda m: m["played_at"], default=None)
+        # Day 41 round 2 (docs/EPISODES.md "Day 41: Hide takes the whole show away"): Hide on the show's card hides the
+        # show here too, as in Continue watching (``playback._read_watching``'s ``hidden_at``): an episode played no
+        # later than its newest point hidden while unfinished is no resume target. Was: only the hidden file was left
+        # out, so after hiding the latest episode the Library's "watching" filter and its Continue watching shelf
+        # still showed the one before it. A hidden placeholder stamped 0 (``dismiss``) is no viewing, as there.
+        veil = max((m["played_at"] for m in local + coming if m["hidden"] and m["season"] and m["played_at"]
+                    and m["duration"] and min(CONTINUE_AFTER, m["duration"] * CONTINUE_SHARE) <= m["position"]
+                    < m["duration"]), default=None)
+        if veil is not None:
+            found = [m for m in found if not m["season"] or m["played_at"] > veil]
+    # Day 41 round 3 (desk P2): equal stamps go to the higher media id, as Continue watching's rows are ordered
+    # (``updated_at DESC, media_id DESC``). Was the first one listed: after Undo of two episodes saved at one moment,
+    # Home said E2 (media 102) and the Library E1 (101). Round 12: read from ``playback.point_rank``, the one order.
+    best = max(found, key=lambda m: point_rank(m["played_at"], m["media"]["id"]), default=None)
     if best is None and kind == "series" and nexts:
         for m in local + coming:
             card = nexts.get(int(m["media"]["id"]))
@@ -654,9 +671,11 @@ async def collection(
     page_size: int = Query(24, ge=1, le=100),
     typing: bool = Query(False, description="Quick Play's typed search: may reuse a build LIBRARY_Q_SECONDS old"),
 ) -> dict[str, Any]:
+    from app.routers.playback import StaleAccount, account_is, still_account, watching_changes
+
     def read_rows() -> list[dict[str, Any]]:  # off the event loop (platform's event-loop lint)
         with state.db.connect() as conn:
-            return [
+            got = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT media.*, playback.position, playback.duration, playback.hidden, "
@@ -665,15 +684,22 @@ async def collection(
                     (session.username,),
                 )
             ]
+            # Day 41 round 3: a request let in for an account since removed (and maybe made again) gets nothing
+            if not account_is(conn, state, session.username, session.generation):
+                raise StaleAccount()
+            return got
 
     admin = state.auth.is_admin(session.username)
     level = ratings.level_of(state, session.username)
-    builds: dict[str, tuple[float, str, bool, tuple[Any, ...]]] | None = getattr(state, LIBRARY_BUILDS, None)
+    builds: dict[str, tuple[float, str, bool, tuple[Any, ...], int, int]] | None = getattr(state, LIBRARY_BUILDS, None)
     if builds is None:
         builds = {}
         setattr(state, LIBRARY_BUILDS, builds)
+    # Day 41 round 3: read before the build's rows, so a change made while it is built makes it stale at once
+    changes = watching_changes(state, session.username)
     prior = builds.get(session.username)
-    if typing and q and prior and time.monotonic() - prior[0] < LIBRARY_Q_SECONDS and prior[1:3] == (level, admin):
+    if (typing and q and prior and time.monotonic() - prior[0] < LIBRARY_Q_SECONDS
+            and prior[1:3] == (level, admin) and prior[4:6] == (session.generation, changes)):
         return _answer(*prior[3], q=q, kind=kind, status=status, added_by=added_by, sort=sort, page=page,
                        page_size=page_size)
     rows = await asyncio.to_thread(read_rows)
@@ -728,6 +754,8 @@ async def collection(
             try:
                 asked.append(await asyncio.wait_for(next_episode_points(state, session.username),
                                                     LIBRARY_NEXT_WAIT_SECONDS))
+            except StaleAccount:
+                raise  # day 41 round 4: the account was replaced meanwhile: 401, never "no next episodes"
             except Exception as exc:  # noqa: BLE001 - a timeout or a busy database: no next episodes this read
                 log.info("next episodes for the Library failed", extra={"error": repr(exc)[:200]})
                 asked.append({})
@@ -755,7 +783,7 @@ async def collection(
             if not title and g["kind"] == "series":
                 # A show the catalog doesn't know still says which episode each file is, from its name, so its
                 # files list and play in episode order (day 2, F2: "Sandbox Show" listed and played S01E03 first).
-                found, parsed = file_episodes(row["rel_path"])
+                found, parsed = library_episodes(row["rel_path"])
                 season, numbers = (found, sorted(parsed)) if found is not None and parsed else (None, [])
             local.append(
                 {
@@ -866,11 +894,15 @@ async def collection(
         "contributors": sorted(u for u in {u for g in items for u in g["added_by"]} - {REMOVED_ACCOUNT}
                                if not PROBE_ACCOUNT.match(u)),
     }
+    # Day 41 round 4 (desk P1, docs/SECURITY.md "Day 41"): asked once more after the last per-account read (the next
+    # episodes, the downloads' "you"), before anything is kept or answered. ``read_rows`` checked only the rows: an
+    # account replaced while the next episodes were resolved answered 200 with the new account's 815 s point.
+    await still_account(state, session.username, session.generation)
     build = (items, stats, errors, torrents_error, named)
     now = time.monotonic()  # one entry an account, each gone LIBRARY_Q_SECONDS on: no cap, so none evicts another's
     for name in [n for n, b in builds.items() if now - b[0] >= LIBRARY_Q_SECONDS]:
         builds.pop(name, None)
-    builds[session.username] = (now, level, admin, build)
+    builds[session.username] = (now, level, admin, build, session.generation, changes)
     return _answer(*build, q=q, kind=kind, status=status, added_by=added_by, sort=sort, page=page,
                    page_size=page_size)
 

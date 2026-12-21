@@ -207,8 +207,8 @@ def test_the_rate_limiter_budgets_the_host_cookie(authed, plain_member) -> None:
 # ----- 2. the plain-HTTP LAN listener
 
 
-LAN = "http://192.168.1.5:8000"
-TV_ON_LAN = ("192.168.1.42", 40000)
+LAN = "http://192.168.1.13:8000"
+TV_ON_LAN = ("192.168.1.19", 40000)
 
 
 def test_plain_http_browser_cookie_requests_must_show_this_origin(authed, plain_member) -> None:
@@ -219,10 +219,10 @@ def test_plain_http_browser_cookie_requests_must_show_this_origin(authed, plain_
 
     # Another port of the LAN address (the same site, and http: no Fetch Metadata) or a page that hides its Referer.
     assert lan() == 403, "before: 200"
-    assert lan(Referer="http://192.168.1.5:8001/evil.html") == 403
-    assert lan(Origin="http://192.168.1.5:8001") == 403
+    assert lan(Referer="http://192.168.1.13:8001/evil.html") == 403
+    assert lan(Origin="http://192.168.1.13:8001") == 403
     assert lan(Origin="null") == 403
-    assert lan(Origin="http://192.168.1.5:8001", Referer=f"{LAN}/") == 403, "a foreign Origin decides"
+    assert lan(Origin="http://192.168.1.13:8001", Referer=f"{LAN}/") == 403, "a foreign Origin decides"
     # This origin's own pages: a Referer (Referrer-Policy: same-origin), or Origin on a POST or CORS request.
     assert lan(Referer=f"{LAN}/tv/?launcher=webos") == 200
     assert lan(Origin=LAN) == 200

@@ -123,7 +123,7 @@ DOWN = vpn.Link(present=False)
 
 
 def up(ifindex: int) -> vpn.Link:
-    return vpn.Link(present=True, ifindex=ifindex, address="10.99.0.2")
+    return vpn.Link(present=True, ifindex=ifindex, address="10.99.0.10")
 
 
 def test_nothing_moves_until_the_tunnel_is_seen_up_twice():

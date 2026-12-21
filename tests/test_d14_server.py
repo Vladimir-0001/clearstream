@@ -361,3 +361,54 @@ def test_start_timings_keep_7_days_and_a_bounded_number_per_account(authed, monk
         assert conn.execute("SELECT COUNT(*) FROM player_starts WHERE username = 'rowan'").fetchone()[0] == 1
     listed = health.start_medians(db, per_account=2, now=now + 10)
     assert [e["device"] for e in listed if e["account"] == "mallory"] == ["Browser 4", "Browser 3"]
+
+
+_OLD_REQUEST = 37 * 3600
+
+
+@pytest.mark.parametrize(("age", "change", "expected"), [
+    pytest.param(_OLD_REQUEST, {}, "missing", id="abandoned-metadata"),
+    pytest.param(_OLD_REQUEST, {"state": "stalledDL"}, "missing", id="abandoned-stalled"),
+    pytest.param(_OLD_REQUEST, {"num_seeds": 1}, "downloading", id="connected-seed"),
+    pytest.param(_OLD_REQUEST, {"num_leechs": 1}, "downloading", id="connected-peer"),
+    pytest.param(_OLD_REQUEST, {"added_on": 0}, "downloading", id="unknown-age"),
+    pytest.param(0, {}, "downloading", id="fresh-metadata"),
+    pytest.param(_OLD_REQUEST, {"dlspeed": 1}, "downloading", id="receiving"),
+    pytest.param(_OLD_REQUEST, {"downloaded": 10}, "downloading", id="bytes-on-disk"),
+    pytest.param(_OLD_REQUEST, {"progress": 0.1}, "downloading", id="partial"),
+    pytest.param(_OLD_REQUEST, {"state": "stoppedDL"}, "downloading", id="stopped"),
+])
+def test_next_does_not_wait_on_an_empty_abandoned_request(
+        net, named_afresh, fake_qbit, age, change, expected):  # noqa: F811
+    client = net.client
+    _local(client, KESTRELYN)
+    mid = _media(client)[CH_FILES[2]]
+    name = "Kestrelyn.S01E04.1080p.WEB.H264-GRP"
+    _downloading(client, fake_qbit, name, 0)
+    raw = next(t for t in fake_qbit.torrents.values() if t["name"] == name)
+    # Collection can precede this request by more than the three-minute stuck threshold.
+    raw.update(state="metaDL", added_on=time.time() - age, num_complete=2)
+    raw.update(change)
+    following = _status(client, mid)
+    assert (following["episode"], following["state"], following["media_id"]) == (4, expected, None)
+    assert raw["hash"] in fake_qbit.torrents
+    if expected == "missing":
+        _downloading(client, fake_qbit, name.replace("1080", "720"), 0.25)
+        assert _status(client, mid)["progress"] == 0.25
+
+
+def test_another_members_fileless_request_cannot_trigger_a_new_fetch(net, named_afresh, fake_qbit):  # noqa: F811
+    client = net.client
+    _local(client, KESTRELYN)
+    mid = _media(client)[CH_FILES[2]]
+    create(client)
+    member = _screen(client, SAFARI)
+    try:
+        name = "Kestrelyn.S01E04.1080p.WEB.H264-GRP"
+        _downloading(client, fake_qbit, name, 0)
+        raw = next(t for t in fake_qbit.torrents.values() if t["name"] == name)
+        raw.update(state="metaDL", added_on=time.time() - 3600)
+        following = _status(member, mid)
+        assert following["state"] == "downloading" and following["media_id"] is None
+    finally:
+        member.__exit__(None, None, None)

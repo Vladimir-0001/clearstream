@@ -173,7 +173,7 @@ def test_incomplete_rights_rejected(field: str, value: Any) -> None:
         {"endpoint": "https://user:pw@api.pd.example.org/"},  # credentials
         {"endpoint": "https://other.example.net/search"},  # host not allowlisted
         {"allowed_hosts": []},
-        {"allowed_hosts": ["192.168.1.10"]},
+        {"allowed_hosts": ["192.168.1.16"]},
         {"allowed_hosts": ["*.pd.example.org"]},
         {"allowed_hosts": ["localhost"]},
         {"allowed_hosts": ["nas.local"]},

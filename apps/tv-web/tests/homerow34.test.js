@@ -131,6 +131,24 @@ test("a press on the home row opens the page with play=ID: that film plays when 
   assert.equal(t.screen(), "player", "Kilnfire, the film the row said");
 });
 
+// Day 40 (README "Day 40: the Nebula's jump-back and replay after a reload"): a reload of /tv/?launcher=android (the
+// shell's play=ID goes only into its first load) never starts the film on its own, however long Home waits; only a press
+// on the Continue card does. The film that played after the team's DevTools reload on the Nebula was someone's OK.
+test("a reload without play=ID stays on Home with the film in Continue; only OK on its card plays it", async () => {
+  const { t } = await android({ answers: { "/api/playback": [point(1, "Dune Part Two", 4324)] } });
+  await t.answer();
+  await t.advance(90000);
+  assert.equal(t.screen(), "home");
+  assert.equal(t.sessions.length, 0, "no stream asked for");
+  for (const k of ["play", "playpause", 179]) await t.key(k);
+  await t.advance(3000);
+  assert.equal(t.screen(), "home", "media keys on Home start nothing");
+  assert.equal(t.sessions.length, 0);
+  await t.key("ok");
+  await t.answer();
+  assert.equal(t.screen(), "player", "the viewer's press on the focused Continue card");
+});
+
 test("play=ID of a film that is not in this person's list plays nothing; Home shows what is there", async () => {
   const { t } = await android({ search: "?launcher=android&play=77", answers: { "/api/playback": [point(1, "Dune Part Two", 4324)] } });
   assert.equal(t.screen(), "home");

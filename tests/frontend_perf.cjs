@@ -135,7 +135,8 @@ test('Home reads are cached for a minute, tied to the page signal, and forgotten
   assert.equal(calls.filter((c) => c === '/api/playback').length, 5, 'each related write forgets it');
   const home = slice('async function loadHome(', '// "Ready to watch"');
   assert.match(home, /cachedApi\("\/api\/entertainment\/recommendations", HOME_TTL, \{ signal: routeSignal\(\) \}\)/);
-  assert.match(home, /const sameHero = data === state\.homeShown/);
+  // Day 40: the hero also stays for the same title in a new answer (kind:id); the cached answer still compares by identity.
+  assert.match(home, /const sameHero = [^;]*data === state\.homeShown/);
   for (const [fn, path] of [['loadContinue', '/api/playback'], ['loadNewEpisodes', '/api/follows/new?group=show']]) {
     const start = source.indexOf(`async function ${fn}(`), body = source.slice(start, source.indexOf('\n}\n', start));
     assert.ok(body.includes(`cachedApi("${path}", HOME_TTL, { signal: routeSignal() })`), fn);
@@ -173,6 +174,28 @@ test('artwork sizes are capped at 2x density: a 3x phone picks the 828 px backdr
   assert.equal(ctx.artAttrs('https://images.metahub.space/background/medium/tt1/img', '100vw').sizes, 'calc(100vw * 0.667)');
 });
 
+function checkDockFilters(css) {
+  const values = [];
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const [, selector, body] of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!/\.tabbar\b/.test(selector)) continue;
+    const declarations = [...body.matchAll(/(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]*)/gi)];
+    if (declarations.length) values.push(declarations.map(([, value]) => value.trim().toLowerCase()));
+  }
+  // The support rule comes first. The accessibility override can only turn the filter off.
+  assert.deepEqual(values, [['blur(20px) saturate(1.5)'], ['none']], 'one active dock filter followed by one off override');
+}
+
+test('the dock guard catches a second filter in the off rule or a spaced property', () => {
+  const live = '.tabbar { backdrop-filter:blur(20px) saturate(1.5); }';
+  const off = '.tabbar { backdrop-filter:none; }';
+  for (const prefix of ['', '-webkit-']) {
+    const extra = prefix + 'backdrop-filter:blur(3px);';
+    assert.throws(() => checkDockFilters(live + off.replace('}', extra + '}')), /one active dock filter/);
+    assert.throws(() => checkDockFilters(live + off + '.tabbar {' + extra.replace(':', ' :') + '}'), /one active dock filter/);
+  }
+});
+
 test('the app bar and tab bar scroll without backdrop-filter; the hero placeholder reserves the phone hero minimum; the fade is short', () => {
   const css = fs.readFileSync('app/static/styles.css', 'utf8');
   const rules = (selector) => [...css.matchAll(new RegExp(`(^|\\n)\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`, 'g'))].map((m) => m[2]);
@@ -188,8 +211,7 @@ test('the app bar and tab bar scroll without backdrop-filter; the hero placehold
   // hidden until the page scrolls (tests/d29_ui_r8.cjs D pins that it is the only one and where it lives).
   for (const [, selector, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g))
     if (/\.appbar\b/.test(selector) && selector.replace(/\/\*[\s\S]*?\*\//g, '').trim() !== '.appbar::before') assert.ok(!/^\s*(-webkit-)?backdrop-filter:/m.test(body), selector);
-  const blurred = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, s, b]) => /\.tabbar\b/.test(s) && /backdrop-filter:/.test(b));
-  assert.equal(blurred.length, 1, 'one blurred dock rule');
+  checkDockFilters(css);
   assert.match(css, /@supports \(backdrop-filter: blur\(1px\)\) \{\n\s+\.tabbar \{/, 'only where blur is supported');
   // Day 29 round 6 (docs/UI.md): the phone hero has one fixed height, loading or loaded, so the rows never move (CLS).
   const phone = /@media \(max-width: 767px\) \{[\s\S]*?\n {2}\.hero \{([^}]*)\}/.exec(css);

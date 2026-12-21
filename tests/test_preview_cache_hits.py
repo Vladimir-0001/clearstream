@@ -51,7 +51,7 @@ class Encoder:
 
 def cached_path(source: Path, directory: Path, *, clip: bool) -> Path:
     stat = source.stat()
-    key = hashlib.sha256(f"{source}:{stat.st_size}:{stat.st_mtime_ns}:v1".encode()).hexdigest()
+    key = hashlib.sha256(f"{source}:{stat.st_size}:{stat.st_mtime_ns}:{previews.CACHE_VERSION}".encode()).hexdigest()
     return directory / f"preview-{key}.{'mp4' if clip else 'jpg'}"
 
 

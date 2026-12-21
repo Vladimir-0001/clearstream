@@ -73,6 +73,15 @@ test('the group with the best match goes first: an exact series more popular tha
   assert.deepEqual(order({ movie: null, series: null }), ['movie', 'series', 'library']); // both failed
 });
 
+test('a tie on exact matches ignores more popular prefixes, even when the best match is later', () => {
+  const { context } = page({});
+  const movie = [{ match: 'exact', popularity: 6 }];
+  const series = [{ match: 'prefix', popularity: 90 }, { match: 'exact', popularity: 6 }];
+  assert.deepEqual([...context.searchOrder({ movie, series })], ['movie', 'series', 'library']);
+  series.push({ match: 'exact', popularity: 7 });
+  assert.deepEqual([...context.searchOrder({ movie, series })], ['series', 'movie', 'library']);
+});
+
 test('"shogun": TV Shows are listed first on the results page', async () => {
   const { context, order, cards } = page(SHOGUN);
   context.loadSearch('shogun');

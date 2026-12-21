@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "Clearstream",
+    "name": "Static",
     "slug": "clear-view",
-    "version": "1.0.3",
+    "version": "1.0.6",
     "runtimeVersion": {
       "policy": "appVersion"
     },
@@ -16,7 +16,7 @@
       "infoPlist": {
         "UIBackgroundModes": ["audio"],
         "ITSAppUsesNonExemptEncryption": false,
-        "NSLocalNetworkUsageDescription": "Clearstream connects to your Clearstream server when it is on your home network.",
+        "NSLocalNetworkUsageDescription": "Static connects to your Static server when it is on your home network.",
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
         }
@@ -42,17 +42,21 @@
       [
         "expo-splash-screen",
         {
-          "image": "./assets/icon.png",
-          "imageWidth": 160,
+          "image": "./assets/wordmark.png",
+          "imageWidth": 198,
           "resizeMode": "contain",
-          "backgroundColor": "#0b0b0f"
+          "backgroundColor": "#0b0b0f",
+          "android": {
+            "image": "./assets/icon.png",
+            "imageWidth": 160
+          }
         }
       ],
       "expo-asset",
       [
         "expo-camera",
         {
-          "cameraPermission": "Clearstream uses the camera only to scan the code in your Clearstream’s Settings, so you don’t have to type its address.",
+          "cameraPermission": "Static uses the camera only to scan the code in Static’s Settings, so you don’t have to type its address.",
           "microphonePermission": false,
           "recordAudioAndroid": false
         }

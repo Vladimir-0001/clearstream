@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Static privacy</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f6f3; --fg: #1b1b1f; --dim: #5d5d66; --line: #dddbd5; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0f1014; --fg: #ececf1; --dim: #a1a1ad; --line: #2a2b33; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 -apple-system, system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 48px 16px 64px; }
+  h1 { font-size: 30px; margin: 0 0 4px; } h2 { font-size: 19px; margin: 32px 0 6px; }
+  p, li { color: var(--fg); } .dim { color: var(--dim); font-size: 15px; } a { color: inherit; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 32px 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Privacy</h1>
+<p class="dim">Static for iPhone and iPad. Updated 11 December 2026.</p>
+
+<h2>The short version</h2>
+<p>The app collects nothing. No analytics, no ads, no tracking, no account with us. We never see what you watch.</p>
+
+<h2>Where your things live</h2>
+<p>Static is the window to a server you run yourself, at home. The app only talks to the server address you
+give it. Your account, your list, where you stopped in a film and your settings are kept on that server, on your
+hardware, and nowhere else.</p>
+
+<h2>What the app keeps on your phone</h2>
+<ul>
+  <li>The addresses of the servers you added, so you don't type them again.</li>
+  <li>Your sign-in for each server, the way a web browser keeps one.</li>
+</ul>
+<p>Delete the app and these go with it.</p>
+
+<h2>What the app asks for, and why</h2>
+<ul>
+  <li><strong>Camera</strong>: only to scan the QR code your server shows, so you can connect without typing. Nothing
+    is recorded or sent anywhere.</li>
+  <li><strong>Local network</strong>: to reach your server at home.</li>
+</ul>
+
+<h2>Updates</h2>
+<p>The app checks for small updates to itself from our update service. That check carries the app's version, the
+platform and a random number for this install, never who you are or what you watch.</p>
+
+<h2>The demo server</h2>
+<p>The demo server at this address lets App Review try the app. It holds only public-domain and openly licensed
+films and one demo account. It keeps no record of who visited, and everything done on it is wiped every night.</p>
+
+<hr>
+<p class="dim">Questions: <a href="/support">support</a>.</p>
+</main>
+</body>
+</html>

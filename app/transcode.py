@@ -129,6 +129,21 @@ COPY_PIX_FMTS = {"yuv420p", "yuvj420p"}
 # Re-encoded video fits this box (H.264 level 4.1 allows 8192 macroblocks, about 1920x1080). Scaling wide 4K by
 # height alone gave 2583x1080, which libx264 wrote out of level and NVENC refuses.
 MAX_WIDTH, MAX_HEIGHT = 1920, 1080
+# Day 39 (picture team, docs/PICTURE.md): HDR sources are tone mapped to SDR BT.709 when converted. Before, NVENC and
+# libx264 wrote 8-bit pixels still tagged PQ/BT.2020, which every player showed washed out (grey blacks, pale skin).
+# A copied HEVC Main10 stream keeps its HDR for the screens that asked for it (``hevc=true``).
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}  # PQ (HDR10, HDR10+, Dolby Vision 8.1) and HLG
+# The stream's colour, as ffprobe names it, stored in the plan's ``video`` for 10- and 12-bit sources (8-bit HDR is
+# not a thing): plan key -> ffprobe stream key.
+COLOUR_KEYS = {"transfer": "color_transfer", "primaries": "color_primaries", "matrix": "color_space"}
+# PQ's light -> SDR: linear light at 100 nits peak, BT.709 primaries, Möbius curve (keeps SDR-range contrast and
+# skin, rolls the highlights off; desat=0 keeps colour in bright skies). Floats: zscale's tone map input. Measured on
+# the production image (RTX GPU, ffmpeg 5.1): +0.5 s to the first 2 s of one 4K PQ film, within noise on another;
+# ~1.8-2.2x realtime on 4 threads.
+TONEMAP = ("zscale=t=linear:npl=100:p=bt709,format=gbrpf32le,tonemap=tonemap=mobius:desat=0,"
+           "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+TONEMAP_THREADS = "4"
+SDR_TAGS = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
 # NVENC -cq for both profiles: measured higher SSIM/PSNR than libx264 veryfast CRF 21 and ultrafast CRF 23 at a
 # similar or lower bitrate (docs/GPU-ENCODING.md, "Picture quality").
 NVENC_QUALITY = 25
@@ -1068,6 +1083,29 @@ def rates(info: dict[str, Any], mobile: bool = False) -> dict[str, int | None]:
             "low": most(info | LOW, LOW_AUDIO_BPS)}
 
 
+def _deep(pix_fmt: Any) -> bool:
+    """More than 8 bits a sample (``yuv420p10le``, ``p010le``, ``yuv444p12le``...): the formats HDR comes in."""
+    return isinstance(pix_fmt, str) and re.search(r"1[0-6](?:le|be)$", pix_fmt) is not None
+
+
+def _colour(stream: dict[str, Any]) -> dict[str, Any]:
+    """A video stream's colour for the plan (``COLOUR_KEYS``); None where ffprobe has none."""
+    return {key: stream.get(name) if isinstance(stream.get(name), str) else None for key, name in COLOUR_KEYS.items()}
+
+
+def _first_video(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """The stream ``plan`` delivers: the first video that is not cover art."""
+    return next((s for s in raw.get("streams", []) if s.get("codec_type") == "video"
+                 and not (s.get("disposition") or {}).get("attached_pic")), None)
+
+
+def hdr(info: dict[str, Any]) -> str | None:
+    """The plan's HDR transfer (``smpte2084`` or ``arib-std-b67``), or None for SDR and plans stored before day 39
+    (whose 10-bit ones the next probe() upgrades: ``_needs_colour``)."""
+    transfer = (info.get("video") or {}).get("transfer")
+    return transfer if transfer in HDR_TRANSFERS else None
+
+
 def plan(raw: dict[str, Any], container_mime: str, *, hevc: bool = False) -> dict[str, Any]:
     """Decide how to deliver a probed file. Pure function so it is easy to test."""
     streams = raw.get("streams", [])
@@ -1125,7 +1163,8 @@ def plan(raw: dict[str, Any], container_mime: str, *, hevc: bool = False) -> dic
         "duration": duration,
         "video": {"codec": vcodec, "pix_fmt": pix_fmt, "width": video.get("width"), "height": video.get("height"),
                   "fps": _rate(video.get("avg_frame_rate")) or _rate(video.get("r_frame_rate")),
-                  "bit_rate": _video_bps(video, audios, fmt)}  # day 16: video_cap
+                  "bit_rate": _video_bps(video, audios, fmt),  # day 16: video_cap
+                  **(_colour(video) if _deep(pix_fmt) else {})}  # day 39: hdr()
         if video else None,
         "audio": audio,
         "copy_video": copy_video,
@@ -1372,7 +1411,15 @@ def forget_refused(path: Path, stamp: tuple[int, float], container_mime: str) ->
 
 
 SUBTITLE_TAGS = ("language", "title")
-SUBTITLE_DISPOSITIONS = ("default", "forced", "hearing_impaired")
+PARTIAL_SUBTITLES = ("comment", "lyrics", "karaoke")
+SUBTITLE_DISPOSITIONS = ("default", "forced", "hearing_impaired", *PARTIAL_SUBTITLES)
+
+
+def current_subtitle_summary(streams: Any) -> bool:
+    """Old summaries dropped partial-track flags. Explicit zeros distinguish complete summaries."""
+    return isinstance(streams, list) and all(
+        all(flag in (s.get("disposition") or {}) for flag in PARTIAL_SUBTITLES) for s in streams
+    )
 
 
 def _subtitle_streams(streams: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1431,7 +1478,8 @@ def keep_subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: 
             # Under the lock (day-6 review), so it never writes back a plan without a refuse_copy mark made meanwhile.
             _rewrite_plans(db, _stored_keys(path, stamp, container_mime),
                            lambda rows: {key: row | {"subtitle_streams": kept}
-                                         for key, row in rows.items() if "subtitle_streams" not in row})
+                                         for key, row in rows.items()
+                                         if not current_subtitle_summary(row.get("subtitle_streams"))})
     return kept
 
 
@@ -1440,7 +1488,7 @@ def remember_subtitle_streams(path: Path, stamp: tuple[int, float], container_mi
     """The in-memory half of :func:`keep_subtitle_streams`: on the event loop, where probe() changes the cache."""
     for key in _stored_keys(path, stamp, container_mime):
         memo = _probe_cache.get(key)
-        if memo is not None and "subtitle_streams" not in memo:
+        if memo is not None and not current_subtitle_summary(memo.get("subtitle_streams")):
             _probe_cache[key] = memo | {"subtitle_streams": kept}  # an existing key keeps its place in the LRU
 
 
@@ -1506,6 +1554,41 @@ def _with_file_rate(info: dict[str, Any], size: int) -> dict[str, Any]:
     return info | {"video": video | {"bit_rate": int(size * 8 / duration)}}
 
 
+def _needs_colour(info: dict[str, Any] | None) -> bool:
+    """A 10-bit plan stored before day 39: it has no ``transfer``, so ``hdr`` can't tell an HDR film from SDR."""
+    video = (info or {}).get("video")
+    return isinstance(video, dict) and _deep(video.get("pix_fmt")) and "transfer" not in video
+
+
+def _with_colour(info: dict[str, Any] | None, colour: dict[str, Any]) -> dict[str, Any] | None:
+    return info | {"video": info["video"] | colour} if info is not None and _needs_colour(info) else info
+
+
+async def _colour_stored(path: Path, db: Any, keys: tuple[tuple[Any, ...], tuple[Any, ...]],
+                         cached: dict[str, Any], other: dict[str, Any] | None,
+                         ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Day 39: give stored 10-bit plans their colour (``COLOUR_KEYS``) with one ffprobe, once per film: the first Play
+    after the upgrade pays it (a fraction of a second on a warm disk, and it warms the disk ffmpeg reads next). Both
+    codec variants are rewritten in place, so their refusal marks stay. A failed probe or store keeps the plans as
+    they were (the film converts as before, without a tone map) and is logged; ``_probe_cache`` then keeps this
+    process from probing again."""
+    try:
+        raw = await jobs.probe(_run_ffprobe, path)
+    except Exception as exc:  # noqa: BLE001 - an upgrade: Play goes on with the stored plan
+        log.warning("Colour probe for a stored plan failed: %s", exc)
+        return cached, other
+    colour = _colour(_first_video(raw) or {})
+    cached, other = _with_colour(cached, colour) or cached, _with_colour(other, colour)
+    if db is not None:
+        def change(rows: dict[tuple[Any, ...], dict[str, Any]]) -> dict[tuple[Any, ...], dict[str, Any]]:
+            return {key: row | {"video": row["video"] | colour} for key, row in rows.items() if _needs_colour(row)}
+        try:
+            await asyncio.to_thread(_rewrite_plans, db, keys, change)
+        except PlanStoreError as exc:
+            log.warning("Storing a plan's colour failed (%s): %s", exc.stage, exc)
+    return cached, other
+
+
 # ffprobe's raw answer for files still downloading, by the gate's stable key (``partial.PartialFile.key``). The
 # partial-file gate probes a download in the background as soon as its opening is on disk (docs/PLAY-NOW.md,
 # "Streaming threshold"); Play then plans from this answer for either codec variant without running ffprobe again,
@@ -1538,6 +1621,8 @@ async def _probe_finished_file(path: Path, stamp: tuple[int, float], container_m
                     cached, other = await asyncio.to_thread(_store_new_plans, db, cache_key, cached, other_key, other)
                 other = _with_file_rate(other, stamp[0])
             else:
+                if _needs_colour(cached) or _needs_colour(other):
+                    cached, other = await _colour_stored(path, db, (cache_key, other_key), cached, other)
                 cached = _with_file_rate(cached, stamp[0])
                 if other is not None:
                     other = _with_file_rate(other, stamp[0])
@@ -1806,6 +1891,8 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
     rate = video_cap(info, mobile)
     vbv = 2 if low else VBV_SECONDS
     cap = [] if rate is None else ["-maxrate", _bps_arg(rate), "-bufsize", _bps_arg(vbv * rate)]
+    # Day 39 (docs/PICTURE.md): an HDR source is tone mapped to SDR BT.709 on the CPU, and tagged so.
+    tone, scale = hdr(info) is not None, f"scale={box}," if fit else ""
     if encoder == gpu.CPU:
         # ``low``: veryfast at 480p costs less than the 1080p profiles, and ultrafast's blocks show at 1 Mbit/s.
         args = [
@@ -1813,6 +1900,8 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
             "-crf", "23" if mobile or low else "21", "-profile:v", "high", "-level:v", "4.1", "-pix_fmt", "yuv420p",
             *keys,
         ]
+        if tone:
+            return [*args, *(["-threads", "2"] if mobile or low else []), *cap, *_tone_map(scale)]
         if fit:
             args += ["-vf", f"scale={box}"]
         return [*args, *(["-threads", "2"] if mobile or low else []), *cap]
@@ -1822,8 +1911,19 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
         # passthrough=0: with nothing to scale, scale_cuda handed NVENC the decoder's own surfaces, and a 1-reference
         # H.264 then ran out of them after ~20 frames ("No decoder surfaces left": sound, frozen picture; day 9 U9-1,
         # docs/GPU-ENCODING.md "Day 9: CUDA decode threads (U9-1)").
+        if tone:  # the GPU still decodes and scales, keeping 10 bits (p010); the tone map downloads its frames
+            return [*args, *_tone_map(f"scale_cuda={box + ':' if fit else ''}format=p010:passthrough=0,"
+                                      "hwdownload,format=p010le,")]
         return [*args, "-vf", f"scale_cuda={box + ':' if fit else ''}format=nv12:passthrough=0"]
+    if tone:
+        return [*args, *_tone_map(scale)]
     return [*args, "-pix_fmt", "yuv420p", *(["-vf", f"scale={box}"] if fit else [])]
+
+
+def _tone_map(before: str) -> list[str]:
+    """Day 39: the filter and output tags of an HDR source's conversion, after ``before`` (its resize, or the CUDA
+    path's download): SDR BT.709 pixels tagged BT.709 (``TONEMAP``)."""
+    return ["-filter_threads", TONEMAP_THREADS, "-vf", before + TONEMAP, *SDR_TAGS]
 
 
 # Day 4 (user team U4-1/U4-2, docs/IOS-PLAYBACK.md "Day 4: damaged stretches"): a conversion that re-encodes the
@@ -3378,29 +3478,32 @@ def stopped_headers(session_id: str) -> dict[str, str] | None:
 # it wrote are still served, and its playlist, /stats and any segment it never wrote answer 404 with
 # X-Clearstream-Ended: encoder (``stopped_headers``): the player plays what it has, then starts again there, and a
 # second stop near the same spot is damage. Not a session we stopped (seek, close, idle, another screen: those leave
-# ``_hls`` before their encoder is killed), not one that wrote nothing (422, "couldn't be converted", as before), and
-# not one whose playlist was ended (ENDLIST: the stream says where it stops, the player's early-end rule applies).
+# ``_hls`` before their encoder is killed), not a conversion failure before output (422). An I/O exit before output
+# also needs a fresh session because retrying the dead encoder cannot produce any bytes. Exclude a session with
+# ENDLIST (the stream says where it stops, the player's early-end rule applies).
 # Day-5 review: the check reads files (a worker thread); the record (``stopped``, ``_stopped``) is written on the event
 # loop only (``encoder_ended``), as every other write of ``_stopped``/``_stopped_screens``.
 def _encoder_failed(session: HlsSession) -> bool:
-    """Blocking, and writes nothing: has this event session's encoder stopped with an error after writing output?"""
+    """Blocking, and writes nothing: does this encoder failure require a fresh session?"""
     proc = session.process
-    if proc.returncode is None or _hls.get(session.id) is not session or session.produced() == 0:
+    if proc.returncode is None or _hls.get(session.id) is not session:
         return False
+    if session.produced() == 0:
+        return _io_failure(proc.stderr_tail.encode(errors="replace"))
     return not (ended_well(proc, session.directory) or _playlist_ended(session.directory))
 
 
 async def encoder_ended(session: HlsSession) -> bool:
-    """Did this event session's encoder stop with an error after writing output? Recorded once, on the event loop."""
+    """Does this encoder failure require a fresh session? Recorded once, on the event loop."""
     if _stopped.get(session.id) == "encoder":
         return True
-    if session.process.returncode is None or not await asyncio.to_thread(_encoder_failed, session):
+    if (session.process.returncode is None or not await asyncio.to_thread(_encoder_failed, session)
+            or _hls.get(session.id) is not session):
         return False
     if _stopped.get(session.id) != "encoder":  # another request may have recorded it during the check
         stopped(session.id, "encoder")
-        log.warning("hls encoder stopped after writing part of the film; the session ends there",
-                    extra={"session": session.id, "code": session.process.returncode,
-                           "segments": session.produced(), "stderr": session.process.stderr_tail.strip()[-300:]})
+        log.warning("hls encoder stopped; start a new session",
+                    extra={"session": session.id, "code": session.process.returncode, "segments": session.produced()})
     return True
 
 
@@ -4363,7 +4466,7 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
     if match is None or session is None:
         raise HlsSessionNotFound(session_id)
     session.touch()
-    # Its encoder stopped after writing part of the film (day 5): the playlist will never grow, so it answers 404
+    # Its encoder failed (including a disk error before output). The playlist will never grow, so it answers 404
     # (X-Clearstream-Ended); the segments it wrote are still served below, one it never wrote answers 404 too.
     if name == "index.m3u8" and session.process.returncode is not None and await encoder_ended(session):
         raise HlsSessionNotFound(session_id)
@@ -4393,10 +4496,8 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
         if session.process.returncode is not None:
             if await encoder_ended(session):
                 raise HlsSessionNotFound(session_id)
-            if _io_failure(session.process.stderr_tail.encode(errors="replace")):
-                # The encoder stopped on the disk, not the data (the merge desk's review of the Play P0): a 503 to
-                # try again, never the 422 the player takes as proof the copy is bad.
-                raise TranscodePending("Your library couldn’t read this file just now; retry shortly")
+            if _hls.get(session_id) is not session:
+                raise HlsSessionNotFound(session_id)
             raise TranscodeUnavailable("This file couldn't be converted for playback")
         if not woke:
             if name == "index.m3u8":

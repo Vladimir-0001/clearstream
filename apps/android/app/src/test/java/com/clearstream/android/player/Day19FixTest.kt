@@ -66,7 +66,7 @@ class Day19FixTest {
 
     @Test fun d19_2AFailedAskIsAskedAgainUntilTheNasAnswers() {
         assertEquals("a freeze past the 90 s read timeout (the client's status 0)", NextFetch.RETRY_MS,
-            NextFetch.again(ApiException(0, "Can't reach your Clearstream server (timeout)")))
+            NextFetch.again(ApiException(0, "Can't reach your Static server (timeout)")))
         assertEquals("a body read that timed out", NextFetch.RETRY_MS, NextFetch.again(SocketTimeoutException("timeout")))
         assertEquals("a busy 503's own wait", 5_000L, NextFetch.again(ApiException(503, "busy", retryAfterSeconds = 5.0)))
         assertEquals("capped", 10_000L, NextFetch.again(ApiException(429, "slow down", retryAfterSeconds = 60.0)))
@@ -90,7 +90,7 @@ class Day19FixTest {
 
     @Test fun d19_2TheAskGoesOnUntilTheNasAnswersAndSaysWhy() = runTest {
         val card = Card().apply { clock = { currentTime } }
-        val got = card.ask { if (card.asks <= 3) throw ApiException(0, "Can't reach your Clearstream server (timeout)"); "S2 E4" }
+        val got = card.ask { if (card.asks <= 3) throw ApiException(0, "Can't reach your Static server (timeout)"); "S2 E4" }
         assertEquals("S2 E4", got)
         assertEquals("three failed asks, 3 s apart, then the answer", 4, card.asks)
         assertEquals(9_000L, currentTime)
@@ -163,8 +163,11 @@ class Day19FixTest {
         assertTrue("Watch again drops the hand-over", toggle.contains("cancelNext()"))
         val stop = c.substringAfter("private fun stopInternal(").substringBefore("private fun endSession()")
         assertTrue("Close ends the asks", stop.contains("nextJob?.cancel()"))
-        // Up next itself is unchanged: autoplay at the end, the card's Next, the bar's Next.
-        assertTrue(c.contains("if (s.next != null && graph.settings.autoplayNext && (interacted || request.autoplayed < 3)) playNext(autoplayed = !interacted)"))
+        // Autoplay respects the idle prompt. An explicit Next still uses the manual path.
+        val ended = c.substringAfter("private fun onEnded()").substringBefore("// ----- Stopping")
+        assertTrue("val ask = automatic && EndCard.confirmNext(SystemClock.elapsedRealtime() - lastInputMs, unattended)" in ended)
+        assertTrue("if (automatic && !ask) playNext(autoplayed = true)" in ended)
+        assertTrue("autoplayed = if (autoplayed) unattended + 1 else 0" in next)
         val screen = source("ui/PlayerScreen.kt")
         assertTrue(screen.contains("CsButton(\"Next Episode · S\${n.season} E\${n.episode}\", { controller.playNext() }"))
         assertTrue(screen.contains("onNext = { controller.playNext() }"))

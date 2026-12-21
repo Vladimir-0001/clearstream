@@ -13,7 +13,7 @@ const skip = !chrome() && 'no Chrome or Chromium';
 const ADMIN = { authenticated: true, setup_required: false, username: 'sbx-admin', csrf_token: 'x', admin: true, language: 'en',
   languages: ['en', 'de', 'fr'], firstrun: true };
 const STEPS = ['account', 'library', 'sources', 'downloads', 'outside', 'keys', 'ready'].map((id, i) => ({ id, title: `Title ${id}`, text: `Text ${i}` }));
-STEPS[0].title = 'Welcome to Clearstream';
+STEPS[0].title = 'Welcome to Static';
 const VIEW = () => ({ steps: STEPS, pending: true, libraries: [{ name: 'Films', state: 'ready', words: 'Ready: 12 files in your library.' }, { name: 'Shows', state: 'held', words: '30 files went missing here at once, so they\'re kept for now.' }],
   downloads: { state: 'ok', words: 'The download client is connected.' }, vpn: { id: 'connector-vpn', name: 'VPN', state: 'off', words: 'No VPN.' },
   outside: [{ id: 'connector-tailscale', name: 'Tailscale', state: 'off', words: 'Not set up.' }],
@@ -38,8 +38,8 @@ for (const [size, viewport, mobile] of [['a laptop', { width: 1280, height: 800 
     const b = await launch({ answers: answers(ADMIN), viewport, mobile });
     try {
       await b.open('#/home');
-      assert.deepEqual(await b.waitFor(page, { what: 'the guide' }), { step: 'Step 1 of 7', title: 'Welcome to Clearstream' });
-      assert.equal(await b.evaluate(() => document.activeElement.textContent), 'Welcome to Clearstream', 'the focus on its heading');
+      assert.deepEqual(await b.waitFor(page, { what: 'the guide' }), { step: 'Step 1 of 7', title: 'Welcome to Static' });
+      assert.equal(await b.evaluate(() => document.activeElement.textContent), 'Welcome to Static', 'the focus on its heading');
       const fits = await b.evaluate(() => { const r = document.querySelector('dialog.firstrun-modal').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; });
       assert.ok(fits, 'within the screen');
       await b.evaluate(() => { const s = document.querySelector('dialog.firstrun-modal select'); s.value = 'de'; s.dispatchEvent(new Event('change')); });

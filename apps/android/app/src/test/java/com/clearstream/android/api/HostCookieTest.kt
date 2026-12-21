@@ -42,9 +42,9 @@ class HostCookieTest {
     }
 
     @Test fun plainHttpKeepsThePlainCookie() {
-        val lan = "http://192.168.1.5:8000/api/auth/login".toHttpUrl()
+        val lan = "http://192.168.1.13:8000/api/auth/login".toHttpUrl()
         val jar = PersistentCookieJar(MemoryCookieStore())
         jar.saveFromResponse(lan, listOfNotNull(Cookie.parse(lan, "cs_session=lan; Max-Age=43200; Path=/; HttpOnly")))
-        assertEquals("cs_session=lan", sent(jar, "http://192.168.1.5:8000/api/media".toHttpUrl()))
+        assertEquals("cs_session=lan", sent(jar, "http://192.168.1.13:8000/api/media".toHttpUrl()))
     }
 }

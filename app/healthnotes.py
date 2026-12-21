@@ -44,7 +44,7 @@ WORDS = {
     "library_held": "A library drive looks missing, or many files went at once: their titles are kept.",
     "downloads_stopped": "Downloads stopped: the downloads disk is full.",
     "downloads_disk_low": "The downloads disk is nearly full, so downloads are paused.",
-    "data_disk_low": "The disk with Clearstream's database is nearly full.",
+    "data_disk_low": "The disk with Static's database is nearly full.",
     "key_dead": "A connector key stopped working.",
     "source_failing": "A search source keeps failing.",  # day 34: app/sourcehealth.py
 }
@@ -58,7 +58,7 @@ def data_note(volumes: list[VolumeUsage | None], settings: Any, *, admin: bool =
     if data is None or data.free_bytes >= floor:
         return None
     free = f" ({data.free_bytes / 1024**3:.1f} GB free)" if admin else ""
-    return (f"The disk that holds Clearstream's database is nearly full{free}. Sign-ins, saved places and settings "
+    return (f"The disk that holds Static's database is nearly full{free}. Sign-ins, saved places and settings "
             "start failing once it's full: free some space on it.")
 
 

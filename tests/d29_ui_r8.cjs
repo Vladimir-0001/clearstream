@@ -3,8 +3,7 @@
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_ui_r8.cjs
 // D29_APP / D29_HTML / D29_CSS: another app.js / index.html / styles.css (the code before this change).
 // H  Home's phone hero: full-bleed, taller, no band behind the buttons; one genre line under the name
-// D  the phone tab bar is a floating dock (inset, rounded, translucent, its own blur with a solid fallback), and the
-//    page keeps clear of it
+// D  blur stays on the dock, with one exception for the native shell's top strip
 // P  a poster's ⋯ sits by its caption, off the poster's title art (a Continue card keeps its own)
 // F  the title sheet takes focus itself on open: no ring on Close until the keyboard moves there
 // T  the title page: the pickers at their own width, side by side; a toolbar with nothing to show takes no room;
@@ -87,19 +86,8 @@ test('H. Home\'s phone hero is full-bleed and taller, with no band behind its bu
   assert.match(rule(css, '.hero-genres'), /color:var\(--text-2\);/, 'a quiet line, on every screen');
 });
 
-test('D. the phone tab bar is a floating dock: inset, rounded, translucent with its own blur and a solid fallback', () => {
-  const dock = rule(phone, '.tabbar');
-  assert.match(dock, /inset:auto 12px calc\(12px \+ env\(safe-area-inset-bottom\)\);/, 'before: edge to edge, flush with the bottom');
-  assert.match(dock, /border-radius:30px;/);
-  assert.match(dock, /background:rgb\(26 26 30 \/ 0\.95\);/, 'a near-solid fill where blur is missing');
-  assert.doesNotMatch(dock, /backdrop-filter/, 'no blur outside its @supports');
-  // (0.8 after round 8's judges, 0.9 after round 10's: a row's text still showed through under the labels)
-  assert.match(phone, /@supports \(backdrop-filter: blur\(1px\)\) \{\n\s+\.tabbar \{\n\s+background:rgb\(26 26 30 \/ 0\.9\);\n\s+backdrop-filter:blur\(20px\) saturate\(1\.5\);/);
-  assert.match(phone, /--tabbar-h:72px;/, 'the room it takes, dock and float');
-  assert.match(dock, /height:calc\(var\(--tabbar-h\) - 12px\);/, '60 px: 48 px targets inside its padding');
-  assert.match(css, /#main \{[^}]*padding-bottom:calc\(var\(--tabbar-h\) \+ env\(safe-area-inset-bottom\)\);/, 'the last row clears it');
-  // A soft pill on the active tab: since day 30's P0 one pill that glides (tests/d30_p0_season_dock.cjs G).
-  assert.match(rule(phone, '.tabbar::before'), /background:rgb\(255 255 255 \/ 0\.12\);/, 'a soft pill on the active tab');
+// The dock, including the no-blur fallback, is measured in Chrome in mix_home.cjs.
+test('D. the full-width app bar keeps blur off the page outside the iOS strip', () => {
   // Guard: the app bar itself stays without blur (the full-width bar's 2.6x compositor cost, FRONTEND-PERFORMANCE.md).
   // Day 34 (the owner's glass top bar, UI.md "Day 34: the glass top bar"): exactly one exception, the `.appbar::before`
   // layer, the bar strip only (no mask, not the chips), inside the iOS-only @supports block (round 2: a taller blur everywhere

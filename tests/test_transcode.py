@@ -349,6 +349,7 @@ def test_slow_encoder_is_retryable_without_replacing_session(mkv_client: tuple[T
     try:
         response = client.get(body["playlist"])
         assert response.status_code == 503 and response.headers["retry-after"] == "1"
+        assert response.json()["reason"] == "playlist_pending"
         assert body["session"] in transcode._hls
         # The same URL becomes playable after the encoder produces its output. Day 8 (docs/SANDBOX.md "Known flaky
         # tests"): 2 s failed when the encoder's start stalled on the host's disk; the wait ends at the first segments.

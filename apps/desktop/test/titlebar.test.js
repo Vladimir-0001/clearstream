@@ -28,6 +28,8 @@ test.skip('the page stylesheet names elements the web app really has', () => {
   // The hidden-controls state is copied from styles.css: if the web changes it, this fails instead of the
   // player's top bar dragging the window while it is invisible.
   assert.ok(css.includes(`${titlebar.PLAYER_CHROME_HIDDEN} :is(.player-head`), 'player hidden-chrome selector');
+  assert.ok(titlebar.PAGE_CSS.includes(`${titlebar.PLAYER_CHROME_HIDDEN} .player-head { -webkit-app-region: no-drag; app-region: no-drag; }`),
+    'the invisible header also releases the drag region during seamless quality switches');
   assert.match(read('app/static/base.css'), /--content-max:/);
   assert.match(read('app/static/base.css'), /--gutter:/);
 });

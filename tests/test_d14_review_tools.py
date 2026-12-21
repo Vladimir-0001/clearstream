@@ -93,14 +93,14 @@ def test_a_forgotten_key_s_count_is_written_and_looks_are_at_most_one_a_second(l
     monkeypatch.setattr(middleware, "REFUSAL_LOG_KEYS", 2)
     state = _state()
     assert [middleware._refusal_line(state, "read:192.168.1.1") for _ in range(4)] == [0, None, None, None]
-    middleware._refusal_line(state, "read:192.168.1.2")
-    middleware._refusal_line(state, "read:192.168.1.3")  # past the bound: 192.168.1.1 is forgotten, its 3 written
+    middleware._refusal_line(state, "read:192.168.1.10")
+    middleware._refusal_line(state, "read:192.168.1.11")  # past the bound: 192.168.1.1 is forgotten, its 3 written
     assert lines.counted() == [("read:192.168.1.1", 3)]
     # A closed window right after a look waits for the next look (REFUSAL_FLUSH_EVERY), not every line's.
     monkeypatch.setattr(middleware, "REFUSAL_LOG_KEYS", 4096)
-    middleware._refusal_line(state, "read:192.168.1.2")
-    state._refusal_lines["read:192.168.1.2"][0] = 0.0
-    middleware._refusal_line(state, "read:192.168.1.4")
+    middleware._refusal_line(state, "read:192.168.1.10")
+    state._refusal_lines["read:192.168.1.10"][0] = 0.0
+    middleware._refusal_line(state, "read:192.168.1.12")
     assert lines.counted() == [("read:192.168.1.1", 3)]
     assert middleware._flush_refusals(state) == 1
-    assert lines.counted() == [("read:192.168.1.1", 3), ("read:192.168.1.2", 1)]
+    assert lines.counted() == [("read:192.168.1.1", 3), ("read:192.168.1.10", 1)]

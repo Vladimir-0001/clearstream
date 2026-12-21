@@ -187,9 +187,10 @@ class Day19AppsTest {
         assertTrue(EndCard.asksCredits(ep, 700.0))
         assertFalse("no next episode", EndCard.asksCredits(ep.copy(next = null), 1200.0))
         val c = source("player/PlaybackController.kt")
-        assertTrue(c.contains("if (creditsAsked == id || !EndCard.asksCredits(s, at)) return"))
+        // Native credits (docs/NATIVE-CREDITS.md): asked again until a terminal answer; NativeCreditsTest has the rule.
+        assertTrue(c.contains("if (!EndCard.asksCreditsNow(s, at, creditsDone, asking, creditsAsks, creditsAskedAt, now)) return"))
         assertTrue("from the ticker", c.contains("nextAgainTick(at)\n                creditsTick(at)"))
-        assertTrue("a new viewing asks again", c.contains("creditsAsked = null // day 19"))
+        assertTrue("a new viewing asks again", c.contains("creditsViewing++\n        creditsDone = false\n        creditsAsks = 0"))
         val server = MockWebServer()
         server.start()
         val api = ApiClient(server.url("/").toString(), MemoryCookieStore())

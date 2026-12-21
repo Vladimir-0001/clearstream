@@ -172,6 +172,50 @@ def test_a_capped_warm_adopted_over_choked_peers_marks_its_carried_speed(tmp_pat
             f"r3 review: no poll of a choked swarm passes the fast tier: {readings}")
 
 
+def _check_healthy_polls(polls: list[dict[str, Any]], fast: list[bool]) -> None:
+    """The fast tier must follow a sending swarm and return as soon as the counter moves again."""
+    first = next((i for i, f in enumerate(fast) if f), None)
+    assert first is not None and polls[first]["ms"] <= 2700, f"a sending swarm is fast by 2.7 s: {polls}"
+    assert len(fast) == len(polls) and all(fast[-2:]), f"expected a stable fast finish: {fast}"
+    for i in range(first, len(polls)):
+        row = polls[i]
+        # CI 5429: the counter sometimes stands still even with an unchoked peer. r5 deliberately
+        # reports zero after 700 ms. A smoothed rate alone must never keep the fast opening then.
+        stopped = (i > 0 and row["payload"] == polls[i - 1]["payload"]
+                   and row["quiet"] > carry.CARRY_STALL and not row["carried"])
+        if stopped:
+            assert row["dlspeed"] == 0 and not fast[i], f"stalled counter must drop fast: {row}"
+        else:
+            assert fast[i], f"sending swarm lost fast at poll {i}: {row}"
+
+
+def test_healthy_poll_check_distinguishes_stalled_stats_from_a_lost_fast_tier(tmp_path: Path) -> None:
+    # CI 5429, second attempt. Recreate the plateau with a conservative last move at the 1509 ms poll.
+    times = [0, 301, 603, 905, 1207, 1509, 1811, 2112, 2415, 2719, 3020, 3322, 3624, 3925, 4227, 4529]
+    rates = [1231438] * 4 + [1365027] * 2 + [2857798] * 2 + [0, 0, 2857798] + [1547697] * 3 + [2569508] * 2
+    payloads = [7471104, 8147334, 10244486, 10244486, 12183086] + [14027020] * 5 + [
+        16303274, 16303274, 18400426, 18400426, 19876180, 22076396,
+    ]
+    polls = []
+    last = 0
+    for i, (ms, rate, total) in enumerate(zip(times, rates, payloads, strict=True)):
+        if not i or total != payloads[i - 1]:
+            last = ms
+        polls.append({"ms": ms, "payload": total, "quiet": (ms - last) / 1000, "carried": i < 4, "dlspeed": rate})
+    fast = _fast_tier(tmp_path, "replay", [(100 + p["ms"] / 1000, p["dlspeed"], p["carried"]) for p in polls], rates[0])
+    assert fast == [False] * 4 + [True] * 4 + [False] * 2 + [True] * 6
+    _check_healthy_polls(polls, fast)
+    for i in (6, 8, 10, 15):  # early dip, false fast during the pause, missed recovery, weak finish
+        bad = fast.copy()
+        bad[i] = not bad[i]
+        with pytest.raises(AssertionError):
+            _check_healthy_polls(polls, bad)
+    with pytest.raises(AssertionError, match="sending swarm lost fast"):
+        _check_healthy_polls([dict(p, quiet=0.0) for p in polls], fast)
+    with pytest.raises(AssertionError, match="2.7 s"):
+        _check_healthy_polls(polls, [False] * 10 + [True] * 6)
+
+
 @needs_libtorrent
 def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_three_seconds(tmp_path: Path) -> None:
     """Round 2 (review M1), r3 review M1/M2: the healthy twin of the choked test. The warm hits its cap, sits through a
@@ -213,9 +257,12 @@ def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_thre
                 return False
             st = entry.handle.status()
             info = run.engine.info(key, entry)
+            with entry.lock:
+                ticks = entry.warm_ticks
+                quiet = ticks.seen - ticks.clusters[-1][2] if ticks.clusters else 0.0
             peers = entry.handle.get_peer_info()
             polls.append({
-                "t": t, "ms": ms, "dlspeed": info["dlspeed"], "grace": grace,
+                "t": t, "ms": ms, "quiet": quiet, "dlspeed": info["dlspeed"], "grace": grace,
                 "carried": info.get("dlspeed_carried"), "rate": st.download_rate,
                 "payload_rate": st.download_payload_rate, "payload": st.total_payload_download,
                 "choked": [bool(p.flags & lt.peer_info.remote_choked) for p in peers],
@@ -227,10 +274,7 @@ def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_thre
         assert polls[-1]["payload"] > polls[0]["payload"] + MiB, f"the swarm really sent after the adopt: {polls}"
         assert any(p["rate"] < grace for p in polls), f"libtorrent's smoothed rate lagged the carried peak: {polls}"
         fast = _fast_tier(tmp_path, "healthy", [(p["t"], p["dlspeed"], bool(p["carried"])) for p in polls], grace)
-        i = next((i for i, f in enumerate(fast) if f), None)
-        assert i is not None and polls[i]["ms"] <= 2700, f"r3 review (b), r5: a sending swarm is fast by 2.7 s: {polls}"
-        assert all(fast[i:]), f"and stays fast once proven: {list(zip([p['ms'] for p in polls], fast, strict=True))}"
-
+        _check_healthy_polls(polls, fast)
 
 
 @needs_libtorrent

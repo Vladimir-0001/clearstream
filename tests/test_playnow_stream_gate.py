@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+import types
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -20,15 +22,15 @@ MB = 2**20
 
 
 class LandingPieces:
-    """A piece map in which piece 1 lands ``after`` seconds from the first read."""
+    """A piece map in which piece 1 lands ``after`` seconds from the first read (on ``clock``)."""
 
-    def __init__(self, count: int, after: float) -> None:
-        self.after, self.count, self.t0, self.calls = after, count, None, 0
+    def __init__(self, count: int, after: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.after, self.count, self.t0, self.calls, self.clock = after, count, None, 0, clock
 
     async def piece_states(self, _hash: str) -> list[int]:
         self.calls += 1
-        self.t0 = self.t0 or time.monotonic()
-        landed = time.monotonic() - self.t0 >= self.after
+        self.t0 = self.clock() if self.t0 is None else self.t0
+        landed = self.clock() - self.t0 >= self.after
         return [HAVE, HAVE if landed else 1] + [1] * (self.count - 2)
 
     async def pause(self, _h: str) -> None:
@@ -38,26 +40,59 @@ class LandingPieces:
         pass
 
 
-def test_a_waiting_reader_gets_a_piece_within_a_quarter_second_of_its_arrival(tmp_path: Path) -> None:
+class VirtualClock:
+    """The gate's own clock (``partial.time.monotonic`` and ``partial.asyncio.sleep``), moved only by its sleeps.
+
+    docs/CI.md "#695: the quarter-second gate test on a virtual clock": the test measured lag on the wall clock, so
+    1.3 s of real waiting per run, and a host I/O stall anywhere in the run (34 s on a loaded runner) counted against
+    the 25 s slow-test ceiling. A sleep returns at once with the clock moved to its wake time; one longer than
+    ``horizon`` (the 30 s heartbeat, never due in a 2 s scenario) waits until it is cancelled. Delays that do not go
+    through ``asyncio.sleep`` (a slow thread, a blocking call) are not seen: the wall-clock guard catches hangs."""
+
+    def __init__(self, horizon: float = 5.0) -> None:
+        self.now, self.horizon, self._sleep = 0.0, horizon, asyncio.sleep
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float, result: object = None) -> object:
+        if delay > self.horizon:
+            await asyncio.Event().wait()
+        self.now += max(delay, 0.0)
+        await self._sleep(0)
+        return result
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(partial, "time", types.SimpleNamespace(**{**vars(time), "monotonic": self.monotonic}))
+        monkeypatch.setattr(partial, "asyncio", types.SimpleNamespace(**{**vars(asyncio), "sleep": self.sleep}))
+
+
+def test_a_waiting_reader_gets_a_piece_within_a_quarter_second_of_its_arrival(tmp_path: Path, monkeypatch) -> None:
     piece = 64 * 1024
     path = tmp_path / "film.mkv"
     path.write_bytes(b"\1" * 4 * piece)
+    clock = VirtualClock()
+    clock.install(monkeypatch)
     # Lands just after the old gate's map (read at 0 s, kept 1 s) was read again at 1.0 s: it saw it at 2.0 s.
-    fake = LandingPieces(4, after=1.05)
+    fake = LandingPieces(4, after=1.05, clock=clock.monotonic)
 
     async def scenario() -> float:
         gate = Gate(Pieces(fake))
-        url = await gate.url(PartialFile("e" * 40, 0, path, 4 * piece, 0, piece))
-        headers = {"Range": f"bytes={piece}-{2 * piece - 1}"}
-        async with httpx.AsyncClient(timeout=30) as client, client.stream("GET", url, headers=headers) as resp:
-            async for _chunk in resp.aiter_bytes():
-                break
-        got = time.monotonic() - fake.t0
-        await gate.close()
-        return got
+        try:
+            url = await gate.url(PartialFile("e" * 40, 0, path, 4 * piece, 0, piece))
+            headers = {"Range": f"bytes={piece}-{2 * piece - 1}"}
+            async with httpx.AsyncClient(timeout=30) as client, client.stream("GET", url, headers=headers) as resp:
+                async for chunk in resp.aiter_bytes():
+                    assert chunk[:1] == b"\1"
+                    return clock.now - fake.t0  # the gate's time at the first byte, not the host's
+            raise AssertionError("the reader got no bytes")
+        finally:
+            await gate.close()
 
-    lag = asyncio.run(scenario()) - fake.after
-    assert lag < 0.45  # before: 0.95 s here, up to 1.5 s
+    # Wall-clock guard only: a gate that never serves fails here in seconds rather than hanging the worker.
+    lag = asyncio.run(asyncio.wait_for(scenario(), 15)) - fake.after
+    assert partial.WAIT_POLL <= 0.25
+    assert lag <= partial.WAIT_POLL  # before: 0.95 s here, up to 1.5 s
     # The fresher map costs a few piece-map reads per second, and only while someone waits on a piece.
     assert fake.calls <= (fake.after + lag) / partial.WAIT_POLL + 2
 

@@ -57,7 +57,7 @@ test('L1. a start never fetches system.js; Settings draws, works, and draws agai
     await b.waitFor(drawn, { what: 'Settings drawn' });
     assert.deepEqual(await b.evaluate(groups), ['Your account', 'Server', 'About']);
     const t = await b.evaluate(titles);
-    for (const name of ['Player', 'Ready before you press Play', 'Storage', 'Library health', 'Clearstream']) assert.ok(t.includes(name), `${name} in ${t}`);
+    for (const name of ['Player', 'Ready before you press Play', 'Storage', 'Library health', 'Static']) assert.ok(t.includes(name), `${name} in ${t}`);
     assert.match(await b.evaluate(() => document.querySelector('#system-cards .volume small').textContent), /free of/);
     assert.match(await b.evaluate(() => document.querySelector('#system-cards').textContent), /Index and seed responsibly\./);
     // A Player setting saves (its change handler is system.js's code).
@@ -107,7 +107,7 @@ test('L3. a slow network: the busy placeholders stand in while system.js comes, 
 });
 
 // The error card's words, in plain language: what a family phone on a weak signal shows.
-async function plainCard(b, words = /Check the connection to Clearstream, then try again\./) {
+async function plainCard(b, words = /Check the connection to Static, then try again\./) {
   const card = await b.waitFor(() => document.querySelector('#system-cards')?.textContent.includes('Couldn’t load Settings')
     && document.querySelector('#system-cards').textContent, { what: 'the error card' });
   assert.match(card, words);

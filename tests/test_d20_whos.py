@@ -145,7 +145,7 @@ def test_only_a_session_in_this_tv_s_jar_can_be_chosen(app) -> None:
         assert refused.json()["detail"] == "That person isn't on this TV any more."
     assert tv.get("/api/auth/session").json()["username"] == MEMBER, "a refused switch changes nothing"
     # Another TV (no jar) can't choose this TV's people by id.
-    elsewhere = lan(app, "192.168.1.115")
+    elsewhere = lan(app, "192.168.1.23")
     admin = next(p for p in people(tv) if p["name"] == "admin")
     assert elsewhere.get("/api/auth/tv/people").json() == {"people": []}
     assert switch(elsewhere, admin["id"]).status_code == 404
@@ -249,7 +249,7 @@ def test_over_https_the_jar_is_a_host_cookie(app) -> None:
 
 def test_switch_is_refused_from_another_site(app) -> None:
     _, _, tv = family_tv(app)
-    resp = tv.post("/api/auth/tv/switch", json={"id": 1}, headers={"Origin": "http://192.168.1.4:9999"})
+    resp = tv.post("/api/auth/tv/switch", json={"id": 1}, headers={"Origin": "http://192.168.1.12:9999"})
     assert resp.status_code == 403
     resp = tv.post("/api/auth/tv/switch", content=b'{"id": 1}', headers={"Content-Type": "text/plain"})
     assert resp.status_code == 415

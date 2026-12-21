@@ -100,6 +100,9 @@ def _on_a_loop() -> bool:
     return True
 
 
+GROUPED_WAIT = 60.0  # seconds: the read and the barrier wait this long only when the check fails
+
+
 def _loop_while_grouped(client: TestClient) -> tuple[list[dict[str, Any]], bool, int]:
     """One Continue watching read while a concurrent coroutine waits to serve on the app's own event loop.
 
@@ -121,7 +124,8 @@ def _loop_while_grouped(client: TestClient) -> tuple[list[dict[str, Any]], bool,
         rows = real_rows(db)
         if not on_loop:
             app_loop.call_soon_threadsafe(entered.set)
-            assert release.wait(10.0), "the event loop never served concurrent pings while grouping waited"
+            # Day 39 (KNOWN-FLAKES): a bound for the failure only; the barrier, not this, paces a passing run.
+            assert release.wait(GROUPED_WAIT), "the event loop never served concurrent pings while grouping waited"
         return rows
 
     async def serve_while_grouped() -> None:
@@ -154,7 +158,9 @@ def test_the_event_loop_keeps_serving_while_a_large_library_is_grouped(authed: T
     """While Continue watching lists three next episodes in a library of 40,000 more episode rows, grouping runs off
     the event loop (``asyncio.to_thread``) and the loop serves concurrent turns while grouping is held on a barrier.
     Before the review the three lookups grouped the library on the loop, stalling HLS segments."""
-    monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", 10.0)
+    # Day 39 (KNOWN-FLAKES): 10 s ran out on a CPU-capped, loaded full-suite run (0 turns served). It bounds the
+    # failure only: a passing read returns as soon as the grouping and the barrier finish.
+    monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", GROUPED_WAIT)
     ids = _shows(authed, media_root)
     _filler(authed, 40_000)
     cards, on_loop, served = _loop_while_grouped(authed)

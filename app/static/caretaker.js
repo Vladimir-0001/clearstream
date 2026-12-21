@@ -26,6 +26,26 @@ export default function caretakerPanel({ h, api, panel, toast }) {
     } catch (ex) { toast(ex.message, "error"); }
   };
   const check = (on, words, onchange) => h("label", { class: "check" }, h("input", { type: "checkbox", checked: on, onchange }), h("span", {}, words));
+  // Changing the quiet hours or a preference leaves the same suggestion in place. Recheck after a move.
+  let suggestion;
+  function redraw(c) {
+    suggestion = null;
+    draw(c);
+  }
+  function spaceReview() {
+    const refresh = () => api("/api/caretaker").then(redraw, () => toast("Check your library again.", "error"));
+    const suggestion = h("div");
+    api("/api/caretaker/library?summary=true").then(({ count, size }) => {
+      if (!count || !suggestion.isConnected) return;
+      const gb = size < 1e6 ? "less than 1 MB" : size >= 1e9 ? `${+(size / 1e9).toFixed(1)} GB` : `${Math.round(size / 1e6)} MB`;
+      suggestion.append(h("div", { class: "care-row" }, h("div", {}, h("strong", {}, "Free up " + gb),
+        h("small", {}, `${count} ${count === 1 ? "title" : "titles"} nobody has watched in 6 months`)),
+        h("button", { type: "button", class: "btn btn-secondary btn-sm",
+          onclick: () => import("/static/library-use.js").then(m => suggestion.isConnected && m.default({ h, api, changed: refresh }, true),
+            () => toast("Couldn’t open your library.", "error")) }, "Review")));
+    }, () => {});
+    return suggestion;
+  }
   const draw = (c) => {
     const s = c.settings, q = c.quiet, open = [...box.querySelectorAll("details")].map((d) => d.open);
     // The NAS runs on UTC: the first visit tells it the household's clock, so the default 03:00 is 03:00 here
@@ -36,7 +56,7 @@ export default function caretakerPanel({ h, api, panel, toast }) {
     // Undo, and (round 2, B1) Tidy again: a file put back stays put until the administrator lets the caretaker look again
     const act = (a, text, path, words) => {
       const b = h("button", { class: "btn btn-quiet btn-sm", type: "button", "aria-label": `${text}: ${a.label}` }, text);
-      b.onclick = () => { b.disabled = true; api(`/api/caretaker/${path}/${a.id}`, { method: "POST" }).then((c) => { draw(c); toast(words, "success"); }, (ex) => { toast(ex.message, "error"); api("/api/caretaker").then(draw, () => { b.disabled = false; }); }); }; // round 5 (S-B): redrawn, so "Moving it back…" has no button; round 6: the button again if that fails
+      b.onclick = () => { b.disabled = true; api(`/api/caretaker/${path}/${a.id}`, { method: "POST" }).then((c) => { redraw(c); toast(words, "success"); }, (ex) => { toast(ex.message, "error"); api("/api/caretaker").then(draw, () => { b.disabled = false; }); }); }; // round 5 (S-B): redrawn, so "Moving it back…" has no button; round 6: the button again if that fails
       return b;
     };
     const rows = c.lately.map((a) => h("div", { class: "care-row" }, h("div", {}, h("strong", {}, a.label),
@@ -61,6 +81,7 @@ export default function caretakerPanel({ h, api, panel, toast }) {
     const prefer = h("select", { "aria-label": "Get & play picks" }, c.choices.prefer.map((p) => h("option", { value: p, selected: s.prefer === p }, PREFER_WORDS[p])));
     prefer.addEventListener("change", () => send({ prefer: prefer.value }, `${PREFER_WORDS[prefer.value]}.`));
     box.replaceChildren(
+      suggestion ??= spaceReview(),
       check(s.enabled, "Look after the library by itself", (e) => send({ enabled: e.target.checked }, e.target.checked ? "Library caretaker on." : "Library caretaker off.")),
       h("p", { class: "muted small" }, s.enabled ? line : "Off: nothing is fixed or removed by itself."),
       // Round 5 (the lead): the first quiet night only looks; what it would do, in the server's words

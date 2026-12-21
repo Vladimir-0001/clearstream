@@ -179,7 +179,8 @@ PUBLIC_DOMAIN_TITLES = ("Big Buck Bunny", "Elephants Dream", "A Trip to the Moon
 # A press that starts a download. A persona leaves these alone unless the run says ``--allow-download`` (beta's
 # public-domain downloader, or a sandbox whose downloads are fake or allow-listed, docs/REAL-DOWNLOAD-TEST.md):
 # nothing here may fetch a copyrighted file, and beta's accounts get 422 on everything but the listed films.
-DOWNLOADY = re.compile(r"get\s*&\s*play|\bdownload|\brequest\b|\badd to (the )?(nas|library)|i have the right", re.I)
+GET_PLAY = r"\bget(?:\s*&\s*|\s+and\s+)play\b"
+DOWNLOADY = re.compile(GET_PLAY + r"|\bdownload|\brequest\b|\badd to (the )?(nas|library)|i have the right", re.I)
 
 
 def is_download(label: str) -> bool:

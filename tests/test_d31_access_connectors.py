@@ -267,7 +267,7 @@ def test_production_s_own_tunnel_shows_as_set_up_outside_and_is_never_stopped(au
     helper.answers["status"] = snapshot(tunnel={"active": "active", "connections": 4})
     found = card(authed.get("/api/admin/access"), "cloudflare")
     assert (found["state"], found["outside"], found["words"]) == (
-        "outside", True, "Connected (set up outside Clearstream).")
+        "outside", True, "Connected (set up outside Static).")
     assert authed.post("/api/admin/access/cloudflare/disconnect").status_code == 409
     helper.answers["status"] = snapshot(tunnel={"active": "active", "connections": 0})
     assert card(authed.get("/api/admin/access"), "cloudflare")["state"] == "degraded"
@@ -279,15 +279,15 @@ def test_without_a_helper_a_visit_through_cloudflare_says_set_up_outside(authed:
     access.saw("cloudflare", "clearstream.example.net")
     found = card(authed.get("/api/admin/access"), "cloudflare")
     assert found["state"] == "outside" and found["address"] == "https://clearstream.example.net"
-    assert found["words"].startswith("Connected (set up outside Clearstream). Last visit")
+    assert found["words"].startswith("Connected (set up outside Static). Last visit")
 
 
 def test_the_door_record_holds_no_account_or_path() -> None:
-    for odd in ("a@evil.example", "evil.example/path", "x y.example", "-bad.example", "192.168.1.5"):
+    for odd in ("a@evil.example", "evil.example/path", "x y.example", "-bad.example", "192.168.1.13"):
         access.saw("cloudflare", odd)  # only a plain host name is ever kept (the desk's nit)
     assert access._seen == {}
     access.saw("cloudflare", "Films.Example.org")
-    access.saw("lan", "192.168.1.5:8001")  # not a way in from outside: never recorded
+    access.saw("lan", "192.168.1.13:8001")  # not a way in from outside: never recorded
     access.saw("local", "localhost")
     assert set(access._seen) == {"cloudflare"}
     when, host = access._seen["cloudflare"]
@@ -370,14 +370,14 @@ def test_production_s_own_tailscale_serve_shows_as_set_up_outside(authed: TestCl
 # --------------------------------------------------------------------------------------------- gluetun's env
 def test_gluetun_env_for_three_providers_and_a_custom_conf_names_no_secret() -> None:
     mullvad = access.vpn_config({"provider": "mullvad", "fields": {"private_key": WG_A,
-                                                                   "addresses": "10.99.1.2/32, fc00:bbbb::2/128"},
+                                                                   "addresses": "10.99.0.11/32, fc00:bbbb::2/128"},
                                  "countries": "Sweden, Netherlands"})
     env, secrets = access.gluetun_env(mullvad)
     assert env == {"VPN_SERVICE_PROVIDER": "mullvad", "VPN_TYPE": "wireguard",
                    "WIREGUARD_PRIVATE_KEY_SECRETFILE": "/run/secrets/clearstream-vpn/wireguard_private_key",
                    "WIREGUARD_ADDRESSES_SECRETFILE": "/run/secrets/clearstream-vpn/wireguard_addresses",
                    "SERVER_COUNTRIES": "Sweden, Netherlands", "VPN_PORT_FORWARDING": "off"}
-    assert secrets == {"wireguard_private_key": WG_A, "wireguard_addresses": "10.99.1.2/32"}  # IPv6 is off
+    assert secrets == {"wireguard_private_key": WG_A, "wireguard_addresses": "10.99.0.11/32"}  # IPv6 is off
 
     proton = access.vpn_config({"provider": "protonvpn", "type": "openvpn", "forward": True,
                                 "fields": {"user": "someone+pmp", "password": OVPN_PASSWORD}})
@@ -426,23 +426,23 @@ def test_a_conf_with_two_peers_takes_the_first_peer_whole() -> None:
 def test_every_provider_in_the_list_makes_a_valid_env() -> None:
     """Not one provider is special: each one's first type, with its fields, gives gluetun's variables."""
     for pid, spec in access.PROVIDERS.items():
-        fields = ({"private_key": WG_A, "addresses": "192.168.1.2/32"} if spec.types[0] == "wireguard"
+        fields = ({"private_key": WG_A, "addresses": "192.168.1.10/32"} if spec.types[0] == "wireguard"
                   else {"user": "u", "password": "p"})
         env, _ = access.gluetun_env(access.vpn_config({"provider": pid, "fields": fields}))
         assert env["VPN_SERVICE_PROVIDER"] == pid and env["VPN_TYPE"] == spec.types[0]
 
 
 @pytest.mark.parametrize("change, said", [
-    ({"provider": "mullvad", "fields": {"private_key": WG_A + "\nVPN_SERVICE_PROVIDER=x", "addresses": "192.168.1.2"}},
+    ({"provider": "mullvad", "fields": {"private_key": WG_A + "\nVPN_SERVICE_PROVIDER=x", "addresses": "192.168.1.10"}},
      "characters"),
-    ({"provider": "mullvad", "fields": {"private_key": "short", "addresses": "192.168.1.2"}}, "44 characters"),
+    ({"provider": "mullvad", "fields": {"private_key": "short", "addresses": "192.168.1.10"}}, "44 characters"),
     ({"provider": "mullvad", "type": "openvpn", "fields": {}}, "WireGuard only"),
     ({"provider": "nope"}, "Pick your VPN provider"),
-    ({"provider": "airvpn", "forward": True, "fields": {"private_key": WG_A, "addresses": "192.168.1.2"}},
+    ({"provider": "airvpn", "forward": True, "fields": {"private_key": WG_A, "addresses": "192.168.1.10"}},
      "Type the port"),
     ({"provider": "mullvad", "countries": "Sweden\nFIREWALL=off", "fields": {}}, "characters"),
     ({"wireguard_conf": "[Interface]\nPrivateKey = x\n"}, "missing"),
-    ({"wireguard_conf": f"[Interface]\nPrivateKey={WG_A}\nAddress=192.168.1.2/32\n[Peer]\nPublicKey={WG_PUB}\n"
+    ({"wireguard_conf": f"[Interface]\nPrivateKey={WG_A}\nAddress=192.168.1.10/32\n[Peer]\nPublicKey={WG_PUB}\n"
                         "Endpoint=vpn.example.com:51820\n"}, "IPv4 address"),
 ])
 def test_a_bad_vpn_set_up_is_refused_in_plain_words(change: dict[str, Any], said: str) -> None:
@@ -481,9 +481,9 @@ def test_vpn_save_test_and_apply_with_a_presence_warning(authed: TestClient, hel
     helper.answers["access-status"] = {"compose": False, "live_vpn": {"provider": "mullvad", "type": "wireguard",
                                                                       "forwarding": False}}
     assert card(authed.get("/api/admin/access"), "vpn")["words"] == (
-        "Connected (set up outside Clearstream). Mullvad over WireGuard, no port forwarding.")
+        "Connected (set up outside Static). Mullvad over WireGuard, no port forwarding.")
     helper.answers["access-status"] = {"compose": True, "live_vpn": {"provider": "rm -rf", "type": "x"}}
-    assert card(authed.get("/api/admin/access"), "vpn")["words"] == "Connected (set up outside Clearstream)."
+    assert card(authed.get("/api/admin/access"), "vpn")["words"] == "Connected (set up outside Static)."
     helper.answers["access-status"] = {"compose": True}
     assert authed.post("/api/admin/access/vpn/test").status_code == 409  # nothing saved yet
     saved = authed.put("/api/admin/access/vpn", json={"provider": "protonvpn", "type": "wireguard", "forward": True,
@@ -611,7 +611,7 @@ def test_a_test_result_is_stale_after_its_limit_and_names_its_set_up() -> None:
 
 def test_a_new_set_up_leaves_no_old_secret_file_behind(authed: TestClient, no_helper: FakeHelper) -> None:
     authed.put("/api/admin/access/vpn", json={"provider": "airvpn", "fields": {
-        "private_key": WG_A, "addresses": "192.168.1.2", "preshared_key": WG_PSK}})
+        "private_key": WG_A, "addresses": "192.168.1.10", "preshared_key": WG_PSK}})
     files = files_of(authed)
     assert files.path(access.CANDIDATE, "wireguard_preshared_key").exists()
     authed.put("/api/admin/access/vpn", json={"provider": "nordvpn", "type": "openvpn",
@@ -690,7 +690,7 @@ def test_the_health_rows_name_each_connector_s_state(authed: TestClient, helper:
     rows = authed.get("/api/admin/access/health").json()["rows"]
     assert rows == [
         {"id": "connector-cloudflare", "name": "Cloudflare Tunnel", "state": "ok",
-         "words": "Connected (set up outside Clearstream)."},
+         "words": "Connected (set up outside Static)."},
         {"id": "connector-tailscale", "name": "Tailscale", "state": "off", "words": "Off."},
         {"id": "connector-vpn", "name": "VPN", "state": "broken",
          "words": "The VPN isn’t connected, so downloads are paused."}]
@@ -1517,7 +1517,7 @@ def test_s_2_a_refused_switch_leaves_nothing_pending(authed: TestClient, helper:
     card(authed.get("/api/admin/access"), "vpn")  # settled: Proton is live
     access._write(files.path(access.LIVE, "wireguard_private_key"), WG_A + "\n")
     authed.put("/api/admin/access/vpn", json={"provider": "mullvad", "type": "wireguard",
-                                              "fields": {"private_key": WG_B, "addresses": "10.99.0.2/32"}})
+                                              "fields": {"private_key": WG_B, "addresses": "10.99.0.10/32"}})
     passed = {"ok": True, "country": "Sweden", "forwarded_port": None, "error": None,
               "config": files.state()["vpn_candidate"]["config"]}
     helper.answers["access-status"] = {"compose": True, "vpn_managed": True, "vpn_test": passed}

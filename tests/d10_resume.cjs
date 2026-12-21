@@ -46,7 +46,7 @@ test('a short episode counts from a tenth of its runtime; 20 minutes and up keep
 // the title) run with the real playButton, isResumable, fmtClock and epShort, and the test reads what it shows.
 const button = vm.createContext({
   state: { admin: false },
-  h: (tag, attrs, ...kids) => ({ tag, attrs, kids, addEventListener() {} }),
+  h: (tag, attrs, ...kids) => ({ tag, attrs, kids, dataset: {}, addEventListener() {} }),
   icon: () => ({ tag: 'svg' }),
 });
 vm.runInContext(slice('function fmtClock(', 'function sheetFor('), button);
@@ -56,10 +56,12 @@ vm.runInContext(slice('function playButton(', '// A slow action says so'), butto
 const labelLine = slice('const label = target ? epShort(target.season, target.episode) : "";', '\n');
 // (Day 16: the slice ends before web 2's damaged-copy lines; replaceChildren(btn) is no longer the first line after.)
 // (Round 11 area 11: the new button is `nb`, whose attributes and words the sheet's one button then takes.)
+vm.runInContext(slice('const RESUME_FROM = ', '\n'), button);
 const buttonLines = slice('const nb = playButton(have, {', '      // Day 16, web 2 (U16-7)');
 vm.runInContext(`function primaryButton(target, have) {\n${labelLine}\n${buttonLines}\nreturn nb; }`, button);
 const shown = (target, have) => {
   const btn = button.primaryButton(target, { media: { title: 'Sandbox.Show.S02E01.mkv' }, ...have });
+  assert.equal(btn.dataset.primary, have.position >= 10 && ctx.isResumable(have) ? 'resume' : undefined);
   return { words: btn.kids.find((k) => k.tag === 'span').kids.join(''), name: btn.attrs['aria-label'], title: btn.title };
 };
 test('the main button says where it resumes ("Resume S2 E1 · 0:43")', () => {

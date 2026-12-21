@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import httpx
@@ -14,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import artwork
+from tests.helpers import until, wait_until
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 needs_ffmpeg = pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg is not installed")
@@ -56,13 +56,14 @@ def serve(upstream, data: bytes, path: str = "images.metahub.space/background/me
 
 
 def fetch(client: TestClient, w: int, url: str = BACKDROP, timeout: float = 30) -> httpx.Response:
-    """The art route's answer once the background encode a miss started has finished."""
-    deadline = time.monotonic() + timeout
-    while True:
+    """The art route's answer once the background encode a miss started has finished (a miss streams the original
+    through, day 38; the WebP answers once it is made)."""
+    def answer() -> httpx.Response | None:
         response = client.get("/api/entertainment/art", params={"u": url, "w": w}, follow_redirects=False)
-        if response.status_code != 307 or time.monotonic() > deadline:
-            return response
-        time.sleep(0.05)
+        return response if response.status_code != 200 or response.headers["content-type"] == "image/webp" else None
+
+    return wait_until(answer, timeout) or client.get("/api/entertainment/art", params={"u": url, "w": w},
+                                                     follow_redirects=False)
 
 
 def test_only_catalog_image_hosts_are_fetched(authed: TestClient, upstream) -> None:
@@ -115,23 +116,86 @@ def test_small_sources_are_never_upscaled(authed: TestClient, upstream, tmp_path
     assert size_of(response.content, tmp_path) == (640, 360)
 
 
-def test_failures_fall_back_to_the_original_and_are_not_retried(authed: TestClient, upstream) -> None:
+def test_failures_get_the_placeholder_and_are_not_retried(authed: TestClient, upstream) -> None:
     hits = serve(upstream, b"<html>not an image</html>")
     response = authed.get("/api/entertainment/art", params={"u": BACKDROP, "w": 828}, follow_redirects=False)
-    assert response.status_code == 307 and response.headers["location"] == BACKDROP
+    # Day 38: never a redirect to the image's host; not an image is a 404 (the page's placeholder), its bytes unsent.
+    assert response.status_code == 404 and "location" not in response.headers and b"html" not in response.content
     assert response.headers["cache-control"] == "no-store"
     for _ in range(5):
         response = fetch(authed, 1280, timeout=0.5)
-        assert response.status_code == 307 and response.headers["location"] == BACKDROP
-    assert len(hits) == 1  # the failure is remembered for a while
+        assert response.status_code == 404 and "location" not in response.headers
+    assert len(hits) == 1  # the failure is remembered for a while, by the pass-through and the encode alike
 
 
 def test_redirects_are_rechecked_against_the_allowlist(authed: TestClient, upstream) -> None:
     upstream.routes["images.metahub.space/background/medium/tt1375666/img"] = lambda _r: httpx.Response(
         302, headers={"location": "https://169.254.169.254/latest/meta-data"})
     response = fetch(authed, 480, timeout=1)
-    assert response.status_code == 307 and response.headers["location"] == BACKDROP
+    assert response.status_code == 404 and "location" not in response.headers
     assert not any(r.url.host == "169.254.169.254" for r in upstream.requests)
+
+
+def test_a_miss_streams_the_original_through_the_server_never_a_redirect(authed: TestClient, upstream) -> None:
+    """Day 38 (the owner: the screens talk to the LAN only): a miss is the original's bytes from this server, 200,
+    with no Location anywhere, and the background encode reads the same fetch (one upstream hit)."""
+    picture = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 400
+    hits = serve(upstream, picture)
+    response = authed.get("/api/entertainment/art", params={"u": BACKDROP, "w": 828}, follow_redirects=False)
+    assert response.status_code == 200 and "location" not in response.headers
+    assert response.content == picture
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "no-store"  # the next view gets the WebP
+    assert response.headers["x-content-type-options"] == "nosniff"
+    again = authed.get("/api/entertainment/art", params={"u": BACKDROP, "w": 480}, follow_redirects=False)
+    assert again.status_code == 200 and again.content == picture  # the kept fetch (it is no JPEG ffmpeg can read)
+    assert len(hits) == 1
+    cache = artwork.cache(authed.app.state.cs)
+    assert wait_until(lambda: not cache._making, 30)  # the background encode ends inside the test
+
+
+def test_an_upstream_that_never_answers_gets_the_placeholder(authed: TestClient, upstream, monkeypatch) -> None:
+    def down(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("no route")
+
+    upstream.routes["images.metahub.space/background/medium/tt1375666/img"] = down
+    response = authed.get("/api/entertainment/art", params={"u": BACKDROP, "w": 828}, follow_redirects=False)
+    assert response.status_code == 404 and "location" not in response.headers
+
+
+def test_concurrent_misses_share_one_upstream_fetch_streamed_as_it_arrives(tmp_path: Path) -> None:
+    import asyncio
+
+    picture = b"\xff\xd8\xff\xe0" + b"x" * 5000
+    hits: list[int] = []
+    release = asyncio.Event()
+
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield picture[:100]
+            await release.wait()
+            yield picture[100:]
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        hits.append(1)
+        return httpx.Response(200, stream=Slow(), headers={"content-type": "image/jpeg"})
+
+    async def run() -> None:
+        cache = artwork.ArtCache(httpx.AsyncClient(transport=httpx.MockTransport(handler)), tmp_path)
+        first = cache.relay(BACKDROP, "k")
+        assert cache.relay(BACKDROP + "?v=2", "k") is first  # same picture, same fetch
+        assert await asyncio.wait_for(first.head(), 1) == "image/jpeg"  # before the rest has arrived
+        reader = first.body()
+        assert await reader.__anext__() == picture[:100]
+        whole = asyncio.create_task(cache._download(BACKDROP, "k"))  # the encode joins the running fetch
+        release.set()
+        assert await whole == picture
+        assert b"".join([picture[:100]] + [c async for c in reader]) == picture
+        assert cache.relay(BACKDROP, "other") is not first  # PT-88: another member's fetch is its own
+        assert await until(lambda: len(hits) == 2 and cache.fetches == 2)
+        await cache.http.aclose()
+
+    asyncio.run(run())
 
 
 def test_input_format_is_pinned_by_magic_bytes() -> None:
@@ -152,3 +216,15 @@ def test_trim_keeps_the_cache_under_its_cap(tmp_path: Path) -> None:
     assert cache.trim() == 1200  # 1800 bytes trimmed to at most 80% of the cap, oldest first
     assert sorted(p.name[:32] for p in tmp_path.iterdir()) == [f"{i:032x}" for i in (4, 5)]
     assert cache.trim() == 0
+
+
+def test_the_page_may_not_load_a_catalog_picture_from_its_own_site(authed: TestClient) -> None:
+    """Day 38: img-src names no catalog image host (metahub, TMDB, Fanart.tv), so a raw URL a page slipped through
+    shows its placeholder instead of contacting that site; every catalog picture is /api/entertainment/art's."""
+    from app.entertainment import ART_HOSTS
+
+    for path in ("/", "/tv/"):
+        csp = authed.get(path).headers["content-security-policy"]
+        img = next(d for d in (p.strip() for p in csp.split(";")) if d.startswith("img-src "))
+        assert ART_HOSTS and not any(host in img for host in ART_HOSTS), (path, img)
+        assert "'self'" in img

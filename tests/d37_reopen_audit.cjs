@@ -103,7 +103,8 @@ test('item 3: a 401 (showAuth -> forgetHomeSnapshot) keeps the unflushed watch p
     api: async (url, opts) => { flushed.push({ url, opts }); return null; }, forgetHome() {}, loadContinue() {},
     SNAPSHOT_KEY: 'clearstream.home', LAST_SCREEN_KEY: 'clearstream.last-screen', clearTimeout() {},
   });
-  vm.runInContext(harness.between('async function flushResumeCheckpoints(', 'function enterApp('), ctx);
+  vm.runInContext(harness.between('async function flushResumeCheckpoints(', 'function enterApp(')
+    + harness.between('async function putCheckpoint(', '// Day 29 P0 (docs/STREAMING.md'), ctx);
   vm.runInContext(harness.between('let lastScreenTimer = 0;', '// The page the person is on'), ctx);
   ctx.forgetHomeSnapshot(); // what showAuth runs on any 401 (an expired sign-in after the phone slept)
   assert.equal(ls.m.has('clearstream.home'), false, 'the remembered Home still goes');
@@ -119,7 +120,8 @@ test('item 3: a 401 (showAuth -> forgetHomeSnapshot) keeps the unflushed watch p
 test('item 3: sign-out and an account switch forget the watch points before showAuth', () => {
   for (const [from, to] of [['async function signOut(', '$("#logout-btn")'], ['async function switchAccount(', 'async function addAccount(']]) {
     const body = harness.between(from, to);
-    const forget = body.indexOf('forgetResumeCheckpoints('), auth = body.indexOf('showAuth()');
+    // Round 8: a failed switch's session check may also open the form (no account left); the order checked is the success path's.
+    const forget = body.indexOf('forgetResumeCheckpoints('), auth = body.lastIndexOf('showAuth()');
     assert.ok(forget > 0 && forget < auth, `${from} forgets the watch points before showAuth`);
   }
 });
@@ -142,6 +144,7 @@ function bootCheck() {
       setAttribute(k) { if (k === 'aria-busy') n.busy = true; }, removeAttribute(k) { if (k === 'aria-busy') n.busy = false; }, remove() { n.removed = true; } }; return n; },
     setTimeout: (fn, ms) => { const id = ++tid; timers.push({ id, fn, ms }); return id; },
     clearTimeout: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    identitySeq: 0, setIdentity() {}, heard() {}, owedWipe() {}, // r10 LOW 4: an owed sign-out (d41 r10 tests it); day 32 r3: startApp installs the identity itself, once its ticket holds (r7: heard notes it)
     refreshSession: (signal) => new Promise((resolve, reject) => {
       const ask = { signal, answer: () => resolve({ authenticated: true, username: 'owner', csrf_token: 'tok' }),
         fail: () => reject(Object.assign(new Error('Failed to fetch'), { status: 0 })) };
@@ -275,11 +278,13 @@ test('#508 follow-up d: signOut runs and calls forgetResumeCheckpoints with no a
   const calls = [];
   const el = () => ({ value: 'x', type: 'text', open: false, setAttribute() {}, replaceChildren() {}, close() {} });
   const ctx = vm.createContext({
-    state: { username: 'alice', accounts: [{ username: 'bob' }] }, location: { pathname: '/' },
+    state: { username: 'alice', accounts: [{ username: 'bob' }] }, location: { pathname: '/' }, sessionGeneration: 0,
     history: { replaceState() {} }, $: el, icon: () => ({}), toast: (m) => calls.push(['toast', m]),
-    api: async () => ({}), forgetAudioPicks() {},
-    forgetResumeCheckpoints: (...args) => calls.push(['forget', args.length]), showAuth: () => calls.push(['showAuth']),
+    api: async () => ({}), forgetAudioPicks() {}, AbortSignal, // round 9 of #625 (authApi)
+    identitySeq: 0, localOp: 0, unshown: null, checking: 0, heard() {}, announceSwitch() {}, ownsPage: () => true, opLost() {}, // #648 r6-r7: identity tickets, notices, the local-op rule
+    forgetResumeCheckpoints: (...args) => calls.push(['forget', args.filter((a) => a !== undefined).length]), showAuth: () => calls.push(['showAuth']), // r10 LOW 3: an owed wipe may pass a name to keep; a sign-out passes none
   });
+  vm.runInContext(harness.between('function authApi(', '// One controller per rendered page'), ctx); // round 8: sign-out goes through it
   vm.runInContext(harness.between('async function signOut(', '$("#logout-btn")'), ctx);
   assert.equal(await ctx.signOut(), true);
   assert.deepEqual(calls, [['forget', 0], ['showAuth']], 'a sign-out passes no account to keep, then shows sign-in');

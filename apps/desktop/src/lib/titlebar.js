@@ -32,7 +32,7 @@ function windowOptions(platform, env) {
 // The player's "chrome hidden" state, exactly as app/static/styles.css writes it: while a film plays untouched,
 // its top bar is invisible and must not drag the window, so a mouse move there still wakes the controls.
 // test/titlebar.test.js checks styles.css still has this selector.
-const PLAYER_CHROME_HIDDEN = '.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center) :focus-visible))';
+const PLAYER_CHROME_HIDDEN = '.player:has(.player-stage:not(.is-active, .is-paused, .is-loading:not(.is-switching), .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible))';
 
 const DRAG = '-webkit-app-region: drag; app-region: drag;';
 const NO_DRAG = '-webkit-app-region: no-drag; app-region: no-drag;';
@@ -58,6 +58,11 @@ body:has(> #appbar[hidden])::after {
 /* Dialogs never drag; the player's top bar does while it is shown (a windowed film can be moved). */
 dialog[open] { ${NO_DRAG} }
 .player-head { ${DRAG} }
+/* Changing the content width also wakes the player's ResizeObserver on overlay changes.
+   The fullscreen frame uses the regular web padding even if Windows still reports a caption. */
+.player-frame:not(:fullscreen) .player-head:has([aria-haspopup="dialog"]:not([hidden])) {
+  padding-right: max(20px, env(safe-area-inset-right, 0px), calc(var(--cs-caption-w) + 12px)) !important;
+}
 .player-head :is(a, button) { ${NO_DRAG} }
 ${PLAYER_CHROME_HIDDEN} .player-head { ${NO_DRAG} }
 `;

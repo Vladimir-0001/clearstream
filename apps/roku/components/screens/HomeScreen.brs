@@ -144,10 +144,10 @@ sub applyContent(content as object)
         if m.lastError <> invalid then
             m.status.text = m.lastError + "  Press OK to try again."
         else
-            m.status.text = "Nothing here yet. Add films from Clearstream on your phone or computer, then press OK to refresh."
+            m.status.text = "Nothing here yet. Add films from Static on your phone or computer, then press OK to refresh."
         end if
         m.rows.visible = false
-        m.heroTitle.text = "Welcome to Clearstream"
+        m.heroTitle.text = "Welcome to Static"
         m.heroMeta.text = ""
         m.heroText.text = ""
         return

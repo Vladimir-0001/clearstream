@@ -61,7 +61,7 @@ if docker ps -a --format '{{.Label "com.docker.compose.project.config_files"}}' 
   || docker image ls --format '{{.Tag}}' 2>/dev/null | grep -q '^before-'; then
   PRODUCTION=true
 fi
-QUESTION="When downloads or the VPN get stuck, may Clearstream restart them for you? (recommended) [Y/n] "
+QUESTION="When downloads or the VPN get stuck, may Static restart them for you? (recommended) [Y/n] "
 # #554 review 2: a person at a terminal only (not `install.sh | tee log`, not CI)
 ASK=false
 if [ -z "$FIXES" ] && $FIRST && ! $PRODUCTION && [ -t 0 ] && [ -t 1 ] && [ -z "${CI:-}" ]; then ASK=true; fi

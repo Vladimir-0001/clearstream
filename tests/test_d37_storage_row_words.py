@@ -64,7 +64,7 @@ def test_both_are_named_each_with_its_own_number() -> None:
 def test_both_at_the_same_level_read_as_one_sentence() -> None:
     volumes = [_vol("downloads", 1900, 94.8), _vol("data", 230, 20.0)]
     row = hosthealth._storage(_snap(20.0), volumes, 5 * GB)
-    assert row["words"] == ("The downloads drive (95 GB free) and the disk with Clearstream’s database (20 GB free) are "
+    assert row["words"] == ("The downloads drive (95 GB free) and the disk with Static’s database (20 GB free) are "
                             f"both getting full. Clean up frees space on the system disk only. {ADVICE}")
 
 
@@ -72,7 +72,7 @@ def test_both_without_the_helper_names_both_and_offers_nothing() -> None:
     volumes = [_vol("downloads", 1900, 3.0), _vol("data", 230, 2.5)]
     row = hosthealth._storage(None, volumes, 5 * GB)
     assert (row["state"], row["fix"]) == ("broken", None)
-    assert row["words"] == ("The downloads drive (3.0 GB free) and the disk with Clearstream’s database (2.5 GB free) "
+    assert row["words"] == ("The downloads drive (3.0 GB free) and the disk with Static’s database (2.5 GB free) "
                             f"are both almost full. New downloads wait until space is freed. {ADVICE}")
 
 

@@ -72,7 +72,10 @@ function setup({ releases, availability, rightsAnswer = true, stored = {}, faili
       return null;
     },
   });
-  vm.runInContext(block, context);
+  // The VM has no module loader. Run the real free-film fetch against the same fake API.
+  const free = fs.readFileSync('app/static/free.js', 'utf8').replaceAll('export ', '');
+  context.freeFilms = vm.runInContext('(() => {' + free + '\nreturn { fetchFree }; })()', context);
+  vm.runInContext(block.replace('import("/static/free.js")', 'freeFilms'), context);
   return { context, calls, played, asked, forms, sheet, dialog, stored, advance: ms => (clock += ms), now: () => clock, nodes };
 }
 const added = calls => calls.filter(c => c.startsWith('POST /api/torrents/from-result')).map(c => c.split(' ').pop());
@@ -422,4 +425,65 @@ test('S3. an add the NAS didn\'t answer isn\'t a tried copy: the same copy is as
   assert.deepEqual(added(t.calls), ['tok-A', 'tok-A']);
   assert.ok(adds[1] - adds[0] >= 2000, `asked again ${adds[1] - adds[0]} ms later`);
   assert.deepEqual(t.played, [43]);
+});
+
+test('a cancelled free film cannot take over a second Play while its library lookup lands', async () => {
+  const t = setup({});
+  t.sheet.avail.free = { id: 'tt1', state: 'available', size: 200000000, licence: 'CC BY' };
+  let answer, poll;
+  t.context.api = async path => {
+    if (path === '/api/free/tt1/fetch') return { state: 'ready' };
+    assert.equal(path, '/api/entertainment/availability/movie/tt1?library=true');
+    return new Promise(resolve => { answer = resolve; });
+  };
+  const first = t.context.pressPlay(t.sheet, null, null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof answer, 'function');
+  t.dialog.close();
+  const next = t.context.state.sheet = {
+    ...t.sheet, key: 'movie/tt2', title: { ...t.sheet.title, id: 'tt2', title: 'Second' },
+    avail: { local: [], downloads: [{ hash: 'b'.repeat(40), phase: 'downloading', progress: .1,
+      stream: { ready: false, media: { id: 10 } } }] },
+  };
+  t.context.refreshAvailability = () => new Promise(resolve => { poll = resolve; });
+  const second = t.context.pressPlay(next, null, null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(t.nodes['#player-title'].textContent, 'Second');
+  assert.equal(typeof poll, 'function');
+  answer({ local: [{ media: { id: 9 } }] });
+  await first;
+  assert.deepEqual(t.played, [], 'the first library answer cannot open media 9');
+  next.avail = { local: [{ media: { id: 10 } }], downloads: [] };
+  poll();
+  await second;
+  assert.deepEqual(t.played, [10]);
+});
+
+test('a current free-film lookup hands its library copy and waiting picture to Play', async () => {
+  const t = setup({});
+  t.sheet.title.backdrop = '/art/first';
+  t.sheet.avail.free = { id: 'tt1', state: 'available', size: 200000000, licence: 'CC BY' };
+  const calls = [];
+  t.context.api = async path => {
+    calls.push(path);
+    return path.endsWith('/fetch') ? { state: 'ready' } : { local: [{ media: { id: 9 } }] };
+  };
+  t.context.openPlayer = (media, opener, series, { art }) => t.played.push([media.id, art]);
+  await t.context.pressPlay(t.sheet, null, null);
+  assert.deepEqual(calls, ['/api/free/tt1/fetch', '/api/entertainment/availability/movie/tt1?library=true']);
+  assert.deepEqual(t.played, [[9, '/art/first']]);
+});
+
+test('a free-film module from before rollout returns a ready flag and still opens its library copy', async () => {
+  const t = setup({});
+  t.sheet.avail.free = { id: 'tt1', state: 'available' };
+  t.context.freeFilms = { fetchFree: async () => true };
+  const calls = [];
+  t.context.api = async path => {
+    calls.push(path);
+    return { local: [{ media: { id: 9 } }] };
+  };
+  await t.context.pressPlay(t.sheet, null, null);
+  assert.deepEqual(calls, ['/api/entertainment/availability/movie/tt1?library=true']);
+  assert.deepEqual(t.played, [9]);
 });

@@ -62,7 +62,7 @@ restart_qbit() {
     log "restarted $day times in 24 h (cap $DAY_CAP); not restarting"
     if [ ! -e "$STATE/capped" ]; then
       touch "$STATE/capped"
-      alert --priority 1 --title "Clearstream: qBittorrent keeps losing the network" \
+      alert --priority 1 --title "Static: qBittorrent keeps losing the network" \
         "The watchdog restarted qBittorrent $day times in 24 h and stopped there. The VPN keeps dropping: check the connection and Settings > Health."
     fi
     return 0
@@ -70,13 +70,13 @@ restart_qbit() {
   rm -f "$STATE/capped"
   if docker restart "$QBIT" >/dev/null 2>&1; then
     echo "$now" > "$STATE/last-restart"; echo "$now" >> "$STATE/restarts"; echo 0 > "$STATE/bad"
-    alert --title "Clearstream: qBittorrent restarted" "$1"
+    alert --title "Static: qBittorrent restarted" "$1"
     return 0
   fi
   log "docker restart $QBIT failed; it needs recreating"
   if [ $((now - $(cat "$STATE/last-fail-alert" 2>/dev/null || echo 0))) -ge "$FAIL_ALERT_EVERY" ]; then
     echo "$now" > "$STATE/last-fail-alert"
-    alert --priority 1 --title "Clearstream: qBittorrent needs recreating" \
+    alert --priority 1 --title "Static: qBittorrent needs recreating" \
       "The watchdog couldn't restart qBittorrent (the VPN container was probably recreated). Run: docker compose up -d qbittorrent"
   fi
   return 1

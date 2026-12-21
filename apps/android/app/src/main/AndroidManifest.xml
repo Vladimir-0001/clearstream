@@ -54,6 +54,7 @@
             android:label="@string/app_name"
             android:launchMode="singleTask"
             android:taskAffinity="com.clearstream.android.tv"
+            android:theme="@style/Theme.Clearstream.TvShell"
             android:windowSoftInputMode="adjustPan">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

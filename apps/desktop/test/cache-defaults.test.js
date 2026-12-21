@@ -46,9 +46,12 @@ test('applied once: later changes under Settings stick', () => {
   assert.equal(s.getItem(c.KEYS.mode), null);
 });
 test.skip('the keys are the ones the web player reads', () => {
-  const app = require('node:fs').readFileSync(require('node:path').join(__dirname, '../../../app/static/app.js'), 'utf8');
+  const read = (f) => require('node:fs').readFileSync(require('node:path').join(__dirname, '../../../app/static', f), 'utf8');
+  const app = read('app.js');
   assert.match(app, /mode: "clearstream\.cache\.mode"/);
   assert.match(app, /budget: "clearstream\.cache\.budgetGb"/);
-  assert.match(app, /\[1, 2, 4, 8, 16, 32\]/);
   assert.match(app, /display-mode: standalone/);
+  // Settings → Player's budget choices live in system.js (Settings' lazy page, since the #508 lean): the desktop picks
+  // its default from the same list.
+  assert.ok(read('system.js').includes(`[${c.BUDGET_OPTIONS.join(', ')}].map((gb) => h("option"`), 'Settings budget options');
 });

@@ -16,7 +16,7 @@ scorecard line is capped at 5. To test it on a real device, the owner needs to p
 | Home | A hero (backdrop, title, overview) for the focused card, then rows: **Continue watching** (wide cards with a progress bar; OK resumes at once), **My List**, **New in your library**, **For you** / **Discover**, **Something different**. Your own rows appear first; recommendations, which come from the internet and can be slow, are added when they arrive. Up from the first row reaches **Search · Refresh · Sign out**; `*` (Options) jumps there too. When you come back from the player, only Continue watching is reloaded, so the other rows keep their place. |
 | Search | Roku `MiniKeyboard`, search as you type (0.6 s pause). Results: **In your library**, then **Films** and **Shows** from the catalog. |
 | Title | Backdrop, title, year · runtime · IMDb rating · genres, overview. Buttons: **Resume 2:30** / **Play S1 · E3**, **Play from start**, **+ My List / On My List**. Shows: a season list and episodes with name, synopsis, a progress bar, and "Watched", "Not in library", "Downloading" or "Coming soon". A library-health warning ("Damaged copy: ...") when the server's checks found a problem. Opening the page asks the server to warm the file (`POST /warm`), as the web app does. Titles you don't have yet say so in plain words (downloading from the TV is not offered yet). |
-| Player | Roku's native `Video` node plays the server's full-timeline VOD HLS session (`/api/media/{id}/hls?native_vod=true`). It uses the built-in trickplay bar, FF/RW, left/right scrubbing and instant replay. `*` (Options) or Up opens **Audio and subtitles**. Progress is saved every 10 s, on pause, on Back and at the end. A dropped session is reopened at the same point, up to 4 times; while the NAS doesn't answer at all, the channel keeps the session and the spot and asks again every 2 s with no limit (day 23, [below](#day-23-play-through-a-nas-drop)); a film the viewer paused stays paused there ("Ready. Paused at 3:12.", day 7, not yet seen on a device). Before the credits end, **Next: S1 · E3** counts down from 10 s (OK plays it now, Back keeps watching). |
+| Player | Roku's native `Video` node plays the server's full-timeline VOD HLS session (`/api/media/{id}/hls?native_vod=true`). It uses the built-in trickplay bar, FF/RW, left/right scrubbing and instant replay. Since day 40 the channel hands Roku the server's BIF (`hdBifUrl`/`fhdBifUrl`, asked once after the first play), so the bar can show frames; not yet seen on a Roku ([docs/TRICKPLAY.md](../../docs/TRICKPLAY.md#what-each-client-changes)). `*` (Options) or Up opens **Audio and subtitles**. Progress is saved every 10 s, on pause, on Back and at the end. A dropped session is reopened at the same point, up to 4 times; while the NAS doesn't answer at all, the channel keeps the session and the spot and asks again every 2 s with no limit (day 23, [below](#day-23-play-through-a-nas-drop)); a film the viewer paused stays paused there ("Ready. Paused at 3:12.", day 7, not yet seen on a device). Before the credits end, **Next: S1 · E3** counts down from 10 s (OK plays it now, Back keeps watching). |
 
 ### Design decisions
 
@@ -51,7 +51,7 @@ scorecard line is capped at 5. To test it on a real device, the owner needs to p
 
 A Roku cannot run Tailscale, and `*.ts.net` names only resolve on tailnet devices. Options, best first:
 
-1. **Home-network address over plain HTTP** (same LAN as the server): e.g. `http://192.168.1.20:8000`. The
+1. **Home-network address over plain HTTP** (same LAN as the server): e.g. `http://192.168.1.17:8000`. The
    server needs its port published on the LAN, and [Direct LAN sign-in](../../docs/OPERATIONS.md#direct-lan-sign-in)
    (`CLEARSTREAM_ALLOW_HTTP_LAN_LOGIN=true`) so the cookie is not marked `Secure`. The channel sends the cookie
    itself and ignores `Secure`, so sign-in works either way, but the password and session then cross the LAN
@@ -201,7 +201,7 @@ what the evidence suggests once a Roku confirms it. It is not counted.
 | 4 | Press-to-picture | **5** | The session overlaps the metadata calls, the file is warmed, and resume skips the lookup. On loopback the session took 8–75 ms and the first fragment 0.33–0.36 s. Not measured on a Roku over the LAN. | 6 (to measure: `CS_METRIC press_to_picture_ms`) |
 | 5 | Playback robustness | **5** | Server conversion, every audio track (new session), text subtitles, reconnect after a 404 or 401 (×4), 503 retry. Unverified: whether Roku's player accepts the server's **per-fragment `EXT-X-MAP`** cleanly. | 5–6 |
 | 6 | Greedy cache | **5** | **None, the same as Jellyfin.** The Video node controls its own buffer, and no API sets its size. A channel's `tmp:` is small and in RAM, and `cachefs:` has no guaranteed size and can be evicted, so storing a whole film is not possible. See [Greedy cache on Roku](#greedy-cache-on-roku). | 5; maybe 6 with the proxy experiment |
-| 7 | Seeking and controls | **4** | Roku's built-in trickplay (FF/RW ×3 speeds, ±10 s steps, instant replay). **No thumbnails:** Roku needs BIF files (server request below), while Jellyfin 10.9+ serves trickplay images to its Roku client. | 4; 6 with BIF |
+| 7 | Seeking and controls | **4** | Roku's built-in trickplay (FF/RW ×3 speeds, ±10 s steps, instant replay). Since day 40 the channel sets the server's BIF, as Jellyfin 10.9+ does for its Roku client; the score stays 4 until a Roku shows the frames. | 6 once seen on a device |
 | 8 | Continuity | **5** | Saves every 10 s, on pause, on Back and at the end. Resume, a next-episode countdown, Continue watching shared with the web (API tested). Saves during real playback are not seen yet. | 6 |
 | 9 | Platform integration | **5** | Deep links (`contentId` + `mediaType`) open the title or play a file (title page checked in brs-node); `roInput` handles links while the channel is running. No Roku Search feed or "Continue Watching" integration; both need a published channel, and Jellyfin has neither. | 5 |
 | 10 | Polish | **5** | Brand tile, gradient wordmark, icons and splash; plain-words empty and error states; large type for 10-foot viewing. Not seen on a TV yet. | 6 |
@@ -266,11 +266,9 @@ No server changes are in this PR. These would raise the scorecard:
    carries it) and approves "Sign in this Roku as <name>". The TV then shows the code and a QR code instead of
    three keyboard dialogs. The codes are short-lived and rate-limited, and each is used once. Jellyfin's Quick
    Connect is the model. The tvOS and webOS/Tizen apps would use it too.
-2. **BIF trickplay thumbnails (line 7).** `GET /api/media/{id}/trickplay.bif`, Roku's BIF format (a header,
-   an index of timestamps, then JPEG frames). Use 320×180 frames every 10 s, generated once per file in the
-   background (ffmpeg `fps=1/10,scale=320:-2`), cached next to the previews, and authorised by the session cookie
-   or a playback token. The channel would set `content.hdBifUrl`/`fhdBifUrl`, and Roku's trickplay bar shows the
-   frames. The web scrubber could reuse the same frames.
+2. ~~**BIF trickplay thumbnails (line 7).**~~ Done: the server builds the BIF from its scrub thumbnails
+   (`trickplay.json` → `bif`, since 2026-11-16), and the channel sets `content.hdBifUrl`/`fhdBifUrl` since day 40
+   ([docs/TRICKPLAY.md](../../docs/TRICKPLAY.md)).
 3. **Nice to have:**
    - a `GET /api/media/{id}/hls` option for a single `EXT-X-MAP` (if the device check shows per-fragment maps
      cause a hiccup at fragment joins);
@@ -279,7 +277,7 @@ No server changes are in this PR. These would raise the scorecard:
 
 ## Known limitations
 
-- **Not run on a Roku** (see the scorecard). Playback, trickplay, subtitles, track switching, the next-episode
+- **Not run on a Roku** (see the scorecard). Playback, trickplay (including the day-40 BIF frames), subtitles, track switching, the next-episode
   overlay and progress saves during playback are untested.
 - **No downloads from the TV:** titles not in the library say so; add them from the web or phone app. A title that
   is still downloading cannot be played on the Roku yet (the web app can, through the event-playlist path).
@@ -296,7 +294,7 @@ No server changes are in this PR. These would raise the scorecard:
    HLS, seeking, audio switch, subtitles, the next-episode countdown and saves; take screenshots with
    `device.mjs screenshot`; then re-score.
 2. Prototype the loopback greedy proxy and measure how many minutes it holds.
-3. After the server requests land: a device-code sign-in screen (code and QR code) and BIF thumbnails.
+3. After the server request lands: a device-code sign-in screen (code and QR code). On the first Roku run, check that the BIF frames show while scrubbing.
 4. Add a version picker on the title page, and play downloads that are still in progress through the
    event-playlist path.
 

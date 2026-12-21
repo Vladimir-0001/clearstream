@@ -22,6 +22,8 @@ from app import health, language, subfinder, subtitle_ads, subtitles, transcode
 from app.routers import media
 from tests.test_accounts import create, member
 
+pytestmark = pytest.mark.usefixtures("fixture_account_cost")
+
 FFMPEG = pytest.mark.skipif(not transcode.available(), reason="real FFmpeg/ffprobe not installed")
 
 

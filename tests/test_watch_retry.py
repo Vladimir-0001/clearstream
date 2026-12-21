@@ -58,7 +58,7 @@ def test_a_lookup_that_crashes_says_so(net, monkeypatch):  # noqa: F811
     monkeypatch.setattr(net.client.app.state.cs.releases, "local", lambda: None)
     data = net.client.get(URL, params={"wait": 5}).json()
     assert data["complete"] is True
-    assert data["errors"] == [{"provider": "Clearstream", "message": "The search stopped unexpectedly"}]
+    assert data["errors"] == [{"provider": "Static", "message": "The search stopped unexpectedly"}]
 
 
 def test_one_unreadable_download_does_not_fail_availability(authed, upstream, fake_qbit, monkeypatch):

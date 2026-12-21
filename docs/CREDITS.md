@@ -1,6 +1,6 @@
 # Next episode at the credits
 
-Status: implemented 2026-11-16 (server and web player; the TV apps do not use it yet).
+The web, TV web, Android and Roku players ask the server for credit markers. Their fallbacks differ.
 
 When an episode's closing credits start, the player shows an **Up next** card naming the next episode, with
 **Keep watching** and **Play now** buttons. A ring around Play now fills over 15 s of playback, then the next
@@ -30,12 +30,10 @@ episode after episode. The server (`app/credits.py`) samples the last 7 minutes 
 
    The answer is the time of its first frame.
 
-No credits found means *no black credits*, for example credits rolling over the picture. The player then
-keeps the old fixed card in the last 20 s. A file that couldn't be read is not remembered as "none".
-
-Day 24 added a second pass for files the keyframe pass finds nothing in: the last 100 s are decoded densely to find
-an opening card on black (Mr Halfway). It also added an Up next offer 78 s before the end when there are still
-no credits. See EPISODES.md "Day 24: credits on 10-bit and dark endings".
+When the keyframes give no answer, a denser pass checks the last 100 s for an opening card on black.
+Detector v5 also joins runs across dense crew cards and checks for an explicit closing chapter when the
+picture gives no answer. See the [twelve pilot checks](PILOT-CREDITS.md) and the
+[synthetic episode endings](GETPLAY-EPISODE-END.md). A failed read leaves the result open for retry.
 
 Sampling takes 2–5 s per episode (up to ~17 s on the busy NAS disk), under `nice`/`ionice`.
 
@@ -44,16 +42,18 @@ Sampling takes 2–5 s per episode (up to ~17 s on the busy NAS disk), under `ni
 - **Ahead of time:** `warmup.credits_library` checks every library file that `file_identity` sees as an
   episode, one at a time, only while nobody is watching (`health.busy`), after the probe and keyframe passes.
 - **On demand:** `GET /api/media/{id}/credits` → `{"start": 1874.8, "duration": 1953.0}`, or
-  `{"start": null}`. The player asks once per episode that has a next episode, once playback is past the episode's first minute
-  (a fresh start is never slowed by it; a resume asks at once) or within 10 minutes of the end. Usually the
-  background pass has already answered it, so the ask is a cache read.
+  `{"start": null}`. The web player first asks when there is a next episode or one pending and
+  playback has passed the first minute or fewer than ten minutes remain. It retries an inconclusive answer
+  at most once a minute in the final five minutes, stopping with 20 s left. A marker or a guess is final.
 - **Cache:** results are kept in `probe_cache`, keyed by file, size and modification time. Bump
   `credits.VERSION` after a rule change to check everything again.
 
 ## The player (`app/static/app.js`)
 
 - `upNextFrom(end, creditsAt)` decides when the card shows. It uses the credits time when there is one, unless
-  it is less than 10 s from the end or more than 10 minutes before it; otherwise it uses the last 20 s.
+  it falls outside the last 15% of the episode, less than 10 s from the end or more than 10 minutes before it.
+  With no usable marker, a plausible server estimate (usually 78 s before the end) can offer the next episode
+  early. Only a detected marker can start the early countdown. Otherwise the player advances at the end.
 - The countdown counts playback time from when the card appeared. It pauses with the video and restarts after
   a seek.
 - It moves on once per showing, through the existing `playNext(true)` rules: only to an episode already on
@@ -118,4 +118,34 @@ white bar, and finds 60 s ± 2 s.
 - **Shows that are consistent but not black:** a per-show fallback could use the median credits length of the
   show's other episodes when one episode isn't detected. It isn't built: the files would have to be grouped by
   show first.
-- **TV apps:** the TV apps (`apps/`) don't ask for `/credits` yet.
+- **TV players.** [TV web](TV-CREDITS.md) retries an inconclusive answer every 60 s and asks again
+  when the download finishes. [Android and Roku](NATIVE-CREDITS.md) allow up to ten attempts per viewing.
+  All three stop asking in the final 20 s and ignore the server estimate. Without a usable marker the card
+  appears in the final 20 s on Android or 25 s on Roku and TV web.
+
+### Unfinished downloads in the background pass (2026-12-16)
+
+Owner report: Get & play episode endings unreliable. One cause, reproduced with synthetic files
+(`tests/test_credits_unfinished.py`):
+
+1. `warmup.probe_library` treats the downloads list as empty while qBittorrent doesn't answer (a restart, the
+   VPN reconnecting), so it stores a plan for an episode that is still downloading, under its indexed size and time.
+2. `warmup.credits_library` had no downloading check of its own: any episode with a plan was sampled. It read the end
+   of the half-written file, found no credits in the missing tail, and kept "no credits" under that stamp.
+3. The download finishes. The library keeps the half-written stamp until its next scan (up to 15 minutes), and
+   `/credits` trusts it for a file already seen finished (`_known_finished`). It answered the kept verdict, the 78 s
+   guess, and the web player stops asking once it has an answer. The credits (244 s before the end in the test) were
+   never offered.
+
+Fix (`credits_library` only): it skips an episode that `unfinished_local` reports as downloading, and while
+qBittorrent doesn't answer it skips everything on the downloads drive (any of it may be downloading). Such an
+episode is looked at by the next pass, or by the player's own ask once it has finished. No thresholds changed, no
+extra reads: the pass now reads less.
+
+Still open:
+
+- After a download finishes, `/credits` uses the indexed (half-written) stamp until the next library scan. With no
+  wrong verdict under it this only costs one more detection after the rescan.
+- A player's ask waits behind a background detection already running (one at a time).
+- The web player retries an inconclusive answer only within 300 s of the end, so credits that start earlier in a file
+  that finished late can still be found late (web side).

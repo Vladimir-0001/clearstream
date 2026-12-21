@@ -1,6 +1,6 @@
 {
-  "name": "Clearstream",
-  "short_name": "Clearstream",
+  "name": "Static",
+  "short_name": "Static",
   "description": "Movies, shows and your own collection in one place.",
   "id": "/",
   "start_url": "/",

@@ -3,10 +3,11 @@ its settings, the Get & play preferences among them. The administrator's alone: 
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app import caretaker
 from app.attribution import record_done
@@ -83,3 +84,31 @@ def again(state: StateDep, session: AdminCsrfDep, action_id: int = Path(ge=1)) -
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     record_done(state.db, session.username, "caretaker-tidy-again", str(done["label"]), str(done["kind"]))
     return _answer(state, caretaker.config(state.db))
+
+
+class ReviewedFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pick: str = Field(pattern=r"^[1-9][0-9]{0,18}-[0-9a-f]{24}$")
+    suggested: bool = False
+
+
+@router.get("/library")
+async def library_review(state: StateDep, _session: AdminDep, summary: bool = False) -> dict[str, Any]:
+    """Household totals only, loaded separately from the ordinary library and Home."""
+    from app import library_use
+
+    return await library_use.review(state, await caretaker._torrents_of(state), summary)
+
+
+@router.post("/library")
+async def set_aside(body: ReviewedFile, state: StateDep, session: AdminCsrfDep) -> dict[str, Any]:
+    """Review is advisory. Check the actual file again before each move."""
+    from app import library_use
+
+    try:
+        answer = await library_use.put_aside(state, body.pick, body.suggested)
+    except caretaker.Leave as exc:
+        raise HTTPException(409, "This copy can’t be set aside right now. Check your library again.") from exc
+    await asyncio.to_thread(record_done, state.db, session.username, "library-set-aside", str(answer["action"]),
+                            "prune")
+    return answer

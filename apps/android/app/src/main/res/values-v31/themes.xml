@@ -1,0 +1,9 @@
+<resources>
+    <!-- Day 40: Android 12+ draws a splash before the first frame. The TV shell's is the intro's black with no icon (no
+         boxed launcher icon), so it hands over to StaticIntro seamlessly. The phone entry keeps Theme.Clearstream. -->
+    <style name="Theme.Clearstream.TvShell">
+        <item name="android:windowBackground">@color/intro_ink</item>
+        <item name="android:windowSplashScreenBackground">@color/intro_ink</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+</resources>

@@ -6,6 +6,8 @@ import com.clearstream.android.greedy.HttpResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -300,6 +302,16 @@ class ApiClient(
     suspend fun credits(mediaId: Long): Double? =
         runCatching { get<Credits>("/api/media/$mediaId/credits").start?.takeIf { it.isFinite() } }.getOrNull()
 
+    /**
+     * Native credits (docs/NATIVE-CREDITS.md): the server's whole answer, so the player can tell "none found"
+     * ([com.clearstream.android.player.EndCard.creditsTerminal]) from "not known yet"; null when the request failed
+     * (asked again). Never throws.
+     */
+    suspend fun creditsAnswer(mediaId: Long): Credits? = runCatching {
+        val answer = json.parseToJsonElement(request("GET", "/api/media/$mediaId/credits", null)).jsonObject
+        json.decodeFromJsonElement<Credits>(answer).copy(verdict = "guess" in answer)
+    }.getOrNull()
+
     suspend fun subtitles(mediaId: Long): List<SubtitleTrack> = get("/api/media/$mediaId/subtitles")
 
     fun subtitleUrl(mediaId: Long, track: String) = url("/api/media/$mediaId/subtitles/$track.vtt")
@@ -495,7 +507,7 @@ class ApiClient(
             val response = try {
                 http.newCall(req.build()).execute()
             } catch (e: IOException) {
-                throw ApiException(0, "Can't reach your Clearstream server (${e.message ?: "network error"})")
+                throw ApiException(0, "Can't reach your Static server (${e.message ?: "network error"})")
             }
             val code = response.code
             val retryAfter = response.header("Retry-After")?.toDoubleOrNull()

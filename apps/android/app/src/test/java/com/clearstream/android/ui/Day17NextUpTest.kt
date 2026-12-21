@@ -48,7 +48,7 @@ class Day17NextUpTest {
         val cards = HomeTab.continueCards(home)
         // Before day 17 the row was the one film: the phone had no card for Larkspur at all.
         assertEquals("newest finish first", listOf("next-up:tt8100002", 7L), cards.map { it.key })
-        assertEquals("Not on your NAS yet. Get it with Get & play in Clearstream on the web.", HomeTab.nextUpNote(u))
+        assertEquals("Not on your NAS yet. Get it with Get & play in Static on the web.", HomeTab.nextUpNote(u))
     }
 
     @Test fun theWordsSayOnlyWhatIsHappening() {
@@ -56,7 +56,7 @@ class Day17NextUpTest {
         assertEquals("Air date unknown", HomeTab.nextUpNote(upcoming("A", 1.0, "unknown", "Air date unknown")))
         assertEquals("Still downloading: 40% so far. It plays here once it has finished.",
             HomeTab.nextUpNote(upcoming("A", 1.0, "downloading", "Still downloading: 40% so far")))
-        assertEquals("Get it with Get & play in Clearstream on the web.", HomeTab.nextUpNote(upcoming("A", 1.0, "missing", "")))
+        assertEquals("Get it with Get & play in Static on the web.", HomeTab.nextUpNote(upcoming("A", 1.0, "missing", "")))
     }
 
     @Test fun oneCardPerShowAndEntriesWithNoPageAreLeftOut() {

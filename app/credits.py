@@ -11,6 +11,10 @@ When that finds nothing, the last DENSE seconds are decoded frame by frame (spar
 cards) and an opening card is looked for: lettering on black, then credits over a picture (day 24, Mr Halfway;
 docs/EPISODES.md "Day 24: credits on 10-bit and dark endings").
 
+A dense crew roll can link two runs of black cards. If the picture still gives no
+answer, an explicit closing chapter near the end can mark credits on another background.
+See docs/PILOT-CREDITS.md for the episode checks and remaining misses.
+
 Results are kept in SQLite (``probe_cache``) per file, size and modification time; ``None`` (no black
 credits found) is kept too, so the player falls back to its end card (at ``guess``) without asking again.
 """
@@ -31,7 +35,7 @@ from app import jobs
 
 log = logging.getLogger(__name__)
 
-VERSION = 4  # bump to detect every file again after a rule change
+VERSION = 5  # v4 could find only the last language roll. Revisit on play, never by sweeping the drive.
 # Day 24: found starts of these versions still stand (the new rule only answers where the keyframe pass found none).
 # Day 29: not version 2's: a start found after a studio logo is looked at again (``find_start``).
 # Day 36: not version 3's: multi-card credits before post-credits scenes were found late or missed (``find_card``).
@@ -177,6 +181,63 @@ def _frames(path: Path, start: float, step: int, dense: bool, prefix: tuple[str,
     return [proc.stdout[i:i + size] for i in range(0, len(proc.stdout) - size + 1, size)]
 
 
+def _fine_print(frame: bytes) -> bool:
+    """Only bridge already established titles. Dense type is dim at 64x36 but has black margins."""
+    if not frame or not TEXT <= max(frame) <= 110:
+        return False
+    if sum(v < BLACK for v in frame) < len(frame) * MIN_BLACK:
+        return False
+    edges = sum(v >= BLACK for i, v in enumerate(frame) if i % WIDTH < 6 or i % WIDTH >= WIDTH - 6)
+    return edges <= 12 and sum(v >= DIM for v in frame) >= 24
+
+
+def _before_roll(frames: list[bytes], flags: list[bool], first: float, start: float, duration: float) -> float:
+    """The first names, dense crew roll, then a second language's credits. No extra decode."""
+    end = round((start - first) / STEP)
+    if end * STEP < MIN_RUN * 2:
+        return start
+    texts = [has_text(f) for f in frames[:end]]
+    for at, span, strict, lettering in reversed(_blocks(flags[:end], texts, first, STEP)):
+        if at < duration * POST_CREDITS_FLOOR or start - at > 150:
+            break
+        if strict < MIN_RUN or lettering < MIN_RUN * 0.75:
+            continue
+        between = frames[round((at + span - first) / STEP):end]
+        # Allow a single transition frame at the logo. A scene breaks the link.
+        if len(between) * STEP >= MIN_RUN and all(_fine_print(f) for f in between[:-1]):
+            return at
+        break
+    return start
+
+
+def _chapters(path: Path, prefix: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Optional container metadata. No second probe for a successful picture match."""
+    probe = shutil.which("ffprobe")
+    if not probe or not path.is_file():
+        return []
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+        result = subprocess.run(  # noqa: S603 - fixed arguments, the same resolved file as _frames
+            [*prefix, probe, "-v", "error", "-protocol_whitelist", "file", "-show_entries",
+             "chapter=start_time,end_time:chapter_tags=title", "-of", "json", "--", str(path)],
+            capture_output=True, check=True, timeout=8)
+        return json.loads(result.stdout).get("chapters", [])
+    return []
+
+
+def _closing_chapter(path: Path, duration: float, prefix: tuple[str, ...]) -> float | None:
+    """For patterned backgrounds accept a labelled final roll, with room only for a short ident."""
+    for chapter in reversed(_chapters(path, prefix)[-2:]):
+        title = chapter.get("tags", {}).get("title", "")
+        if title.strip().casefold() not in {"credits", "end credits", "closing credits"}:
+            continue
+        with contextlib.suppress(KeyError, TypeError, ValueError):
+            at, end = float(chapter["start_time"]), float(chapter["end_time"])
+            if (at >= duration * POST_CREDITS_FLOOR and 15 <= duration - at <= 60
+                    and end - at >= 15 and -1 <= duration - end <= 5):
+                return at
+    return None
+
+
 def detect(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> float | None:
     """Run the sampler (blocking). Raises on an ffmpeg failure or timeout: that is not a verdict."""
     kf_first = max(0.0, duration - TAIL)
@@ -184,7 +245,7 @@ def detect(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> float |
     kf_flags = [is_credits_frame(f) for f in kf_frames]
     start = find_start(kf_flags, kf_first, duration)
     if start is not None:
-        return start
+        return _before_roll(kf_frames, kf_flags, kf_first, start, duration)
     first = max(0.0, duration - DENSE)
     frames = _frames(path, first, DENSE_STEP, True, prefix)
     flags = [is_credits_frame(f) for f in frames]
@@ -196,7 +257,7 @@ def detect(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> float |
         post = find_post_credits(kf_flags, [has_text(f) for f in kf_frames], kf_first, duration)
         if post is not None and (card is None or post < card):
             return post
-    return card
+    return card if card is not None else _closing_chapter(path, duration, prefix)
 
 
 def _key(path: Path, stamp: tuple[int, float], version: int = VERSION) -> str:

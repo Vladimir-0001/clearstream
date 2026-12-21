@@ -1,6 +1,7 @@
 ' Day 19 apps (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps"), item 3: Up next and the end's save at the server's
-' credits (GET /api/media/ID/credits), asked once near the end; day 18's last 25 s when the server has none.
-' PlayerScreen.brs is packed beside this file (scripts/test.sh); Day16Tests.brs's stage stands in for its nodes.
+' credits (GET /api/media/ID/credits), asked near the end (again until a terminal answer: NativeCreditsTests.brs); day
+' 18's last 25 s when the server has none. PlayerScreen.brs is packed beside this file (scripts/test.sh); Day16Tests.brs's
+' stage stands in for its nodes.
 
 ' The player at `position` of a 1300 s episode with a next one, the credits not asked yet.
 sub day19Stage(position as float)
@@ -8,7 +9,7 @@ sub day19Stage(position as float)
     m.duration = 1300
     m.position = position
     m.creditsAt = invalid
-    m.creditsFor = invalid ' Day16Tests' runs asked for media 7 (the global m)
+    m.credits = invalid ' Day16Tests' runs asked for media 7 (the global m); native credits: none asked
 end sub
 
 function day19CreditAsks() as integer
@@ -58,5 +59,5 @@ sub day19Tests()
     checkNext()
     eq("d19 flow guard: a film", day19CreditAsks(), 0)
     m.creditsAt = invalid
-    m.creditsFor = invalid
+    m.credits = invalid
 end sub

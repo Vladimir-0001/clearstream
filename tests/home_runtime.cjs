@@ -93,7 +93,8 @@ function myList(saved = []) {
   const ctx = vm.createContext({
     state: { saved: new Map(saved.map((t) => [`${t.kind}/${t.id}`, t])), view: 'home' },
     responses: new Map(),
-    savedKey: (t) => `${t.kind}/${t.id}`,
+    savedKey: (t) => `${t.kind}/${t.id}`, sessionGeneration: 0, // day 32 r3: an edit belongs to its account
+    asAccount: () => () => true, // day 32 r4: still this account's (d32_remembered_accounts.cjs tests the switch)
     $$: () => [],
     setWatchState() {},
     renderWatchlist() {},
@@ -201,7 +202,8 @@ test('Continue watching arrives in the same swap as the library grid, not above 
   const html = fs.readFileSync('app/static/index.html', 'utf8');
   assert.ok(!html.includes('id="library-continue"'));
   assert.match(slice('async function loadLibrary(', 'async function openCompletionPlan('), /grid\.replaceChildren\(\.\.\.resuming, \.\.\.sections\)/);
-  assert.match(html, /<link rel="preconnect" href="https:\/\/images\.metahub\.space" \/>/);
+  // Day 38 (docs/ARTWORK.md): no third-party image host; every catalog picture comes through the NAS.
+  assert.ok(!/preconnect" href="https:/.test(html));
 });
 
 test('scrolling stays on the compositor: no blur under badges or dialogs, a transform shimmer', () => {

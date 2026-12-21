@@ -5,4 +5,10 @@
         <item name="android:statusBarColor">@color/ink</item>
         <item name="android:navigationBarColor">@color/ink</item>
     </style>
+    <!-- Day 40 (README "Day 40: the Static intro on Android TV"): the TV shell opens on the intro's own black, so the
+         window, Android 12's splash and StaticIntro are one dark screen with no icon tile. -->
+    <color name="intro_ink">#060609</color>
+    <style name="Theme.Clearstream.TvShell">
+        <item name="android:windowBackground">@color/intro_ink</item>
+    </style>
 </resources>

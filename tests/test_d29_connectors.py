@@ -441,9 +441,9 @@ def test_household_pictures_are_one_set_no_member_touches_or_trims(keyed_client:
 def test_an_uncached_picture_redirects_at_once_and_the_next_comes_from_the_nas(authed: TestClient, upstream: Upstream,
                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     """Round 3 (the lead, the desk's MAJOR 1): every outside picture now goes through `h()` to the art route, and a
-    miss must never wait on the NAS. A poster not made yet answers 307 to its own site at once (no upstream fetch in the
-    answer), its WebP is made behind it, and the next request is served from the NAS. Round 1 had the NAS fetch the
-    original while the browser waited (8 at once, up to 8 MB)."""
+    miss must never wait on the NAS's encode. A poster not made yet answers with its original at once (day 38: streamed
+    through the NAS, never a 307 to its own site), its WebP is made behind it from that same fetch, and the next request
+    is served from the NAS. Round 1 had the NAS fetch and encode the original while the browser waited."""
     made: list[bytes] = []
 
     async def render(self: artwork.ArtCache, data: bytes, fmt: str, key: str,
@@ -466,15 +466,15 @@ def test_an_uncached_picture_redirects_at_once_and_the_next_comes_from_the_nas(a
     upstream.routes["images.metahub.space/poster/small/tt0133093/img"] = original
     art = artwork.cache(authed.app.state.cs)
     first = authed.get("/api/entertainment/art", params={"u": url, "w": 185}, follow_redirects=False)
-    assert first.status_code == 307 and first.headers["location"] == url  # at once, the picture's own site
-    assert first.headers["cache-control"] == "no-store"
+    assert first.status_code == 200 and "location" not in first.headers and first.content == body  # the original
+    assert first.headers["cache-control"] == "no-store" and first.headers["content-type"] == "image/jpeg"
 
     async def settled() -> None:
         for task in list(art._making.values()):
             await task
 
     authed.portal.call(settled)
-    assert made == [body] and len(hits) == 1  # one upstream fetch, the encode's
+    assert made == [body] and len(hits) == 1  # one upstream fetch, the viewer's and the encode's
     again = authed.get("/api/entertainment/art", params={"u": url, "w": 185}, follow_redirects=False)
     assert again.status_code == 200 and again.headers["content-type"] == "image/webp"
 
@@ -482,7 +482,7 @@ def test_an_uncached_picture_redirects_at_once_and_the_next_comes_from_the_nas(a
 def test_a_logo_asked_at_800_gets_200_and_any_picture_its_nearest_made_width(authed: TestClient, upstream: Upstream,
                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
     """The desk's review of #331: the hero asks its logo at `w=800`, which the route refused with a 422 before this
-    change (800 wasn't an accepted width). A logo at 800 is now taken (a 307 to the original on a miss, round 3, then
+    change (800 wasn't an accepted width). A logo at 800 is now taken (its 500 px rendition on a miss, day 38, then
     its WebP: 200), and a picture asked at a width its role isn't made at gets the nearest one that is (a poster at
     800: its 342)."""
     async def render(self: artwork.ArtCache, data: bytes, fmt: str, key: str,
@@ -495,6 +495,7 @@ def test_a_logo_asked_at_800_gets_200_and_any_picture_its_nearest_made_width(aut
     monkeypatch.setattr(artwork.ArtCache, "_render", render)
     logo, poster = f"{IMG}original/logo.png", "https://images.metahub.space/poster/small/tt0133093/img"
     upstream.routes["image.tmdb.org/t/p/original/logo.png"] = lambda r: httpx.Response(200, content=b"\x89PNG\r\n\x1a\n" + bytes(8))
+    upstream.routes["image.tmdb.org/t/p/w500/logo.png"] = lambda r: httpx.Response(200, content=b"\x89PNG\r\n\x1a\nw500")
     upstream.routes["images.metahub.space/poster/small/tt0133093/img"] = lambda r: httpx.Response(200, content=b"\xff\xd8\xff" + bytes(8))
     art = artwork.cache(authed.app.state.cs)
 
@@ -503,7 +504,7 @@ def test_a_logo_asked_at_800_gets_200_and_any_picture_its_nearest_made_width(aut
             await task
 
     first = authed.get("/api/entertainment/art", params={"u": logo, "w": 800}, follow_redirects=False)
-    assert first.status_code == 307 and first.headers["location"] == f"{IMG}w500/logo.png"  # was 422; day 33: not the original
+    assert first.status_code == 200 and first.content.endswith(b"w500")  # was 422; day 33: not the original
     authed.portal.call(settled)
     made = authed.get("/api/entertainment/art", params={"u": logo, "w": 800})
     assert made.status_code == 200 and made.headers["content-type"] == "image/webp" and made.content.endswith(b"800")

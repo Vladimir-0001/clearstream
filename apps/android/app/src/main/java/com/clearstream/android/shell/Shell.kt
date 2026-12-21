@@ -1,6 +1,7 @@
 package com.clearstream.android.shell
 
 import android.view.KeyEvent
+import com.clearstream.android.BuildConfig
 
 /*
  * Day 26 (apps/android/README.md "Day 26: the TV app is the web TV app"): the Android TV entry is a full-screen WebView
@@ -10,12 +11,12 @@ import android.view.KeyEvent
 
 /** The server address: asked once, remembered, and the page the shell opens on it. */
 object ShellAddress {
-    /** The family's TV address (docs/OPERATIONS.md "Direct LAN sign-in"), offered on the first launch. */
-    const val SUGGESTION = "http://192.168.1.4:8002"
+    /** Empty in public TV builds. A suggestion is never a connection without a press. */
+    val SUGGESTION = BuildConfig.TV_SUGGESTION
 
     private val VALID = Regex("^https?://[^/\\s?#]+(/[^\\s?#]*)?$", RegexOption.IGNORE_CASE)
 
-    /** The launcher's rule (apps/tv-web/launcher/launcher.js `normalize`): `192.168.1.4:8002/tv/` → `http://192.168.1.4:8002`. */
+    /** The launcher's rule (apps/tv-web/launcher/launcher.js `normalize`): `192.168.1.12:8002/tv/` → `http://192.168.1.12:8002`. */
     fun normalize(text: String): String? {
         var s = text.trim()
         if (s.isEmpty()) return null
@@ -33,24 +34,37 @@ object ShellAddress {
 
     private val PARTS = Regex("^(https?)://([^/]+)(/.*)?$", RegexOption.IGNORE_CASE)
 
-    /** What the prompt shows: the address in use or tried last, else the family's. */
+    /** What the prompt shows: the address in use or tried last, else the build's suggestion. */
     fun suggestion(saved: String): String = saved.ifBlank { SUGGESTION }
 
     fun appUrl(server: String, playId: Long? = null): String =
         "$server/tv/?launcher=android" + (playId?.let { "&play=$it" } ?: "")
 
-    /** Is [url] a page of [server]? Only those load in the shell and may call its bridge. */
+    /** Is [url] a page of [server]? Only those load in the shell (and only SERVER/tv/ may call its bridge, onTvPage). */
     fun onServer(url: String?, server: String): Boolean =
         server.isNotEmpty() && url != null && (url == server || url.startsWith("$server/"))
 
+    /**
+     * PT-89 (docs/SECURITY.md "PT-89: the TV shell's bridge answers the TV page only"): is [url] the TV app, SERVER/tv/?
+     * Only it may call the bridge. `addJavascriptInterface` reaches every frame of the page shown, and the shell can't
+     * tell which frame called; the TV page frames nothing (its CSP says `frame-src 'none'`, app/middleware.py tv_csp),
+     * while the main site at SERVER/ may frame a YouTube trailer, whose code would pass a check on the server alone.
+     */
+    fun onTvPage(url: String?, server: String): Boolean {
+        if (url == null || !onServer(url, server)) return false
+        val path = url.substring(server.length).substringBefore('#').substringBefore('?')
+        if (path.contains("/.") || path.contains("%2e", ignoreCase = true) || path.contains('\\')) return false
+        return path == "/tv" || path.startsWith("/tv/")
+    }
+
     private fun shown(server: String) = server.removePrefix("http://")
 
-    fun notAnswering(server: String) = "Clearstream isn't answering at ${shown(server)}. Check the address."
+    fun notAnswering(server: String) = "Static isn't answering at ${shown(server)}. Check the address."
 
     /** The page's renderer was ended (Android ran out of memory) again and again within a couple of minutes. */
-    fun stopped(server: String) = "Clearstream stopped on this TV. Retry, or check that ${shown(server)} is right."
+    fun stopped(server: String) = "Static stopped on this TV. Retry, or check that ${shown(server)} is right."
 
-    const val INVALID = "Enter an address like 192.168.1.4:8002."
+    const val INVALID = "Enter your Static server address, for example media.local:8000."
 
     /** The server's device list names a user agent with "; TV)" "Chrome on Android TV" (app/security.py client_name). */
     fun userAgent(base: String, version: String) = "$base ClearstreamTV/$version (Android; TV)"
@@ -163,4 +177,21 @@ class Revivals(private val max: Int = 3, private val windowMs: Long = 120_000L) 
     }
 
     fun clear() = times.clear()
+}
+
+/**
+ * Day 40 (README "Day 40: the Static intro on Android TV"): the TV shell draws the phone's native Static intro
+ * (StaticIntro) over the WebView while the TV page loads, because a network /static/intro.js may arrive after its
+ * 1800 ms window and would leave the projector on a blank page. Only a cold launch from the TV's launcher plays it.
+ */
+object ShellIntro {
+    /**
+     * [firstCreate]: onCreate without a saved state (not a warm return or a restored task); [action] and [hasData]: the
+     * launching intent (a home-row link plays a film, so no intro); [server]: the remembered address (empty means the
+     * address prompt shows first); [animatorScale]: Android's animator duration scale (0 = "Remove animations").
+     */
+    fun wanted(firstCreate: Boolean, action: String?, hasData: Boolean, server: String, animatorScale: Float): Boolean =
+        firstCreate && action == ACTION_MAIN && !hasData && server.isNotEmpty() && animatorScale > 0f
+
+    const val ACTION_MAIN = "android.intent.action.MAIN"
 }

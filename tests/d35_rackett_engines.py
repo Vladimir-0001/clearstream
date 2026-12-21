@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ORIGIN = "http://clearstream.test"
 CHROME = next((p for p in ("/opt/google/chrome/chrome", "/usr/bin/google-chrome") if os.path.exists(p)), None)
 QUICK_START = "https://github.com/Vladimir-0001/rackett#quick-start"
-LINE = "No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your torrent sites. Set up Rackett"
+LINE = "No indexer yet? Rackett is Static’s companion search source: one Torznab address for all your torrent sites. Set up Rackett"
 ADMIN = {"authenticated": True, "setup_required": False, "username": "sbx-admin", "csrf_token": "x", "admin": True,
          "language": "en", "languages": ["en"]}
 STEPS = [{"id": s, "title": f"Title {s}", "text": f"Text {i}"}

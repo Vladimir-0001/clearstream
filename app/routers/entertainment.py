@@ -15,7 +15,7 @@ from collections import OrderedDict
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app import arttint, artwork, freefilms, grab, greedy, idle, race, ratings, readyahead, recommend, titleindex
@@ -198,7 +198,8 @@ async def recommendations(state: StateDep, session: SessionDep) -> dict[str, obj
     if setup := grab.hero(state, state.auth.is_admin(session.username)):
         # Day 32 (docs/SOURCES.md): an install that can't grab yet never features a title it couldn't fetch.
         empty = await freefilms.library_empty(state)
-        result = {**result, "hero": None, "setup": freefilms.setup_hero(setup, free, empty)}
+        result = {**result, "hero": None, "setup": freefilms.setup_hero(setup, free, empty,
+                                                                                   demo=state.settings.demo)}
     if free:
         # Day 32 (docs/FREE-FILMS.md): a fresh install, no films of its own: Home leads with what plays right now.
         result = {**result, "free": free}
@@ -250,21 +251,30 @@ async def art(
     session: SessionDep,
     u: str = Query(..., max_length=2048),
     w: int = Query(1280),
-) -> FileResponse | RedirectResponse:
+) -> Response:
     """A catalog image resized to ``w`` px and re-encoded as WebP, cached on disk (docs/ARTWORK.md)."""
     if w not in artwork.ACCEPTED_WIDTHS:
         raise HTTPException(422, f"Width must be one of {', '.join(map(str, artwork.ACCEPTED_WIDTHS))}")
     if not artwork.allowed(u):
         raise HTTPException(400, "Not a catalog image")
+    cache = artwork.cache(state)
+    account = await artwork.member(state, session.username)
     try:
         # A per-session encode budget; the account's own files (PT-88).
-        path = await artwork.cache(state).get(u, w, owner=artwork.owner_key(session),
-                                              account=await artwork.member(state, session.username))
+        path = await cache.get(u, w, owner=artwork.owner_key(session), account=account)
     except artwork.ArtUnavailable:
-        # The page still gets its picture at once, the original, which the CSP already admits; the WebP is made
-        # behind it for the next request (day 29 round 3, the lead: a miss never waits on the NAS).
-        # A logo's is TMDB's 500 px rendition, not its original (day 33: artwork.fallback).
-        return RedirectResponse(artwork.fallback(u), status_code=307, headers={"Cache-Control": "no-store"})
+        # Day 38 (the owner: nothing but the LAN): the original streams through the NAS as it arrives, never a 307 to
+        # TMDB or metahub; the WebP is made behind it from the same fetch (a miss never waits on the encode, day 29
+        # round 3). A logo's is TMDB's 500 px rendition, not its original (day 33: artwork.fallback). No picture
+        # within RELAY_FIRST_BYTE is a 404, and the page shows its placeholder.
+        try:
+            relay = cache.relay(artwork.fallback(u), cache.key(u, account))  # before any await: the encode joins it
+            media_type = await asyncio.wait_for(relay.head(), artwork.RELAY_FIRST_BYTE)
+        except (artwork.ArtUnavailable, asyncio.TimeoutError):
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        # no-store: the next view gets the WebP from disk.
+        return StreamingResponse(relay.body(), media_type=media_type,
+                                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
     return FileResponse(path, media_type="image/webp",
                         headers={"Cache-Control": "private, max-age=31536000, immutable"})
 

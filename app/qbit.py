@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import weakref
@@ -87,6 +88,10 @@ class QbitAuthError(QbitError):
 
 class QbitRequestError(QbitError):
     """qBittorrent rejected the request."""
+
+
+class QbitTorrentGone(QbitRequestError):
+    """The torrent no longer has a piece map on this client."""
 
 
 class QbitReadOnly(QbitRequestError):
@@ -330,6 +335,9 @@ class QbitClient:
         if resp.status_code == 403:
             raise QbitAuthError("qBittorrent session rejected")
         if resp.status_code == 404:
+            if path == "/api/v2/torrents/pieceStates":
+                # EngineRouter retries a "not found" on the new holder after hand-over.
+                raise QbitTorrentGone("torrent not found: pieceStates")
             raise QbitRequestError(f"endpoint not found: {path}")
         if resp.status_code == 415:
             raise QbitRequestError("qBittorrent rejected the torrent file as invalid")
@@ -401,7 +409,16 @@ class QbitClient:
         value = (data.get("server_state") or {}).get("free_space_on_disk") if isinstance(data, dict) else None
         return int(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
+    async def preferences(self) -> dict[str, Any]:
+        """qBittorrent's settings (``app/preferences``), asked fresh: only the admin command reads them."""
+        data = (await self._request("GET", "/api/v2/app/preferences")).json()
+        return dict(data) if isinstance(data, dict) else {}
+
     # --- mutations ---
+    async def set_preferences(self, changes: dict[str, Any]) -> None:
+        """Change only the given qBittorrent settings (``app/setPreferences``); the rest stay as they are."""
+        await self._request("POST", "/api/v2/app/setPreferences", data={"json": json.dumps(changes)})
+
     async def add_magnet(self, uri: str, *, save_path: str, category: str, trackers: bool = False,
                          top: bool = False, forced: str | None = None) -> None:
         """``trackers``: a magnet naming no tracker gets PUBLIC_TRACKERS (``with_trackers``); for links from an index,
@@ -499,8 +516,14 @@ class QbitClient:
 
     async def set_location(self, hashes: list[str], location: str) -> None:
         """Move these torrents' data to ``location`` (qBittorrent moves it in the background; a rename on one disk)."""
-        await self._request("POST", "/api/v2/torrents/setLocation",
-                            data={"hashes": normalize_hashes(hashes), "location": location})
+        try:
+            await self._request("POST", "/api/v2/torrents/setLocation",
+                                data={"hashes": normalize_hashes(hashes), "location": location})
+        except QbitUnavailable:
+            # The move may have started. A pre-move read (including one still in flight) must not
+            # convince immediate reconciliation that the file is staying in its old location.
+            self.forget_reads()
+            raise
 
     async def set_download_limit(self, hashes: list[str], limit: int) -> None:
         """Per-torrent download limit in bytes per second; 0 lifts it."""

@@ -265,8 +265,8 @@ def test_a_rewritten_host_doesnt_open_the_door_to_other_origins(
 
 
 def test_public_origins_are_normalized_and_only_origins(settings: Settings) -> None:
-    custom = Settings(public_origins="HTTPS://Films.Example:443/, http://192.168.1.5:8000 ,https://[::1]:8443")
-    assert custom.public_origins == ["https://films.example", "http://192.168.1.5:8000", "https://[::1]:8443"]
+    custom = Settings(public_origins="HTTPS://Films.Example:443/, http://192.168.1.13:8000 ,https://[::1]:8443")
+    assert custom.public_origins == ["https://films.example", "http://192.168.1.13:8000", "https://[::1]:8443"]
     assert Settings(public_origins="").public_origins == [], "empty: the request's Host only"
     for bad in ("films.example", "https://films.example/app", "https://user@films.example", "ftp://films.example",
                 "https://films.example?x=1"):

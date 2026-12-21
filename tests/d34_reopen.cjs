@@ -459,6 +459,7 @@ test('P0-4: boot.js caps a hung /api/auth/session (40 s, day 37 audit) and a wak
       h: (_t, a, ...kids) => ({ attrs: a || {}, children: kids, setAttribute() {}, removeAttribute() {}, remove() {} }),
       setTimeout: (fn, ms) => { const id = ++tid; timers.push({ id, fn, ms }); return id; },
       clearTimeout: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
+      identitySeq: 0, setIdentity() {}, heard() {}, owedWipe() {}, // r10 LOW 4: an owed sign-out (d41 r10 tests it); day 32 r3: startApp installs the identity itself, once its ticket holds
       refreshSession: (signal) => {
         askCount++;
         signals.push(signal);
@@ -547,7 +548,8 @@ test('P1-1: save(true) fires keepalive PUT while inFlight, and enterApp() flushe
     SNAPSHOT_KEY: 'clearstream.home', LAST_SCREEN_KEY: 'clearstream.last-screen',
     clearTimeout() {},
   });
-  vm.runInContext(sliceApp('async function flushResumeCheckpoints(', 'function enterApp('), bootCtx);
+  vm.runInContext(sliceApp('async function flushResumeCheckpoints(', 'function enterApp(')
+    + sliceApp('async function putCheckpoint(', '// Day 29 P0 (docs/STREAMING.md'), bootCtx);
   vm.runInContext(sliceApp('let lastScreenTimer = 0;', '// The page the person is on'), bootCtx);
   await bootCtx.flushResumeCheckpoints();
   assert.equal(flushed.length, 1, 'only alice checkpoint flushed (bob untouched by alice session)');
@@ -574,6 +576,7 @@ test('P1-4 & B1: true pageshow (persisted: true) bfcache restore clears pending,
     Map, Promise, pending,
     state: { csrf: 'old-csrf', username: 'alice', view: 'home' },
     reach: { stops: new Set([{}]) }, startApp: () => { reachChecks++; },
+    identitySeq: 0, heard() {}, owedWipe() {}, // r10 LOW 4: an owed sign-out (d41 r10 tests it); day 32 r3: a switch check meanwhile wins (tests/d32_remembered_accounts.cjs)
     abortRouteRequests: () => { aborted++; },
     api: async (url) => {
       assert.equal(url, '/api/auth/session');
@@ -743,6 +746,7 @@ test('B2: clearstream:app-resume before document.hidden flips retries startApp()
     h: (_t, a, ...kids) => ({ attrs: a || {}, children: kids, setAttribute() {}, removeAttribute() {}, remove() {} }),
     setTimeout: (fn, ms) => { const id = ++tid; timers.push({ id, fn, ms }); return id; },
     clearTimeout: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    identitySeq: 0, setIdentity() {}, heard() {}, owedWipe() {}, // r10 LOW 4: an owed sign-out (d41 r10 tests it); day 32 r3: startApp installs the identity itself, once its ticket holds
     refreshSession: (signal) => {
       askCount++;
       signals.push(signal);
@@ -880,7 +884,8 @@ test('Minors 6-8: checkpoint cleanup/cap, strictly monotonic save(true) + ackedA
     },
     forgetHome() {}, loadContinue() {},
   });
-  vm.runInContext(sliceApp('async function flushResumeCheckpoints(', 'function enterApp('), bootCtx);
+  vm.runInContext(sliceApp('async function flushResumeCheckpoints(', 'function enterApp(')
+    + sliceApp('async function putCheckpoint(', '// Day 29 P0 (docs/STREAMING.md'), bootCtx);
   await bootCtx.flushResumeCheckpoints();
   assert.equal(store.has('clearstream:resume:alice:bad'), false, 'malformed checkpoint removed');
   assert.equal(store.has('clearstream:resume:alice:404'), false, 'permanent 404 checkpoint removed');

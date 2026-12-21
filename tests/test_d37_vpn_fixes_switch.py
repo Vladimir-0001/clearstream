@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 INSTALL_SH = Path(__file__).resolve().parents[1] / "deployment" / "host-helper" / "install.sh"
-QUESTION = "When downloads or the VPN get stuck, may Clearstream restart them for you? (recommended) [Y/n] "
+QUESTION = "When downloads or the VPN get stuck, may Static restart them for you? (recommended) [Y/n] "
 
 SYSTEMCTL = """#!/usr/bin/env python3
 import os, socket, sys

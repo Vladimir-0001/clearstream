@@ -30,6 +30,8 @@ from tests.test_accounts import create, member
 from tests.test_local_index import make_net
 from tests.test_security_r5_releases import SHOW, _series
 
+pytestmark = pytest.mark.usefixtures("fixture_account_cost")
+
 LATENCY_MS = 120  # the fake Cinemeta's answer time
 ZATHURA, CORALINE, HUGO, CRYSTAL, JUMANJI = "tt0406375", "tt0327597", "tt0970179", "tt0083791", "tt0113497"
 NAMES = {ZATHURA: "Zathura: A Space Adventure", CORALINE: "Coraline", HUGO: "Hugo", CRYSTAL: "The Dark Crystal",
@@ -50,6 +52,11 @@ def _until(check: Any, seconds: float = 10.0) -> bool:
     while time.monotonic() < deadline and not check():
         time.sleep(0.02)
     return bool(check())
+
+
+def webp(response: httpx.Response) -> bool:
+    """The member's own made copy (day 38: a miss is a 200 too, the original streamed through the NAS)."""
+    return response.status_code == 200 and response.headers.get("content-type") == "image/webp"
 
 
 def meta(identity: str = ZATHURA) -> dict[str, Any]:
@@ -356,14 +363,13 @@ def test_a_re_created_name_starts_with_no_images(authed: TestClient, upstream: A
     params = {"u": BACKDROP, "w": 1280}
     create(authed, "kid")
     kid = member(authed, "kid")
-    assert _until(lambda: kid.get("/api/entertainment/art", params=params,
-                                  follow_redirects=False).status_code == 200)
+    assert _until(lambda: webp(kid.get("/api/entertainment/art", params=params, follow_redirects=False)))
     assert len(images) == 1
     assert kid.post("/api/auth/logout").status_code == 204
     assert authed.delete("/api/admin/accounts/kid").status_code == 204
     create(authed, "kid")
     again = member(authed, "kid")
-    assert again.get("/api/entertainment/art", params=params, follow_redirects=False).status_code == 307
+    assert not webp(again.get("/api/entertainment/art", params=params, follow_redirects=False))  # the original
     assert _until(lambda: len(images) == 2)  # its own copy, made anew
 
 
@@ -466,10 +472,10 @@ def test_b_gets_no_backdrop_a_search_pre_encoded(authed: TestClient, upstream: A
     art = artwork.cache(authed.app.state.cs)
     assert _until(lambda: len(images) == 1 and not art._making)  # A's search pre-encoded it
     params = {"u": BACKDROP, "w": 1280}
-    assert authed.get("/api/entertainment/art", params=params, follow_redirects=False).status_code == 200
+    assert webp(authed.get("/api/entertainment/art", params=params, follow_redirects=False))
     first = kid.get("/api/entertainment/art", params=params, follow_redirects=False)
-    assert first.status_code == 307  # as if nobody had seen it: the original, while B's own copy is made
+    # As if nobody had seen it: the original (day 38: streamed through, 200 like a hit), while B's own copy is made.
+    assert first.status_code == 200 and not webp(first)
     assert _until(lambda: len(images) == 2)  # B's own download, not A's file
-    assert _until(lambda: kid.get("/api/entertainment/art", params=params,
-                                  follow_redirects=False).status_code == 200)
+    assert _until(lambda: webp(kid.get("/api/entertainment/art", params=params, follow_redirects=False)))
     assert art.path(BACKDROP, 1280, "kid") != art.path(BACKDROP, 1280, "admin")

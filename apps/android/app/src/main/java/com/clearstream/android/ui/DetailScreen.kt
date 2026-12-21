@@ -414,7 +414,7 @@ object TitleMain {
             "upcoming" -> "$name hasn't aired yet" + (ep.released.takeIf { it.isNotBlank() }?.let { " (${it.take(10)})" } ?: "") + "."
             else -> if (instead != null) "$name isn't in your library yet, so Play starts S${instead.season} E${instead.episode}, the next one you have."
                 // D15-7 (day 16): how to get it, as the TV page says (this app can be the phone, so: the web app's Get & play).
-                else "$name isn't in your library yet. Get it with Get & play in Clearstream on the web."
+                else "$name isn't in your library yet. Get it with Get & play in Static on the web."
         }
     }
 
