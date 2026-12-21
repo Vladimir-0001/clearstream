@@ -206,7 +206,7 @@ def _door(app, host: str, *, hosts: list[str] | None = None, port: int = 8002) -
 
     served = serve.ProxyPortOnly(app, trusted=["127.0.0.1"], proxy_port=8000, allow=["192.168.1.0/24"],
                                  hosts=[] if hosts is None else hosts)
-    tv = TestClient(served, base_url=f"http://192.168.1.4:{port}", client=("192.168.1.114", 40000))
+    tv = TestClient(served, base_url=f"http://192.168.1.12:{port}", client=("192.168.1.22", 40000))
     tv.headers["Host"] = host  # whatever name the page or the TV wrote
     return tv
 
@@ -218,25 +218,25 @@ def _signs_in(tv: TestClient) -> int:
 def test_pt77_the_samsung_tv_at_its_address_is_unchanged(lan_app) -> None:
     from tests.test_d21_security import link, phone_signed_in
 
-    tv = _door(lan_app, "192.168.1.4:8002")
+    tv = _door(lan_app, "192.168.1.12:8002")
     assert _signs_in(tv) == 200
     assert tv.get("/api/media").status_code == 200
     assert tv.get("/api/auth/session").json()["authenticated"] is True
     # The code sign-in (the TV app's), by cookie and by Bearer token.
-    linked = link(phone_signed_in(lan_app), _door(lan_app, "192.168.1.4:8002"), token=True)
-    bearer = _door(lan_app, "192.168.1.4:8002")
+    linked = link(phone_signed_in(lan_app), _door(lan_app, "192.168.1.12:8002"), token=True)
+    bearer = _door(lan_app, "192.168.1.12:8002")
     bearer.headers["Authorization"] = f"Bearer {linked['token']}"
     assert bearer.get("/api/library").status_code == 200
 
 
-@pytest.mark.parametrize("host", ["192.168.1.4:8002", "192.168.1.4", "192.168.1.5:8002", "[::1]:8002", "localhost:8002",
+@pytest.mark.parametrize("host", ["192.168.1.12:8002", "192.168.1.12", "192.168.1.13:8002", "[::1]:8002", "localhost:8002",
                                   "nas.local:8002", "nas.LOCAL.:8002", "nas:8002"])
 def test_pt77_the_lan_ports_own_names_are_answered(lan_app, host: str) -> None:
     assert _signs_in(_door(lan_app, host)) == 200
 
 
 @pytest.mark.parametrize("host", ["rebind.attacker.example:8002", "rebind.attacker.example.:8002",
-                                  "192.168.1.4.nip.io:8002", "nas.example.ts.net:8002",
+                                  "192.168.1.12.nip.io:8002", "nas.example.ts.net:8002",
                                   "167772164.example:8002", "localhost.attacker.example:8002"])
 def test_pt77_any_other_name_gets_421_before_the_app(lan_app, host: str) -> None:
     tv = _door(lan_app, host)

@@ -62,12 +62,18 @@ test('hidden and data-saving tabs do no speculative work', async () => {
   }
 });
 test('logout prevents delayed metadata from chaining a provider search', async () => {
+  // Day 41 r4: the rule lives in the real api() (an answer from a passed session never settles), so this drives it
+  // with each fetch held by hand; a stand-in api() that answers anyway would test nothing of the app's.
   let resolve;
   const calls = [];
-  const { context } = setup({ api: path => { calls.push(path); return new Promise(r => resolve = r); } });
-  const pending = context.warmReleases(movie);
-  context.clearResponses(); resolve(movie); await pending;
-  assert.equal(calls.length, 1);
+  const { context } = setup({ fetch: path => { calls.push(path); return new Promise(r => resolve = r); },
+    takePrefetch: () => null, HOME_WRITES: /^$/, forgetHome() {}, showAuth() {}, console: { warn() {} } });
+  vm.runInContext(source.slice(source.indexOf('async function api('), source.indexOf('\n// One controller per rendered page')), context);
+  context.warmReleases(movie);
+  await new Promise(setImmediate);
+  context.clearResponses(); resolve({ status: 200, ok: true, json: async () => movie });
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  assert.deepEqual(calls, [`/api/entertainment/title/movie/${movie.id}`], 'the signed-out session searched nothing');
 });
 test('HLS loads once on demand and retries network failures', async () => {
   const scripts = [];

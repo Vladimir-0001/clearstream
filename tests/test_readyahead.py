@@ -72,7 +72,7 @@ def rows(state):
 
 
 def test_off_until_the_account_opts_in_with_the_rights_acknowledgement(authed, ra):
-    assert authed.get("/api/ready-ahead").json() == {"enabled": False, "titles": [], "note": ""}  # off: no sentence
+    assert authed.get("/api/ready-ahead").json() == {"enabled": False, "binge": False, "titles": [], "note": ""}  # off
     ra.run()
     assert ra.added == []
     assert authed.put("/api/ready-ahead", json={"enabled": True}).status_code == 422
@@ -167,7 +167,7 @@ def test_turning_off_or_leaving_my_list_removes_unplayed_openings(authed, ra, fa
     enable(authed)
     ra.run()
     assert authed.put("/api/ready-ahead", json={"enabled": False}).json() == {
-        "enabled": False, "titles": [], "note": ""}
+        "enabled": False, "binge": False, "titles": [], "note": ""}
     assert any(c.endswith("/delete") for c in fake_qbit.calls)
     assert rows(ra.state) == []
     fake_qbit.calls.clear()

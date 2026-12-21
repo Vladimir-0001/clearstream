@@ -325,3 +325,45 @@ test("review 5: a non-fatal error while a stop waits is still that stop's (nothi
   assert.equal(t.sessions.length, 1);
   assert.equal(t.note(), "", "no Reconnecting…");
 });
+
+test("repeated encoder exits before the first frame stop at Try again", async () => {
+  let failing = true;
+  const t = await tv({ library: [film(1)], info: { downloading: { playable_seconds: 300 } },
+    playlist: () => failing ? { status: 404, headers: ENDED } : { status: 200 } });
+  await t.open(1);
+  await t.advance(600000);
+  assert.equal(t.sessions.length, 3);
+  assert.equal(t.focused().text, "Try again");
+  assert.doesNotMatch(modal(t).textContent, /damage|broken|convert/i);
+  assert.equal(t.asked(/diagnostic$/).length, 0);
+  failing = false;
+  await t.key("ok");
+  await t.answer();
+  assert.equal(t.sessions.length, 4);
+  assert.equal(t.client().source, "/api/media/hls/s3/index.m3u8");
+});
+
+for (const remote of [true, false]) {
+  test((remote ? "queued remote seek" : "late native error") + " respects the terminal gate", async () => {
+    const t = await tv({ library: [film(1)], mse: remote, info: { downloading: { playable_seconds: 300 } },
+      playlist: () => ({ status: 404, headers: ENDED }) });
+    t.document.nativeHls = !remote;
+    await t.open(1);
+    await t.answer();
+    await t.advance(1000);
+    await t.advance(1000, { answer: false });
+    assert.equal(t.sessions.length, 3);
+    assert.equal(t.pending().length, 1);
+    if (remote) await t.key("ff");
+    await t.answer();
+    assert.equal(t.focused().text, "Try again");
+    if (!remote) {
+      t.video().error = { code: 2 };
+      t.video().emit("error");
+    }
+    await t.advance(30000);
+    assert.equal(t.sessions.length, 3);
+    assert.equal(t.focused().text, "Try again");
+    assert.equal(t.note(), "");
+  });
+}

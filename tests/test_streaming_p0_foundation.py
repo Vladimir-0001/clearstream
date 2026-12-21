@@ -396,78 +396,91 @@ async def test_p0_11_take_own_hold_awaits_old_run_so_hold_is_not_busy(anyio_back
         gpu._active = 0
 
 
-def test_p0_11_progressive_stream_releases_gpu_on_cancel_and_replaced(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("cancel_wait", [False, True])
+def test_p0_11_progressive_stream_releases_gpu_on_cancel_and_replaced(
+    tmp_path: Path, monkeypatch, cancel_wait: bool,
+) -> None:
     monkeypatch.setattr(gpu, "_status", gpu.Status(decode=True, encode=True))
     monkeypatch.setattr(gpu, "max_sessions", lambda: 2)
     monkeypatch.setattr(gpu, "_active", 0)
 
     class FakePipe:
-        def __init__(self, eof: bool = False) -> None:
-            self.eof = eof
+        def __init__(self, exited: asyncio.Event) -> None:
+            self.exited = exited
+            self.reading = asyncio.Event()
 
         async def read(self, _n: int = 65536) -> bytes:
-            if self.eof:
-                return b""
-            await asyncio.sleep(10)
+            self.reading.set()
+            await self.exited.wait()
             return b""
 
     class CancellingProc:
-        def __init__(self, eof: bool = False) -> None:
+        def __init__(self, *, exit_on_kill: bool = False) -> None:
             self.returncode: int | None = None
-            self.stdout = FakePipe(eof=eof)
-            self.stderr = FakePipe(eof=eof)
-            self.wait_entered = asyncio.Event()
+            self.wait_entered, self.exited = asyncio.Event(), asyncio.Event()
+            self.stdout, self.stderr = FakePipe(self.exited), FakePipe(self.exited)
+            self.kill_attempts = 0
+            self.exit_on_kill = exit_on_kill
 
         def kill(self) -> None:
+            self.kill_attempts += 1
+            if self.exit_on_kill:
+                # The watcher reports exit just as the replacement tries to kill
+                # the process. Only that attempt can unblock the first read.
+                self.returncode = 0
+                self.exited.set()
             raise ProcessLookupError("already exited")
 
         async def wait(self) -> int:
             self.wait_entered.set()
-            if self.stdout.eof:
-                return 0
-            await asyncio.sleep(10)
-            return 0
+            await self.exited.wait()
+            self.returncode = 0
+            return self.returncode
 
-    proc_started = asyncio.Event()
-    eof_mode = [True]
-
-    async def fake_exec(*_a: Any, **_k: Any) -> CancellingProc:
-        proc_started.set()
-        return CancellingProc(eof=eof_mode[0])
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(transcode, "ffmpeg_args", lambda *_a, **_k: ["ffmpeg"])
     monkeypatch.setattr(transcode, "encoders", lambda *_a, **_k: asyncio.sleep(0, result=[gpu.NVENC]))
 
     async def scenario() -> None:
-        # Case 1: seat.replaced triggers proc.kill() raising ProcessLookupError before try block.
-        eof_mode[0] = True
-        seat = transcode.StreamSeat("ellis", "tv", replaced=True)
-        gen = transcode._stream(tmp_path / "a.mkv", {"copy_video": False, "video": {}, "audio": []}, 0.0, 0, None,
-                                seat=seat)
-        with contextlib.suppress(StopAsyncIteration, ProcessLookupError):
-            await gen.__anext__()
-        await gen.aclose()
-        assert gpu._active == 0, "GPU slot leaked when seat.replaced proc.kill() raised ProcessLookupError"
+        seat = transcode.StreamSeat("ellis", "tv", replaced=False)
+        replaced = CancellingProc(exit_on_kill=True)
 
-        # Case 2: cancellation during proc.wait() in finally must still release GPU slot.
-        eof_mode[0] = False
-        proc_started.clear()
+        async def replace_during_spawn(*_a: Any, **_k: Any) -> CancellingProc:
+            assert gpu._active == 1
+            seat.replaced = True
+            return replaced
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", replace_during_spawn)
+        info: dict[str, Any] = {"copy_video": False, "video": {}, "audio": []}
+        gen = transcode._stream(tmp_path / "a.mkv", info, 0.0, 0, None, seat=seat)
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(gen.__anext__(), 5)
+        assert replaced.kill_attempts == 1
+        assert gpu._active == 0, "GPU slot leaked on replacement"
+
         seat2 = transcode.StreamSeat("ellis", "tv", replaced=False)
-        gen2 = transcode._stream(tmp_path / "b.mkv", {"copy_video": False, "video": {}, "audio": []}, 0.0, 0, None,
-                                 seat=seat2)
+        streaming = CancellingProc()
+
+        async def start_stream(*_a: Any, **_k: Any) -> CancellingProc:
+            assert gpu._active == 1
+            return streaming
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", start_stream)
+        gen2 = transcode._stream(tmp_path / "b.mkv", info, 0.0, 0, None, seat=seat2)
         pull = asyncio.create_task(gen2.__anext__())
-        await asyncio.wait_for(proc_started.wait(), 5)
-        await asyncio.sleep(0)
-        assert seat2.proc is not None and gpu._active == 1
+        await asyncio.wait_for(streaming.stdout.reading.wait(), 5)
+        assert seat2.proc is streaming and gpu._active == 1
         pull.cancel()
-        with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-            await pull
-        close_task = asyncio.create_task(gen2.aclose())
-        await asyncio.wait_for(seat2.proc.wait_entered.wait(), 5)
-        close_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await close_task
+        # The pull itself runs the generator's finally. Cancelling a later aclose
+        # misses this window because the process has already been reaped.
+        await asyncio.wait_for(streaming.wait_entered.wait(), 5)
+        assert streaming.kill_attempts and not pull.done()
+        if cancel_wait:
+            pull.cancel()
+        else:
+            streaming.exited.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pull, 5)
+        await gen2.aclose()
         assert gpu._active == 0, "GPU slot leaked when cancelled during await proc.wait()"
 
     try:

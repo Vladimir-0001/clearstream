@@ -45,7 +45,7 @@ test("an address as typed, pasted or scanned becomes the server's origin; anythi
     ["  https://clearstream.example:8451/  ", A],
     ["clearstream.example:8451", A], // no scheme: https for a domain
     ["https://clearstream.example:443", "https://clearstream.example"],
-    ["192.168.1.20:8080", "http://192.168.1.20:8080"], // a LAN address: http
+    ["192.168.1.17:8080", "http://192.168.1.17:8080"], // a LAN address: http
     ["http://nas.local:8080/", "http://nas.local:8080"],
     ["nas:8080", "http://nas:8080"],
     ["localhost:8000", "http://localhost:8000"],
@@ -187,7 +187,7 @@ function fake(answers: Record<string, Answer>) {
   return { fetchFn, asked };
 }
 
-test("the check: a Clearstream's hello passes; an older Clearstream passes by its page; anything else is named", async () => {
+test("the server check accepts the hello and both generations of page title", async () => {
   const hello = JSON.stringify({ app: "clearstream", version: "1.0.0" });
   let f = fake({ [A + "/api/app/hello"]: { status: 200, body: hello } });
   assert.deepEqual(await checkServer(A, f.fetchFn), { ok: true, origin: A });
@@ -204,6 +204,9 @@ test("the check: a Clearstream's hello passes; an older Clearstream passes by it
     { ok: true, origin: A },
     "before the hello existed: a 404, then the page",
   );
+
+  f = fake({ [A + "/"]: { status: 200, body: "<title>Static</title>" } });
+  assert.deepEqual(await checkServer(A, f.fetchFn), { ok: true, origin: A });
 
   f = fake({ [A + "/"]: { status: 200, body: "<title>Router login</title>" } });
   assert.deepEqual(await checkServer(A, f.fetchFn), {
@@ -253,11 +256,11 @@ test("the check: a Clearstream's hello passes; an older Clearstream passes by it
   });
   assert.equal(
     PROBLEM_WORDS.unreachable,
-    "Can’t reach that address — is Tailscale on?",
+    "Can’t reach that address. Check your connection and try again.",
   );
   assert.equal(
     PROBLEM_WORDS["not-clearstream"],
-    "That’s not a Clearstream server.",
+    "That’s not a Static server.",
   );
 });
 
@@ -277,4 +280,24 @@ test("no owner address is written into the app: its code, config and tests name 
       .split("\n")
       .includes(".env.*"),
   );
+});
+
+test("an explicitly empty saved list stays empty even with presets and a legacy Beta choice", () => {
+  const disk = store({ text: null });
+  const empty = { servers: [], current: null };
+  saveServers(disk, empty);
+  assert.deepEqual(
+    loadServers(disk, parsePresets(PRESETS), store({ text: "beta" })),
+    empty,
+  );
+});
+
+test("temporary outages do not label a real library as the wrong kind of server", async () => {
+  for (const status of [429, 502, 503]) {
+    const f = fake({ [A + "/api/app/hello"]: { status, body: "" } });
+    assert.deepEqual(await checkServer(A, f.fetchFn), {
+      ok: false,
+      problem: "busy",
+    });
+  }
 });

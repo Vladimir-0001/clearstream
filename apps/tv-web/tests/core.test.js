@@ -48,6 +48,23 @@ test("spatial navigation picks the aligned neighbour, not the diagonal one", () 
   assert.equal(CS.pickNext(card, [twoDown, shortRow], "down").id, "short");
 });
 
+test("left/right never jumps up or down into another row (day 39 D-pad sweep)", () => {
+  // The last card of a short row, a tab above it and a card in the next row down: Right has nowhere beside it to
+  // go, so it stays put (null) instead of climbing to the tab or dropping into the row below.
+  const last = { left: 96, top: 400, width: 236, height: 354 };
+  const tab = { id: "tab", rect: { left: 400, top: 40, width: 160, height: 60 } };
+  const nextRow = { id: "next", rect: { left: 360, top: 800, width: 236, height: 354 } };
+  assert.equal(CS.pickNext(last, [tab, nextRow], "right"), null);
+  assert.equal(CS.pickNext(last, [tab, nextRow], "left"), null);
+  // A neighbour that overlaps only partly (a keyboard beside a results grid) is still beside it, and the nearest wins.
+  const key = { left: 600, top: 300, width: 80, height: 80 };
+  const result = { id: "result", rect: { left: 900, top: 250, width: 236, height: 354 } };
+  const far = { id: "far", rect: { left: 1200, top: 250, width: 236, height: 354 } };
+  assert.equal(CS.pickNext(key, [far, result, tab], "right").id, "result");
+  // Up/Down still cross between rows.
+  assert.equal(CS.pickNext(last, [tab, nextRow], "down").id, "next");
+});
+
 test("rail keeps focus at the left edge without sliding past the end", () => {
   assert.equal(CS.railOffset(0, 300, 10, 1800), 0);
   assert.equal(CS.railOffset(3, 300, 10, 1800), 900);

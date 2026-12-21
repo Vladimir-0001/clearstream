@@ -58,7 +58,7 @@ def test_full_flow_pending_approve_then_session_once(tv: TestClient, authed: Tes
 
     seen = authed.post("/api/auth/device/lookup", json={"user_code": d["user_code"].lower().replace("-", " ")})
     assert seen.status_code == 200, seen.text
-    assert seen.json()["client"] == "Clearstream TV (webOS)"
+    assert seen.json()["client"] == "LG TV"
     assert 0 < seen.json()["expires_in"] <= 600
 
     approved = authed.post("/api/auth/device/approve", json={"user_code": d["user_code"]})

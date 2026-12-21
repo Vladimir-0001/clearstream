@@ -25,6 +25,8 @@ from tests.test_accounts import create, member
 from tests.test_d32_remembered_accounts import household, sign_in
 from tests.test_entertainment import seed
 
+pytestmark = pytest.mark.usefixtures("fixture_account_cost")
+
 KIDS_FILM, TEEN_FILM, ADULT_FILM, UNRATED_FILM = MOVIES[0], MOVIES[1], MOVIES[2], MOVIES[3]
 KIDS_SHOW, ADULT_SHOW = SERIES[0], SERIES[1]
 

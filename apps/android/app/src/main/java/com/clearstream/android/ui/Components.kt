@@ -196,7 +196,7 @@ internal fun buttonColors(primary: Boolean, focused: Boolean, enabled: Boolean):
 @Composable
 fun Wordmark(modifier: Modifier = Modifier, height: Dp = 18.dp) {
     Image(
-        painterResource(R.drawable.wordmark), contentDescription = "Clearstream",
+        painterResource(R.drawable.wordmark), contentDescription = "Static",
         modifier = modifier.height(height).width(height * 7.6f), contentScale = ContentScale.Fit,
     )
 }

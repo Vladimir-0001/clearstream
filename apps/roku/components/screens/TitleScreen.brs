@@ -148,7 +148,7 @@ sub showMain(downloads as dynamic)
         if downloading <> invalid then
             m.note.text = "Downloading (" + Int(downloading.progress * 100).ToStr() + "%). It can be played here once it is in your library."
         else
-            m.note.text = "Not in your library yet. Add it from Clearstream on your phone or computer."
+            m.note.text = "Not in your library yet. Add it from Static on your phone or computer."
         end if
     else if m.primary <> invalid and m.warmed <> m.primary.mediaId then
         ' Read the start of the file into the NAS's memory before Play, like the web app (app/warmup.py).

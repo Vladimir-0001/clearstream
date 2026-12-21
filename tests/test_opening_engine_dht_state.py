@@ -78,13 +78,13 @@ def test_never_a_lan_local_or_odd_address(tmp_path: Path) -> None:
     never handed to add_dht_node (which would resolve "True" as a name); a v4-mapped v6 address is kept as v4."""
     path = tmp_path / dhtstate.FILE
     path.write_text(json.dumps({"v": 1, "nodes": [
-        ["192.168.1.114", 6881], ["192.168.1.2", 6881], ["172.20.0.5", 6881], ["100.64.1.1", 6881], ["127.0.0.1", 6881],
+        ["192.168.1.22", 6881], ["192.168.1.10", 6881], ["172.20.0.5", 6881], ["100.64.1.1", 6881], ["127.0.0.1", 6881],
         ["0.0.0.0", 6881],  # noqa: S104 - a node to refuse, not a bind
         ["224.0.0.1", 6881], ["169.254.1.1", 6881], ["fe80::1", 6881], ["fd00::1", 6881],
         [True, 6881], [3405803783, 6881], ["::ffff:192.168.1.1", 6881], ["::ffff:203.0.113.5", 6881],
         ["203.0.113.7", 6881]]}))
     assert dhtstate.load(path) == [("203.0.113.5", 6881), ("203.0.113.7", 6881)]
-    lan = {b"dht state": {b"nodes": [_compact("192.168.1.9", 6881), _compact("203.0.113.8", 6881)]}}
+    lan = {b"dht state": {b"nodes": [_compact("192.168.1.15", 6881), _compact("203.0.113.8", 6881)]}}
     assert dhtstate.from_state(lan) == [("203.0.113.8", 6881)]
 
 

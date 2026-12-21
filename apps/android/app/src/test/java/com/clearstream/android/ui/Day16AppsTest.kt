@@ -148,7 +148,7 @@ class Day16AppsTest {
         // Missing with nothing after it on the NAS: named, with how to get it.
         val alone = TitleMain.pick(show(*watched), catalog(ep(1, 4, null, status = "missing")), after = display("missing", next = null))!!
         assertEquals("Next: S1 E4 · not downloaded", alone.label)
-        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Clearstream on the web.", alone.next)
+        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Static on the web.", alone.next)
         // The page disables such a button (TV focus still lands on it), and the hold stays as it was.
         val source = File("$ui/DetailScreen.kt").readText()
         val button = source.substringAfter("if (mainLabel != null) CsButton(").substringBefore("\n                    //")

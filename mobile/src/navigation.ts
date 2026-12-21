@@ -25,6 +25,8 @@ export const ROUTES = [
   "connections",
   "accounts",
   "system",
+  "search",
+  "link",
 ] as const;
 export type Route = (typeof ROUTES)[number];
 export const isRoute = (value: unknown): value is Route =>
@@ -77,6 +79,8 @@ export type PageState = {
   menu: boolean;
   // The site's sign-in or first-run form is on show (not merely "no session yet" while the check runs).
   signIn: boolean;
+  // The page loaded but the session check is waiting or offline.
+  reachNote?: boolean;
   // The full-screen player is open: the shell hides its own chrome.
   player: boolean;
   // The player shows a film (not an audio track): lock the phone to landscape.
@@ -101,6 +105,7 @@ export function parseState(
       typeof x.authenticated !== "boolean" ||
       (x.menu !== undefined && typeof x.menu !== "boolean") ||
       (x.signIn !== undefined && typeof x.signIn !== "boolean") ||
+      (x.reachNote !== undefined && typeof x.reachNote !== "boolean") ||
       (x.player !== undefined && typeof x.player !== "boolean") ||
       (x.landscape !== undefined && typeof x.landscape !== "boolean") ||
       (x.hash !== undefined &&
@@ -117,6 +122,7 @@ export function parseState(
       modal: x.modal,
       menu: x.menu === true,
       signIn: x.signIn === true,
+      reachNote: x.reachNote === true,
       player: x.player === true,
       landscape: x.player === true && x.landscape === true,
       authenticated: x.authenticated,

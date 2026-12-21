@@ -60,7 +60,7 @@ DATA_FLOOR = 1024**3  # the data disk's floor, as the app's CLEARSTREAM_DATA_MIN
 
 # name -> (what the Health page and the log call it, counts as a restart for the helper's caps, interrupts viewing)
 ACTIONS: dict[str, tuple[str, bool, bool]] = {
-    "update-app": ("updated Clearstream", True, True),
+    "update-app": ("updated Static", True, True),
     "undo-update": ("went back to the version before the last update", True, True),
 }
 READS = {"update-check": ("checked for an update", False, False)}
@@ -89,7 +89,9 @@ def state_dir() -> Path:
 
 def argv(action: str) -> list[str]:
     """The one command for ``action``: no word of it comes from a request."""
-    cmd = [sys.executable, str(SAFE_UPDATE), VERBS[action], "--json",
+    # -I (PT-103, cycle 33): isolated mode, so no PYTHON* variable, user site-packages or file beside the script can
+    # load code into the update run (the helper's own unit is root-owned; safe-update.py is standard library only).
+    cmd = [sys.executable, "-I", str(SAFE_UPDATE), VERBS[action], "--json",
            *[w for f in compose_files() for w in ("--compose", f)], "--state", str(state_dir())]
     if action in ACTIONS:
         cmd.append("--yes")
@@ -251,28 +253,28 @@ def app_note(reading: Any, cond: dict[str, Any], *, app_db: str | None = None, n
 
 
 _TEXTS = {
-    "library_held": ("Clearstream: a library drive needs a look",
-                     "Clearstream is keeping a library's titles because its drive looks missing or many files went at "
+    "library_held": ("Static: a library drive needs a look",
+                     "Static is keeping a library's titles because its drive looks missing or many files went at "
                      "once. Settings says what to check."),
-    "downloads_stopped": ("Clearstream: downloads stopped",
+    "downloads_stopped": ("Static: downloads stopped",
                           "Downloads stopped because the downloads disk filled up. They start again by themselves once "
                           "there is room."),
-    "downloads_disk_low": ("Clearstream: downloads disk nearly full",
+    "downloads_disk_low": ("Static: downloads disk nearly full",
                            "The downloads disk is nearly full, so downloads are paused. Delete something watched, or "
                            "add space."),
-    "data_disk_low": ("Clearstream: data disk nearly full",
-                      "The disk with Clearstream's database is nearly full. Sign-ins and saves fail once it's full: "
+    "data_disk_low": ("Static: data disk nearly full",
+                      "The disk with Static's database is nearly full. Sign-ins and saves fail once it's full: "
                       "free some space on it."),
-    "key_dead": ("Clearstream: a connector key stopped working",
+    "key_dead": ("Static: a connector key stopped working",
                  "A connector key stopped working (subtitles or artwork). Update it in Settings > Connectors."),
     # Day 34 (app/sourcehealth.py): a source behind Rackett failed 3 times in a row with no success for 30 min, or
     # Rackett's health endpoint failed 2 polls in a row
-    "source_failing": ("Clearstream: a search source keeps failing",
+    "source_failing": ("Static: a search source keeps failing",
                        "A search source behind Rackett keeps failing. Connections shows which one and its last error."),
 }
 # Day 34: the notes that also say once when they clear (the brief: alert once, every 6 h while failing, one recovered)
 _RECOVERED = {
-    "source_failing": ("Clearstream: search sources working again",
+    "source_failing": ("Static: search sources working again",
                        "The search source that kept failing is answering again."),
 }
 # Alert-only (the helper's "alert"), a 6 h cool-down and 1 an hour: the lead's terms. No names, titles or counts.

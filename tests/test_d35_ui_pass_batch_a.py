@@ -183,13 +183,14 @@ def test_bug9b_art_proxy_and_watchlist_preserve_ssrf_and_poster_after_missing(
     tints = arttint.of(state)
     tints._by[artwork.canonical(url)] = f"{arttint.MISSING_PREFIX}{int(time.time() + arttint.MISSING_TTL)}"
 
-    # /api/entertainment/art must stay 307 fallback (never 400 "Not a catalog image" PT-88 oracle).
+    # /api/entertainment/art must never turn 400 "Not a catalog image" (PT-88 oracle); day 38: an upstream that has
+    # no picture is a 404 (the page's placeholder), never a redirect to it.
     async def fail_get(*_a: Any, **_kw: Any) -> Path:
         raise artwork.ArtUnavailable("404 upstream", missing=True)
 
     monkeypatch.setattr(artwork.cache(state), "get", fail_get)
     art_res = authed.get("/api/entertainment/art", params={"u": url, "w": 300}, follow_redirects=False)
-    assert art_res.status_code == 307, f"expected 307 fallback, got {art_res.status_code}: {art_res.text}"
+    assert art_res.status_code == 404 and "location" not in art_res.headers, f"got {art_res.status_code}"
 
     # Saving to watchlist preserves the original poster URL in SQLite while GET /watchlist omits it.
     fake_title = entertainment.Title(id="tt0108754", kind="movie", title="Dead Poster Film", poster=url)

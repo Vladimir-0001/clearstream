@@ -19,7 +19,7 @@ async function withIdle(options = {}) {
   const t = await tv({ library: [film(1)], answers: { "/api/entertainment/idle": { slides: SLIDES }, "/api/entertainment/title/movie/tt0000010": { id: "tt0000010", kind: "movie", title: "A Popular Film" } }, ...options });
   const loaded = () => t.document.head.children.filter((n) => n.localName === "script");
   // The page loads the file; the stand-in engine appears with it.
-  const arrive = async () => { t.ctx.ClearstreamIdle = engine; for (const s of loaded()) if (s.onload) s.onload(); await t.flush(); };
+  const arrive = async () => { t.ctx.ClearstreamIdle = engine; for (const s of loaded()) s.emit("load"); await t.flush(); };
   return { t, made, loaded, arrive };
 }
 const idleAsks = (t) => t.asked(/\/api\/entertainment\/idle/);

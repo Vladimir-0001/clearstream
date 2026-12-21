@@ -241,10 +241,11 @@ original. Posters (cards, search box, title page) and the press's waiting pictur
 **Not done.**
 - The TV, Roku and Android apps still load `poster` and `backdrop` URLs directly. Those are now TMDB's where a
   connector picked one: TMDB `w500` posters and `w1280` backdrops, smaller than Cinemeta's 1920 px JPEGs.
-- **The first view of a picture not yet made still loads from its own site** (the 307 above). So that site sees that
+- **The first view of a picture not yet made still loads from its own site** (the 307 above; day 38 streams it
+  through the NAS instead, "Day 38: the LAN only"). So that site sees that
   first view. A household title's pictures are made ahead by the sweep, so Home's are served from the NAS.
-- **Posters still load from metahub** (round 4): metahub sees the views of cards and the search box, as before this
-  change. Day 30 measures the NAS path on HTTP/2 first.
+- **Posters still load from metahub** (round 4; done on day 38 for the web and TV pages): metahub sees the views of
+  cards and the search box, as before this change. Day 30 measures the NAS path on HTTP/2 first.
 
 ## Day 30: failures that last (2026-12-03, infra)
 
@@ -402,3 +403,145 @@ Test: `tests/d33_title_logos.cjs` (real Chrome, computed style on Home's hero, n
 Every title the server sends carries `tint`, four hex colours (its corners) read from its poster (`app/arttint.py`; design and tests in
 docs/UI.md "Day 34: the card glow"). The poster is downloaded a second time only by that worker, through `ArtCache._download`
 under the same slots, one at a time, 0.25 s apart, and kept as 27 characters (four hex colours, validated on load, in `Title.tint` and in the client) in `tints.json` beside the art cache.
+
+## Day 38: title logos read on their art (2026-12-11, P0)
+
+**Why.** The owner, on the iPhone app's Home (the same page as mobile web): "that gladiator custom title font is unreadable
+against the creative". A logo is drawn in its studio's colours, and nothing checked those colours against the art behind it.
+
+**Cause (measured).** Gladiator's logo (TMDB `fGZCwm7zCFJ75EgpeuH3A5JQBmJ.png`) is black lettering: its opaque pixels
+have a mean relative luminance of 0.0. It sat on a dark brown backdrop under the hero's dark scrim. This is not one title.
+Of 298 logos sampled from production's `artpicks.json`, 53 (about 1 in 6) average under 0.18, the level where a logo drops
+under 4.5:1 contrast on black. 31 average under 0.10.
+
+**Decision.** Calm, readable at a glance (docs/PRODUCT.md). The app has only a dark theme, and logos sit at the bottom of the
+hero and sheet, where the scrim is darkest. So every logo is drawn light on a soft dark halo:
+
+- `app.js` `logoArt` (its inner `logoDark`, kept inside so the tests that run `logoArt` alone still can): when the logo
+  has loaded, it is drawn once on a 48×16 canvas, and the mean relative luminance of its opaque pixels is taken (each
+  channel linearised first; weighting before the gamma counted a bright red as dark). Below `LOGO_DARK` (0.18), the box gets `is-dark-logo`.
+- `styles.css`: every logo gets `drop-shadow(0 0 1px …) drop-shadow(0 2px 14px …)`, a dark halo, so a white logo reads
+  on a pale sky. A dark logo is drawn `brightness(0) invert(0.94)` (off-white) with the same halo. Saturated colours above
+  0.18 (a bright red is 0.21, which is 5:1 on black) keep their colour.
+- The image is asked for with `crossorigin="anonymous"`, so the canvas can be read. The route is our origin, and the
+  hosts a not-made logo redirects to (image.tmdb.org, assets.fanart.tv) answer `Access-Control-Allow-Origin: *`
+  (checked 12-11). It is the same request mode as `warmLogo`'s `fetch`, so it costs no second download.
+- If the canvas can't be read (a host that drops CORS, or a broken image), the logo is not shown and the title stays as
+  text. The name never disappears behind a logo nobody can read.
+
+Rejected: comparing the logo to the backdrop pixels behind it. The hero's scrim and the sheet's gradient change what is
+really behind it, and it would mean a second image read for each title. Rejected: a server-side tone in `artpicks.json`.
+That needs a change to the sweep, and titles the sweep hasn't reached would stay unreadable.
+
+**Proof.** `tests/d38_logo_tone_resume_art.cjs` (real Chrome, 390×844, no console error): a near-black logo on dark art
+is off-white on the halo in the sheet and on Home's hero. A light logo and a bright red logo keep their colours with the
+halo. `tests/d33_title_logos.cjs` still passes. Gladiator's real logo was checked in Chrome at 390×844 on the hero and the
+  sheet: off-white, crisp, no console error (see the PR). VM tests that run `logoArt` or the resume card on their own
+  (`d16_upnext`, `d17_relaunch`, `d29_ui_r6`, `d29_artwork_web`, `p0_continuity_dismiss`) got an `artAttrs` or canvas stub.
+
+## Day 38: no black resume pictures (2026-12-11, P0)
+
+**Why.** The owner: "it's a black screen thumbnail in the continue watching". The card was "Pick up where you left off"
+for Ferris Bueller's Day Off (production media 80914).
+
+**Cause (measured on production).** Two things.
+
+1. `app/previews.py` took the file's frame at a fixed `min(30 s, 10%)`. Ferris is black from about 12 s to 40 s (frame
+   luma by time: 5 s 93, 15 s 0, 30 s 0, 45 s 37, 60 s 67, 300 s 124). Its cached picture had a mean luma of 0.89.
+   68 of 256 cached previews had a mean luma under 20.
+2. The resume card (`continuitySurface`) showed that frame first. The Continue watching row (`libraryCard`) has shown
+   the title's catalog art first since day 28 ("a dark frame from the file made Continue watching hard to recognise").
+
+**What changed.**
+
+- `app/previews.py` `pick_point`: the old point is tried first. If its frame is dark (a 16×9 grey mean under
+  `DARK_FRAME` 28), the frames at 15%, 25%, 40% and 55% of the film are tried, and the first lit one is taken. If every
+  frame is dark, the brightest is taken. There is a 10 s budget, and the old point is kept when the length is unknown.
+  The cache key moved to `v2`, so every cached picture is made again once. The browser keeps an old picture for at most an hour (`max-age=3600`), and the service
+  worker never caches thumbnails.
+- `app.js` `continuitySurface`: the title's backdrop first (through the art route, `sizes` 128px), then the file's
+  poster, then its frame, then the film icon. Each one that fails gives way to the next. Other frame users (the hero
+  pick-up, next-up cards, the row) already put the backdrop first, and episode rows benefit from the server fix.
+
+Perf budget: app.js +327 B served (+200 B Brotli) on the merge with 6293ff73 (the LAN only), styles.css +55 B (+30 B); `perf-budget.json` app.js entries dated 12-12.
+
+**Results.** Ferris: the point picked is 927 s, luma 93.8, found in 0.73 s inside the container. Re-picking every
+production video whose cached picture was dark: 54 of 56 are now lit. Two very dim films stay under 28 (24.7 and 20.5)
+on their brightest frame. The slowest pick took 6.9 s, once per file. Tests: `tests/test_preview_frame_pick.py` (a real
+encoder: a video that opens with 4 s of black gets a lit thumbnail; fails before at luma 7.8) and the resume cases in
+`tests/d38_logo_tone_resume_art.cjs` (art first, then the frame, then the icon; no console error).
+
+## Day 38: the LAN only (2026-12-11, artwork proxy)
+
+**Why.** The owner: a screen in the house should talk to the NAS and nothing else. Until today a picture the NAS had
+not made yet was a 307 to TMDB or metahub (day 29 round 3), and posters, episode pictures and continuity cards loaded
+from metahub directly (round 4). So those sites saw which titles each screen showed, and the CSP had to admit them.
+
+**What changed.**
+- **A miss streams the original through the NAS** (`ArtCache.relay`, `Relay`; the route in
+  `app/routers/entertainment.py`). It answers 200 with the image's bytes as they arrive, `no-store` and `nosniff`, never
+  a `Location`. The WebP is made behind it from the same fetch, so the next view is served from disk.
+  - **One fetch per picture.** Fetches are keyed by (scope, canonical URL), with the scope from `cache.key(u, account)`,
+    so a member's views stay that member's (PT-88). Concurrent misses and the encoder join the running fetch. A
+    finished fetch is kept `RELAY_KEEP` = 30 s (32 MB in all), so a second width asked for at once reuses it.
+  - **Timeouts.** No first byte within `RELAY_FIRST_BYTE` = 6 s, or anything that is not an image (sniffed by magic
+    bytes), is a 404 with `no-store`, and the page shows its placeholder. A whole fetch is cut at `RELAY_TOTAL` = 30 s.
+    A failure is not fetched again for `RELAY_RETRY` = 60 s, or the lasting-failure TTL when the image itself is the
+    cause. At most `RELAY_MAX` = 64 viewer fetches run at once.
+  - **Redirects** from upstream are followed only to another allowlisted URL, as before.
+- **The page** (`app/static/app.js`). Every outside picture goes through `artSrc` / `artAttrs`: cards and the search
+  box (`posterEl`), episode pictures without a file of ours (`artSrc(ep.still)`), continuity cards (`artSrc(d.backdrop,
+  480)`), backdrops and logos. The wait's artwork in `openPlayer` already went through the route. `h()` leaves a `src`
+  as it is. `quickplay.js` asks for the poster the same way.
+- **The TV page** (`apps/tv-web/www/js/app.js`): an `art(url, w)` helper sends its posters and backdrops through the
+  same route.
+- **The CSP** (`app/main.py`): `img-src` no longer names any catalog image host (`ART_HOSTS`), so a raw URL that slips
+  through shows its placeholder instead of contacting that site. `index.html` drops its metahub preconnect.
+- **Why not round 3 again.** Round 3 put posters through the NAS and lost ~300 ms on a cold Home's 2nd load, because a
+  miss was a 307 hop back to metahub. Now a miss is one hop, streamed, and the measure below was taken before merge.
+
+**Measured: cold Home and #/movies** (2026-12-11, the round-4 kit `~/.local/state/clearstream/artwork/coldhome/` with a
+`page` argument; sandboxes `--checkout --no-reload --media ro --releases fake`, a member signed in, 4 loads each in a
+fresh browser, Chrome throttled to 25 Mbit/s and 60 ms; interleaved base, day 38, base, day 38; base is cffb27e8; ms
+from navigation until the hero picture and the first 8 card pictures were complete):
+
+| Page, load | Hero, base | Hero, day 38 | 8 cards, base | 8 cards, day 38 |
+|---|---|---|---|---|
+| Home, 1st (the NAS has made nothing) | 1002, 1101 | 807, 1064 | 836, 937 | 917, 1300 |
+| Home, 2nd | 548, 1499 | 502, 987 | 773, 1942 | 729, 1291 |
+| Home, 3rd, 4th | 495–1121 | 524–915 | 679–1863 | 639–1081 |
+| #/movies, 1st | 555, 931 | 542, 561 | 1101, 1164 | 665, 725 |
+| #/movies, 2nd–4th | 675–932 | 454–609 | 1086–1416 | 651–819 |
+
+- **Requests:** base asked metahub for 30–31 pictures on every Home load (28–29 `images.`, 2 `live.`) and 56 on every
+  #/movies load. Day 38 asked no host but the NAS: 32 pictures on Home, 49 on #/movies.
+- **The second pair ran with the host busy** (the node suite ran beside it), so both arms are slower there. Compare
+  within a pair: the first pair is the clean one.
+- **Faster:** #/movies' cards (651–819 against 1086–1416), since the NAS's WebPs are smaller than metahub's JPEGs, and
+  every hero load after the first.
+- **Slower: Home's 1st load's 8 cards** (+81 ms clean, +363 ms busy). Nothing was made yet, so all 32 pictures stream
+  through the NAS on the kit's HTTP/1.1 door (6 connections) while their WebPs are made. From the 2nd load on, Home's
+  cards are as fast or faster. These sandboxes have no connector keys; with keys, the household sweep makes Home's
+  pictures ahead, so a real Home's 1st load is mostly hits. Production's door is Cloudflare's HTTP/2, not measured here.
+- Raw numbers: `~/.local/state/clearstream/artwork/coldhome/day38/` (`base*.jsonl`, `lan*.jsonl`, one line per load,
+  and the kit's `coldhome.py` and `run.sh`).
+
+**Tests.**
+- `tests/test_artwork.py`: a miss returns 200 with the original's bytes, no `Location`, `no-store`, `nosniff`, and one
+  upstream hit for two widths (`test_a_miss_streams_the_original_through_the_server_never_a_redirect`); concurrent
+  misses share one fetch, streamed before the rest arrives, and another member's is its own; an upstream that never
+  answers and a non-image are 404s, never retried within the window; a redirect off the allowlist is a 404; the CSP's
+  `img-src` names no catalog host.
+- Updated from "307" to "200 through the NAS": `test_d29_connectors.py`, `test_d33_title_logos.py`,
+  `test_d26_privacy_catalog.py`, `test_d35_ui_pass_batch_a.py`, `d20_title_hero.cjs`, `d29_artwork_web.cjs`,
+  `d30_search_clarity.cjs`, `d34_card_glow_always.cjs`, `d35_ui_pass_batch_a.cjs`, `home_runtime.cjs` (no preconnect).
+- **Fail before** (the new tests on cffb27e8): 13 Python tests fail for the right reasons (a miss is a 307; no
+  `ArtCache.relay`; `img-src` lists the catalog hosts), and 7 node tests (`artSrc` is not defined; the typeahead asks
+  for the poster directly; the preconnect is there).
+- Perf budget (with brotli): `app.js` and tv-web `app.js` grow by a few bytes; their entries are dated 2026-12-11.
+
+**Not done (native apps and the launcher).** These still load catalog URLs directly; each needs its own change:
+- Android: `Components.kt` `Artwork` and the Home row's Watch Next pictures.
+- Roku: `apps/roku/source/Api.brs` `csArtwork`.
+- tv-web's launcher feed (`core.js` `watchNextJson`): the launcher has no session cookie, so it needs a signed or
+  public art route first.

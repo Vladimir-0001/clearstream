@@ -2,6 +2,7 @@ package com.clearstream.android.api
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 // Shapes of the Clearstream server API (app/routers/*.py). Unknown fields are ignored, so the server can grow.
 
@@ -370,9 +371,19 @@ data class HealthIssue(val code: String = "", val severity: String = "", val mes
 @Serializable
 data class Health(val status: String = "unchecked", val issues: List<HealthIssue> = emptyList())
 
-/** Day 19: `GET /api/media/{id}/credits` (app/routers/media.py `end_credits`): where the closing credits start, or null. */
+/**
+ * Day 19: `GET /api/media/{id}/credits` (app/routers/media.py `end_credits`): where the closing credits start, or null.
+ * Native credits (docs/NATIVE-CREDITS.md): a `guess` key (even `"guess": null`) comes only with the server's verdict of
+ * no credits; [verdict] says the answer had one ([ApiClient.creditsAnswer] sets it). `{"start": null}` and
+ * `{"start": null, "duration": d}` mean "not known yet" ([com.clearstream.android.player.EndCard.creditsTerminal]).
+ */
 @Serializable
-data class Credits(val start: Double? = null, val duration: Double? = null)
+data class Credits(
+    val start: Double? = null,
+    val duration: Double? = null,
+    val guess: Double? = null,
+    @Transient val verdict: Boolean = false,
+)
 
 /**
  * D9-7 (docs/PLAY-NOW.md "Day 10: apps"): [app] tells the server this is an app's sign-in (`app/routers/auth.py`

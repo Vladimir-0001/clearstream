@@ -1,6 +1,6 @@
 /* Clearstream TV: 10-foot layout at 1920x1080, scaled to the screen by app.js.
    Chromium 53 safe: flexbox only (no grid, no flex gap, no clamp/min/max, no :focus-visible, no inset). */
-@font-face { font-family: "Inter"; src: url("../fonts/InterLatin.woff2") format("woff2"); font-weight: 100 900; }
+@font-face { font-family: "Inter"; src: url("../fonts/InterLatin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 :root {
   --bg: #0b0b0f; --panel: #16161d; --panel-2: #20202a; --line: #2c2c38; --text: #f4f4f7; --dim: #a6a6b4;
   --faint: #6c6c7a; --aqua: #5eead4; --sky: #38bdf8; --warn: #fbbf24; --bad: #f87171; --focus: #ffffff;
@@ -49,6 +49,16 @@ img { display: block; }
 .clock { margin-left: auto; color: var(--dim); font-size: 30px; font-variant-numeric: tabular-nums; }
 
 /* ---------- hero (home) ---------- */
+.display-ready { --display: "Inter", sans-serif; }
+.screen.home, .screen.whos { --text: #fffaf1; --dim: #dcd5cb; background: #100e0c; }
+.screen.home .topbar { background: none; }
+.screen.home .tab.current:not(.is-focus) { background: rgba(255,255,255,.12); }
+.screen.home .tab.current:not(.is-focus) .ico { color: var(--aqua); }
+.screen.home .card { border-radius: 20px; transition: transform .16s ease-out; }
+.screen.home .card.f.is-focus, .person.f.is-focus .avatar {
+  box-shadow: 0 0 0 6px #100e0c, 0 0 0 12px white;
+}
+.screen.home .card.f.is-focus { transform: scale(1.045); }
 .hero { position: absolute; left: 0; top: 0; width: 1920px; height: 700px; }
 .hero-bg, .backdrop { position: absolute; right: 0; top: 0; width: 1500px; height: 844px; opacity: 0; transition: opacity .45s; }
 .hero-bg.show, .backdrop.show { opacity: 1; }
@@ -60,8 +70,25 @@ img { display: block; }
 .hero-shade:after { content: ""; position: absolute; left: 0; top: 0; width: 1920px; height: 480px;
   background: radial-gradient(70% 60% at 20% 0, rgba(56, 189, 248, .16), rgba(56, 189, 248, 0) 70%),
               radial-gradient(50% 50% at 85% 8%, rgba(94, 234, 212, .11), rgba(94, 234, 212, 0) 70%); }
-.hero-info { position: absolute; left: 96px; top: 170px; width: 980px; }
-.hero-title { font-size: 76px; line-height: 1.05; font-weight: 800; letter-spacing: -1px; margin-bottom: 18px; }
+.hero-bg { width: 1344px; height: 756px; transition: opacity .24s; }
+.hero-bg .portrait { object-position: center 24%; }
+.hero-shade { color: #c88049;
+  background: linear-gradient(180deg, rgba(16,14,12,.8) 12%, transparent 24%),
+              linear-gradient(90deg, #100e0c 30%, rgba(16,14,12,.76) 45%, transparent 76%),
+              linear-gradient(0deg, #100e0c 25%, rgba(16,14,12,.72) 42%, transparent 70%); }
+.hero-shade:before { content: ""; position: absolute; width: 100%; height: 100%; opacity: .16;
+  background: radial-gradient(58% 52% at 19% 40%, currentColor, transparent 85%); }
+.hero-info { position: absolute; left: 96px; top: 140px; height: 420px; width: 926px;
+  display: flex; flex-direction: column; justify-content: center; text-shadow: 0 2px 6px #100e0c; }
+.resume-point { display: flex; align-items: center; font-size: 26px; font-weight: 600; letter-spacing: 2px; margin-bottom: 14px; }
+.resume-point:empty { display: none; }
+.resume-point:before { content: ""; width: 56px; height: 4px; background: var(--aqua); margin-right: 18px; }
+.hero-title { font: 700 108px/1.12 var(--display, sans-serif); letter-spacing: -4px; padding-bottom: .16em; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-wrap: break-word; }
+.hero-title.long { font-size: 64px; letter-spacing: -2px; }
+.hero-info .meta { margin-bottom: 0; font-size: 28px; color: var(--text); }
+.hero-info .meta .part { display: inline-block; vertical-align: bottom; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.hero-info .desc:not(:empty) { margin-top: 12px; }
 .meta { color: var(--dim); font-size: 30px; margin-bottom: 18px; }
 .meta .pill { display: inline-block; padding: 2px 14px; border: 2px solid var(--faint); border-radius: 8px; margin-right: 12px; font-size: 24px; }
 /* Day 12 (U12-5): the "·" ends the part before it (app.js metaEl); + the space after it: 12px either side. */
@@ -81,8 +108,10 @@ img { display: block; }
 .rows-viewport { position: absolute; left: 0; top: 600px; width: 1920px; height: 480px; overflow: hidden; }
 .rows { position: absolute; left: 0; top: 0; width: 1920px; transition: transform .3s ease-out; }
 .row { padding: 0 0 26px; }
-.row h2 { font-size: 36px; font-weight: 700; margin: 0 96px 18px; color: var(--text); }
-.rail-viewport { position: relative; width: 1920px; overflow: hidden; padding: 18px 0 28px; margin-top: -18px; }
+.row h2 { font-size: 36px; font-weight: 700; margin: 0 96px 26px; color: var(--text); }
+/* day 40 (P0): Home lift and both edges of the ring need 8 + 12 px above a 354 px card. The rail's
+   top room was 18 px, so the ring's top was cut by 2 px in every Home row. Keep the full 24 px clear. */
+.rail-viewport { position: relative; width: 1920px; overflow: hidden; padding: 24px 0 28px; margin-top: -24px; }
 .rail { display: flex; padding-left: 96px; transition: transform .25s ease-out; white-space: nowrap; }
 .card { flex: none; position: relative; width: 236px; height: 354px; margin-right: 28px; border-radius: 14px; background: var(--panel); overflow: hidden; }
 .card img.art { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s; }
@@ -105,6 +134,9 @@ img { display: block; }
 .card .caption { position: absolute; left: 0; bottom: 0; width: 100%; padding: 40px 20px 18px; white-space: normal;
   background: linear-gradient(0deg, rgba(0, 0, 0, .92), rgba(0, 0, 0, 0)); font-size: 26px; font-weight: 600; line-height: 1.2; }
 .card .caption .sub { display: block; color: var(--dim); font-weight: 400; font-size: 22px; margin-top: 4px; }
+.card .caption .timed { display: flex; white-space: nowrap; }
+.timed > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.timed > :last-child { flex: none; white-space: pre; }
 .card .progress { position: absolute; left: 20px; right: 20px; bottom: 10px; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .25); }
 .card .progress i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--aqua), var(--sky)); }
 .empty-row { margin: 0 96px; color: var(--faint); font-size: 28px; }
@@ -143,9 +175,21 @@ img { display: block; }
 .ep .thumb .progress { position: absolute; left: 0; right: 0; bottom: 0; height: 8px; background: rgba(255, 255, 255, .2); }
 .ep .thumb .progress i { display: block; height: 100%; background: linear-gradient(90deg, var(--aqua), var(--sky)); }
 .ep .body { padding: 18px 22px 22px; height: 170px; overflow: hidden; }
-.ep .body b { display: block; font-size: 28px; margin-bottom: 8px; }
-.ep .body span { color: var(--dim); font-size: 22px; line-height: 1.35; }
-.ep.missing { opacity: .5; }
+.ep .body b { display: block; font-size: 28px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Day 40 P0 (README "Day 40: every episode has its picture and its synopsis"): where the episode is, one quiet line,
+   then its synopsis, two lines. An episode not on the NAS dims its picture a little, never its words (the whole card
+   at 50 % made a still look missing and its synopsis unreadable from the sofa). No still: the show's backdrop, dimmed,
+   under a film mark. */
+.ep .body .where { display: block; font-style: normal; font-size: 20px; line-height: 28px; color: var(--faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ep .body .syn { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--dim);
+  font-size: 22px; line-height: 1.35; }
+.ep .ph { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(145deg, #1d2129, #111318); }
+.ph-bg { position: absolute; left: 0; top: 0; opacity: .3; }
+.ph-mark { position: relative; width: 56px; height: 56px; color: rgba(255, 255, 255, .35); }
+.ep.missing .thumb > img, .ep.missing .ph { opacity: .7; }
+.ep.missing.is-focus .thumb > * { opacity: 1; }
 .ep.f.is-focus { transform: scale(1.05); }
 .ep-rail .rail { padding-bottom: 40px; }
 
@@ -192,9 +236,11 @@ img { display: block; }
   align-items: center; justify-content: center; padding-bottom: 40px; }
 .whos-wrap .wordmark { position: absolute; left: 96px; top: 64px; margin: 0; }
 .whos-wrap h1 { font-size: 72px; line-height: 1.1; font-weight: 800; letter-spacing: -1px; margin-bottom: 80px; }
-.whos-row { display: flex; justify-content: center; }
-.person { width: 248px; margin: 0 24px; padding: 18px 0; border-radius: 24px; display: flex; flex-direction: column; align-items: center; }
-.person .avatar { width: 200px; height: 200px; border-radius: 24%; background: var(--panel-2); color: var(--text);
+.whos-wrap:not(.add) { background: radial-gradient(ellipse at 28% 0, #422e25, transparent 68%), radial-gradient(ellipse at 92% 100%, #133035, transparent 58%); }
+.whos-wrap:not(.add) h1 { font: 700 100px/1.12 var(--display, sans-serif); letter-spacing: -4px; }
+.whos-row { display: flex; width: 1728px; justify-content: center; }
+.person { width: 332px; min-width: 0; margin: 0 16px; padding: 18px 0; border-radius: 24px; display: flex; flex-direction: column; align-items: center; }
+.person .avatar { width: 272px; height: 272px; border-radius: 24%; background: var(--panel-2); color: var(--text);
   display: flex; align-items: center; justify-content: center; transition: background-color .16s; }
 .person .avatar .ico { width: 84px; height: 84px; }
 /* Day 30 (clearstream-nas/docs/UI.md "Day 30: the TV catches up"): a person's picture, the web's (app.js avatar). */
@@ -202,12 +248,16 @@ img { display: block; }
 .person .pic .ico { width: 78%; height: 78%; }
 .pic .ico { margin: 0; stroke-width: 2.4; }
 .setting .pic { width: 56px; height: 56px; margin-right: 18px; }
+.person.add .person-name { white-space: normal; text-align: center; }
 .person.add .avatar { background: none; box-shadow: inset 0 0 0 4px var(--line); color: var(--dim); }
-.person .person-name { margin-top: 26px; max-width: 248px; color: var(--dim); font-size: 34px; font-weight: 600;
+.person .person-name { margin-top: 26px; max-width: 100%; color: var(--dim); font-size: 38px; font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.person.f.is-focus { box-shadow: none; transform: scale(1.08); }
-.person.f.is-focus .avatar { background: linear-gradient(135deg, var(--aqua), var(--sky)); color: #06221f;
-  box-shadow: 0 0 0 6px var(--focus), 0 0 34px 8px rgba(94, 234, 212, .45); }
+/* Up to eight linked viewers plus a password login and Add. Keep the row inside overscan. */
+.person:nth-last-child(n+6) .avatar, .person:nth-last-child(n+6) ~ .person .avatar { width: 206px; height: 206px; }
+.person:nth-last-child(n+8) .avatar, .person:nth-last-child(n+8) ~ .person .avatar { width: 136px; height: 136px; }
+.person:nth-last-child(n+6) .person-name, .person:nth-last-child(n+6) ~ .person .person-name { font-size: 28px; }
+.person.f.is-focus { box-shadow: none; transform: scale(1.045); }
+.person.f.is-focus .avatar { background: linear-gradient(135deg, var(--aqua), var(--sky)); color: #06221f; }
 .person.add.f.is-focus .avatar { background: var(--text); color: #0b0b0f; }
 .person.f.is-focus .person-name { color: var(--text); }
 .whos-wrap.add h1 { margin-bottom: 20px; }
@@ -235,8 +285,11 @@ img { display: block; }
 .search-box { width: 760px; height: 96px; padding: 22px 28px; border-radius: 14px; background: var(--panel); margin-bottom: 26px;
   font-size: 40px; white-space: nowrap; overflow: hidden; box-shadow: inset 0 0 0 3px var(--aqua); }
 .search-box .placeholder { color: var(--faint); }
-.search-right { position: absolute; left: 930px; top: 150px; width: 990px; height: 930px; overflow: hidden; }
-.search-right .grid-page { padding-left: 0; padding-right: 60px; width: 990px; }
+/* day 40 (P0, the owner on the Nebula: the result by the keyboard "gets cut off when selected"). The pane clipped at its
+   own left edge with no room, so the left column's card lost 8 px of its grown picture and its ring. The pane now starts
+   50 px sooner with 50 px of room (ring plus glow); the cards stay at x 930 and the keyboard's column ends at 876. */
+.search-right { position: absolute; left: 880px; top: 150px; width: 1040px; height: 930px; overflow: hidden; }
+.search-right .grid-page { padding-left: 50px; padding-right: 60px; width: 1040px; }
 .search-right .card { width: 200px; height: 300px; margin-right: 26px; }
 
 /* ---------- settings ---------- */
@@ -253,6 +306,8 @@ img { display: block; }
 /* ---------- player ---------- */
 .player { background: #000; }
 .player video { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: #000; object-fit: contain; }
+/* Day 38: the Android shell draws the picture under the page (apps/android/README.md "Day 38"): see-through over it. */
+html.native-plane, html.native-plane body, html.native-plane #app, html.native-plane .player, html.native-plane .player video { background: transparent; }
 /* Day 28 (docs/PLAY-NOW.md "Day 28: how subtitles look"): the web player's look at the TV's 1080 lines. */
 .subs { position: absolute; left: 240px; right: 240px; bottom: 80px; text-align: center; font-size: 50px; font-weight: 500; line-height: 1.2;
   letter-spacing: .01em; color: #fff; text-shadow: 0 0 1px #000, 0 0 2px #000, 0 1px 3px rgba(0,0,0,.9), 0 0 12px rgba(0,0,0,.5);
@@ -284,6 +339,9 @@ img { display: block; }
   background: rgba(22, 22, 29, .96); box-shadow: 0 0 0 3px #fff; font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .scrub-bubble span { display: block; font-size: 22px; font-weight: 600; color: var(--dim); margin-top: 2px; }
 .scrub-bubble span.instant { color: var(--aqua); }
+/* Day 40: the frame the bubble aims at (app.js trickplayThumb), over its time; the bubble keeps its width and grows up. */
+.scrub-bubble.with-thumb { padding-top: 6px; }
+.scrub-thumb { width: 288px; height: 162px; margin: 0 auto 8px; border-radius: 9px; background-color: #000; background-repeat: no-repeat; }
 /* Day 39 (docs/TV-FINDING-AND-PLAYER.md): the clock and the download's words share one line above the bar; the row
    below is only buttons. */
 .osd-meta { position: absolute; right: 96px; top: 20px; display: flex; align-items: baseline; }
@@ -355,6 +413,13 @@ img { display: block; }
 .end-card .label { color: var(--dim); font-size: 26px; }
 .end-card h3 { font-size: 36px; margin: 6px 0 22px; }
 .end-card .btn { height: 76px; padding: 0 30px; font-size: 30px; }
+/* Day 41 round 2: three or four buttons don't fit one 564 px (Up next) or 696 px (end card) row. They shrank and cut
+   their own labels ("Get & play S2 E4" needs 287 px), and the end card's Close sat outside its panel. Each button keeps
+   its full label and the row wraps; the arrows already move by position (CS.pickNext), so Up and Down cross the rows. */
+.upnext .t-actions, .end-card .t-actions { flex-wrap: wrap; margin-bottom: 0; }
+.upnext .btn, .end-card .btn { flex: none; margin-bottom: 18px; }
+.upnext h3, .end-card h3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } /* round 3: a long title */
+.upnext .words, .end-card .words { color: var(--dim); font-size: 26px; margin: -12px 0 22px; line-height: 1.35; } /* day 41: the missing next episode */
 
 /* ---------- dialogs, toasts, loading ---------- */
 .modal { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: rgba(0, 0, 0, .72); display: flex; align-items: center;
@@ -372,3 +437,8 @@ img { display: block; }
 .boot .wordmark { width: 380px; height: 50px; margin: 0 0 50px; }
 .boot .msg { color: var(--dim); font-size: 32px; margin-top: 40px; max-width: 1300px; text-align: center; }
 .boot .spinner { position: static; }
+
+@media (prefers-reduced-motion: reduce) {
+  .screen.home .card.f.is-focus, .person.f.is-focus { transform: none; }
+  .screen.home .f, .screen.home .rail, .screen.home .rows, .hero-bg, .screen.whos .f { transition: none; }
+}

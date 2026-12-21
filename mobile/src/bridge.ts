@@ -11,7 +11,7 @@ export function bridgeScript(
   return `(() => {
   if (location.origin !== ${JSON.stringify(origin)} || location.pathname !== '/' || window.__clearView) return;
   const routes = ${JSON.stringify(ROUTES)};
-  const route = () => { const r = location.hash.slice(2).split('?')[0]; return routes.includes(r) ? r : 'home'; };
+  const route = () => { const r = location.hash.slice(location.hash.startsWith('#/') ? 2 : 1).split('?')[0]; return routes.includes(r) ? r : 'home'; };
   const historyKey = "__clearViewHistory";
   const validEntry = entry => typeof entry?.session === 'string' && entry.session.length < 100 && Number.isSafeInteger(entry.index) && entry.index >= 0;
   const restored = history.state?.[historyKey];
@@ -31,7 +31,24 @@ export function bridgeScript(
   const menuOpen = () => { try { return !!document.querySelector('[popover]:popover-open'); } catch (_) { return false; } };
   let lastMessage = '';
   const safeHash = () => { const h = location.hash || ''; return h.length <= 200 && JSON.stringify(h).length <= 240 ? h : '#/' + route(); };
-  const send = () => { const message = JSON.stringify({type:'state',route:route(),canBack:index>0||dialogs().length>0,modal:dialogs().length>0,menu:menuOpen(),signIn:!!document.querySelector('.auth-view:not([hidden])'),player:!!document.querySelector('#player-dialog[open]'),landscape:!!document.querySelector('#player-dialog[open] .player-stage:not(.is-audio)'),authenticated:document.getElementById('appbar')?.hidden===false,hash:safeHash()}); if(message!==lastMessage){lastMessage=message;window.ReactNativeWebView.postMessage(message);} };
+  // A remembered Home is visible but inert until the server confirms the account.
+  const checking = () => document.getElementById('appbar')?.hasAttribute('inert');
+  const send = () => {
+    const modal = dialogs().length > 0;
+    const authenticated = document.getElementById('appbar')?.hidden === false && !checking();
+    const message = JSON.stringify({
+      type:'state', route:route(), canBack:index>0 || modal, modal, menu:menuOpen(),
+      signIn:!!document.querySelector('.auth-view:not([hidden])'),
+      reachNote:!authenticated && !!document.querySelector('.reach-note'),
+      player:!!document.querySelector('#player-dialog[open]'),
+      landscape:!!document.querySelector('#player-dialog[open] .player-stage:not(.is-audio)'),
+      authenticated, hash:safeHash()
+    });
+    if (message !== lastMessage) {
+      lastMessage = message;
+      window.ReactNativeWebView.postMessage(message);
+    }
+  };
   // The page is the site's own mobile web UI, untouched (docs/IPHONE-APP.md "No presentation overrides"): the app
   // changes no colour, size or spacing. It hides only the web's floating dock, which the shell replaces with the same
   // dock in native Liquid Glass (src/TabBar.tsx), and adds one item to the account menu. CSP style-src 'self' rejects
@@ -102,7 +119,7 @@ export function bridgeScript(
       } catch (_) {}
     },
     navigate(r) {
-      if (!routes.includes(r) || dialogs().length) return;
+      if (!routes.includes(r) || checking() || dialogs().length) return;
       const browsing = v => v === 'movies' || v === 'series';
       const q = browsing(route()) && browsing(r) ? new URLSearchParams(location.hash.split('?')[1] || '').get('q') : null;
       location.hash = '/'+r+(q ? '?'+new URLSearchParams({q}).toString() : '');
@@ -121,7 +138,7 @@ export function bridgeScript(
   window.addEventListener('popstate',syncHistory);
   window.addEventListener('hashchange',syncHistory);
   const observer = new MutationObserver(send);
-  observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:['open','hidden'],childList:true});
+  observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:['open','hidden','inert'],childList:true});
   document.addEventListener('close',send,true);
   document.addEventListener('toggle',send,true);
   send();

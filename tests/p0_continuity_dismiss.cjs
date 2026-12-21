@@ -105,12 +105,14 @@ function makeVm({ username = 'acct-a', session = new FakeStore() } = {}) {
   });
   const ctx = vm.createContext({
     Map, Set, Promise, Date, URLSearchParams,
-    state: { csrf: 'tok-a', username, saved: new Map(), follows: new Map(), tracked: new Map(), homeSeq: 0, browse: { seq: 0 }, accounts: [], continuityDismissed: null },
+    sessionGeneration: 1, pending: new Map(), // day 41 r4: a card and a sign-in keep to their session
+    state: { csrf: 'tok-a', username, saved: new Map(), follows: new Map(), tracked: new Map(), homeSeq: 0, browse: { seq: 0 }, library: { seq: 0 }, accounts: [], continuityDismissed: null },
     sessionStorage: session,
     localStorage: new FakeStore(),
     h: (tag, attrs, ...kids) => { const el = new FakeEl(tag, attrs || {}); el._doc = doc; el.append(...kids); return el; },
     icon: (name) => new FakeEl('svg', { class: `icon-${name}` }),
     posterEl: () => new FakeEl('div', { class: 'poster' }),
+    artAttrs: (src) => ({ src }), // Day 38: the resume card asks for the title's art first
     cardMenu: () => ({ more: new FakeEl('button'), close: () => {} }),
     attachCardPreview: () => {},
     openPlayer: () => {},

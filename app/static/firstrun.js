@@ -51,7 +51,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
     const v = (f) => f.lastChild.value.trim(), body = () => ({ url: v(url), api_key: key.lastChild.value });
     const test = async () => { said.textContent = "Testing…"; try { said.textContent = (await api("/api/catalogs/test", { method: "POST", json: body() })).words; } catch (ex) { said.textContent = ex.message; } };
     return h("form", { class: "firstrun-form", onsubmit: (e) => { e.preventDefault(); redo(() => api("/api/catalogs", { method: "PUT", json: { id: `catalog_${Date.now().toString(36)}`, name: v(name) || "My indexer", ...body() } }), "Indexer added."); } },
-      h("p", { class: "muted small" }, "No indexer yet? Rackett is Clearstream’s companion search source: one Torznab address for all your torrent sites. ", h("a", { href: "https://github.com/Vladimir-0001/rackett#quick-start", target: "_blank", rel: "noopener" }, "Set up Rackett")), name, url, key, said, h("div", { class: "firstrun-foot" }, h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: test }, "Test"), h("button", { class: "btn btn-primary btn-sm" }, "Add indexer")));
+      h("p", { class: "muted small" }, "No indexer yet? Rackett is Static’s companion search source: one Torznab address for all your torrent sites. ", h("a", { href: "https://github.com/Vladimir-0001/rackett#quick-start", target: "_blank", rel: "noopener" }, "Set up Rackett")), name, url, key, said, h("div", { class: "firstrun-foot" }, h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: test }, "Test"), h("button", { class: "btn btn-primary btn-sm" }, "Add indexer")));
   };
   const addList = () => {
     const list = field("Magnet links, one per line", { rows: "4", placeholder: "magnet:?xt=urn:btih:…" });
@@ -65,7 +65,9 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
       const pick = h("select", { "aria-label": "Films, shows and subtitles in" },
         ...(state.languages || []).map((code) => h("option", { value: code, selected: code === state.language }, languageName(code))));
       pick.addEventListener("change", async () => {
-        try { setIdentity(await api("/api/auth/language", { method: "PUT", json: { language: pick.value } })); } catch (ex) { toast(ex.message, "error"); }
+        // r4 review MED E: the answer is a whole session; a switch since voids it (settings.js ours()).
+        const gen = state.generation, who = state.username, mine = () => gen === state.generation && who === state.username;
+        try { const s = await api("/api/auth/language", { method: "PUT", json: { language: pick.value } }); if (mine()) setIdentity(s); } catch (ex) { if (mine()) toast(ex.message, "error"); }
       });
       return [pick];
     },

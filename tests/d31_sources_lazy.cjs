@@ -79,7 +79,7 @@ test('a throw as the page starts shows the card, not a blank page (N6)', { skip 
     await b.open('#/connections');
     const card = await b.waitFor(() => document.querySelector('#catalog-sources .empty.is-error')?.innerText, { what: 'the card' });
     // Day 37 (#513 follow-up 1): a throw as the page starts is a tab left open across an update; a reload mends it.
-    assert.match(card, /Couldn’t load connections[\s\S]*Clearstream was updated while this page was open\. Try again reloads it\.[\s\S]*Try again/);
+    assert.match(card, /Couldn’t load connections[\s\S]*Static was updated while this page was open\. Try again reloads it\.[\s\S]*Try again/);
     assert.doesNotMatch(card, /It broke/, 'plain words, not the page\'s own error');
     // #518 review: and its Try again reloads the page (clicked after the evaluate returns: a reload drops its reply)
     await b.evaluate(() => { window.__beforeReload = true; });

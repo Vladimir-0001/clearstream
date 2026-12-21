@@ -54,7 +54,7 @@
     $("error").textContent = "";
     return probe(server, 8000).then((ok) => {
       if (!ok) {
-        showForm("Can’t reach Clearstream at " + server.replace(/^https?:\/\//, "") +
+        showForm("Can’t reach Static at " + server.replace(/^https?:\/\//, "") +
           ". Check the address, that the computer is on, and that the TV app is enabled on the server (/tv/).");
         $("retry").classList.remove("hidden");
         return;
@@ -91,7 +91,7 @@
     keys.appendChild(last);
     $("connect")._run = () => {
       const server = normalize(value);
-      if (!server) { $("error").textContent = "Enter an address like 192.168.1.20:8000."; return; }
+      if (!server) { $("error").textContent = "Enter an address like 192.168.1.17:8000."; return; }
       open(server);
     };
     $("retry")._run = () => $("connect")._run();

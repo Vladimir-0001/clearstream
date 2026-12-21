@@ -71,6 +71,13 @@ class MainActivity : ComponentActivity() {
     private val inPip = mutableStateOf(false)
     private var controllerFuture: ListenableFuture<MediaController>? = null
 
+    private var intro: StaticIntro? = null
+
+    override fun onUserInteraction() {
+        intro?.dismiss()
+        super.onUserInteraction()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -81,9 +88,20 @@ class MainActivity : ComponentActivity() {
                 ClearstreamTheme { Root(model, inPip.value) }
             }
         }
+        if (!tv && savedInstanceState == null && intent.action == android.content.Intent.ACTION_MAIN &&
+            intent.data == null && android.provider.Settings.Global.getFloat(
+                contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f
+            ) > 0f) {
+            val curtain = StaticIntro(this) { intro = null }
+            intro = curtain
+            val fill = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            addContentView(curtain, android.view.ViewGroup.LayoutParams(fill, fill))
+            curtain.start()
+        }
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
+        intro?.dismiss()
         super.onNewIntent(intent)
         openLink(intent)
     }
@@ -127,6 +145,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        intro?.dismiss()
         super.onStop()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null

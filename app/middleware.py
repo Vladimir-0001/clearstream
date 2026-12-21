@@ -6,6 +6,8 @@ connecting peer is in FORWARDED_ALLOW_IPS (the reverse proxy hop). See docs/SECU
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import http.cookies as http_cookies
 import logging
@@ -16,8 +18,10 @@ from collections.abc import Collection, Iterable
 from contextvars import ContextVar
 from functools import lru_cache
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import anyio
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
@@ -30,6 +34,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.config import Settings
 from app.logging_setup import request_id_var
 from app.ratelimit import address_key
+from app.security import REQUEST_LEASE, RequestLease, track_threads
 
 log = logging.getLogger("clearstream.access")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
@@ -61,12 +66,13 @@ def note_held(seconds: float) -> None:
 # X-Request-ID must never pass for one, or its Play would be taken for an automatic join (watch.pack_pick).
 SERVICE_REQUEST_IDS = frozenset({"follow", "ready-ahead"})
 
+# Day 28: a trailer plays in YouTube's privacy-enhanced player, framed only after a tap (docs/SECURITY.md).
+TRAILER_FRAME_SRC = "frame-src https://www.youtube-nocookie.com; "
 _CSP_TEMPLATE = (
     "default-src 'self'; "
     "img-src 'self' data:{img_hosts}; "
     "media-src 'self' blob:; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    # Day 28: a trailer plays in YouTube's privacy-enhanced player, framed only after a tap (docs/SECURITY.md).
-    "frame-src https://www.youtube-nocookie.com; "
+    + TRAILER_FRAME_SRC +
     "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
@@ -75,6 +81,13 @@ def build_csp(image_hosts: set[str]) -> str:
     """CSP whose img-src admits only the allowlisted image hosts of enabled sources (and subdomains)."""
     hosts = "".join(f" https://{h} https://*.{h}" for h in sorted(image_hosts))
     return _CSP_TEMPLATE.format(img_hosts=hosts)
+
+
+def tv_csp(csp: str) -> str:
+    """PT-89 (docs/SECURITY.md "PT-89: the TV shell's bridge answers the TV page only"): the TV page (/tv, tv-web)
+    frames nothing, so it may frame nothing. The Android TV shell's bridge reaches every frame of the page it shows;
+    with no frame on the one page the bridge answers, no other origin's code ever runs where it could call it."""
+    return csp.replace(TRAILER_FRAME_SRC, "frame-src 'none'; ")
 
 
 CSP = build_csp(set())
@@ -141,7 +154,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         # it came from (SiteGuardMiddleware, _unproven_on_plain_http). Other origins get nothing, as with no-referrer.
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        response.headers.setdefault("Content-Security-Policy", getattr(request.app.state, "csp", CSP))
+        csp = getattr(request.app.state, "csp", CSP)
+        if path == "/tv" or path.startswith("/tv/"):
+            csp = tv_csp(csp)
+        response.headers.setdefault("Content-Security-Policy", csp)
         if request.scope.get("scheme") == "https":
             # HTTPS only: the plain-HTTP LAN listener must not tell a browser to upgrade what it can't serve.
             max_age = request.app.state.cs.settings.hsts_max_age_seconds
@@ -1092,13 +1108,21 @@ def _deleting(send: Send, scope: Scope, name: str, host: str, path: str, secure:
     stays (every sign-in sets that one; the leftovers are elsewhere or can't be reached)."""
     async def deleting(message: Message) -> None:
         if message["type"] == "http.response.start":
-            if message.get("status") == 429:
+            # A switch conflict and its identity check can land after another tab's success. Neither
+            # may delete the winner's cookies. Credential selection and PT-24 conflict checks still apply.
+            if message.get("status") == 429 or scope.get("clearstream.reconcile"):
                 await send(message)
                 return
             settled = scope.get(SETTLED_KEY)
             if settle and settled is None:
                 state = scope["app"].state.cs
                 settled = await run_in_threadpool(settle_session, scope, state.settings, state.auth)
+            # Day 32 r3 (review MED 5): a switch that didn't succeed (409, 404, 403, 401, 503...) can be the loser
+            # of two sent from one jar: it is settled above (PT-24's conflict revocation stands) but deletes no
+            # cookie, since the winner's answer may already have set the one it would erase.
+            if scope["path"] == "/api/auth/switch" and not 200 <= int(message.get("status", 200)) < 300:
+                await send(message)
+                return
             raw = message.get("headers", [])
             sets, sets_host = _sets_session(raw, name), _sets_session(raw, HOST_PREFIX + name)
             if tossed or sets_host or (sets and sign_in):
@@ -1122,6 +1146,126 @@ def body_limit(method: str, path: str, settings: Settings) -> int:
     if method == "PUT" and path == "/api/catalogs":
         return CATALOG_BODY_MAX
     return BODY_MAX
+
+
+ACCOUNT_SCOPE_KEY = "clearstream.account"  # day 41 round 5: (member, account generation, removals) by deps.session_for
+
+
+class AccountGuard:
+    """Day 41 round 5 (docs/SECURITY.md "Day 41", desk P1 of round 4's re-check): a member's answer leaves only while
+    the account generation its request was let in for still exists. Asked as the answer starts, after every read the
+    route made: an account still that generation then was that generation all along (a generation is never given
+    twice), so whatever the route read under the name (a resume point, a hidden card, a ratings level, a cache) was
+    that account's own. One removed meanwhile, maybe made again under the name, answers 401 instead, the answer its
+    next request gets. Was asked route by route (``playback.still_account``): two rounds of probes found reads the
+    routes missed (availability's library matches and handoff plans, Continue's ratings filter).
+
+    The database is asked only when an account was removed since the request noted the count (``AuthService.removals``,
+    noted in ``deps.session_for`` before the sign-in is read): almost never, so a save answered from the journal during
+    a disk stall never waits for it. The administrator (no ``users`` row, never removed), an error answer, and a request
+    signed in by no session are passed as they are."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        refused = started = False
+        held: list[Message] = []  # the answer's start, until its first body leaves with it
+
+        async def refuse() -> None:
+            response = JSONResponse({"detail": "Authentication required", "request_id": request_id_var.get()},
+                                    status_code=401)
+            # Shielded: the removal that makes ``_still_account`` say no also ends the request (``cancel``), and a
+            # refusal sent inside the ended scope was itself cancelled at its first send: no answer at all ("No
+            # response returned" from the middleware above).
+            with anyio.CancelScope(shield=True):
+                await response(scope, receive, send)
+
+        async def guarded(message: Message) -> None:
+            nonlocal refused, started
+            if refused:  # the replaced answer's body: nothing of it leaves, and a stream (a transcode) stops making it
+                raise _AnswerReplaced
+            if message["type"] == "http.response.start" and message["status"] < 400 and \
+                    not await _still_account(scope):
+                refused = True
+                await refuse()
+                # Day 41 round 6 (desk P3): raised now, not at the next send, so a streaming answer never starts
+                # making its body (its generator is never entered).
+                raise _AnswerReplaced
+            if message["type"] == "http.response.start":
+                # Held, then sent with the first body in one shielded step: whether anything of the answer left is
+                # then known exactly. Sent on at once, the start was only held by the gzip layer outside until the
+                # body came, an end (``cancel``) landing on that body's send left nothing on the wire, and the guard,
+                # taking the start as sent, answered nothing at all ("No response returned"; round 6's
+                # /api/auth/session made-again case, 3 runs in 3).
+                held.append(message)
+                return
+            if held:
+                with anyio.CancelScope(shield=True):
+                    await send(held.pop())
+                    started = True
+                    await send(message)
+                return
+            await send(message)
+
+        # Day 41 round 6 (docs/SECURITY.md "Day 41 round 6: a name is drained before it is used again"): this request
+        # holds the member names it is signed in as until it, and every thread it started, has finished
+        # (``RequestLease``); removing the account ends it here (``cancel``: the route stops, 401 if nothing was sent
+        # yet), and the name is made again only after.
+        loop = asyncio.get_running_loop()
+        track_threads(loop)
+        scopes: list[anyio.CancelScope] = []
+
+        def cancel() -> None:
+            with contextlib.suppress(RuntimeError):  # the loop closed: the request is long gone
+                loop.call_soon_threadsafe(lambda: [cs.cancel() for cs in scopes])
+
+        lease = RequestLease(cancel)
+        token = REQUEST_LEASE.set(lease)
+        try:
+            with anyio.CancelScope() as cs:
+                scopes.append(cs)
+                await self.app(scope, receive, guarded)
+            if held and not cs.cancelled_caught:  # an answer ended with no body (not one Starlette makes)
+                await send(held.pop())
+            if cs.cancelled_caught and not refused:
+                refused = True
+                if not started:
+                    await refuse()
+                # a stream already under way just stops: the connection ends without the rest
+        except Exception:
+            if not refused:  # the route's own error, as without the guard
+                raise
+            # replaced by the 401 (``_AnswerReplaced``, maybe inside a stream's task group): already answered
+        finally:
+            REQUEST_LEASE.reset(token)
+            lease.leave()
+
+
+class _AnswerReplaced(Exception):
+    """Raised into a route still sending an answer ``AccountGuard`` replaced with its 401."""
+
+
+async def _still_account(scope: Scope) -> bool:
+    """Whether the member this request was let in for (``ACCOUNT_SCOPE_KEY``) is still that account generation."""
+    bound = scope.get(ACCOUNT_SCOPE_KEY)
+    if bound is None:
+        return True
+    username, generation, removals = bound
+    state = scope["app"].state.cs
+    if getattr(state.auth, "removals", 0) == removals:
+        return True
+    return await run_in_threadpool(_account_row_exists, state, username, generation)
+
+
+def _account_row_exists(state: Any, username: str, generation: int) -> bool:
+    """Whether that account generation still has its ``users`` row. Blocking."""
+    with state.db.connect() as conn:
+        return conn.execute("SELECT 1 FROM users WHERE username=? AND generation=?",
+                            (username, generation)).fetchone() is not None
 
 
 class BodyLimitMiddleware:

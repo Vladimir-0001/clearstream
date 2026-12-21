@@ -3,11 +3,10 @@
 Day 29 follow-up: [file-priority intent across handle swaps](days/archive/day29/day29-engine-priority-intent.md)
 records the asynchronous-priority evidence, bounded fix and validation status.
 
-Status: design, prototype and service skeleton (opening-engine team, day 27, 2026-11-27), then phase 2, the engine
-behind the flag (the phase-2 team, the same day: "Phase 2" below). Nothing is deployed, and the compose change below
-awaits the owner. The owner approved a deadline-based component on 2026-11-27 ("I think we need that unfortunately
-deadline based"), then made it Get & play's default path ("adopt the engine natively, default our engine"): the
-flag is `true` in production's compose change and `false` is the rollback.
+The deadline engine runs in production for Get & play. See [pack openings](GET-AND-PLAY.md#astra-pack-openings)
+and [handling removal during a tick](#handling-removal-during-a-tick). The phase 2 rollout notes below describe
+the original plan. The engine flag is enabled in production. Disabling it routes new adds back to qBittorrent.
+
 - The code: the service is `opening_engine/`, its image `opening_engine/Dockerfile`, and the measuring rig is
   `prototypes/opening-engine/`. Tests: `tests/test_opening_engine.py` (25, the pure parts),
   `tests/test_opening_engine_adopt.py` (16, adopt and trackers), `tests/test_opening_engine_lt.py` (11, the real
@@ -112,7 +111,7 @@ wanted files, as qBittorrent counts it), `dlspeed`, `upspeed`, `size` (wanted), 
 | Field | Meaning |
 |---|---|
 | `file` | The file index in the torrent that Play streams (`PartialFile.index`). |
-| `index` | Tier-1 byte ranges *within that file* that ffmpeg needs before it can open the file: `partial.focus_ranges(pf, pieces)`. Send `null` (or omit) when unknown so the engine guesses the file's last 2 pieces (`TAIL_GUESS_PIECES`); send `[]` when known no tail index is needed (e.g. `.ts` or a clean MKV — no tail guess). For an MP4 whose `moov` header isn't on disk yet, or an MKV whose `SeekHead` points to missing tail `Tags`/`Attachments`, the app sends `moov_hint`/`mkv_hint` instead. |
+| `index` | Tier-1 byte ranges *within that file* that ffmpeg needs before it can open the file: `partial.focus_ranges(pf, pieces)`. Send `null` for an unknown index. Omission keeps the previous explicit focus. The default guess covers the last two piece lengths. At byte zero before playback, a file starting mid-piece with pieces ≥8 MiB and no other reader cursors first guesses its last 2 MiB. Once that tail and the first head stage verify, a still unknown index restores the full two-piece-length guess ([measurements](GET-AND-PLAY.md#astra-pack-openings)). Send `[]` when no tail index is needed. For an MP4 whose `moov` header isn't on disk yet, or an MKV whose `SeekHead` points to missing tail `Tags`/`Attachments`, the app sends `moov_hint`/`mkv_hint` instead. |
 | `seek_index` | Optional (v1-additive) Tier-2 byte ranges needed for seeking (MKV `Cues`): excluded from `opening()` and `gate_pieces()` so initial `0:00` Play pays zero slowdown, then prioritized immediately after the opening completes (or during mid-file seeks). |
 | `positions` | Optional (v1-additive) sorted list of active sequential reader byte offsets when multiple viewers watch the same growing file concurrently; merged without resetting either viewer's lookahead window. |
 | `need` | The opening's byte count (`partial.MIN_START_BYTES` while unprobed so the opening gate stays focused on probe + first frame; `partial.start_bytes(pf, speed)` once probed or if probe fails). |
@@ -2818,3 +2817,183 @@ python3 agg.py engine-edge-r*.jsonl qbit-*.jsonl
 
 Each press shows twice in a log (its failure and the `-rf` summary); `agg.py` keys rows by path, piece size, tight and
 press number, so a repeat counts once.
+
+## Ordering tick and focus deadlines after #627
+
+The engine tick and the API can both call `Engine._refresh` for the same torrent.
+On 46598055, the entry lock protected the deadline map but ended before the writes
+to libtorrent. A tick could record fallback deadlines for pieces 30 and 31, then
+pause. A focus with an explicit index in piece 31 would reset 30 before the tick
+had sent it. When the tick resumed, the handle had both deadlines and the map
+remembered only 31. Later diffs could miss the extra deadline.
+
+Keep the handle snapshot, plan, deadline diff, resets, priority repairs and sets
+under the same per-entry lock. A focus on that torrent can now wait for the
+tick's handle calls. Other torrents have independent locks. Held-piece logging
+stays outside the critical section. This orders concurrent refreshes without
+changing the fallback ranges. A fallback issued before a hint can still start
+transferring data before the hint cancels it.
+
+Run `CLEARSTREAM_LIBTORRENT=required python -m pytest -q tests/test_opening_refresh_order.py`
+from `clearstream-nas` in the CI environment. The test suspends the first send,
+introduces the explicit focus on a second thread and checks both the recorded
+map and the handle's final deadlines. The extra 30 failed this assertion on
+46598055. Both end with just 31 after the fix. See [Get & play](GET-AND-PLAY.md#ordering-concurrent-refreshes)
+for private swarm checks. The desk must rebuild and deploy the engine image.
+
+## Handling removal during a tick
+
+**Invariant.** Removing one torrent at any step leaves the other torrents'
+tick intact. Another torrent must still get its deadline resets and sets
+in that tick and keep its own resume data, including at shutdown. A new
+entry for the same hash owns its files and waiters from the moment it is
+registered.
+
+### Desk review of #631
+
+On 907665ed a remove between two libtorrent calls could abort the tick.
+The entry lock orders deadline writes (#629). Removal uses the engine lock
+and can invalidate the handle while the tick holds the entry lock. Warm
+expiry already holds both locks when it calls `remove`, so acquiring the
+non-reentrant entry lock again there would deadlock.
+
+The first revision (a5225719) passed the original 19 forced removals.
+The desk reproduced four gaps. The first two also reproduced here with
+a separate thread taking the real removal lock.
+
+* **P1.** A delete after the metadata write left the subsequent dictionary
+  lookup without an entry. A late tracker update could recreate deleted
+  metadata.
+* **P1.** A delete between the temporary resume write and rename unlinked
+  the temporary file. The rename then failed, losing the remaining alerts
+  in the popped batch.
+* **P2.** A removal during shutdown's ungate or flush stopped later saves.
+  Removal just after a save request could leave its waiter outstanding.
+* **P3.** A substring test hid a different error code and a wrapper error
+  containing the same words. The pinned libtorrent 2.0.11 binding supplies
+  the code in its RuntimeError argument. The new per-item guard requires
+  the entire `invalid torrent handle used [libtorrent:20]` diagnostic,
+  an invalid handle and no live registration for that handle. The API's
+  separate retry policy is unchanged. The guard catches neither filesystem
+  nor lookup exceptions.
+
+The second revision (ee737400) still had three gaps. The desk found all
+three and the private rig reproduced them before the third revision.
+
+* **P1.** A delayed hand-over worker looked up the hash again in `release`.
+  Deleting the original torrent and pressing Play again in that interval
+  left the replacement paused. The worker now passes the entry it claimed.
+  Under the engine lock, flush registration checks that entry and the
+  post-wait pause checks both the entry and the handle.
+* **P2.** A periodic save from before a pause could wake the shutdown
+  waiter. With the first torrent removed, shutdown returned while the
+  second torrent's resume file still said it was running. The regression
+  test delivers a real pre-pause save in a separate batch ahead of the
+  shutdown flush and reads the persisted pause bit with libtorrent.
+  A second test overlaps two flushes. On ee737400, a failure for the
+  first woke the second and left the first waiting.
+* **P3.** The next torrent could trigger three persistence hooks. In a
+  control run we omitted the first test save. All three tests passed on
+  ee737400. With serialization filtered by hash and rename and final
+  write filtered by destination, all three detect the missing save.
+
+Libtorrent reports a handle with each save result. The engine orders
+requests under its lock and keeps a FIFO for the current handle on each
+entry. Add, restore, warm adoption and recovery, periodic, move and
+completion saves each occupy a slot, as do the explicit flushes for
+re-add, release and shutdown. A success or failure consumes one slot.
+A release timeout leaves its slot in place so a late result cannot wake
+a later flush. A synchronous rejection removes the unissued request.
+Removal or handle swap fails any outstanding waiters and clears the queue.
+The existing shutdown time limit still applies if the disk stalls.
+
+**Round 4, failed persistence inside an alert batch.** On c1c6e0dd the
+first write error aborted the entire batch returned by `pop_alerts()`.
+Libtorrent had already delivered the remaining alerts. The engine kept
+their outstanding requests, so a failed flush could consume an earlier
+save's slot. The next periodic save then incorrectly confirmed the flush,
+allowing hand-over without proof that the disk cache had been flushed.
+
+The pump now handles every alert in the batch under the existing pump
+lock. It re-raises the first exception after the batch and logs the types
+of further exceptions. The failing write still fails its own waiter.
+This neither retries the write nor guarantees that a failing disk can
+save state. It preserves the result of each later request and keeps the
+original error visible.
+
+Two tests reproduce the sequence of two successes in one batch, a
+failure, then a success. `test_lost_write_does_not_let_an_ordinary_save_confirm_a_failed_flush`
+uses the desk's single-handle test double. The waiter on c1c6e0dd was
+unset after the failure, then set with no failure recorded after the
+periodic save. `test_write_error_keeps_the_other_handles_save_and_failure_in_order`
+uses two private torrents and real libtorrent 2.0.11 alerts. Only the first
+file's write raises an injected `OSError`. A flush with `only_if_modified`
+on the unchanged second handle supplies a real failure alert. The test
+checks the order of the three batches, the original exception, the second
+file's persisted hash and the failed waiter after the final periodic save.
+Both tests failed on c1c6e0dd and passed after the change.
+
+### Where removal can intervene
+
+| Per-torrent operation | Handling and regression coverage |
+|---|---|
+| Tunnel re-add, resume redial | Guard flush registration and the resume file read with the engine lock. Recheck ownership at swap. Force removal during each save and between the read and swap (round 7). |
+| Tracker, DHT and peer announcements, peer snapshot | Skip only the stale handle at each item. Remove on each call including the remembered peer connection. |
+| Alert dispatch | Match both the registered entry and its handle under the engine lock. Replay metadata, successful and failed resume, successful and failed move, and completion alerts after a same-hash replacement. A listen alert still announces all copies. Delete success and failure use the alert's own hashes even after the handle is gone (day 37). |
+| Metadata and resume persistence | Keep the engine lock through shaping, metainfo read and write, tracker state, resume serialization, temporary file rename, waiter notification and any fresh swap. Inject a competing delete at the reads, writes, serialization and rename, move save and finish check. Check the following alert by parsing its persisted resume hash. Also test late metadata with and without replacement. |
+| Lease expiry, leftover sweep, parked retry | Expire a warm under the engine and entry locks. The sweep rechecks live folders under the add lock (day 37). Parked retry rechecks its record after the external request (rounds 9 and 10). |
+| Warm resume and counters, refresh, held diagnostics and periodic save | Remove during both warm checks, handle validation, metadata and priority reads, shaping, gate changes, deadline resets and sets, held queue read and save. Check the next opening in the same tick. |
+| Hand-over admission and release | Check ownership before starting the thread, before flushing and before pausing. Test a same-hash replacement just before release, removal during release and cancellation before job attachment. A second delete waiting behind a replacement cannot forget it. |
+| Shutdown | Check ownership, lift the gate and register and request a flush under the same locks as re-add and release. Test each ungate read and write and both sides of the save request. Removing a torrent fails its waiters. Check the next file's hash and pause bit with libtorrent. Final session removal holds the engine lock. |
+
+The lock order for state updates is engine then entry. No flush waits or
+alert pumping happen under either of those locks. The alert pump still
+owns the lifetime of its batch. A slow state disk can now delay operations
+that take the engine lock during a write. The lock is released between
+alerts, and ordinary deadline refreshes retain their per-entry locking.
+
+### Reproduction and rollout
+
+Run `CLEARSTREAM_LIBTORRENT=required python -m pytest -q tests/test_opening_tick_removal.py tests/test_opening_engine_priority_intent.py`
+from `clearstream-nas` in the Python 3.12 CI environment. The rig generates
+two private torrents on loopback. For competing writes the deleting thread
+tries the real engine lock. If it is available, the test waits for deletion
+before allowing the write to continue. If held, the test allows the critical
+section to end, joins the delete and checks the files on disk. No production
+torrents are involved.
+
+The desk must rebuild and deploy the engine with
+`scripts/ci/build-engine-image.sh`. Rolling back the engine image restores
+the previous behavior. No API, configuration or state migration is needed.
+
+**Round 2 validation on 14 December 2026, x86 desktop, Jetson offline.** The Python
+3.12 CI image ran libtorrent 2.0.11 with Docker networking disabled, two
+CPUs and 2350 MiB. Across the 56 focused cases, 44 failed on 907665ed and
+all 56 passed on the revision. These include controls that already passed
+on base. In a separate comparison, 14 of 24 selected cases still failed
+on a5225719, including the two error-matching controls. Both controls
+propagated on base and now propagate again. The other two existing tests
+for failed resume and storage-move alerts also passed with the revised
+handle-aware test doubles.
+
+Ruff and 70 additional regression tests passed, including hand-over,
+restart, leftover cleanup, deadline ordering and privacy. Promise 2
+with `--slow-catalog 25` passed 3/3 with the rebuilt engine, greedy and
+race on, and 3/3 with the flags off. Earlier attempts exhausted the kit's
+per-play deadlines during browser contention. The final complete runs
+were on a busy desktop (load above 8). Use them as playback checks only.
+
+**Round 3 validation, x86 desktop, Jetson offline.** Under the same
+network and resource limits, 330 tests passed, including all 59 removal
+cases, the opening engine suites, timing and privacy. A separate run
+passed 61 checks, including six reruns with stronger assertions on the
+replacement's queue, the paused tunnel-change test and the engine API
+contract. The contract suite also reported its 20 expected failures for
+the router fake. Ruff passed on all changed Python files. This revision
+changes only the engine, tests and documentation. The browser results
+above are from round 2.
+
+**Round 4 validation, x86 desktop, Jetson offline.** All 332 tests in the
+same engine, timing and privacy run passed in the isolated Python 3.12
+image with libtorrent 2.0.11 required. Ruff passed on all changed Python
+files. This revision did not change the app or browser gates.

@@ -26,7 +26,7 @@ async function android(extra = {}) {
   return { t, calls: b.calls, backs: () => backs };
 }
 
-test("android shell: Back at Home asks Exit Clearstream?, and Exit leaves through the shell's bridge", async () => {
+test("android shell: Back at Home asks Exit Static?, and Exit leaves through the shell's bridge", async () => {
   const { t, calls, backs } = await android();
   assert.equal(t.screen(), "home");
   await shellBack(t);
@@ -53,7 +53,7 @@ test("android shell: a second Back closes the question; Back in the player leave
   const { t, calls } = await android({ position: 600 });
   await shellBack(t);
   await shellBack(t);
-  assert.equal(modal(t), null, "Back closes Exit Clearstream?");
+  assert.equal(modal(t), null, "Back closes Exit Static?");
   await t.open(1); await t.answer(); await t.manifest(); await t.plays(0);
   assert.equal(t.screen(), "player");
   await shellBack(t);

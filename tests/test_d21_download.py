@@ -57,7 +57,8 @@ def downloading(mkv_client, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
 
     def readiness(pf: partial.PartialFile, pieces: list[int], speed: float | None = None, *, engine: bool = False,
                   peers: int | None = None, seeds: int | None = None, warm_grace: bool = False,
-                  fast_speed: float | None = partial.SAME_SPEED) -> dict[str, Any]:
+                  fast_speed: float | None = partial.SAME_SPEED, full_cache: bool = False) -> dict[str, Any]:
+        assert full_cache
         return {"ready": True, "head_bytes": pf.size // 2, "head_fraction": 0.5, "index_ready": True,
                 "need_bytes": 1, "probe_ready": True}
 
@@ -271,7 +272,7 @@ def test_held_time_outside_a_request_is_ignored_and_a_folded_lines_slowest_keeps
     store = SimpleNamespace()  # app.state
 
     def Request() -> Any:  # stands in for starlette's Request: what the fold reads of one
-        return SimpleNamespace(app=SimpleNamespace(state=store), client=SimpleNamespace(host="100.64.0.9"),
+        return SimpleNamespace(app=SimpleNamespace(state=store), client=SimpleNamespace(host="100.64.0.11"),
                                method="GET", scope={}, cookies={}, headers={})
 
     folded: list[dict[str, Any]] = []

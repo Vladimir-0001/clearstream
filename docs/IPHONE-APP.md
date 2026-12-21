@@ -143,14 +143,13 @@ Only the owner's phone can confirm: the real Liquid Glass look and its legibilit
 on WebKit-Linux; plausibly the clipped 40 px glow inside the old isolated rounded hero, which no longer exists); that
 rubber-banding is gone; and in the web player, Picture in Picture, AirPlay, the lock screen and sound out of sight.
 
-### Shipping it: a new binary
+### Shipping the native glass controls
 
-`expo-glass-effect` and `react-native-svg` are native modules, and `expo-video` is removed, so this needs a new build:
-`app.json` `version` is 1.0.3 and `runtimeVersion` follows it, so **1.0.2 binaries never receive this JavaScript and show
-none of it until 1.0.3 is built and uploaded** (`npm run ios:build`, then `scripts/asc-upload.mjs`; mobile README). It is
-prepared and **not uploaded**: that waits for the lead's go-ahead. Until then production's app plays in the web player:
-the page no longer hands a film to the app at all (day 32: `handOff` and the old server switch are deleted), so builds
-6-7 stop reaching Apple's player.
+Static 1.0.5 shares the dock's Liquid Glass and accessibility policy with connection, QR, server and
+recovery controls. The server's player remains in the WebView. The optional glass header still needs
+hardware verification. Use the [staged release instructions](../mobile/README.md#static-105--build-12)
+to retain external-display support. The dock first shipped in 1.0.3 with `expo-glass-effect` and
+`react-native-svg`, removing `expo-video`. Each app version has its own update runtime.
 
 **The server switch and the page's hand-off are gone (day 32, lean).** `app_player` (the setting and the identity
 answer's field), `handOff` and `native.js` are deleted: 1.0.3's bridge (`mobile/src/bridge.ts`) has no `play`, so none of
@@ -429,3 +428,64 @@ wake drops without dropping the user onto a false error screen or leaving landsc
 - **Deployment note:** Pure JS/TS changes inside `mobile/` with no new native modules — eligible for EAS OTA updates on
   `1.0.3` and future TestFlight builds. No presentation overrides or `<style>` injections were added (`dock.test.ts` and
   `test/webkit_parity.py` remain untouched in layout/style parity).
+
+## iPhone review against mobile web, 2026-12-13
+
+Ranked by impact on the family. File and line references below are relative to
+`clearstream-nas/` at `9b59f001`, before the fixes. This is a source and desktop
+fixture review. No family session or production service was used.
+
+1. **A slow sign-in could strand the viewer or accept a tab tap too early.**
+   The website deliberately paints a remembered Home with an inert header and
+   dock until the account is confirmed (`app/static/app.js:16965–16969,17023`).
+   The shell treated a visible header as signed in (`mobile/src/bridge.ts:34,124`).
+   A failed session check with a working HTML response shows Try again
+   (`app/static/app.js:17190–17209`), bypassing the native error screen. Neither
+   the inert account menu nor the sign-in-only pill could open Servers
+   (`mobile/src/tabs.ts:112–127`). **Fixed here.** Observe inert changes,
+   reject queued navigation during the snapshot and offer Servers during the
+   connection notice. Keep it below Try again on phones and above it on wide
+   screens, where the website reserves no dock space.
+2. **Cancel could switch servers later.** Add a server discarded the running
+   page before the viewer chose anything (`mobile/App.tsx:585–594,614–617`).
+   Cancel left a pending hello free to call onConnected
+   (`mobile/src/ConnectScreen.tsx:54–63,125–132`). Removing the last server
+   left the sheet open in state and a saved empty list fell back to presets
+   at restart (`mobile/App.tsx:613`, `mobile/src/servers.ts:72–92`).
+3. **Search and Link a TV lit up Home.** The web sets aria-current only on a
+   matching destination (`app/static/app.js:1111–1124,1379`). The shell fell
+   back to Home for both (`mobile/src/navigation.ts:18–28`,
+   `mobile/src/bridge.ts:14`). **Fixed here.** Both routes now leave the
+   selection empty, including the short TV link form. Search, Get & play,
+   media and progress still belong to the website.
+4. **Cold launch could look stuck for 25 seconds.** The splash hid the loading
+   indicator until load end, failure or timeout (`mobile/App.tsx:349–361,511–516`).
+   The web's own connection message only helps once the page runs.
+5. **Release gate.** `mobile/app.json` selects 1.0.5 by app version. The
+   [build 11 receipt](../mobile/README.md#app-review-builds-carry-no-presets)
+   records 1.0.4 from the separate HDMI change at `1298d22d`. Confirm that
+   source and runtime before any update to builds 10 or 11. Do not bump the
+   version alone. Keep the preset-free review channel separate
+   (`mobile/eas.json:15–22`), and repeat the [demo](APP-STORE-DEMO.md)
+   and bundle checks on any binary intended for review.
+
+The floating dock and bounce guards are already present
+(`mobile/src/tabs.ts:75–89`, `mobile/App.tsx:502–508`). The solid status band
+is still the default (`mobile/App.tsx:94–96,135–137`). Verify the opt-in glass
+header on hardware before changing that default. The WebView enables inline
+playback, PiP and AirPlay (`mobile/App.tsx:494–498`). The shell sends suspend
+and resume events and bounds crash recovery (`mobile/App.tsx:206–253,273–321`).
+On an actual phone check cold launch, remembered accounts, scroll past both
+edges, search → Get & play, lock and resume, PiP, AirPlay, then continue the
+same title on another screen. Linux WebKit cannot certify those device behaviors.
+
+From `mobile/`, run `npm ci`, `npm test`, `npm run typecheck`, then
+`SBX_BROWSER_MAX=1 python3 test/webkit_session.py` with desktop Playwright
+and WebKit. The test serves local assets, simulates a failed session check,
+hit-tests Try again, taps it and checks Search against the bridge and web dock.
+Run `test/webkit_parity.py` separately for the existing layout comparison.
+
+Validation on this change: the three new navigation tests failed against
+`9b59f001`. All 56 mobile tests, TypeScript, Ruff and the 17 selected Python
+3.12 privacy and iPhone helper checks passed. The retry-to-Search render passed
+at 320, 390 and 844 px with no console errors.

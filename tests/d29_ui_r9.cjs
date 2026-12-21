@@ -92,12 +92,13 @@ function switcher(reduce) {
   const timers = [];
   // Day 32: a tap is the server's switch (one request, no sign-out, no password), then the page enters as the account.
   const ctx = vm.createContext({ $: (s, root) => (root === row && s === '.av' ? row.av : { value: '', focus() {} }),
-    matchMedia: () => ({ matches: reduce }), closeMenu: () => calls.push('close'),
+    matchMedia: () => ({ matches: reduce }), closeMenu: () => calls.push('close'), AbortSignal, // round 9 of #625 (authApi)
     state: { accounts: [{ username: 'ana', asks: false }] },
     api: async (path, o) => { calls.push(`switch ${o.json.username}`); return { username: o.json.username }; },
-    history: { replaceState() {} }, location: { pathname: '/' }, toast() {}, refreshSession: async () => {},
-    forgetResumeCheckpoints() {}, showAuth: () => calls.push('auth'), setIdentity: () => calls.push('identity'), enterApp: () => calls.push('enter'),
+    history: { replaceState() {} }, location: { pathname: '/' }, toast() {}, refreshSession: async () => {}, identitySeq: 0, sessionGeneration: 0, localOp: 0, checking: 0, heard() {}, ownsPage: () => true, opLost() {}, // day 32 r5-r7 (#641, #648): tickets as authApi sends
+    forgetResumeCheckpoints() {}, announceSwitch() {}, showAuth: () => calls.push('auth'), setIdentity: () => calls.push('identity'), enterApp: () => calls.push('enter'),
     setTimeout: (fn, ms) => { timers.push(ms); fn(); } });
+  vm.runInContext(between('function authApi(', '// One controller per rendered page'), ctx); // round 8: the switch goes through it
   vm.runInContext(`${between('async function switchAccount(', '\n}\n')}this.switchAccount = switchAccount;`, ctx);
   return { ctx, row, calls, picked, timers };
 }

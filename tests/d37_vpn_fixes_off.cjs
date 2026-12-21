@@ -13,8 +13,8 @@ const PHONE = { viewport: { width: 390, height: 844 }, mobile: true };
 const now = Date.now() / 1000;
 const ADMIN = { ...DEFAULTS['/api/auth/session'], username: 'admin', admin: true, csrf_token: 'csrf-admin' };
 const WORDS = 'Downloads have lost the network. If it stays like this, restart the server computer. '
-  + 'To let Clearstream restart it for you, run deployment/host-helper/install.sh --vpn-fixes=yes '
-  + 'in Clearstream’s folder on the server.';
+  + 'To let Static restart it for you, run deployment/host-helper/install.sh --vpn-fixes=yes '
+  + 'in Static’s folder on the server.';
 // #554 review MAJOR, done here per the lead (sheet_browser.js stays as it is; the flake team fixes it once): b.errors()
 // misses console.error, so a local wrapper collects those too.
 const watchConsole = (b) => b.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {

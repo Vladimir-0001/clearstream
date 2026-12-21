@@ -22,12 +22,13 @@ const row = (hash, extra = {}) => ({ hash, phase: "stalled", label: "Waiting for
 
 // A TV with The Matrix's catalog page and a fake server whose availability answers come from `rows` in turn (the last
 // one stays). `adds`: the from-result answers in turn.
-async function matrixPage({ rows = [[row(HASH_A)]], adds = [{ info_hash: HASH_A, joined: false }], releases = RELEASES, rights = false, ...more } = {}) {
+async function matrixPage({ rows = [[row(HASH_A)]], adds = [{ info_hash: HASH_A, joined: false }], releases = RELEASES, rights = false, extraAnswers = {}, ...more } = {}) {
   let polled = 0, added = 0;
   const t = await tv({
     media: [FILM.id], info: { duration: 8160, downloading: { fraction: 0.05, playable_seconds: 300 } },
     answers: {
       "/api/entertainment/title/movie/tt0133093": MATRIX,
+      ...extraAnswers,
       "/api/entertainment/releases/movie/tt0133093": releases,
       "/api/torrents/from-result": () => { const a = adds[Math.min(added++, adds.length - 1)]; return a instanceof Error ? reply(a.status, { detail: a.message }) : a; },
       "/api/entertainment/availability/movie/tt0133093": () => ({ downloads: rows[Math.min(polled++, rows.length - 1)], local: [] }),
@@ -46,6 +47,10 @@ const buttons = (t) => page(t).querySelector(".t-actions").children.map((b) => b
 const note = (t) => page(t).querySelector(".t-note").textContent;
 const modal = (t) => t.document.body.querySelector(".modal");
 const asked = (t, re) => t.requests.filter((r) => re.test(r.path));
+// Get & play's own lookups (`order=true`). Day 40 (apps/tv-web/README.md "Day 40: TV warm-ups"): opening the page also
+// warms: the local index only (prefetch=true) before the rights answer, the greedy play=true lookup after it.
+const looked = (t) => asked(t, /\/releases\//).filter((r) => /order=true/.test(r.query));
+const searched = (t) => asked(t, /\/releases\//).filter((r) => !/prefetch=true/.test(r.query));
 // The remote's focus is on a visible element of the layer the keys move in (the page, or the rights question).
 function focusShown(t, text) {
   const cur = t.H.nav.current;
@@ -63,11 +68,11 @@ test("Get & play from the TV: the rights question, the Recommended copy, the ser
   // The phone's rights question, its accept focused: one OK is the attestation.
   assert.match(modal(t).textContent, /^Before your first new title.*Only play what you have the right to download\./);
   focusShown(t, "I have the right: Get & play");
-  assert.equal(asked(t, /\/releases\//).length, 0, "nothing is looked up before the answer");
+  assert.equal(searched(t).length, 0, "nothing is looked up before the answer (the local index warm is not a search)");
   await t.key("ok");
   assert.equal(modal(t), null);
   assert.equal(t.storage.get("cs-tv:rights:viewer"), "1", "kept for this account on this TV");
-  const look = asked(t, /\/releases\//)[0];
+  const look = looked(t)[0];
   assert.match(look.query, /play=true&order=true&wait=1\.5/);
   const add = asked(t, /from-result$/)[0];
   assert.deepEqual(add.body, { provider: "local", torrent_url: null, magnet_url: "magnet:?xt=urn:btih:" + HASH_A, title: "Matrix.1999.1080p.A", attest_rights: true },
@@ -121,7 +126,7 @@ test("the rights question: Back says no (nothing looked up or added); it is aske
   await t.key("ok");
   await t.key("back");
   assert.equal(modal(t), null);
-  assert.equal(asked(t, /\/releases\/|from-result/).length, 0);
+  assert.equal(searched(t).length + asked(t, /from-result/).length, 0);
   focusShown(t, "Get & play");
   await t.key("ok");
   await t.key("ok");
@@ -164,24 +169,39 @@ test("nothing to start: the server's words for the last refusal, or that no copy
 
 test("the lookup waits for every source unless the server says its first copy may be taken now (play_now)", async () => {
   let n = 0;
-  const t = await matrixPage({ rights: true, releases: () => (++n < 3 ? { complete: false, choices: [], play_order: [rel("Slow.4K", HASH_A)], play_now: false } : RELEASES) });
+  const t = await matrixPage({ rights: true, releases: (r) => (!/order=true/.test(r.query) ? RELEASES : ++n < 3 ? { complete: false, choices: [], play_order: [rel("Slow.4K", HASH_A)], play_now: false } : RELEASES) });
   await t.key("ok");
   await t.advance(100);
-  assert.deepEqual(asked(t, /\/releases\//).map((r) => /wait=([\d.]+)/.exec(r.query)[1]), ["1.5", "4", "4"]);
+  assert.deepEqual(looked(t).map((r) => /wait=([\d.]+)/.exec(r.query)[1]), ["1.5", "4", "4"]);
   assert.equal(asked(t, /from-result$/)[0].body.title, "Matrix.1999.1080p.A");
 });
 
-test("a show not on the NAS: Get & play S1 E1 (its first episode in the catalog) asks for that episode", async () => {
+async function showPage(releases) {
   const SHOW = { id: "tt8100001", title: "Mr Halfway", kind: "series", year: "2018",
     episodes: [{ season: 0, episode: 1, title: "Special" }, { season: 1, episode: 2, title: "Two" }, { season: 1, episode: 1, title: "One" }] };
-  const t = await tv({ answers: { "/api/entertainment/title/series/tt8100001": SHOW, "/api/entertainment/releases/series/tt8100001": RELEASES,
+  const t = await tv({ answers: { "/api/entertainment/title/series/tt8100001": SHOW, "/api/entertainment/releases/series/tt8100001": releases,
     "/api/torrents/from-result": { info_hash: HASH_A, joined: false }, "/api/entertainment/availability/series/tt8100001": { downloads: [row(HASH_A)] } } });
   t.storage.set("cs-tv:rights:viewer", "1");
   t.H.show("title", { entry: { title: { id: SHOW.id, title: SHOW.title, kind: "series" }, lib: null, name: SHOW.title } });
   await t.flush();
+  return t;
+}
+
+test("a show not on the NAS: Get & play S1 E1 (its first episode in the catalog) asks for that episode", async () => {
+  const t = await showPage(RELEASES);
   assert.deepEqual(buttons(t), ["Get & playS1 E1", "My List"]);
   await t.key("ok");
-  assert.match(asked(t, /\/releases\//)[0].query, /^season=1&episode=1&play=true&order=true/);
+  assert.match(looked(t)[0].query, /^season=1&episode=1&play=true&order=true/);
+});
+
+test("a pack-only episode directs the viewer to Static on the phone without starting a download", async (ctx) => {
+  const errors = ctx.mock.method(console, "error", () => {});
+  const t = await showPage({ complete: true, play_order: [], packs: [{}] });
+  await t.key("ok");
+  assert.equal(note(t), "This episode is only in a pack. Choose it in Static on your phone.");
+  assert.equal(asked(t, /from-result$/).length, 0);
+  focusShown(t, "Get & playS1 E1");
+  assert.equal(errors.mock.callCount(), 0);
 });
 
 test("privacy: another person picked on this TV ends the first one's wait (never a wait that goes on as someone else)", async () => {
@@ -192,7 +212,8 @@ test("privacy: another person picked on this TV ends the first one's wait (never
   t.H.setUser("sbx-member");
   await t.advance(5000);
   assert.ok(asked(t, /\/availability\//).length <= polls + 1, "at most the ask already in flight");
-  assert.equal(asked(t, new RegExp(`/torrents/${HASH_A}/cancel$`)).length, 1, "the first person's copy is let go");
+  // Round 5 (#625 r4 review): never let go as the next person (their session and token); the copy stays the first one's.
+  assert.equal(asked(t, new RegExp(`/torrents/${HASH_A}/(cancel|keep)$`)).length, 0, "nothing sent for the first person's copy");
 });
 
 test("core: the wait's words are the server's label and opening share; nothing to start says why", () => {
@@ -200,7 +221,7 @@ test("core: the wait's words are the server's label and opening share; nothing t
   assert.equal(CS.getPlayWords({ label: "Getting file details", stream: null }), "Getting file details.");
   assert.equal(CS.getPlayWords({ label: "Downloading", stream: { opening: 0 } }), "Downloading · 0% of the opening.");
   assert.equal(CS.getPlayWords({ label: "Downloading", stream: { opening: null } }), "Downloading.", "an opening not settled yet says no share");
-  assert.equal(CS.noCopyWords({ packs: [{}] }), "This episode only comes in a bigger pack. Choose it in Clearstream on your phone.");
+  assert.equal(CS.noCopyWords({ packs: [{}] }), "This episode is only in a pack. Choose it in Static on your phone.");
   assert.equal(CS.noCopyWords({ errors: ["x"] }), "No copy found right now. Try again later.");
 });
 
@@ -236,4 +257,24 @@ test("Review: a poll that misses the row never turns Back's pause of a copy with
   await t.key("back");
   assert.equal(asked(t, new RegExp(`/torrents/${HASH_A}/keep$`)).length, 1);
   assert.equal(asked(t, new RegExp(`/torrents/${HASH_A}/cancel$`)).length, 0, "was 1: the copy and its data were deleted");
+});
+
+test("Get & play starts movie captions before a delayed display can lose the opening cue", async () => {
+  let identify;
+  const pending = new Promise(resolve => { identify = resolve; });
+  const t = await matrixPage({ rights: true, rows: [[], [row(HASH_A)], [row(HASH_A, {
+    phase: "downloading", stream: { media: FILM, ready: true, fraction: .05, opening: 100 },
+  })]], extraAnswers: {
+    "/api/media/900/display": () => pending,
+    "/api/media/900/subtitles": [{ id: "e0", language: "en", label: "English", auto: "any" }],
+    "/api/media/900/subtitles/e0.vtt": "WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nFirst",
+  } });
+  await t.key("ok"); await t.advance(1100); await t.advance(1100);
+  assert.equal(asked(t, /\/hls$/)[0].at, 2200);
+  await t.answer(); await t.manifest(); await t.plays(10.1);
+  assert.equal(t.H.screens.player.el.querySelector(".subs").textContent, "First");
+  await t.plays(12.2);
+  identify(MATRIX);
+  await t.flush();
+  assert.equal(asked(t, /e0.vtt/).length, 1);
 });

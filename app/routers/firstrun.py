@@ -39,25 +39,25 @@ WITHOUT = {
 
 # The guide's pages, in order: its words (the web lays them out; docs/SETUP.md "The first-run setup").
 STEPS = [
-    {"id": "account", "title": "Welcome to Clearstream",
+    {"id": "account", "title": "Welcome to Static",
      "text": "You're the administrator: you add the people who watch here and look after the library. First, the "
              "language films, shows and subtitles start in."},
     {"id": "library", "title": "Your library folders",
-     "text": "Where your films and shows live, as Clearstream last read them. A drive that goes missing never empties "
+     "text": "Where your films and shows live, as Static last read them. A drive that goes missing never empties "
              "your library: its titles and everyone's places are kept until it's back."},
     {"id": "sources", "title": "Where films come from",
-     "text": "Clearstream is a smart grabbing service: it finds a film through the sources you choose, downloads it, "
+     "text": "Static is a smart grabbing service: it finds a film through the sources you choose, downloads it, "
              "and plays it while it arrives. A source is a place that lists films to download. Start with the "
              "public-domain films, add your own indexer, or paste a list of magnet links. Your own files always play."},
     {"id": "downloads", "title": "Downloads and VPN",
      "text": "Get & play downloads through qBittorrent, which runs behind your VPN. Without a VPN you can play your "
              "own files; downloads need one. Bring your own on its card in Connectors."},
     {"id": "outside", "title": "Watching away from home",
-     "text": "Use Tailscale or a Cloudflare Tunnel to watch outside your home, or keep Clearstream at home only."},
+     "text": "Use Tailscale or a Cloudflare Tunnel to watch outside your home, or keep Static at home only."},
     {"id": "keys", "title": "Optional extras",
      "text": "Free keys for nicer pictures and subtitles. Everything works without them; here's what each adds."},
     {"id": "ready", "title": "Everything's ready",
-     "text": "Here's how Clearstream looks now. Find something to watch: Get & play starts it in seconds."},
+     "text": "Here's how Static looks now. Find something to watch: Get & play starts it in seconds."},
 ]
 
 
@@ -85,7 +85,7 @@ def folders(state: Any) -> list[dict[str, Any]]:
                   if n else "")
         if unavailable.get(i) == "missing":
             state_, words = "missing", ("This folder isn't there. Check the drive is connected and the folder is "
-                                        f"shared with Clearstream.{places}")
+                                        f"shared with Static.{places}")
         elif unavailable.get(i) == "empty":
             state_, words = "empty", ("This folder looks disconnected or empty. Check the drive is plugged in and "
                                       f"mounted.{places}")
@@ -94,7 +94,7 @@ def folders(state: Any) -> list[dict[str, Any]]:
             state_, words = "held", (f"{kept} files went missing here at once, so they're kept for now in case a drive "
                                      "dropped. Check the drive is plugged in and mounted.")
         elif indexer.last_run is None:  # the rows are the last run's: a bare or gone root is not "ready" (S1)
-            state_, words = "reading", "Clearstream is still reading this folder."
+            state_, words = "reading", "Static is still reading this folder."
         elif n:
             state_, words = "ready", f"Ready: {n} {'file' if n == 1 else 'files'} in your library."
         elif i == 0:

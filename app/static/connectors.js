@@ -127,12 +127,12 @@ function accessPanel({ h, api, toast }) {
     return h("div", { class: "connector-field" }, h("label", { class: "field" }, h("span", {}, label), input), btn(set ? "Replace" : "Save", save));
   };
   const runThis = (card) => manual[card] ? h("div", { class: "cx-manual" },
-    h("p", { class: "muted small" }, "The host helper here can’t start it. Run this in Clearstream’s folder:"), h("code", {}, manual[card]),
+    h("p", { class: "muted small" }, "The host helper here can’t start it. Run this in Static’s folder:"), h("code", {}, manual[card]),
     btn("Copy", () => navigator.clipboard?.writeText(manual[card]).then(() => toast("Copied.", "success")))) : null;
   const head = (c) => h("div", { class: "cx-head" }, h("strong", {}, NAMES[c.name]),
     h("p", { class: `muted small cx-state cx-${DOT[c.state] ?? "off"}`, role: "status" }, c.words));
   const link = (url, words = url) => h("a", { href: url, target: "_blank", rel: "noopener" }, words);
-  const left = () => h("p", { class: "muted small" }, "Clearstream shows it and leaves it as it is.");
+  const left = () => h("p", { class: "muted small" }, "Static shows it and leaves it as it is.");
 
   const door = (c) => {
     const cf = c.name === "cloudflare", [label, how, url] = HOW[c.name], has = cf ? c.token_set : c.key_set;
@@ -204,7 +204,7 @@ function accessPanel({ h, api, toast }) {
         h("p", { class: "muted small", role: "status" }, result),
         c.can_switch ? h("p", { class: ask ? "small" : "muted small" }, ask || c.restarts) : null, // what Switch restarts, before the press
         // Test and Switch only where the server says they're safe: with the helper, never the live key, never an outside VPN.
-        (c.can_test || c.can_switch) && !(c.off && !c.outside) ? null : h("p", { class: "muted small" }, c.outside ? "Clearstream won’t switch a VPN set up outside it."
+        (c.can_test || c.can_switch) && !(c.off && !c.outside) ? null : h("p", { class: "muted small" }, c.outside ? "Static won’t switch a VPN set up outside it."
           : c.off || "Testing and switching need the host helper on this server (docs/CONNECTORS.md)."), // c.off: the helper's VPN switch is off
         h("div", { class: "cx-actions" }, c.can_test ? btn("Test connection", () => send("vpn", "/vpn/test", undefined, "Testing…"), false, t?.running) : null,
           !c.can_switch ? null : ask ? [btn("Switch anyway", () => { ask = ""; send("vpn", "/vpn/apply", { confirm: true }, "Switching the VPN…"); }, true), btn("Cancel", () => { ask = ""; draw(data); })]
@@ -221,7 +221,7 @@ function accessPanel({ h, api, toast }) {
     .catch(() => box.replaceChildren(h("p", { class: "muted small" }, "Ways in are unavailable right now.")));
   load();
   return h("div", { class: "cx-access", role: "group", "aria-label": "Ways in & VPN" }, h("h4", {}, "Ways in & VPN"),
-    h("p", { class: "muted small" }, "How you reach Clearstream from outside, and the VPN downloads go through."), box);
+    h("p", { class: "muted small" }, "How you reach Static from outside, and the VPN downloads go through."), box);
 }
 
 // One Connectors panel: the services' keys, then the ways in and the VPN.

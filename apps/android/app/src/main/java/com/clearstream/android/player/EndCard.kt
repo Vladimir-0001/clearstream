@@ -1,5 +1,7 @@
 package com.clearstream.android.player
 
+import com.clearstream.android.api.Credits
+
 /**
  * Day 12 (docs/PLAY-NOW.md "Day 12: apps"; the web player's end card, docs/IOS-PLAYBACK.md "Day 11 follow-up" item 3).
  * At the end of a film (or of an episode Autoplay doesn't go on from) the player sat at −0:00 with a Play button, and
@@ -9,6 +11,8 @@ package com.clearstream.android.player
  * Play buttons say "Watch again" too. A seek or the replay leaves the ended state, and the card goes.
  */
 object EndCard {
+    fun confirmNext(idleMs: Long, unattended: Int): Boolean = idleMs >= 60 * 60 * 1000L || unattended >= 3
+
     /** [PlayerState.atEnd] after a change of the player: kept only while it is still in its ended state. */
     fun still(atEnd: Boolean, playbackEnded: Boolean): Boolean = atEnd && playbackEnded
 
@@ -16,7 +20,11 @@ object EndCard {
 
     /** "End of this episode" for an episode (it has a season or an episode number), else "End of this film". */
     fun heading(state: PlayerState): String =
-        if (state.request?.season != null || state.request?.episode != null) "End of this episode" else "End of this film"
+        when {
+            state.confirmNext -> "Still watching?"
+            state.request?.season != null || state.request?.episode != null -> "End of this episode"
+            else -> "End of this film"
+        }
 
     /** The Play button's words: Watch again at the end (its press replays), else Pause or Play. */
     fun playLabel(state: PlayerState): String = when {
@@ -119,9 +127,49 @@ object EndCard {
     fun upNextLeft(total: Double, creditsAt: Double?): Double =
         if (creditsUsable(total, creditsAt)) total - creditsAt!! else UP_NEXT_LEFT
 
-    /** Day 19: ask for the credits now? An episode with a next one, its last [CREDITS_ASK_LEFT] s (once per file: the caller). */
+    /** Day 19: ask for the credits now? An episode with a next one, its last [CREDITS_ASK_LEFT] s ([asksCreditsNow]). */
     fun asksCredits(state: PlayerState, at: Double): Boolean =
         state.next != null && state.duration > 120 && state.duration - at in 0.0..CREDITS_ASK_LEFT && !state.atEnd
+
+    /** Native credits (docs/NATIVE-CREDITS.md): an inconclusive answer is asked again no sooner than this (the web's 60 s). */
+    const val CREDITS_RETRY_MS = 60_000L
+
+    /** Native credits: no new ask this close to the end (the web's 20 s): the card's own fallback time is here. */
+    const val CREDITS_STOP_LEFT = 20.0
+
+    /** Native credits: at most this many asks per viewing (the window itself allows about 11 at one a minute). */
+    const val CREDITS_MAX_ASKS = 10
+
+    /**
+     * Native credits (docs/NATIVE-CREDITS.md): does this answer settle the file? A marker (a finite `start`), or the
+     * server's verdict that it looked and found none: a `guess` key, even `"guess": null` for a short file ([Credits.
+     * verdict]; app/routers/media.py `end_credits`, the web player's own rule). A bare `{"start": null}` (the file still
+     * downloading, its probe busy or the length unknown), `{"start": null, "duration": d}` (a failed read of the file)
+     * and a failed request (null, a network hiccup) are not: all are asked again.
+     */
+    fun creditsTerminal(answer: Credits?): Boolean =
+        answer != null && (answer.start?.isFinite() == true || answer.guess?.isFinite() == true || answer.verdict)
+
+    /**
+     * Native credits (docs/NATIVE-CREDITS.md): ask the server for the credits now? Day 19 asked once per file and kept a
+     * missing answer for the rest of the file: a first episode still downloading, or one dropped request, meant no
+     * marker at all. Now: never after a [creditsTerminal] answer ([done]) or while an ask is on its way ([asking]); the
+     * first ask as soon as [asksCredits]; each later one [CREDITS_RETRY_MS] after the last ask started, while more than
+     * [CREDITS_STOP_LEFT] s are left, and at most [CREDITS_MAX_ASKS] in all.
+     */
+    fun asksCreditsNow(
+        state: PlayerState,
+        at: Double,
+        done: Boolean,
+        asking: Boolean,
+        asks: Int,
+        lastAskMs: Long?,
+        nowMs: Long,
+    ): Boolean {
+        if (done || asking || asks >= CREDITS_MAX_ASKS || !asksCredits(state, at)) return false
+        if (asks == 0 || lastAskMs == null) return true
+        return nowMs - lastAskMs >= CREDITS_RETRY_MS && state.duration - at > CREDITS_STOP_LEFT
+    }
 
     /**
      * Day 18 (docs/PLAY-NOW.md "Day 18: apps", item 3): the point a save sends for [at] of [total]. Once the Up next card's

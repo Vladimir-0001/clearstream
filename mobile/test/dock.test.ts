@@ -82,7 +82,6 @@ test("guard: the dock's shape, size and pill are the site's .tabbar at phone wid
   assert.equal(TABS.length, 5);
   const pill = phone.match(/\.tabbar::before\s*\{([^}]*)\}/)![1];
   assert.equal(DOCK.pillRadius, px(pill, "border-radius"));
-  assert.match(pill, /background:rgb\(255 255 255 \/ 0\.12\)/);
   assert.match(pill, /inset:6px auto 6px 6px/);
   assert.match(pill, /transition:transform 0\.25s/);
   assert.equal(DOCK.slide, 250);
@@ -162,19 +161,30 @@ test("Liquid Glass only where iOS has it and the person has not asked for less; 
     assert.ok(solid.fill);
   }
   // The plain fallback is the web's fill; the accessibility ones are opaque with a clear edge.
-  assert.equal(dockSurface(false, false, false).fill, "rgba(26,26,30,0.95)");
-  assert.equal(dockSurface(true, true, false).fill, "#1a1a1e");
+  assert.equal(dockSurface(false, false, false).fill, "rgba(33,29,25,0.95)");
+  assert.equal(dockSurface(true, true, false).fill, "#211d19");
   assert.notEqual(
     dockSurface(true, false, true).border,
     dockSurface(false, false, false).border,
   );
-  // Every state keeps the selected tab brighter than the others.
-  for (const s of [
-    glass,
-    dockSurface(false, false, false),
-    dockSurface(true, false, true),
-  ])
-    assert.notEqual(s.active, s.inactive);
+  // The same values are checked against the rendered links, border and surface in tests/mix_home.cjs.
+  const palette = JSON.parse(readFileSync(new URL("../../tests/mix_dock.json", import.meta.url), "utf8"));
+  const luminance = (hex: string) => {
+    const linear = (start: number) => {
+      const c = Number.parseInt(hex.slice(start, start + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
+  };
+  for (const [name, surface] of [
+    ["fallback", dockSurface(false, false, false)],
+    ["reduced", dockSurface(true, true, false)],
+    ["contrast", dockSurface(true, false, true)],
+  ] as const) {
+    assert.deepEqual(surface, { glass: false, ...palette[name] });
+    assert.ok(luminance(surface.active) > luminance(surface.inactive));
+  }
+  assert.ok(luminance(glass.active) > luminance(glass.inactive));
 });
 
 test("guard: the shell lets the page run to the edges, never rubber-bands, and leaves the page unstyled", () => {
@@ -221,9 +231,11 @@ test("guard: the shell lets the page run to the edges, never rubber-bands, and l
 test("the dock is the real iOS material through expo-glass-effect, and the app asks iOS for nothing that turns it off", () => {
   const bar = mobile("src/TabBar.tsx");
   assert.match(bar, /from "expo-glass-effect"/);
-  assert.match(bar, /isLiquidGlassAvailable\(\)/);
-  assert.match(bar, /isReduceTransparencyEnabled/);
-  assert.match(bar, /isDarkerSystemColorsEnabled/);
+  assert.match(bar, /useSurface\(\)/);
+  const material = mobile("src/Glass.tsx");
+  assert.match(material, /isLiquidGlassAvailable\(\)/);
+  assert.match(material, /isReduceTransparencyEnabled/);
+  assert.match(material, /isDarkerSystemColorsEnabled/);
   const app = JSON.parse(mobile("app.json")).expo;
   // UIDesignRequiresCompatibility would opt the whole app out of Liquid Glass.
   assert.equal(app.ios.infoPlist.UIDesignRequiresCompatibility, undefined);

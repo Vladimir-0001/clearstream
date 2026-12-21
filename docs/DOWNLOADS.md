@@ -577,6 +577,10 @@ Code: `app/readyahead.py` (`ReadyAhead._tend`, `run_forever`). Ready-ahead fetch
 will likely play next and pauses it once that opening is in (`PRIME_BYTES`, 200 MiB). Play then starts from the NAS
 and resumes the rest.
 
+Day 38: for the episode after the one an account is watching right now, ready-ahead fetches the WHOLE episode
+(states `whole`/`yielded`) if that account said yes to binge-ahead (its own opt-in; openings alone never do), yielding to any Play wait and falling back to an opening without room on the disk. See
+GET-AND-PLAY.md "Binge-ahead".
+
 ### What production showed (read-only, 2026-11-27)
 
 The opening of a show's S1 E1 grew to 3.5 GB instead of about 200 MiB.
@@ -916,3 +920,54 @@ is its row as before; Active and Finished group apart.
 
 **Tests:** `tests/d31_downloads_group.cjs` (Chrome: six downloads, three rows; open, three copies each with its bar
 and buttons; still open after a poll); `tests/test_r13_typo.py` (the server's `group`).
+
+## Recover the next episode when a request never starts
+
+A scheduled request sat at zero bytes for 37 hours. The tracker listed sources, but none
+was connected. The player interpreted the request as a download in progress and suppressed
+Up next because there was no file it could open. Find another copy removed the episode
+number and searched for the entire series. The Next action also omitted the chooser
+callback that a normal Get & play press supplies.
+
+For a catalog episode without an indexed file, the display endpoint skips a transfer only
+when Downloads would show it to this viewer, its age is known, it meets the existing
+three-minute stuck rule, and it is waiting for metadata or stalled with no connected source,
+bytes, progress or download speed. Another matching active transfer still counts. If none
+remains, the air date decides. An aired episode can follow the existing Get & play path
+with its rights, autoplay, inactivity and closed-player checks. A private transfer still
+exposes no file identifier to another member. No transfer is cancelled by the display read.
+
+For a stuck single episode with a unique non-adult catalog match, the server supplies the
+series and episode coordinates in the row's optional retry field. Find another copy opens
+the version chooser for those coordinates. Ambiguous matches and packs keep search.
+If automatic choices fail after Next, the player offers the same chooser. Opening it does
+not authorize a download. This does not guarantee that an alternative exists or that a
+partly downloaded file is healthy.
+
+Run the server cases with `pytest tests/test_d14_server.py tests/test_d26_stuck_downloads.py`
+and the web checks with `node --test --test-concurrency=1 tests/d26_stuck_downloads.cjs tests/d46_stuck_episode_browser.cjs`
+from clearstream-nas. Use Chrome for the latter and require zero skips. The browser uses
+synthetic answers and stops at the confirmation dialog. Check a current and a stale
+request separately before releasing the web app and server together.
+
+The December 17 preflight passed 70 cases across the display, Downloads, autoplay and
+Up next suites, then 11 focused cases including the added private-request control.
+The focused Node run passed 65 cases. The phone-sized Chrome test reached the right
+episode confirmation with zero download submissions. The served-size checks passed on
+the release branch and with the web changes applied to the current default branch.
+These are pre-release checks. The original request can still finish later, and the
+chooser may still list a previously tried source.
+
+### Keeping the fresh request fresh in CI
+
+On December 18 the same case failed on #761 and its dependent #762 (CI 5449 and
+5450). The old pytest ID `change5` was the fresh metadata case. The stopped case
+was `change9`. The fresh timestamp was evaluated at collection. More than three
+minutes later, the server correctly treated that fixture as abandoned. An isolated
+rerun created a new timestamp and passed.
+
+A local collection probe subtracted ten minutes from the collected timestamp.
+Only the fresh case failed. Cases now have descriptive IDs and store ages, so the
+test creates the timestamp with the fake request. All ten passed with the same probe
+and 79 tests passed across the display, Downloads and screen relay suites. Neither
+the production threshold nor the stopped and private transfer rules changed.

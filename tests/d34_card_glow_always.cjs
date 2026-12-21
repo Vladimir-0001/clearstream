@@ -110,10 +110,12 @@ test('a card with no tint reads its own poster once on hover and glows in that p
     const colours = (i) => b.evaluate((i) => [0, 1, 2, 3].map((k) => document.querySelectorAll('#home-shelves .rail .card')[i].style.getPropertyValue(`--c${k}`)), i);
     const NEUTRAL = ['#8c857d', '#8c857d', '#8c857d', '#8c857d'];
     assert.deepEqual(await colours(0), NEUTRAL, 'at rest: the neutral glow, no request yet');
-    assert.deepEqual(b.requests.filter((r) => r.path === '/api/entertainment/art'), [], 'scrolling past and loading never reads a poster');
+    // Day 38: the cards' own pictures come through the art route too (w=1280); the glow's read is its w=185 one.
+    const reads = () => b.requests.filter((r) => r.path === '/api/entertainment/art' && new URLSearchParams(r.query).get('w') === '185');
+    assert.deepEqual(reads(), [], 'scrolling past and loading never reads a poster');
     const over = async (i) => { const p = await b.evaluate((i) => { const r = document.querySelectorAll('#home-shelves .rail .card')[i].querySelector('.poster').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, i); await move(b, p.x, p.y); };
     const frames = (n) => b.evaluate((n) => new Promise((done) => { const tick = (k) => (k ? requestAnimationFrame(() => tick(k - 1)) : done()); tick(n); }), n);
-    const arts = () => b.requests.filter((r) => r.path === '/api/entertainment/art').length;
+    const arts = () => reads().length;
     await b.evaluate(() => { for (const type of ['pointerenter', 'pointerdown']) document.querySelectorAll('#home-shelves .rail .card')[0].dispatchEvent(new PointerEvent(type, { pointerType: 'touch', bubbles: true })); });
     await frames(30); // a finger's press opens the sheet or starts Get & play: no module load, no poster read on that path
     assert.equal(arts(), 0, 'a touch (a finger passing, or pressing) reads nothing');

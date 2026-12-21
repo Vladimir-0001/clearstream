@@ -1,19 +1,22 @@
 // "Connect to your Clearstream" (README "Connect the app to your server"): the first screen of a build with no preset
 // server, and Servers → Add a server. Type the address or scan the code in Clearstream's Settings → Devices → Connect
 // your phone; the app checks it's a Clearstream (src/servers.ts checkServer) before saving it.
-import React, { useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { GlassAction } from "./Glass";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import {
@@ -26,17 +29,17 @@ import {
 } from "./servers";
 
 export const CONNECT_WORDS = {
-  title: "Connect to your Clearstream",
-  text: "Type the address you open Clearstream at, or scan the code in Clearstream’s Settings → Devices → Connect your phone.",
-  placeholder: "https://clearstream.example.com",
+  title: "Connect to Static",
+  text: "Enter your server address or scan the code in Settings → Devices → Connect your phone.",
+  placeholder: "https://static.example.com",
   connect: "Connect",
   checking: "Checking…",
   scan: "Scan QR",
   scanHint:
-    "Point the camera at the code in Clearstream’s Settings → Devices → Connect your phone.",
+    "Point the camera at the code in Static’s Settings → Devices → Connect your phone.",
   cameraOff:
-    "Clearstream needs the camera only to scan that code. Turn it on in Settings → Clearstream, or type the address.",
-  notAnAddress: "That code isn’t a Clearstream address.",
+    "Static needs the camera only to scan that code. Turn it on in Settings → Static, or type the address.",
+  notAnAddress: "That code isn’t a Static address.",
 } as const;
 
 export function ConnectScreen({
@@ -51,12 +54,30 @@ export function ConnectScreen({
   const [problem, setProblem] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
+  // Native events can arrive together before React commits disabled or closes the camera.
+  const pending = useRef<AbortController | null>(null);
+  const scannerOpen = useRef(false);
+  const stop = () => {
+    scannerOpen.current = false;
+    pending.current?.abort();
+    pending.current = null;
+  };
+  useLayoutEffect(() => stop, []);
+  const closeCamera = () => {
+    scannerOpen.current = false;
+    setScanning(false);
+  };
   const connect = async (text: string) => {
+    if (pending.current) return;
     const origin = normalizeAddress(text);
     if (!origin) return setProblem(PROBLEM_WORDS.invalid);
+    const request = new AbortController();
+    pending.current = request;
     setBusy(true);
     setProblem(null);
-    const result = await checkServer(origin, (url, init) => fetch(url, init));
+    const result = await checkServer(origin, fetch, undefined, request);
+    if (pending.current !== request) return;
+    pending.current = null;
     setBusy(false);
     if (!result.ok) return setProblem(PROBLEM_WORDS[result.problem]);
     onConnected({ name: defaultName(result.origin), origin: result.origin });
@@ -64,78 +85,92 @@ export function ConnectScreen({
   const scan = async () => {
     setProblem(null);
     const allowed = permission?.granted || (await requestPermission()).granted;
-    if (allowed) setScanning(true);
-    else setProblem(CONNECT_WORDS.cameraOff);
+    if (allowed) {
+      scannerOpen.current = true;
+      setScanning(true);
+    } else setProblem(CONNECT_WORDS.cameraOff);
   };
   return (
     <SafeAreaView style={s.root}>
       <KeyboardAvoidingView
-        style={s.body}
+        style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
-        <Ionicons name="tv-outline" size={40} color="#71e7cf" />
-        <Text accessibilityRole="header" style={s.title}>
-          {CONNECT_WORDS.title}
-        </Text>
-        <Text style={s.text}>{CONNECT_WORDS.text}</Text>
-        <TextInput
-          accessibilityLabel="Server address"
-          value={address}
-          onChangeText={(t) => {
-            setAddress(t);
-            setProblem(null);
-          }}
-          onSubmitEditing={() => connect(address)}
-          placeholder={CONNECT_WORDS.placeholder}
-          placeholderTextColor="#5d6270"
-          autoCapitalize="none"
-          autoCorrect={false}
-          keyboardType="url"
-          textContentType="URL"
-          returnKeyType="go"
-          editable={!busy}
-          style={s.input}
-        />
-        {problem && (
-          <Text accessibilityRole="alert" style={s.problem}>
-            {problem}
-          </Text>
-        )}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ disabled: busy || !address.trim() }}
-          disabled={busy || !address.trim()}
-          onPress={() => connect(address)}
-          style={[s.primary, (busy || !address.trim()) && s.dim]}
+        <ScrollView
+          contentContainerStyle={s.body}
+          keyboardShouldPersistTaps="handled"
         >
-          {busy && <ActivityIndicator color="#09271f" />}
-          <Text style={s.primaryText}>
-            {busy ? CONNECT_WORDS.checking : CONNECT_WORDS.connect}
+          <Image
+            source={require("../assets/wordmark.png")}
+            accessibilityLabel="Static"
+            resizeMode="contain"
+            style={{ width: 167, height: 22, marginBottom: 18 }}
+          />
+          <Text accessibilityRole="header" style={s.title}>
+            {CONNECT_WORDS.title}
           </Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          disabled={busy}
-          onPress={scan}
-          style={s.secondary}
-        >
-          <Ionicons name="qr-code-outline" size={20} color="#e9eef7" />
-          <Text style={s.secondaryText}>{CONNECT_WORDS.scan}</Text>
-        </Pressable>
-        {onCancel && (
+          <Text style={s.text}>{CONNECT_WORDS.text}</Text>
+          <TextInput
+            accessibilityLabel="Server address"
+            value={address}
+            onChangeText={(t) => {
+              setAddress(t);
+              setProblem(null);
+            }}
+            onSubmitEditing={() => connect(address)}
+            placeholder={CONNECT_WORDS.placeholder}
+            placeholderTextColor="#b6aea6"
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+            textContentType="URL"
+            returnKeyType="go"
+            editable={!busy}
+            style={s.input}
+          />
+          {problem && (
+            <Text accessibilityRole="alert" style={s.problem}>
+              {problem}
+            </Text>
+          )}
           <Pressable
             accessibilityRole="button"
-            onPress={onCancel}
-            style={s.cancel}
+            accessibilityState={{ disabled: busy || !address.trim() }}
+            disabled={busy || !address.trim()}
+            onPress={() => connect(address)}
+            style={[s.primary, (busy || !address.trim()) && s.dim]}
           >
-            <Text style={s.cancelText}>Cancel</Text>
+            {busy && <ActivityIndicator color="#171411" />}
+            <Text style={s.primaryText}>
+              {busy ? CONNECT_WORDS.checking : CONNECT_WORDS.connect}
+            </Text>
           </Pressable>
-        )}
+          <GlassAction
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={scan}
+          >
+            <Ionicons name="qr-code-outline" size={20} color="#fffaf1" />
+            <Text style={s.secondaryText}>{CONNECT_WORDS.scan}</Text>
+          </GlassAction>
+          {onCancel && (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                stop();
+                onCancel();
+              }}
+              style={s.cancel}
+            >
+              <Text style={s.cancelText}>Cancel</Text>
+            </Pressable>
+          )}
+        </ScrollView>
       </KeyboardAvoidingView>
       <Modal
         visible={scanning}
         animationType="slide"
-        onRequestClose={() => setScanning(false)}
+        onRequestClose={closeCamera}
       >
         <View style={s.scanner}>
           <CameraView
@@ -145,7 +180,8 @@ export function ConnectScreen({
             onBarcodeScanned={
               scanning
                 ? ({ data }) => {
-                    setScanning(false);
+                    if (!scannerOpen.current) return;
+                    closeCamera();
                     const found = scannedAddress(data);
                     if (!found) return setProblem(CONNECT_WORDS.notAnAddress);
                     setAddress(found);
@@ -156,13 +192,13 @@ export function ConnectScreen({
           />
           <SafeAreaView style={s.scanFoot}>
             <Text style={s.scanHint}>{CONNECT_WORDS.scanHint}</Text>
-            <Pressable
+            <GlassAction
               accessibilityRole="button"
-              onPress={() => setScanning(false)}
-              style={s.secondary}
+              accessibilityLabel="Cancel scan"
+              onPress={closeCamera}
             >
               <Text style={s.secondaryText}>Cancel</Text>
-            </Pressable>
+            </GlassAction>
           </SafeAreaView>
         </View>
       </Modal>
@@ -171,20 +207,28 @@ export function ConnectScreen({
 }
 
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#090909" },
-  body: { flex: 1, justifyContent: "center", padding: 28, gap: 14 },
-  title: { color: "#f4f6fa", fontSize: 26, fontWeight: "700" },
-  text: { color: "#a9b0c1", fontSize: 15, lineHeight: 22 },
+  root: { flex: 1, backgroundColor: "#0a0a0c" },
+  body: {
+    flexGrow: 1,
+    justifyContent: "center",
+    padding: 28,
+    gap: 14,
+    width: "100%",
+    maxWidth: 500,
+    alignSelf: "center",
+  },
+  title: { color: "#fffaf1", fontSize: 26, fontWeight: "700" },
+  text: { color: "#d3cbc1", fontSize: 15, lineHeight: 22 },
   input: {
     marginTop: 8,
-    height: 50,
-    borderRadius: 12,
+    minHeight: 50,
+    borderRadius: 16,
     paddingHorizontal: 14,
-    backgroundColor: "#191b20",
-    color: "#f4f6fa",
+    backgroundColor: "#211d19",
+    color: "#fffaf1",
     fontSize: 16,
     borderWidth: 1,
-    borderColor: "#2a2e36",
+    borderColor: "#58514c",
   },
   problem: { color: "#ff9b8f", fontSize: 14, lineHeight: 20 },
   primary: {
@@ -192,25 +236,15 @@ const s = StyleSheet.create({
     gap: 10,
     justifyContent: "center",
     alignItems: "center",
-    backgroundColor: "#71e7cf",
-    height: 50,
+    backgroundColor: "#fffaf1",
+    minHeight: 50,
     borderRadius: 25,
   },
-  primaryText: { color: "#09271f", fontWeight: "700", fontSize: 16 },
+  primaryText: { color: "#171411", fontWeight: "700", fontSize: 16 },
   dim: { opacity: 0.5 },
-  secondary: {
-    flexDirection: "row",
-    gap: 8,
-    justifyContent: "center",
-    alignItems: "center",
-    height: 48,
-    borderRadius: 24,
-    borderWidth: 1,
-    borderColor: "#2f343d",
-  },
-  secondaryText: { color: "#e9eef7", fontWeight: "600", fontSize: 15 },
+  secondaryText: { color: "#fffaf1", fontWeight: "600", fontSize: 15 },
   cancel: { alignItems: "center", padding: 10 },
-  cancelText: { color: "#a9b0c1", fontWeight: "600" },
+  cancelText: { color: "#d3cbc1", fontWeight: "600" },
   scanner: { flex: 1, backgroundColor: "#000" },
   scanFoot: {
     position: "absolute",
@@ -221,5 +255,5 @@ const s = StyleSheet.create({
     gap: 14,
     backgroundColor: "#000000b3",
   },
-  scanHint: { color: "#e9eef7", textAlign: "center", lineHeight: 21 },
+  scanHint: { color: "#fffaf1", textAlign: "center", lineHeight: 21 },
 });

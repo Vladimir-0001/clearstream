@@ -20,6 +20,8 @@ from app.storage import VolumeUsage
 from tests.conftest import FakeQbit
 from tests.test_accounts import create, member
 
+pytestmark = pytest.mark.usefixtures("fixture_account_cost")
+
 SITA = "f" * 40  # finishes into the fixture library's Films/Sita Sings the Blues
 OTHER = "c3" * 20
 

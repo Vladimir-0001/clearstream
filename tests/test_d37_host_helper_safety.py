@@ -91,9 +91,9 @@ def test_m1_the_health_page_offers_no_vpn_button_when_the_helper_has_them_off() 
             "fixes_off": ["restart-engine", "restart-downloads", "restart-vpn", "apply-vpn"]}
     rows = {r["id"]: r for r in hosthealth.parts(snap, {"connection_status": "connected"}, None, [], 0)}
     assert rows["downloads"]["state"] == "broken" and rows["downloads"]["fix"] is None
-    assert rows["downloads"]["words"].endswith(" If it stays like this, restart the server computer. To let Clearstream"
+    assert rows["downloads"]["words"].endswith(" If it stays like this, restart the server computer. To let Static"
                                                " restart it for you, run deployment/host-helper/install.sh"
-                                               " --vpn-fixes=yes in Clearstream’s folder on the server.")
+                                               " --vpn-fixes=yes in Static’s folder on the server.")
     assert "Restarting the VPN" not in rows["finding"]["words"]
     assert rows["app"]["fix"] == "restart-app"  # the rest as before
     on = {r["id"]: r for r in hosthealth.parts({**snap, "fixes_off": []}, {"connection_status": "connected"}, None,

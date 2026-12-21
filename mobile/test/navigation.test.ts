@@ -1,3 +1,4 @@
+import { selectedTab, serversPillVisible } from "../src/tabs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -54,7 +55,14 @@ function page(url = ORIGIN + "/#/home", bridge = BRIDGE) {
 }
 test("native destinations correspond to existing site navigation", () => {
   for (const route of ROUTES)
-    assert.ok(fixture.includes(`href="#/${route}"`), route);
+    assert.ok(
+      fixture.includes(
+        route === "search" || route === "link"
+          ? `id="view-${route}"`
+          : `href="#/${route}"`,
+      ),
+      route,
+    );
 });
 test("only exact HTTPS origin is internal; external HTTPS requires separate confirmation", () => {
   assert.equal(navigationPolicy(ORIGIN + "/#/library", ORIGIN), "internal");
@@ -972,4 +980,53 @@ test("blank-WebView ping watchdog arms only for root app pages or blank document
   ])
     assert.equal(canWatchdogPing(skip, ORIGIN), false, skip);
   assert.throws(() => canWatchdogPing(ORIGIN + "/", "bad" as never));
+});
+
+test("Search and Link a TV have no selected tab, like the web", () => {
+  for (const hash of ["#/search?q=Moon", "#/link", "#link?code=1234"]) {
+    const { dom, messages } = page(ORIGIN + "/" + hash);
+    const state = parseState(messages.at(-1)!, ORIGIN + "/", ORIGIN)!;
+    assert.equal(selectedTab(state.route), -1, hash);
+    assert.equal(state.route, hash.includes("search") ? "search" : "link");
+    dom.window.close();
+  }
+});
+
+test("remembered Home is inert until the session answers, including queued tab taps", async () => {
+  const { dom, w, messages } = page();
+  const state = () => parseState(messages.at(-1)!, ORIGIN + "/", ORIGIN)!;
+  const bar = w.document.getElementById("appbar")!;
+  bar.hidden = false;
+  bar.setAttribute("inert", "");
+  await Promise.resolve();
+  assert.equal(state().authenticated, false);
+  w.eval(routeScript("movies", ORIGIN));
+  assert.equal(w.location.hash, "#/home");
+  bar.removeAttribute("inert");
+  await Promise.resolve();
+  assert.equal(state().authenticated, true);
+  w.eval(routeScript("movies", ORIGIN));
+  assert.equal(w.location.hash, "#/movies");
+  dom.window.close();
+});
+
+test("Servers is reachable when the site loads but the session check stalls", async () => {
+  const { dom, w, messages } = page();
+  const visible = () =>
+    serversPillVisible(parseState(messages.at(-1)!, ORIGIN + "/", ORIGIN)!, {
+      keyboard: false,
+      immersive: false,
+      error: false,
+      loading: false,
+    });
+  assert.equal(visible(), false);
+  const note = w.document.createElement("div");
+  note.className = "reach-note";
+  w.document.body.append(note);
+  await Promise.resolve();
+  assert.equal(visible(), true);
+  note.remove();
+  await Promise.resolve();
+  assert.equal(visible(), false);
+  dom.window.close();
 });

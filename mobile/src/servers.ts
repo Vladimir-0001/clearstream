@@ -70,6 +70,13 @@ export function loadServers(
 ): ServerList {
   try {
     const saved = JSON.parse(store.read() ?? "null");
+    // Only the explicit last-removal record should suppress presets on a fresh launch.
+    if (
+      Array.isArray(saved?.servers) &&
+      !saved.servers.length &&
+      saved.current === null
+    )
+      return { servers: [], current: null };
     const servers = sanitize(saved?.servers);
     if (servers.length) {
       const current = servers.some((s) => s.origin === saved.current)
@@ -122,12 +129,13 @@ export function serverBadge(list: ServerList): string | null {
 // by its page's <title>. A redirect (http to https) gives the address it ended at.
 export type Check =
   | { ok: true; origin: Origin }
-  | { ok: false; problem: "unreachable" | "not-clearstream" };
+  | { ok: false; problem: "unreachable" | "busy" | "not-clearstream" };
 export const PROBLEM_WORDS = {
   invalid:
     "That doesn’t look like an address. Try one like https://clearstream.example.com.",
-  unreachable: "Can’t reach that address — is Tailscale on?",
-  "not-clearstream": "That’s not a Clearstream server.",
+  unreachable: "Can’t reach that address. Check your connection and try again.",
+  busy: "Can’t connect right now. Try again in a moment.",
+  "not-clearstream": "That’s not a Static server.",
 } as const;
 type Fetch = (
   url: string,
@@ -142,20 +150,21 @@ export async function checkServer(
   origin: Origin,
   fetchFn: Fetch,
   timeoutMs = 8000,
+  abort = new AbortController(),
 ): Promise<Check> {
+  // One deadline for the hello and the optional legacy page check.
+  const timer = setTimeout(() => abort.abort(), timeoutMs);
   const ask = async (path: string) => {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), timeoutMs);
-    try {
-      const res = await fetchFn(origin + path, { signal: abort.signal });
-      return { res, body: await res.text() };
-    } finally {
-      clearTimeout(timer);
-    }
+    const res = await fetchFn(origin + path, { signal: abort.signal });
+    const body = res.ok ? await res.text() : "";
+    if (abort.signal.aborted) throw new Error("Connection check cancelled");
+    return { res, body };
   };
+  const unavailable = (status: number) => status === 429 || status >= 500;
   const landed = (url: string) => normalizeAddress(url) ?? origin;
   try {
     const hello = await ask("/api/app/hello");
+    if (unavailable(hello.res.status)) return { ok: false, problem: "busy" };
     if (hello.res.ok) {
       try {
         if (JSON.parse(hello.body)?.app === "clearstream")
@@ -168,11 +177,14 @@ export async function checkServer(
     if (hello.res.status !== 404)
       return { ok: false, problem: "not-clearstream" };
     const page = await ask("/");
-    return page.res.ok && /<title>\s*Clearstream\s*<\/title>/i.test(page.body)
+    if (unavailable(page.res.status)) return { ok: false, problem: "busy" };
+    return page.res.ok && /<title>\s*(?:Static|Clearstream)\s*<\/title>/i.test(page.body)
       ? { ok: true, origin: landed(page.res.url) }
       : { ok: false, problem: "not-clearstream" };
   } catch {
     return { ok: false, problem: "unreachable" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

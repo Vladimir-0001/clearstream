@@ -3,6 +3,7 @@
     python -m app.cli hash-password            # prompt for a password, print an scrypt hash
     python -m app.cli healthcheck              # exit 0 if /healthz answers (used by Docker)
     python -m app.cli validate-sources [FILE]  # validate source configs; exit 1 if any are rejected
+    python -m app.cli qbit-exclude-junk        # make qBittorrent skip *.exe/*.scr/*.bat/*.lnk/*.msi (keeps its list)
 """
 
 from __future__ import annotations
@@ -59,10 +60,53 @@ def _validate_sources(files: list[str]) -> int:
     return 1 if report.rejected or missing else 0
 
 
+async def exclude_junk(client) -> dict[str, object]:
+    """Merge ``JUNK_FILE_NAMES`` into qBittorrent's excluded file names and turn the list on, keeping every entry
+    already there. Writes only when something is missing, so a second run changes nothing (docs/SECURITY.md
+    "Junk files")."""
+    from app.volumes_init import JUNK_FILE_NAMES, merge_excluded_names
+
+    prefs = await client.preferences()
+    before = str(prefs.get("excluded_file_names") or "")
+    names = merge_excluded_names(before)
+    changes: dict[str, object] = {}
+    if names != "\n".join(line.strip() for line in before.replace("\r", "").split("\n") if line.strip()):
+        changes["excluded_file_names"] = names
+    if prefs.get("excluded_file_names_enabled") is not True:
+        changes["excluded_file_names_enabled"] = True
+    if changes:
+        await client.set_preferences(changes)
+    return {"changed": sorted(changes), "excluded_file_names": names.split("\n"), "junk": list(JUNK_FILE_NAMES)}
+
+
+def _qbit_exclude_junk() -> int:
+    import asyncio
+
+    from app.config import Settings
+    from app.qbit import QbitClient
+
+    settings = Settings()
+    client = QbitClient(settings.qbit_url, settings.qbit_username, settings.qbit_password.get_secret_value(),
+                        timeout=settings.qbit_timeout_seconds, readonly=settings.qbit_readonly)
+
+    async def run() -> dict[str, object]:
+        try:
+            return await exclude_junk(client)
+        finally:
+            await client.aclose()
+
+    try:
+        print(json.dumps(asyncio.run(run()), indent=2))
+    except Exception as exc:  # noqa: BLE001 - one line for the person running it, never a traceback with settings
+        print(f"qBittorrent could not be changed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["validate-sources"]:
         return _validate_sources(argv[1:])
-    commands = {"hash-password": _hash_password, "healthcheck": _healthcheck}
+    commands = {"hash-password": _hash_password, "healthcheck": _healthcheck, "qbit-exclude-junk": _qbit_exclude_junk}
     if len(argv) != 1 or argv[0] not in commands:
         print(__doc__, file=sys.stderr)
         return 2

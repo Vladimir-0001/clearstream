@@ -13,7 +13,8 @@ from app.main import STATIC_DIR
 
 # #394: the first-run guide too; day 37: Settings' page (system.js), which now imports Connectors, and Get missing
 # episodes' dialog (completion.js)
-LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js", "system.js", "completion.js")
+LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js", "system.js", "completion.js",
+        "episodes.js", "player-stats.js")
 IMPORTER = {"connectors.js": "system.js"}
 
 

@@ -16,21 +16,25 @@ import pytest
 
 from tests.test_d30_host_helper import TOKEN, Clock, FakeRunner, ask, helper
 
-SLOW = 1.5  # seconds each slow command takes here
-AT_ONCE_MS = round(SLOW * 1000 / 2)  # a status "at once": under half of one slow command (timing lint: whole ms)
+AT_ONCE_MS = 750  # unchanged response budget, independent of the fake host's speed
 
 
 class SlowRunner(FakeRunner):
-    """The fake host, with the two slow readings as slow as the threads that ran them are recorded."""
+    """Keep background readings pending until the test has checked the foreground response."""
 
     def __init__(self) -> None:
         super().__init__()
         self.slow_on: list[str] = []
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.caller = threading.current_thread()
 
     def run(self, argv: list[str], timeout: float = 60.0) -> tuple[int, str]:
         if argv[:3] == ["docker", "system", "df"] or argv[:3] == ["docker", "image", "ls"]:
             self.slow_on.append(threading.current_thread().name)
-            time.sleep(SLOW)
+            if threading.current_thread() is not self.caller:
+                self.started.set()
+                assert self.release.wait(30), "background reading never released"
         return super().run(argv, timeout)
 
 
@@ -44,18 +48,24 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(helper, "KEEP_DIR", tmp_path / "keep-images.d")
     runner, clock = SlowRunner(), Clock()
     host = helper.Host(runner, helper.Store(tmp_path / "state"), clock=clock.wall, monotonic=clock.monotonic)
-    yield host, runner, clock
-    if (slow := host._slow_thread) is not None:
-        slow.join(30)
+    try:
+        yield host, runner, clock
+    finally:
+        _settle(host)
 
 
 def _settle(host: Any) -> None:
-    if (slow := host._slow_thread) is not None:
+    slow = host._slow_thread
+    host.runner.release.set()
+    if slow is not None:
         slow.join(30)
+        assert not slow.is_alive()
+    host.runner.started.clear()
+    host.runner.release.clear()
 
 
 def test_the_first_status_after_start_answers_at_once(setup: Any) -> None:
-    """Fails before: the first status ran `docker system df -v` and the dry run's image list itself (3 s here)."""
+    """Fails before: the first status ran `docker system df -v` and the dry run's image list on the caller."""
     host, runner, clock = setup
     started = time.monotonic()
     snap = ask(helper.Helper(host, TOKEN, background=False), "status")["snapshot"]
@@ -71,6 +81,7 @@ def test_the_first_status_after_start_answers_at_once(setup: Any) -> None:
     snap = ask(helper.Helper(host, TOKEN, background=False), "status")["snapshot"]
     assert round((time.monotonic() - started) * 1000) < AT_ONCE_MS
     assert snap["disk"]["build_cache"] == 2_152_000_000 and isinstance(snap["cleanup"], dict)
+    assert set(runner.slow_on) == {"slow-readings"}
 
 
 def test_an_expired_reading_is_answered_as_last_saved_and_measured_again_behind(setup: Any) -> None:
@@ -85,15 +96,19 @@ def test_an_expired_reading_is_answered_as_last_saved_and_measured_again_behind(
     assert round((time.monotonic() - started) * 1000) < AT_ONCE_MS
     assert snap["disk"]["build_cache"] == 2_152_000_000 and isinstance(snap["cleanup"], dict)  # as last saved
     _settle(host)
-    assert len(runner.slow_on) > first  # and measured again, behind
+    assert len(runner.slow_on) > first and set(runner.slow_on[first:]) == {"slow-readings"}
 
 
 def test_one_background_reading_at_a_time(setup: Any) -> None:
     host, runner, _ = setup
-    for _ in range(5):
+    host.refresh_slow_later()
+    assert runner.started.wait(30)
+    active = host._slow_thread
+    for _ in range(4):
         host.refresh_slow_later()
+        assert host._slow_thread is active
     _settle(host)
-    assert runner.slow_on.count("slow-readings") <= 3  # one pass: df (build cache), image ls, df at most once more
+    assert 1 <= runner.slow_on.count("slow-readings") <= 3  # one pass: df (build cache), image ls, df at most once more
 
 
 def test_check_again_still_measures_everything(setup: Any) -> None:
@@ -143,33 +158,14 @@ def test_r3_a_figure_too_old_is_measuring(setup: Any) -> None:
     assert ask(helper.Helper(host, TOKEN, background=False), "status")["snapshot"]["cleanup"] == {"measuring": True}
 
 
-class GateRunner(FakeRunner):
-    """The first `docker system df` waits until the test lets it go (no sleeps: an event)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.started, self.release = threading.Event(), threading.Event()
-
-    def run(self, argv: list[str], timeout: float = 60.0) -> tuple[int, str]:
-        if argv[:3] == ["docker", "system", "df"] and not self.started.is_set():
-            self.started.set()
-            assert self.release.wait(30)
-        return super().run(argv, timeout)
-
-
-def test_r3_a_background_reading_from_before_a_prune_is_not_saved(setup: Any, tmp_path: Path) -> None:
+def test_r3_a_background_reading_from_before_a_prune_is_not_saved(setup: Any) -> None:
     """#547 review Minor 2. Fails before: a background pass that began before a prune (or a Clean up press) saved its
     reading after it, so Health advertised build cache and bytes already freed."""
-    _, _, clock = setup
-    runner = GateRunner()
-    host = helper.Host(runner, helper.Store(tmp_path / "state2"), clock=clock.wall, monotonic=clock.monotonic)
+    host, runner, _ = setup
     host.refresh_slow_later()
-    try:
-        assert runner.started.wait(30)
-        host.forget_build_cache()  # the prune, while the background pass is measuring
-    finally:
-        runner.release.set()
-        _settle(host)
+    assert runner.started.wait(30)
+    host.forget_build_cache()  # the prune, while the background pass is measuring
+    _settle(host)
     assert host.store.read("disk.json") == {} and host.store.read("cleanup.json") == {}
     host.refresh_slow_later()  # the next pass, after the prune, saves as usual
     _settle(host)

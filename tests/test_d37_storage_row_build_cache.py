@@ -74,14 +74,14 @@ def test_b_the_system_disk_under_its_line_still_offers_clean_up() -> None:
     volumes = [_vol("downloads", 1900, 900), _vol("data", 230, 20.0)]
     row = hosthealth._storage(_snap(20.0), volumes, 5 * GB)
     assert (row["state"], row["fix"], row["frees"]) == ("look", "clean-up", int(2.3 * GB))
-    assert row["words"] == "The disk with Clearstream’s database is getting full: 20 GB free."
+    assert row["words"] == "The disk with Static’s database is getting full: 20 GB free."
 
 
 def test_b_almost_full_names_the_drive_with_the_fewest_bytes() -> None:
     volumes = [_vol("downloads", 1900, 3.0), _vol("data", 230, 2.5)]
     row = hosthealth._storage(None, volumes, 5 * GB)
     assert row["state"] == "broken"
-    assert row["words"].startswith("The downloads drive (3.0 GB free) and the disk with Clearstream’s database (2.5 GB "
+    assert row["words"].startswith("The downloads drive (3.0 GB free) and the disk with Static’s database (2.5 GB "
                                    "free) are both almost full.")  # day 37 B: both named
     assert row["fix"] is None  # no helper reading: nothing to offer
 

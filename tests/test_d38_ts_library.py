@@ -85,6 +85,7 @@ def test_a_downloading_ts_film_gets_a_stream_so_play_has_its_need(authed, monkey
         return pf if p == path else None
 
     async def opening(_state: Any, _pf: Any, _speed: Any = None, **_kw: Any) -> dict[str, Any]:
+        assert _kw["full_cache"] is True
         return {"ready": False, "head_fraction": 0.5, "need_bytes": 25 << 20, "opening": 40, "held": False}
 
     monkeypatch.setattr(state.qbit, "files", files)

@@ -217,3 +217,24 @@ test("the next episode: Up next 25 s before the end, then it plays on its own af
   assert.match(t.sessions.at(-1).query, /^start=0\.00/);
   assert.equal(t.subtitle(), "S1 E2");
 });
+
+test("a pending first playlist retries the same event session", async () => {
+  const t = await tv({ library: [film(1)], playlist: (_, i) => ({ status: i ? 200 : 503 }) });
+  await t.open(1);
+  await t.answer();
+  await t.advance(1100);
+  assert.equal(t.sessions.length, 1);
+  assert.equal(t.asked(/index\.m3u8$/).length, 2);
+  assert.equal(t.client().source, "/api/media/hls/s0/index.m3u8");
+});
+
+test("Back during playlist buffering sends no further GET after DELETE", async () => {
+  const t = await tv({ library: [film(1)], playlist: () => ({ status: 503 }) });
+  await t.open(1);
+  await t.answer();
+  assert.equal(t.asked(/index\.m3u8$/).length, 1);
+  await t.key("back");
+  assert.equal(t.asked(/^\/api\/media\/hls\/s0$/).filter(r => r.method === "DELETE").length, 1);
+  await t.advance(1100);
+  assert.equal(t.asked(/index\.m3u8$/).length, 1);
+});

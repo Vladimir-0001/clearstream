@@ -68,7 +68,7 @@ RIGHTS = RightsProvenance(
     license_url="https://opensource.org/licenses",
     statement=CAVEAT,
     evidence_url="https://www.debian.org/social_contract#guidelines",
-    reviewed_by="Clearstream maintainers (bundled default)",
+    reviewed_by="Static maintainers (bundled default)",
     reviewed_on=date(2026, 9, 30),
 )
 

@@ -83,9 +83,9 @@ test('R1. guard: the start-stall clock (fedAt) and the watchdog\'s "delivered" c
 
 // Episode S1 E3 of Mr Halfway (30 min), playing from 0:00. `status(n)`: /display's next_status at its n-th ask.
 // `library`: a show the catalog doesn't know (Next comes from its files: E3 and E5 on the NAS, E4 downloading).
-async function episode({ status = () => undefined, library = false } = {}) {
+async function episode({ status = () => undefined, library = false, saved = null, vttStatus } = {}) {
   const played = [], opened = [];
-  const t = harness.player({ position: 0, info: { mode: 'remux', duration: 1800 }, nas: harness.fakeNas({ others: [] }), context: {
+  const t = harness.player({ saved, position: 0, info: { mode: 'remux', duration: 1800 }, nas: harness.fakeNas({ others: [] }), context: {
     nextEpisodeAfter: () => ({ season: 1, episode: 4, title: 'Four', released: '2018-04-01' }), epShort: (s, e) => `S${s} E${e}`,
     sheetFor: () => ({ avail: {} }), refreshAvailability: async () => {}, localFor: () => ({ media: { id: 4 } }), downloadFor: () => null,
     pressPlay: async (...a) => { played.push(a); },
@@ -94,8 +94,16 @@ async function episode({ status = () => undefined, library = false } = {}) {
       { media: { id: 5, rel_path: 'Mr Halfway/S01E05.mkv' }, season: 1, episodes: [5] }] }] }) } });
   vm.runInContext(harness.between('const UP_NEXT_SECONDS', 'function nextEpisodeAfter('), t.ctx); // the card's timing
   t.displayAsks = 0;
-  const api = t.ctx.api;
+  const api = t.ctx.api, fetch = t.ctx.fetch;
+  t.vttRequests = 0;
+  t.ctx.fetch = async (url, opts) => {
+    if (!vttStatus || !String(url).includes('/e0.vtt')) return fetch(url, opts);
+    t.vttRequests++;
+    return { ok: vttStatus === 200, status: vttStatus, headers: { get: () => null },
+      json: async () => ({ detail: 'Track unavailable' }), text: async () => 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nLine\n' };
+  };
   t.ctx.api = (url, opts) => {
+    if (vttStatus && url.endsWith('/subtitles')) return Promise.resolve([{ id: 'e0', label: 'English', language: 'en' }]);
     if (!url.endsWith('/display')) return api(url, opts);
     t.displayAsks += 1;
     return Promise.resolve({ title: 'Mr Halfway', subtitle: 'S1 · E3 · Three', kind: 'series', title_id: library ? null : 'tt7', season: 1,
@@ -189,6 +197,16 @@ test('N2. a show the catalog doesn\'t know: E4 downloading is said, never E5 off
   // Day 15 review (item 1): playable now (media_id 4), so the end opens S1 E4's file, never S1 E5.
   assert.deepEqual(t.opened.map((a) => a[0].id), [4], 'before day 15: the end opened S1 E5 by itself');
 });
+
+for (const library of [false, true]) {
+  test('server Off follows Next through ' + (library ? 'the local file' : 'the catalog'), async () => {
+    const saved = { position: 0, duration: 1800, updated_at: 0, tracks: { subtitle: 'off' } };
+    const t = await episode({ saved, library, status: () => library ? downloading() : ready });
+    await t.credits();
+    await t.toEnd();
+    assert.equal(library ? t.opened[0][3].subsOff : t.played[0][6], true);
+  });
+}
 
 // ---------- L3: "S1 E3" labels
 
@@ -408,3 +426,17 @@ test('G4. guards: a hang while the film plays from its buffer says nothing; at 1
   for (let s = 0; s < 12; s++) await t.advance(1000);
   assert.equal(t.note(), 'The film stopped arriving here. Trying again…', 'the 15 s rule takes over, as before');
 });
+
+for (const library of [true, false]) {
+  for (const vttStatus of [200, 503]) {
+    test('a manual subtitle request never implies Off on Next, library ' + library + ', VTT ' + vttStatus, async () => {
+      const t = await episode({ library, vttStatus, status: () => library ? downloading() : ready });
+      t.elements.find(el => el._value?.id === 'e0').emit('click');
+      await t.flush();
+      assert.equal(t.vttRequests, 1);
+      await t.credits();
+      await t.toEnd();
+      assert.equal(library ? t.opened[0][3].subsOff : t.played[0][6], false);
+    });
+  }
+}

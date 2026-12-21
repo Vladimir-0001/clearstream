@@ -17,7 +17,7 @@ test('server failures never show status codes or exception names', () => {
   assert.equal(friendlyError(500, 'Internal Server Error'), 'The server had a problem. Try again.');
   assert.equal(friendlyError(503, 'qBittorrent is unavailable. Check that the container is running.'), 'The server had a problem. Try again.');
   assert.equal(friendlyError(502, 'Could not fetch torrent: ConnectError'), 'The server had a problem. Try again.');
-  assert.equal(friendlyError(0, null), 'Can’t reach Clearstream. Check your connection.');
+  assert.equal(friendlyError(0, null), 'Can’t reach Static. Check your connection.');
   assert.equal(friendlyError(418, undefined), 'Something went wrong. Try again.');
 });
 test('session, access and rate limits read the same everywhere', () => {

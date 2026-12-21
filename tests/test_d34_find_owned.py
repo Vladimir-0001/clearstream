@@ -11,9 +11,12 @@ A fake Cinemeta and a fake qBittorrent; nothing is downloaded."""
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from app import freefilms
 from tests.test_accounts import create, member
+
+pytestmark = pytest.mark.usefixtures("fixture_account_cost")
 
 SINTEL = {"id": "tt1727587", "name": "Sintel", "year": "2010", "releaseInfo": "2010",
           "poster": "https://images.metahub.space/poster/small/tt1727587/img",

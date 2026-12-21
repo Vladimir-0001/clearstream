@@ -33,6 +33,14 @@ async def wait_until(p, fn, timeout_s: float, every_s: float = 0.5):
     return None
 
 
+def title_key(label: str) -> str:
+    """Play becomes Resume after progress is saved. Keep the episode number."""
+    pickup = re.fullmatch(r"Continue (.+) here, from .+", label, re.I)
+    if pickup:
+        return pickup[1].casefold()
+    return re.sub(PLAY_RX, "", label, flags=re.I).strip().casefold() or label.casefold()
+
+
 async def open_player(p, timeout_s: float = 25.0, tries: int = 5) -> bool:
     """Play something, as a person would: the first Play or Resume button on Home (then Library, then Movies) that has
     not already failed; if that film cannot be played, close it (a finding, once per film) and try the next one. True
@@ -50,19 +58,19 @@ async def open_player(p, timeout_s: float = 25.0, tries: int = 5) -> bool:
             await p.goto(page)
             n = await wait_until(p, btns.count, 8) or 0
             for k in range(n):
-                lab = ((await btns.nth(k).get_attribute("aria-label")) or (await btns.nth(k).inner_text()))[:60]
-                if lab not in broken:
+                lab = await btns.nth(k).get_attribute("aria-label") or await btns.nth(k).inner_text()
+                if title_key(lab) not in broken:
                     pick, label = btns.nth(k), lab
                     break
             if pick is not None:
                 break
         if pick is None:
             break
-        if not await p.tap(pick, f"Play: {label}"):
+        if not await p.tap(pick, f"Play: {label[:80]}"):
             continue  # not pressable just now (still drawing, or covered): not the film's fault
         if not await wait_until(p, p.player_open, timeout_s):
-            broken.add(label)
-            p.finding("P2", f"pressed Play on {label!r} and no player opened in {timeout_s:.0f} s",
+            broken.add(title_key(label))
+            p.finding("P2", f"pressed Play on {label[:80]!r} and no player opened in {timeout_s:.0f} s",
                       seen=(await p.text())[:160])
             await p.shot("no-player-opened")
             continue
@@ -70,8 +78,8 @@ async def open_player(p, timeout_s: float = 25.0, tries: int = 5) -> bool:
             p.state["good"] = (where, label)  # a film known to play, for sessions that need to press it again
             return True
         err = (await p.text(PLAYER))[:160]
-        broken.add(label)
-        p.finding("P2", f"{label!r} would not play", seen=err)
+        broken.add(title_key(label))
+        p.finding("P2", f"{label[:80]!r} would not play", seen=err)
         p.read(err, "the player's error")
         await p.shot("would-not-play")
         await close_player(p)
@@ -85,12 +93,19 @@ async def wait_playing(p, timeout_s: float | None = None, quiet: bool = False) -
     limit = timeout_s or max(10.0, p.persona.patience_s)
     t0 = time.time()
 
+    previous = None
+
     async def moving():
+        nonlocal previous
         v = await p.vstate()
         if v and v["error"]:
             return {"failed": v}
         if v and v["rs"] >= 3 and not v["paused"] and v["w"] and v["t"] > 0.3:
-            return v
+            if previous is not None and v["t"] > previous:
+                return v
+            previous = v["t"]
+        else:
+            previous = None
         err = p.page.locator(f"{PLAYER} .player-error")
         if await err.count() and await err.first.is_visible() and (await err.first.inner_text()).strip():
             return {"failed": {"text": (await err.first.inner_text())[:200]}}
@@ -155,9 +170,10 @@ async def watch(p, minutes: float = 10) -> None:
     total = secs(p, minutes * 60, 4)
     every = max(2.0, 20 * p.scale)
     last = await p.vstate()
-    stalled_s = worst_stall = 0.0
+    stalled_s = 0.0
     dropped_bad = False
     end = time.time() + total
+    replacements = 0
     await p.shot("watch-start")
     while time.time() < end:
         await asyncio.sleep(every)
@@ -175,13 +191,27 @@ async def watch(p, minutes: float = 10) -> None:
             p.finding("P1", f"the film jumped back from {last['t']} s to {v['t']} s by itself")
         if not v["paused"] and v["t"] - last["t"] < every * 0.3 and not v["ended"]:
             stalled_s += every
-            worst_stall = max(worst_stall, stalled_s)
         else:
             stalled_s = 0.0
         if stalled_s >= 2 * every and stalled_s - every < 2 * every:
             p.finding("P1" if stalled_s >= 60 else "P2", f"the picture has not moved for ~{int(stalled_s)} s",
                       state=v)
             await p.shot("watch-stalled")
+        if stalled_s >= 3 * every:
+            # Record the stall first. Spend the rest of the sitting on another title.
+            _, label = p.state.pop("good")
+            p.state["broken"].add(title_key(label))
+            p.state.pop("last_t", None)
+            await close_player(p)
+            if replacements >= 2 or end - time.time() < every:
+                return
+            replacements += 1
+            if not await open_player(p):
+                return
+            last = await p.vstate()
+            stalled_s = 0.0
+            dropped_bad = False
+            continue
         if v["total"] and v["dropped"] is not None and v["total"] > 300 and v["dropped"] / v["total"] > 0.05 \
                 and not dropped_bad:
             dropped_bad = True
@@ -319,8 +349,12 @@ async def episode_end(p) -> None:
 async def continue_watching(p) -> None:
     """Come back later: Home's Continue watching should resume where this person stopped."""
     await p.goto("/")
-    row = p.page.locator("section, div").filter(has_text=re.compile("Continue watching", re.I)).locator(
-        ".card:not(.is-skeleton)")
+    # The first item can be a single surface with a separate Resume button and no shelf heading.
+    row = p.page.locator(
+        "#home-hero.is-pickup .pickup-go:visible, "
+        "#continue-shelf:not([inert]) .continuity-play:visible, "
+        "#continue-shelf:not([inert]) button.card:not(.is-skeleton, .card-next-up):visible"
+    )
     if not await wait_until(p, row.count, secs(p, 12, 4)):
         # The server lists a film in Continue watching after 120 s of watching (app/routers/playback.py).
         long_enough = (p.state.get("last_t") or 0) > 125
@@ -330,9 +364,21 @@ async def continue_watching(p) -> None:
         await p.shot("no-continue-row")
         return
     await p.shot("continue-row")
-    await p.tap(row.first, "the first Continue watching card")
+    resume = None
+    for i in range(await row.count()):
+        candidate = row.nth(i)
+        label = await candidate.get_attribute("aria-label") or await candidate.inner_text()
+        if title_key(label) not in p.state.get("broken", set()):
+            resume = candidate
+            break
+    if resume is None:
+        p.finding("note", "only previously failed titles were available to resume")
+        return
+    if not await p.tap(resume, "the first Continue watching card"):
+        p.finding("P2", "the Continue watching action was covered")
+        return
     if not await p.player_open():
-        btn = p.page.get_by_role("button", name=re.compile(PLAY_RX, re.I))
+        btn = p.page.locator("#title-dialog[open]").get_by_role("button", name=re.compile(PLAY_RX, re.I))
         if await btn.count():
             await p.tap(btn, "Resume")
     if not await wait_until(p, p.player_open, 20):
@@ -398,7 +444,7 @@ async def getplay_wait(p, minutes: float = 3, query: str | None = None) -> None:
     if not await p.page.locator("#title-dialog[open]").count():
         await search_like_a_parent(p, query or (p.rng.choice(personas.PUBLIC_DOMAIN_TITLES) if p.allow_download
                                                 else "cast away"))
-    btn = p.page.get_by_role("button", name=re.compile(r"get\s*&\s*play", re.I))
+    btn = p.page.get_by_role("button", name=re.compile(personas.GET_PLAY, re.I))
     if not await btn.count():
         p.finding("note", "the title sheet has no Get & play (the film is already in the library?)")
         return

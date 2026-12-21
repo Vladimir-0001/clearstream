@@ -87,7 +87,7 @@ const rule = (selector) => {
 
 test('C. U22-5/6/8: Devices rows wrap under the name, "Added by you" stays whole, a show tile drops its name', () => {
   assert.match(rule('.device-row'), /flex-wrap:\s*wrap/, 'before: the buttons ran off a phone\'s card');
-  assert.match(rule('.device-row > div'), /flex:\s*1 1 160px/, 'the name keeps room for "Clearstream app on iPhone"');
+  assert.match(rule('.device-row > div'), /flex:\s*1 1 160px/, 'the name keeps room for "Static app on iPhone"');
   assert.doesNotMatch(rule('.device-row strong'), /overflow-wrap:\s*anywhere/, 'before: "Clearstr/eam app"');
   assert.match(rule('.added-by'), /white-space:\s*nowrap/);
   // Day 32 (user team P2-5): the rule is gone because the span is: no card's missing poster prints the title a second time.

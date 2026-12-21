@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class PriorityIntentTests(unittest.TestCase):
@@ -44,7 +44,6 @@ class PriorityIntentTests(unittest.TestCase):
         self.entry = self.mod.Entry(self.old, "synthetic", 0, False, save_path=str(self.root))
         self.engine.entries = {"synthetic": self.entry}
         self.engine.lock = threading.RLock()
-        self.engine._resume_waiters = {}
         self.engine._stop, self.engine._stopping = threading.Event(), False  # (round 10: ``_readd`` reads both)
         self.engine._alerts_lock = threading.Lock()
         self.engine.cfg = NS(state=self.root, downloads=str(self.root))
@@ -140,8 +139,7 @@ class PriorityIntentTests(unittest.TestCase):
                 self.flags = (self.flags & ~(flags if mask is None else mask)) | flags
 
             def save_resume_data(self, flags=0):
-                if event := control.engine._resume_waiters.get("synthetic"):
-                    event.set()
+                control.entry.finish_save()
 
         return Handle()
 
@@ -170,6 +168,31 @@ class PriorityIntentTests(unittest.TestCase):
         self.entry.handle.complete()
         self.assertTrue(self.old.completed.is_set())
         self.assertTrue(self.entry.handle.completed.is_set())
+
+    def test_lost_write_does_not_let_an_ordinary_save_confirm_a_failed_flush(self):
+        e, entry, lt = self.engine, self.entry, self.mod.lt
+        for name in ("metadata_received", "save_resume_data", "save_resume_data_failed",
+                     "storage_moved", "storage_moved_failed", "torrent_finished"):
+            setattr(lt, name + "_alert", type(name, (), {"handle": entry.handle, "params": self.params()}))
+        entry.handle.save_resume_data = Mock()
+        lt.write_resume_data_buf = Mock(return_value=b"ok")
+        ok, fail = lt.save_resume_data_alert, lt.save_resume_data_failed_alert
+        e.ses.pop_alerts = Mock(side_effect=[[ok(), ok()], [fail()], [ok()]])
+        fault = OSError("transient write error")
+        e._write_whole = Mock(side_effect=[fault, None, None])
+        for _ in range(2):
+            e._save_resume("synthetic", entry)
+        with self.assertRaises(OSError) as caught:
+            e._pump()
+        self.assertIs(caught.exception, fault)
+        waiter = e._request_flush("synthetic", entry)
+        e._pump()
+        after_failure = waiter.is_set(), getattr(waiter, "failed", False)
+        e._save_resume("synthetic", entry)
+        e._pump()
+        after_periodic = waiter.is_set(), getattr(waiter, "failed", False)
+        self.assertEqual((after_failure, after_periodic), ((True, True), (True, True)))
+        self.assertFalse(entry.saves)
 
     def test_pending_intent_survives_normal_swap_after_old_completion_is_delayed(self):
         self.before_swap = self.member

@@ -73,7 +73,7 @@ class Day12AppsTest {
         assertEquals("Watch again", EndCard.playLabel(end))
         assertEquals("Play", EndCard.playLabel(end.copy(atEnd = false)))
         assertEquals("Pause", EndCard.playLabel(end.copy(atEnd = false, playing = true)))
-        assertFalse("an error card has the place", EndCard.shows(end.copy(error = "Can't reach your Clearstream server.")))
+        assertFalse("an error card has the place", EndCard.shows(end.copy(error = "Can't reach your Static server.")))
         assertFalse("a stream that stopped short is no end", EndCard.shows(end.copy(atEnd = false)))
         assertTrue("still ended", EndCard.still(atEnd = true, playbackEnded = true))
         assertFalse("a seek or Replay left the ended state", EndCard.still(atEnd = true, playbackEnded = false))

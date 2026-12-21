@@ -186,7 +186,7 @@ def _plain(value: str, limit: int = 256) -> str:
 
 
 def _addresses(value: str) -> str:
-    """WireGuard addresses, IPv4 only (Clearstream's gluetun runs with IPv6 off): "10.99.1.2/32"."""
+    """WireGuard addresses, IPv4 only (Clearstream's gluetun runs with IPv6 off): "10.99.0.11/32"."""
     kept = []
     for part in _plain(value).replace(" ", "").split(","):
         if not part:
@@ -194,11 +194,11 @@ def _addresses(value: str) -> str:
         try:
             net = ipaddress.ip_interface(part if "/" in part else f"{part}/32")
         except ValueError:
-            raise Invalid("The WireGuard address should look like 10.99.1.2/32.") from None
+            raise Invalid("The WireGuard address should look like 10.99.0.11/32.") from None
         if net.version == 4:
             kept.append(str(net))
     if not kept:
-        raise Invalid("The WireGuard address needs an IPv4 address, like 10.99.1.2/32.")
+        raise Invalid("The WireGuard address needs an IPv4 address, like 10.99.0.11/32.")
     return ",".join(kept)
 
 
@@ -708,12 +708,12 @@ def cloudflare_card(files: Access, st: dict[str, Any], own: dict[str, Any] | Non
     unit_up = tunnel.get("active") == "active"
     outside = None
     if unit_up and tunnel.get("connections"):
-        outside = "Connected (set up outside Clearstream)."
+        outside = "Connected (set up outside Static)."
     elif door:
-        outside = f"Connected (set up outside Clearstream). Last visit {_ago(door[0], now)}."
+        outside = f"Connected (set up outside Static). Last visit {_ago(door[0], now)}."
     links = f" {own['connections']} links to Cloudflare." if own and own.get("connections") else ""
     return door_card("cloudflare", "tunnel", files, st, own, outside,
-                     "Set up outside Clearstream, but not linked to Cloudflare right now."
+                     "Set up outside Static, but not linked to Cloudflare right now."
                      if unit_up and not tunnel.get("connections") else None,
                      f"https://{door[1]}" if door else "", snap is not None, now, "Connected." + links,
                      "The tunnel isn’t linked to Cloudflare. Check the token, or that this server reaches the "
@@ -736,8 +736,8 @@ def tailscale_card(files: Access, st: dict[str, Any], own: dict[str, Any] | None
     down = there and host.get("state") not in (None, "unknown", "Running")
     reach = "anyone with the link (Funnel)" if public else "your tailnet only"
     return door_card("tailscale", "Tailscale node", files, st, own,
-                     "Connected (set up outside Clearstream)." if there and not down else None,
-                     "Set up outside Clearstream, but this server is off the tailnet." if down else None,
+                     "Connected (set up outside Static)." if there and not down else None,
+                     "Set up outside Static, but this server is off the tailnet." if down else None,
                      address, snap is not None, now, f"Connected. Open to {reach}.",
                      "Not on your tailnet. The auth key may have expired: add a new one.",
                      extra=extra, key_set=files.has(TS_KEY), public=public)
@@ -822,7 +822,7 @@ def vpn_state(found: dict[str, Any], missing: bool, healthy: bool, managed: bool
     if managed:  # named as the helper reads the running gluetun, never from what was saved (re-review 3)
         name = provider_label(found)
         return _card("vpn", "connected", f"Connected through {name}." if name else "Connected.", **base)
-    return _card("vpn", "outside", "Connected (set up outside Clearstream)." + described(found), outside=True, **base)
+    return _card("vpn", "outside", "Connected (set up outside Static)." + described(found), outside=True, **base)
 
 
 def this_test(test: Any, candidate: dict[str, Any] | None, now: float,

@@ -95,6 +95,7 @@ data class PlayerState(
     val ended: Boolean = false,
     /** Day 12: at a real end of this load and still in the ended state ([EndCard]): the end card shows. */
     val atEnd: Boolean = false,
+    val confirmNext: Boolean = false,
     val greedy: Boolean = false,
     val mode: Mode = Mode.VOD,
     val cached: List<ClosedFloatingPointRange<Double>> = emptyList(),
@@ -161,10 +162,11 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     private var seekStored = false
     private var lastSaved = 0L
     private var recoveries = mutableListOf<Long>()
-    private var interacted = true
+    private var lastInputMs = 0L
+    private var unattended = 0
         set(value) {
             field = value
-            if (value) presses++ // D16b-1: a press since the hand-over makes a session stop a real one (Handover)
+            if (value == 0) presses++ // D16b-1: a press since the hand-over makes a session stop a real one (Handover)
         }
     private var presses = 0L
     // D16b-1 (Handover): when the app last set a new source (load), the presses then, and that source's first frame.
@@ -217,7 +219,12 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     private var backAt: Long? = null // day 10: when the app came back (elapsed realtime), for the leave's words
     private var finished = false // day 11: this load reached a real end (Replay.realEnd): leaving it is Replay
     private var nextAskedAt = 0L // D16-1: when the next episode's word was last asked (EndCard.asksAgain)
-    private var creditsAsked: Long? = null // day 19: the file whose credits were asked (EndCard.asksCredits)
+    // Native credits (docs/NATIVE-CREDITS.md): this viewing's asks for the credits (EndCard.asksCreditsNow).
+    private var creditsDone = false // a terminal answer came (EndCard.creditsTerminal): no more asks this viewing
+    private var creditsAsks = 0 // asks started this viewing (EndCard.CREDITS_MAX_ASKS)
+    private var creditsAskedAt: Long? = null // when the last ask started (elapsed realtime)
+    private var creditsJob: Job? = null // the ask on its way: one at a time
+    private var creditsViewing = 0 // play() moves it on: an answer for an earlier viewing is dropped
     private var nextJob: Job? = null // D19-2: the next episode's ask (playNext), asked again until it answers
     private var playOnJob: Job? = null // D19-7: Play after a pause, asking the server's point first (PlayOn)
     private var pausedAt: Long? = null // D19-7: when the film stopped playing (elapsed realtime); null: playing
@@ -482,7 +489,9 @@ class PlaybackController(private val context: Context, private val graph: Graph)
         stopInternal(save = true)
         if (handover) heldAt = SystemClock.elapsedRealtime() // Day 17: its notification stays until the next source is set
         pressedAt = SystemClock.elapsedRealtime()
-        interacted = request.autoplayed == 0
+        // Only a viewer-initiated open starts a new idle hour.
+        if (request.autoplayed == 0) lastInputMs = pressedAt
+        unattended = request.autoplayed
         force = false
         decoderRetried = null // day 13
         pacer.reset() // day 12
@@ -506,7 +515,13 @@ class PlaybackController(private val context: Context, private val graph: Graph)
         playOnSpot = null // day 14 review
         atEdge = false
         nextAskedAt = SystemClock.elapsedRealtime() // D16-1: start asks for the next episode (findNext)
-        creditsAsked = null // day 19: this viewing's state has no creditsAt yet
+        // Day 19 / native credits: this viewing's state has no creditsAt yet, and an older viewing's ask can't land in it.
+        creditsJob?.cancel()
+        creditsJob = null
+        creditsViewing++
+        creditsDone = false
+        creditsAsks = 0
+        creditsAskedAt = null
         _state.value = PlayerState(active = true, request = request, loading = true)
         loadJob = scope.launch {
             try {
@@ -873,8 +888,8 @@ class PlaybackController(private val context: Context, private val graph: Graph)
                     }
                     note("Reconnecting…")
                     if (SystemClock.elapsedRealtime() > giveUp) {
-                        old.failWaiters(FeedException("Can't reach your Clearstream server"))
-                        _state.update { it.copy(error = "Can't reach your Clearstream server. Check Tailscale, then try again.") }
+                        old.failWaiters(FeedException("Can't reach your Static server"))
+                        _state.update { it.copy(error = "Can't reach your Static server. Check Tailscale, then try again.") }
                         return@launch
                     }
                     delay(minOf(15_000L, 1000L shl minOf(attempt++, 4)))
@@ -1300,7 +1315,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     // ----- Controls
 
     fun togglePlay() {
-        interacted = true
+        touch()
         cancelNext() // D19-2: the viewer acted (Watch again on the end card, or Play/Pause): no hand-over behind it
         playOnJob?.cancel() // D19-7: a second press wins over a Play still asking the server's point
         if (atEdge) return resumeAtEdge() // D11-8: goes on only once the download has gone further
@@ -1423,7 +1438,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     /** D11-16: the session's Play after an outside stop ([SessionPlayer.prepare]): the app's own way (true). */
     fun sessionPlayAfterStop(): Boolean {
         if (!idleAfterOutsideStop()) return false
-        interacted = true
+        touch()
         playAgain()
         return true
     }
@@ -1462,7 +1477,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     private fun replayFromStart() {
         finished = false
         if (_state.value.mode != Mode.EVENT || eventOffset <= 0) return seekTo(0.0)
-        interacted = true
+        touch()
         replaying = true
         scope.launch {
             try {
@@ -1484,7 +1499,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
      */
     fun sessionPlayAtEnd(): Boolean {
         if (player.playbackState != Player.STATE_ENDED || !finished) return false
-        interacted = true
+        touch()
         replayFromStart()
         return true
     }
@@ -1654,7 +1669,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     }
 
     fun seekTo(target: Double) {
-        interacted = true
+        touch()
         val end = duration()
         val limit = edge?.let { it - EventEdge.START_BEFORE } ?: Double.MAX_VALUE // D11-8: the latest edge heard
         val t = target.coerceIn(0.0, if (end > 0) maxOf(0.0, end - 1) else target).coerceAtMost(maxOf(0.0, limit))
@@ -1755,7 +1770,10 @@ class PlaybackController(private val context: Context, private val graph: Graph)
         return tracks.firstOrNull { it.forced }?.id
     }
 
-    fun touch() { interacted = true }
+    fun touch() {
+        lastInputMs = SystemClock.elapsedRealtime()
+        unattended = 0
+    }
 
     // ----- Continuity
 
@@ -1794,18 +1812,30 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     }
 
     /**
-     * Day 19 (docs/PLAY-NOW.md "Day 19: apps", item 3): where this episode's closing credits start, asked once per file
-     * near its end ([EndCard.asksCredits], the web's ask), so the Up next card and the end's save come at the credits
-     * when the server knows them ([EndCard.upNextLeft]). Unknown: the last 20 s, as before.
+     * Day 19 (docs/PLAY-NOW.md "Day 19: apps", item 3): where this episode's closing credits start, asked near its end
+     * ([EndCard.asksCredits], the web's ask), so the Up next card and the end's save come at the credits when the server
+     * knows them ([EndCard.upNextLeft]). Unknown: the last 20 s, as before.
+     * Native credits (docs/NATIVE-CREDITS.md): day 19 asked once per file and kept a failed or "not known yet" answer
+     * for the rest of it, so a first episode still downloading never got its marker. Now an inconclusive answer is asked
+     * again by [EndCard.asksCreditsNow] (one at a time, a minute apart, at most 10, not in the last 20 s) until a
+     * terminal one ([EndCard.creditsTerminal]); an answer for an earlier viewing or another file is dropped.
      */
     private fun creditsTick(at: Double) {
         val s = _state.value
         val id = s.request?.media?.id ?: return
-        if (creditsAsked == id || !EndCard.asksCredits(s, at)) return
-        creditsAsked = id
-        scope.launch {
-            val start = api.credits(id) ?: return@launch
-            if (_state.value.request?.media?.id == id) _state.update { it.copy(creditsAt = start) }
+        val now = SystemClock.elapsedRealtime()
+        val asking = creditsJob?.isActive == true
+        if (!EndCard.asksCreditsNow(s, at, creditsDone, asking, creditsAsks, creditsAskedAt, now)) return
+        creditsAsks++
+        creditsAskedAt = now
+        val viewing = creditsViewing
+        creditsJob = scope.launch {
+            val answer = api.creditsAnswer(id)
+            if (viewing != creditsViewing || _state.value.request?.media?.id != id) return@launch // a late answer
+            if (!EndCard.creditsTerminal(answer)) return@launch // not known yet, or no answer: asked again
+            creditsDone = true
+            val start = answer?.start?.takeIf { it.isFinite() } ?: return@launch // none found: the last 20 s
+            _state.update { it.copy(creditsAt = start) }
         }
     }
 
@@ -1975,6 +2005,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     fun playNext(autoplayed: Boolean = false) {
         val current = _state.value.request ?: return
         val next = _state.value.next ?: return
+        if (!autoplayed) touch()
         nextJob?.cancel()
         val v = viewing
         val mine = { viewing == v && _state.value.request?.media?.id == current.media.id }
@@ -1998,7 +2029,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
             play(PlayRequest(
                 media, current.title, "S${next.season} E${next.episode}" + if (next.title.isNotBlank()) " · ${next.title}" else "",
                 current.artwork, current.seriesId, next.season, next.episode, startAt = null,
-                autoplayed = if (autoplayed) current.autoplayed + 1 else 0, audio = audioWant,
+                autoplayed = if (autoplayed) unattended + 1 else 0, audio = audioWant,
             ))
         }
     }
@@ -2019,13 +2050,15 @@ class PlaybackController(private val context: Context, private val graph: Graph)
         finished = Replay.realEnd(position(), total) // day 11: Play from here is Replay
         if (total > 0) save(request.media.id, total, total)
         publishWatchNext(total, total)
-        _state.update { it.copy(ended = true, atEnd = finished) } // day 12: the end card, at a real end (EndCard)
+        val automatic = s.next != null && graph.settings.autoplayNext
+        val ask = automatic && EndCard.confirmNext(SystemClock.elapsedRealtime() - lastInputMs, unattended)
+        _state.update { it.copy(ended = true, atEnd = finished, confirmNext = ask) } // day 12: the end card, at a real end (EndCard)
         // Day 13 (D12-17): the next episode was still downloading when this one started. It may have finished since:
         // the server's next is asked again, so the card offers it rather than saying it is on its way.
         // Day 16 (D16-2): and when the server's words said it can't play yet (downloading, missing).
         if (s.next == null && (request.onItsWay != null || s.nextWords != null)) scope.launch { findNext(request) }
         // Autoplay continues to an episode already in the library, and stops after 3 with no interaction.
-        if (s.next != null && graph.settings.autoplayNext && (interacted || request.autoplayed < 3)) playNext(autoplayed = !interacted)
+        if (automatic && !ask) playNext(autoplayed = true)
     }
 
     // ----- Stopping
@@ -2122,7 +2155,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
     private fun clearNote() = _state.update { it.copy(note = null) }
 
     private fun friendly(e: Throwable): String = when {
-        e is ApiException && e.status == 0 -> "Can't reach your Clearstream server. Check Tailscale, then try again."
+        e is ApiException && e.status == 0 -> "Can't reach your Static server. Check Tailscale, then try again."
         e is ApiException && e.status == 401 -> "Please sign in again."
         e is ApiException && e.status == 404 -> "This file is no longer in the library."
         e is ApiException && e.status == 422 -> "The server can't convert this file (${e.message})."

@@ -87,7 +87,7 @@ const between = (from, to) => {
   return SOURCE.slice(at, end);
 };
 // Round 11 area 11: the sheet's one main button takes each redraw's attributes and words, so a node has them.
-const node = (tag, attrs, ...kids) => ({ tag, attrs: { ...attrs }, kids: kids.flat(), addEventListener() {}, focus() {},
+const node = (tag, attrs, ...kids) => ({ tag, attrs: { ...attrs }, dataset: {}, kids: kids.flat(), addEventListener() {}, focus() {},
   get title() { return this.attrs.title; }, set title(v) { this.attrs.title = v; },
   getAttribute(k) { return this.attrs[k] ?? null; }, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
   get textContent() { return words(this); }, get childNodes() { return this.kids; }, replaceChildren(...k) { this.kids = k; } });
@@ -116,6 +116,7 @@ function sheetPage({ title, local, saved = null }) {
   vm.runInContext(`const responses = new Map(); let sessionGeneration = 0; const warmed = new Map(); const warmedPlayback = new Map();
     const state = { admin: false, titleSeq: 0 };
     ${between('const savedKey = ', '// Public release searches are expensive')}
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('const epShort = ', '\n')}
     ${between('function fmtClock(', 'function sheetFor(')}
     ${between('function localFor(', '// "Resume" / "Stopped at"')}

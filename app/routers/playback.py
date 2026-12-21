@@ -30,7 +30,7 @@ from app.routers.media import (
     _next_episode,
     media_access,
 )
-from app.security import MEMBER_VIEW
+from app.security import ACCOUNT_GENERATION, MEMBER_VIEW
 from app.security import _busy as busy_error
 
 router = APIRouter(prefix="/api/playback", tags=["playback"])
@@ -104,6 +104,9 @@ RUN_SLACK = 5.0
 RUN_KEEP = 900.0
 RUNS_MAX = 1024
 _RUNS_LOCK = threading.Lock()
+# Day 41 round 4 (desk note): ``_watching_gen`` holds this many accounts at most; past it, it starts over (``_forget``)
+WATCHING_GENS_MAX = 1024
+_GENS_LOCK = threading.Lock()
 # Day 17 (U17-5; docs/EPISODES.md "Day 17: finished at the credits"): an episode also counts as finished where the
 # player's Up next card appears (app.js ``upNextFrom``, the same numbers): at its closing credits (``credits.cached``,
 # never a new detection) when they start CREDITS_MIN_LEFT to CREDITS_MAX_LEFT seconds before the end, else in its last
@@ -138,25 +141,39 @@ def continuing_at(position: Any, duration: Any) -> bool:
     return bool(duration and _continue_line(duration) <= (position or 0) < duration * FINISHED_AT)
 
 
-def _kept_point(state: Any, conn: Any, username: str, media_id: int) -> tuple[float, float, float] | None:
+def _kept_point(state: Any, conn: Any, username: str, media_id: int,
+                generation: int) -> tuple[float, float, float] | None:
     """(position, duration, updated_at) of this account's point in the file as ``GET /api/playback/{id}`` reads it
-    back: one not written yet (``saves``), else the stored one; None without one."""
+    back: one not written yet (``saves``, this account generation's: day 41), else the stored one; None without one.
+
+    Day 41 round 5 (the re-audit): the stored row only while the account is still that generation (StaleAccount, 401,
+    as ``still_account``): one let in before its account was removed and made again never weighs the new account's
+    point. Its write would commit nothing (``_write_point``), and the answer carries no point, but the choice was the
+    new account's."""
     row = conn.execute("SELECT position, duration, updated_at FROM user_playback WHERE username=? AND media_id=?",
                        (username, media_id)).fetchone()
-    waiting = _saves(state).pending((username, media_id))
+    if not account_is(conn, state, username, generation):
+        raise StaleAccount()
+    waiting = _saves(state).pending((username, media_id), generation)
     if waiting is not None and (row is None or waiting.updated_at >= float(row[2])):  # GET's rule
         return waiting.position, waiting.duration, waiting.updated_at
     return (float(row[0]), float(row[1]), float(row[2])) if row else None
 
 
-def _started_over(state: Any, username: str, media_id: int, position: float, at: float) -> bool:
+def _started_over(state: Any, username: str, media_id: int, position: float, at: float,
+                  generation: int | None = None) -> bool:
     """Whether this refused save (``position`` seen at ``at``) ends a run that played START_OVER_RUN from its first
-    refused save: a start over, whose save is then written. Kept per account and file (``state._short_runs``)."""
+    refused save: a start over, whose save is then written. Kept per account and file (``state._short_runs``).
+
+    Day 41 round 4 (desk P2): per account generation too. Keyed by name and file, a removed account's 0-20 s run
+    and the new account's 20-40 s run joined into one 40 s run, a start over, and the new account's 2400 s place
+    was replaced by 40 s."""
     with _RUNS_LOCK:
-        runs: dict[tuple[str, int], tuple[float, float, float]] | None = getattr(state, "_short_runs", None)
+        runs: dict[tuple[str, int | None, int], tuple[float, float, float]] | None = getattr(
+            state, "_short_runs", None)
         if runs is None:
             runs = state._short_runs = {}
-        key = (username, media_id)
+        key = (username, generation, media_id)
         run = runs.get(key)
         if run is None or not (run[2] <= at <= run[2] + RUN_KEEP and run[1] <= position <= run[1] + at - run[2]
                                + RUN_SLACK):
@@ -316,7 +333,8 @@ def _torrents_once(state: Any) -> Callable[[], Awaitable[list[dict[str, Any]] | 
 
 
 async def _downloading(state: Any, rows: list[Any],
-                       torrents_of: Callable[[], Awaitable[list[dict[str, Any]] | None]]) -> set[int]:
+                       torrents_of: Callable[[], Awaitable[list[dict[str, Any]] | None]], *,
+                       remember: bool = True) -> set[int]:
     """Day 14 follow-up (docs/STREAMING.md "Day 14 follow-up: server", item 1; Android D14-2): the media ids among
     these rows whose library file is still downloading (``watch.unfinished_local``; an episode complete in a pack that
     fetches another is finished, as in the Library). A point past FINISHED_AT in such a file is not the end credits:
@@ -341,7 +359,7 @@ async def _downloading(state: Any, rows: list[Any],
     for r in unsure:
         if unfinished_local(r, torrents, save_root):
             held.append(r)
-        else:
+        elif remember:  # a household review must not prime the playback cache for the entire library
             _finished_seen(state, r)
     done = await finished_files(state, torrents, {str(r["rel_path"]) for r in held}) if held else set()
     return {int(r["id"]) for r in held if r["rel_path"] not in done}
@@ -409,18 +427,85 @@ async def next_episode_points(state: Any, username: str) -> dict[int, dict[str, 
 
 def watching_known(state: Any, username: str) -> list[ContinueItem] | None:
     """Day 30 round 2: the account's last Continue watching answer (``_watching_last``, this view) while nothing has
-    changed it since (no save, hide or restore: ``_forget``), at once; else None."""
+    changed it since (no save, hide or restore: ``_forget``), at once; else None. Day 41 round 3: only one read for
+    the asking request's own account generation (``bound_generation``)."""
     got = (getattr(state, "_watching_last", None) or {}).get((username, MEMBER_VIEW.get() == username))
-    gen = (getattr(state, "_watching_gen", None) or {}).get(username, 0)
-    return got[2][0] if got is not None and got[0] == gen else None  # type: ignore[no-any-return]
+    gen = watching_changes(state, username)
+    if got is None or got[0] != gen or got[3] != bound_generation(username):
+        return None
+    return got[2][0]  # type: ignore[no-any-return]
+
+
+class StaleAccount(HTTPException):
+    """Day 41 round 3 (docs/SECURITY.md "Day 41"): the request was let in for an account generation that no longer
+    exists (the account was removed, and maybe made again, while the request ran). Its session is gone with it, so
+    the answer is the one the next request gets: 401, and nothing read for the name."""
+
+    def __init__(self) -> None:
+        super().__init__(status.HTTP_401_UNAUTHORIZED, "Authentication required")
+
+
+def bound_generation(username: str) -> int | None:
+    """Day 41 round 3: the account generation this request was let in for (``security.ACCOUNT_GENERATION``, set by
+    ``deps.session_for``) when ``username`` is its account; None for work outside a request (nothing to bind)."""
+    bound = ACCOUNT_GENERATION.get()
+    return bound[1] if bound is not None and bound[0] == username else None
+
+
+def account_is(conn: sqlite3.Connection, state: Any, username: str, generation: int | None) -> bool:
+    """Day 41 round 3: whether ``username``'s account is still the generation ``generation`` (None: unbound, always
+    true). The administrator has no ``users`` row and is never removed. Asked after a read, on its connection: an
+    account still this generation then was this generation all along (a generation is never given twice), so the
+    rows read were its own and no replacement's."""
+    if generation is None or username == state.settings.admin_username:
+        return True
+    return conn.execute("SELECT 1 FROM users WHERE username=? AND generation=?",
+                        (username, generation)).fetchone() is not None
 
 
 def _forget(state: Any, username: str) -> None:
-    """A save, hide or restore of this account: its next read of Continue watching is answered afresh."""
-    gens: dict[str, int] | None = getattr(state, "_watching_gen", None)
-    if gens is None:
-        gens = state._watching_gen = {}
-    gens[username] = gens.get(username, 0) + 1
+    """A save, hide or restore of this account: its next read of Continue watching is answered afresh.
+
+    Day 41 round 4 (desk note): each change takes the next number of one count (``state._watching_clock``: the
+    count, and the number every account not listed has), so ``_watching_gen`` can start over when it holds
+    WATCHING_GENS_MAX accounts: those then all have a number above any given before, and no read kept from before
+    is taken for current. Was a counter per name, kept for every name ever saved under, removed accounts too."""
+    with _GENS_LOCK:
+        gens: dict[str, int] | None = getattr(state, "_watching_gen", None)
+        if gens is None:
+            gens = state._watching_gen = {}
+        count, floor = getattr(state, "_watching_clock", None) or (0, 0)
+        count += 1
+        if len(gens) >= WATCHING_GENS_MAX and username not in gens:
+            gens.clear()
+            floor = count
+            count += 1
+        gens[username] = count
+        state._watching_clock = (count, floor)
+
+
+def watching_changes(state: Any, username: str) -> int:
+    """The number of this account's last save, hide or restore (``_forget``): a Continue watching read kept from
+    before it is no longer current."""
+    with _GENS_LOCK:  # day 41 round 5 (desk P3): the floor and the numbers of one moment (``_forget`` starts over)
+        floor = (getattr(state, "_watching_clock", None) or (0, 0))[1]
+        return (getattr(state, "_watching_gen", None) or {}).get(username, floor)  # type: ignore[no-any-return]
+
+
+async def still_account(state: Any, username: str, generation: int | None) -> None:
+    """Day 41 round 4 (desk P1, docs/SECURITY.md "Day 41"): asked after a read's last per-account read, on a fresh
+    connection: StaleAccount (401) when the account it was let in for was removed meanwhile. Every row, cache and
+    next-episode file the read took was then this generation's (one still current at the end was current all
+    along). Unbound (``generation`` None) and the administrator: nothing to ask."""
+    if generation is None or username == state.settings.admin_username:
+        return
+
+    def ask() -> bool:
+        with state.db.connect() as conn:
+            return account_is(conn, state, username, generation)
+
+    if not await asyncio.to_thread(ask):
+        raise StaleAccount()
 
 
 async def _watching(state: Any, username: str, reuse: float = 0.0) -> tuple[list[ContinueItem], list[NextUp]]:
@@ -431,31 +516,38 @@ async def _watching(state: Any, username: str, reuse: float = 0.0) -> tuple[list
     seconds, since the account's last save, hide or restore, answers too. The Library waited up to
     ``LIBRARY_NEXT_WAIT_SECONDS`` for a whole rebuild on every read after a finish. ``GET /api/playback`` and
     ``/next-up`` are always answered afresh (a download finishing shows at the next read, as before)."""
-    kept: dict[tuple[str, bool], tuple[int, asyncio.Task[Any]]] | None = getattr(state, "_watching_kept", None)
+    kept: dict[tuple[str, bool], tuple[int, int | None, asyncio.Task[Any]]] | None = getattr(
+        state, "_watching_kept", None)
     if kept is None:
         kept = state._watching_kept = {}
-    last: dict[tuple[str, bool], tuple[int, float, Any]] | None = getattr(state, "_watching_last", None)
+    last: dict[tuple[str, bool], tuple[int, float, Any, int | None]] | None = getattr(state, "_watching_last", None)
     if last is None:
         last = state._watching_last = {}
     # Day 22, PT-76: shared per account and view: the administrator's TV (a member's view) never gets the phone's read
     slot = (username, MEMBER_VIEW.get() == username)
-    gen = (getattr(state, "_watching_gen", None) or {}).get(username, 0)
+    gen = watching_changes(state, username)
+    # Day 41 round 3 (desk P1): a read is shared, and reused, only within the account generation the request was let
+    # in for (``bound_generation``). Was by name alone: a request let in before the account was removed and made
+    # again joined the new account's read and got its 815 s point back (HTTP 200).
+    account = bound_generation(username)
     entry = kept.get(slot)
     loop = asyncio.get_running_loop()
-    if entry is not None and entry[0] == gen and entry[1].get_loop() is loop and not entry[1].done():
-        return await asyncio.shield(entry[1])
-    if reuse and (got := last.get(slot)) is not None and got[0] == gen and time.monotonic() - got[1] < reuse:
+    if (entry is not None and entry[0] == gen and entry[1] == account and entry[2].get_loop() is loop
+            and not entry[2].done()):
+        return await asyncio.shield(entry[2])
+    if (reuse and (got := last.get(slot)) is not None and got[0] == gen and got[3] == account
+            and time.monotonic() - got[1] < reuse):
         return got[2]  # type: ignore[no-any-return]
     task = loop.create_task(_continue_watching(state, username))
-    kept[slot] = (gen, task)
+    kept[slot] = (gen, account, task)
 
     def done(task: asyncio.Task[Any]) -> None:
-        if kept.get(slot, (0, None))[1] is task:
+        if kept.get(slot, (0, None, None))[2] is task:
             kept.pop(slot, None)
         if not task.cancelled() and task.exception() is None:
             if len(last) >= 256:
                 last.clear()
-            last[slot] = (gen, time.monotonic(), task.result())
+            last[slot] = (gen, time.monotonic(), task.result(), account)
 
     task.add_done_callback(done)
     return await asyncio.shield(task)
@@ -465,89 +557,164 @@ async def _continue_watching(state: Any, username: str) -> tuple[list[ContinueIt
     """``_read_watching`` within the person's ratings level (day 36, docs/PARENTAL.md): a card whose title is above it,
     or unrated, is not offered: neither Continue watching, a next episode, nor the Library's resume names it."""
     items, upcoming = await _read_watching(state, username)
-    if not ratings.restricted(state, username):
-        return items, upcoming
-    keep = ratings.keeper(state, username)
-    kept = [i for i in items if keep((i.display or {}).get("title_id"))]
-    coming = [n for n in upcoming if keep(n.title.get("id"))]
-    ratings.counted("continue", len(items) - len(kept) + len(upcoming) - len(coming))
-    return kept, coming
+    if ratings.restricted(state, username):
+        keep = ratings.keeper(state, username)
+        kept = [i for i in items if keep((i.display or {}).get("title_id"))]
+        coming = [n for n in upcoming if keep(n.title.get("id"))]
+        ratings.counted("continue", len(items) - len(kept) + len(upcoming) - len(coming))
+        items, upcoming = kept, coming
+    # Day 41 round 4 (desk P1): once more after the read's last per-account read (``_next_cards``' files and their
+    # points, ``_hidden_from``, ``_own_download``), before the answer is shared or kept (``_watching``). ``load``
+    # checked only the first rows: an account replaced while the next episode was resolved answered 200 with the
+    # new account's 815 s point and 1600 s runtime on /api/playback and the Library.
+    # Day 41 round 5 (desk P2): the last step, after the ratings level too, on both branches. Asked before it, an
+    # account removed (its level cleared) just after the check had its restricted card answered and kept.
+    await still_account(state, username, bound_generation(username))
+    return items, upcoming
+
+
+async def unreachable_points(state: Any, username: str, unsure: dict[int, Any],
+                             torrents_of: Callable[[], Awaitable[list[dict[str, Any]] | None]]) -> set[int]:
+    """Day 17 (PT-57 follow-up, docs/SECURITY.md "PT-57"): a point first saved while qBittorrent stalled
+    (``provisional``) opens nothing, so it lists only while its file is open to this member by the PT-13 check
+    (``media._hidden_from``). Was listed with its release path while ``/api/media/{id}`` answered 404. Asked only
+    for those points (rare; the others list as ever, no qBittorrent call each), together with ``_downloading``
+    (one qBittorrent read, ``QbitClient._read`` shares it). Without an answer, one on a file not known finished
+    stays out. The administrator may play every file.
+
+    Day-17 review: without an answer, one on a file qBittorrent cleared as finished lately (``_hidden_from`` reads
+    ``media._finished_kept``) or inside this member's own download (``media._own_download``) lists, as it opens.
+    Were dropped for the whole stall once the 5-minute memory lapsed: the hand-off card missing on the second
+    screen."""
+    from app.routers.media import _hidden_from, _known_finished, _own_download
+
+    if not unsure or state.auth.is_admin(username):
+        return set()
+    try:
+        own = await asyncio.to_thread(_own_download, state, username, [dict(r) for r in unsure.values()])
+    except StaleAccount:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a busy database: none known as theirs (fail closed)
+        log.info("own downloads unreadable for Continue watching", extra={"error": repr(exc)[:200]})
+        own = set()
+    # Day 18: the read's one list (``_downloading`` shares it), not one ask per point; none when every point is on
+    # a file ``_hidden_from`` answers without qBittorrent (so a stall's wait isn't added for them; ``...``: it asks
+    # itself, as before, should one lapse meanwhile)
+    asks = any(r["root_index"] == 0 and not _known_finished(state, dict(r)) for r in unsure.values())
+    listed = await torrents_of() if asks else ...
+
+    async def hidden(media_id: int, row: Any) -> bool:
+        stalled: list[int] = []
+        if await _hidden_from(state, username, media_id, dict(row), unsure=stalled, torrents=listed):
+            return True
+        return bool(stalled) and media_id not in own
+
+    gone = await asyncio.gather(*(hidden(i, r) for i, r in unsure.items()))
+    return {i for i, out in zip(unsure, gone, strict=True) if out}
+
+
+def next_from_finish(played_at: float, hidden: bool, continuing: bool, since: float) -> bool:
+    """Continue and the household review keep the same recent, visible finish behind a next card."""
+    return played_at >= since and not hidden and not continuing
+
+
+# Day 41 round 12 (docs/STREAMING.md "Day 41 round 12: one tie-break"): the one order of saved points, newest first,
+# that Home (``_read_watching``, ``continue_window``), the Library (``library.resume_target``) and the household review
+# (``library_use._episodes``) all read. Equal stamps go to the higher media id; at one stamp a point still being watched
+# outranks a finish (a show moves on only by a later finish, as Home's and the Library's rules always had it). Was:
+# Home moved on from the higher id of two finishes at one moment and the household review from the lowest, so Home
+# recommended E3 while the review protected E2, and a stale removal pick of E3 was accepted.
+NEWEST_FIRST = "ORDER BY updated_at DESC, playback.media_id DESC"
+
+
+def point_rank(played_at: float | None, media_id: Any, finished: bool = False) -> tuple[float, bool, int]:
+    """A saved point's place in ``NEWEST_FIRST`` (the higher ranks newer): stamp, then not finished, then media id."""
+    return (played_at or 0.0, not finished, int(media_id))
+
+
+WATCHING_COLUMNS = ("SELECT media.*, playback.position, playback.duration, playback.hidden, playback.provisional, "
+                    "playback.updated_at AS played_at, playback.saved_by, playback.saved_from ")
+
+
+def continue_candidates(conn: Any, username: str) -> tuple[list[Any], list[Any]]:
+    """Read both bounded sets before checking visibility and which downloads are unfinished."""
+    rows = conn.execute(
+        WATCHING_COLUMNS + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
+        "playback.username=? AND hidden=0 AND position >= MIN(?, duration * ?) AND position < duration * ? "
+        + NEWEST_FIRST + " LIMIT 50",
+        (username, CONTINUE_AFTER, CONTINUE_SHARE, FINISHED_AT),
+    ).fetchall()
+    edge = conn.execute(
+        WATCHING_COLUMNS + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
+        "playback.username=? AND hidden=0 AND media.root_index=0 AND position >= duration * ? "
+        "AND position < duration " + NEWEST_FIRST + " LIMIT 50",
+        (username, FINISHED_AT),
+    ).fetchall()
+    return rows, edge
+
+
+def continue_window(rows: list[Any], edge: list[Any], coming: set[int], gone: set[int]) -> list[Any]:
+    """Only the final 50 visible points can displace a show's next episode.
+
+    Day 41 round 12 (desk P2): ordered by ``point_rank`` before the cut, so the last of the 50 places goes where
+    Home's list and the Library's ``resume_target`` break the tie (the higher media id). Was by stamp alone (stable: an
+    ordinary save ahead of a download's edge saved at the same moment), and Home sorted by media id only after the cut:
+    with 49 newer films Home resumed the ordinary save (id 52), the Library the episode at the edge (53)."""
+    if gone:
+        rows = [r for r in rows if r["id"] not in gone]
+    if not coming:
+        return rows
+    return sorted(rows + [r for r in edge if r["id"] in coming and r["id"] not in gone],
+                  key=lambda r: point_rank(r["played_at"], r["id"]), reverse=True)[:50]
 
 
 async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem], list[NextUp]]:
-    columns = ("SELECT media.*, playback.position, playback.duration, playback.hidden, playback.provisional, "
-               "playback.updated_at AS played_at, playback.saved_by, playback.saved_from ")
-    since = time.time() - NEXT_UP_SECONDS
+    from app.watch import library_episodes
 
-    def load() -> tuple[list[Any], list[Any], list[Any]]:
+    since = time.time() - NEXT_UP_SECONDS
+    account = bound_generation(username)
+
+    def load() -> tuple[list[Any], list[Any], list[Any], list[Any]]:
         with state.db.connect() as conn:
-            rows = conn.execute(
-                columns + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
-                "playback.username=? AND hidden=0 AND position >= MIN(?, duration * ?) AND position < duration * ? "
-                "ORDER BY updated_at DESC LIMIT 50",
-                (username, CONTINUE_AFTER, CONTINUE_SHARE, FINISHED_AT),
-            ).fetchall()
-            # Day 14 follow-up: points past FINISHED_AT and short of the end in a library file, listed only while
-            # their file is still downloading (``_downloading``).
-            edge = conn.execute(
-                columns + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
-                "playback.username=? AND hidden=0 AND media.root_index=0 AND position >= duration * ? "
-                "AND position < duration ORDER BY updated_at DESC LIMIT 50",
-                (username, FINISHED_AT),
-            ).fetchall()
+            rows, edge = continue_candidates(conn, username)
             # Episodes watched to the end since the oldest of those (a later finished episode moves a show on), and
             # day 16, within NEXT_UP_SECONDS (the show's next episode is listed). Was asked only when one of those
             # existed, so after the last episode watched was finished nothing said where the viewer was.
             done = conn.execute(
-                columns + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
+                WATCHING_COLUMNS + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
                 "playback.username=? AND duration > 0 AND position >= duration * ? AND updated_at >= ? "
-                "ORDER BY updated_at DESC LIMIT 500",
+                + NEWEST_FIRST + " LIMIT 500",
                 (username, FINISHED_AT, min([r["played_at"] for r in (rows[-1:] + edge[-1:])] + [since])),
             ).fetchall()
-        return rows, edge, done
+            # Day 41 (user team P1, docs/EPISODES.md "Day 41: Hide takes the whole show away"): the points hidden from
+            # Continue watching while unfinished, played after anything above. Hide on a show's card hides the show,
+            # so an episode played before the hidden one (or a next episode after an earlier finish) never takes the
+            # card's place. Was: hidden rows were left out before the one-card-per-show choice, and the show came back
+            # one episode earlier. Stamped 0 (``dismiss``'s placeholder on a next episode) is no viewing: not here.
+            seen = [r["played_at"] for r in (rows[-1:] + edge[-1:] + done[-1:])]
+            veiled = conn.execute(
+                WATCHING_COLUMNS + "FROM user_playback playback JOIN media ON media.id=playback.media_id WHERE "
+                "playback.username=? AND hidden=1 AND updated_at >= ? AND updated_at > 0 AND duration > 0 "
+                "AND position >= MIN(?, duration * ?) AND position < duration "
+                + NEWEST_FIRST,
+                (username, min(seen) if seen else time.time(), CONTINUE_AFTER, CONTINUE_SHARE),
+            )
+            # Day 41 round 2: shows only, chosen before any limit. A LIMIT 50 ahead of this filter let 50 newer hidden
+            # films push a hidden show's point out, and the show came back one episode earlier. The rows read are
+            # those hidden since the oldest point above (at most a few hundred in a family's library).
+            shows = [r for r in veiled if file_identity(dict(r))[0] == "series"]
+            # Day 41 round 3 (desk P1): the rows are this request's account generation's, or nothing is answered
+            if not account_is(conn, state, username, account):
+                raise StaleAccount()
+            return rows, edge, done, shows
 
-    rows, edge, ended = await asyncio.to_thread(load)
+    rows, edge, ended, veiled = await asyncio.to_thread(load)
     torrents_of = _torrents_once(state)
 
     async def downloading() -> set[int]:
         return await _downloading(state, edge + ended, torrents_of) if edge or ended else set()
 
-    async def unreachable() -> set[int]:
-        """Day 17 (PT-57 follow-up, docs/SECURITY.md "PT-57"): a point first saved while qBittorrent stalled
-        (``provisional``) opens nothing, so it lists only while its file is open to this member by the PT-13 check
-        (``media._hidden_from``). Was listed with its release path while ``/api/media/{id}`` answered 404. Asked only
-        for those points (rare; the others list as ever, no qBittorrent call each), together with ``_downloading``
-        (one qBittorrent read, ``QbitClient._read`` shares it). Without an answer, one on a file not known finished
-        stays out. The administrator may play every file.
-
-        Day-17 review: without an answer, one on a file qBittorrent cleared as finished lately (``_hidden_from`` reads
-        ``media._finished_kept``) or inside this member's own download (``media._own_download``) lists, as it opens.
-        Were dropped for the whole stall once the 5-minute memory lapsed: the hand-off card missing on the second
-        screen."""
-        from app.routers.media import _hidden_from, _known_finished, _own_download
-
-        unsure = {int(r["id"]): r for r in rows + edge + ended if r["provisional"]}
-        if not unsure or state.auth.is_admin(username):
-            return set()
-        try:
-            own = await asyncio.to_thread(_own_download, state, username, [dict(r) for r in unsure.values()])
-        except Exception as exc:  # noqa: BLE001 - a busy database: none known as theirs (fail closed)
-            log.info("own downloads unreadable for Continue watching", extra={"error": repr(exc)[:200]})
-            own = set()
-        # Day 18: the read's one list (``_downloading`` shares it), not one ask per point; none when every point is on
-        # a file ``_hidden_from`` answers without qBittorrent (so a stall's wait isn't added for them; ``...``: it asks
-        # itself, as before, should one lapse meanwhile)
-        asks = any(r["root_index"] == 0 and not _known_finished(state, dict(r)) for r in unsure.values())
-        listed = await torrents_of() if asks else ...
-
-        async def hidden(media_id: int, row: Any) -> bool:
-            stalled: list[int] = []
-            if await _hidden_from(state, username, media_id, dict(row), unsure=stalled, torrents=listed):
-                return True
-            return bool(stalled) and media_id not in own
-
-        gone = await asyncio.gather(*(hidden(i, r) for i, r in unsure.items()))
-        return {i for i, out in zip(unsure, gone, strict=True) if out}
+    unsure = {int(r["id"]): r for r in rows + edge + ended if r["provisional"]}
 
     # Day-10 review: grouped by show (``file_identity``'s name and year, newest first), so one episode per show is
     # described below, not each of up to 500 (a catalog lookup each after a restart or display.CACHE_SECONDS).
@@ -560,6 +727,20 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
         return list(shows.values())
 
     done = by_show(ended)
+    # Day 41 round 3 (desk P2): the hidden points grouped by show as the finishes are, so one is described per show,
+    # not each. Was a catalog lookup per hidden episode: with 400 hidden, the Library took 1.37 s (0.76 s before), made
+    # 425 catalog calls (75), and its wait for the next episodes ran out, so the next-episode card was missing.
+    hid = by_show(veiled)
+
+    # Day 41 round 4 (desk P2): a special (season 0 in its file name: "S00E05", "Season 0/E03", "0x03") names no show
+    # (``show`` below: no season, no key), so it is left out before its catalog lookup. Was described one by one:
+    # with 60 hidden specials at 20 ms a lookup, ``latest`` walked 1.2 s, the Library's wait for the next episodes ran
+    # out, and an unrelated show's next-episode card was missing. A file whose name gives no season is still asked
+    # (the catalog may place it).
+    def eligible(group: list[Any]) -> list[Any]:
+        return [r for r in group if library_episodes(str(r["rel_path"]))[0] != 0]
+
+    done, hid = [g for g in map(eligible, done) if g], [g for g in map(eligible, hid) if g]
     # The shared rows only: describe keeps each file's name for every viewer (PT-88b).
     cached = await asyncio.to_thread(cached_titles, state)
     limit = asyncio.Semaphore(4)
@@ -574,17 +755,19 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
         read waited for both in turn: ~13 ms of qBittorrent, then the catalog names (``display.CACHE_SECONDS``, so
         cold on most of the family's reads): ``GET /api/playback`` 9 -> 26-37 ms. Only the cache is filled here; the
         answer is built below as before (an error here is raised there, if that row is still needed)."""
-        await asyncio.gather(*(named(r) for r in [*rows, *(group[0] for group in done)]), return_exceptions=True)
+        await asyncio.gather(*(named(r) for r in [*rows, *(group[0] for group in done + hid)]),
+                             return_exceptions=True)
 
-    coming, gone, _warmed = await asyncio.gather(downloading(), unreachable(), warm())
-    if gone:
-        rows, edge, ended = ([r for r in got if r["id"] not in gone] for got in (rows, edge, ended))
-    if coming:
-        rows = sorted(rows + [r for r in edge if r["id"] in coming], key=lambda r: r["played_at"] or 0.0,
-                      reverse=True)[:50]
-        ended = [r for r in ended if r["id"] not in coming]  # the download's edge is no finish either
+    coming, gone, _warmed = await asyncio.gather(
+        downloading(), unreachable_points(state, username, unsure, torrents_of), warm())
+    # Day 41 round 4 (desk P2): with one episode still downloading, equal stamps by media id, as the Library's
+    # ``resume_target`` breaks them (was by stamp alone, so Home named E1 and the Library E2). Round 12: in
+    # ``continue_window``'s ``point_rank`` order, before its cut to 50, not after.
+    rows = continue_window(rows, edge, coming, gone)
     if gone or coming:
-        done = by_show(ended)
+        # A download's edge is no finish either. Day 41 round 4: specials left out, as above.
+        done = [g for g in map(eligible, by_show([r for r in ended if r["id"] not in gone and r["id"] not in coming]))
+                if g]
 
     # Day 10 (U10-4): one card per show, the episode it was watched at last, and none when that one was watched to the
     # end (the show's Play then offers the next one; docs/EPISODES.md "Day 10: resuming a show"). Was every unfinished
@@ -610,20 +793,38 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
                 return key, row, name
         return None
 
-    names, ends = await asyncio.gather(asyncio.gather(*(named(row) for row in rows)),
-                                       asyncio.gather(*(latest(group) for group in done)))
+    names, ends, veils = await asyncio.gather(asyncio.gather(*(named(row) for row in rows)),
+                                              asyncio.gather(*(latest(group) for group in done)),
+                                              asyncio.gather(*(latest(group) for group in hid)))
+    # Day 41: each show's newest hidden point. A show hidden there stays hidden until something of it is played after.
+    # Round 3: ``latest`` names each group's newest point with a show key (the rows come newest first), the one the
+    # per-row loop's ``max`` kept.
+    hidden_at: dict[tuple[str, str], float] = {}
+    for veil in veils:
+        if veil is not None:
+            key, row, _name = veil
+            hidden_at[key] = max(hidden_at.get(key, 0.0), row["played_at"] or 0.0)
     finished: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
     for end in ends:
         if end is not None:
             key, row, name = end
-            if key not in finished or (row["played_at"] or 0.0) > (finished[key][0]["played_at"] or 0.0):
+            # Day 41 round 12: ``point_rank``, as the household review picks the finish that moves a show on
+            if key not in finished or point_rank(row["played_at"], row["id"], True) > point_rank(
+                    finished[key][0]["played_at"], finished[key][0]["id"], True):
                 finished[key] = (row, name)
     shown: set[tuple[str, str]] = set()
     items = []
     for row, name in zip(rows, names, strict=True):
         key = show(name)
         if key is not None:
-            if key in shown or (key in finished and (finished[key][0]["played_at"] or 0.0) > (row["played_at"] or 0.0)):
+            if key in shown or (key in finished and point_rank(finished[key][0]["played_at"], finished[key][0]["id"],
+                                                               True) > point_rank(row["played_at"], row["id"])):
+                continue
+            # Day 41: the show's card was hidden at or after this. Round 2: at the same stamp too (``>=``), so two
+            # episodes saved at one moment never bring each other back after Hide; the rows' order breaks the tie
+            # (``media_id``), so Undo brings back the card that was there.
+            if key in hidden_at and hidden_at[key] >= (row["played_at"] or 0.0):
+                shown.add(key)
                 continue
             shown.add(key)
         items.append(ContinueItem(media=_item(row), position=row["position"], duration=row["duration"], display=name,
@@ -632,13 +833,18 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
     # listed with its next episode, as ``/display``'s ``next_status`` names it (``media._next_episode``). Was nothing:
     # "you must find the show in library then find your season and remember episode". Not when that finish was
     # hidden (Hide on a next episode that isn't on the NAS hides it), nor the show's last episode (no next one).
-    later = sorted((f for key, f in finished.items() if key not in shown and not f[0]["hidden"]
-                    and (f[0]["played_at"] or 0.0) >= since),
-                   key=lambda f: f[0]["played_at"] or 0.0, reverse=True)[:NEXT_UP_SHOWS]
+    # Day 41: nor when the show's card was hidden at or after that finish (``hidden_at``), until something of it is
+    # played after. Continue only: the household review's ``next_from_finish`` is unchanged.
+    later = sorted(
+        (f for key, f in finished.items() if next_from_finish(
+            f[0]["played_at"] or 0.0, f[0]["hidden"], key in shown, since)
+         and (key not in hidden_at or hidden_at[key] < (f[0]["played_at"] or 0.0))),
+        key=lambda f: f[0]["played_at"] or 0.0, reverse=True,
+    )[:NEXT_UP_SHOWS]
     upcoming: list[NextUp] = []
     if later:
-        cards, upcoming = await _next_cards(state, username, later, named, {int(r["id"]) for r in edge} & coming,
-                                            torrents_of)
+        edges = {int(r["id"]) for r in edge} & (coming - gone)
+        cards, upcoming = await _next_cards(state, username, later, named, edges, torrents_of)
         items = sorted(items + cards, key=lambda i: i.played_at, reverse=True)  # stable: equal stamps keep their order
     return items, upcoming
 
@@ -667,6 +873,8 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
                 title = await _catalog_title(state, name)
                 _next, status_ = await _next_episode(state, dict(row), name, username, groups=groups,
                                                      torrents=torrents, title=title)
+            except StaleAccount:
+                raise
             except Exception as exc:  # noqa: BLE001 - one show's lookup never fails the family's whole list
                 log.info("a next episode for Continue watching failed; that show is left out",
                          extra={"media_id": row["id"], "error": repr(exc)[:200]})
@@ -682,11 +890,14 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
     except asyncio.TimeoutError:
         log.info("next episodes for Continue watching took too long", extra={"seconds": NEXT_WAIT_SECONDS})
         return [], []
+    except StaleAccount:
+        raise
     except Exception as exc:  # noqa: BLE001 - the library's grouping (a busy database): the list without them
         log.info("next episodes for Continue watching failed", extra={"error": repr(exc)[:200]})
         return [], []
     ids = sorted({int(s["media_id"]) for s, _t in found if s and s.get("media_id") is not None})
     answered = await torrents_of() is not None
+    account = bound_generation(username)
     member = not state.auth.is_admin(username)
 
     def files() -> tuple[dict[int, dict[str, Any]], set[int]]:
@@ -698,6 +909,9 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
                 "SELECT media.*, playback.position, playback.duration, playback.hidden FROM media "  # noqa: S608
                 "LEFT JOIN user_playback playback ON playback.media_id=media.id AND playback.username=? "
                 f"WHERE media.id IN ({marks})", (username, *ids))}
+            # Day 41 round 4 (desk P1): these points are this request's account generation's, or nothing is answered
+            if not account_is(conn, state, username, account):
+                raise StaleAccount()
         if answered or not member:
             return got, set()
         # Day-17 review: during a stall, the files qBittorrent cleared as finished lately or inside this member's own
@@ -706,6 +920,8 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
 
     try:
         rows, cleared = await asyncio.to_thread(files)
+    except StaleAccount:
+        raise  # day 41 round 4: 401, never the list without its next cards
     except Exception as exc:  # noqa: BLE001 - a busy database: no playable next cards this read, the rest stands
         log.info("next episode files for Continue watching failed", extra={"error": repr(exc)[:200]})
         rows, cleared = {}, set()
@@ -753,6 +969,8 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
             continue  # the show's last episode (or its lookup failed): nothing is coming
         try:
             await card(row, name, status_, title)
+        except StaleAccount:
+            raise
         except Exception as exc:  # noqa: BLE001 - one show's card never fails the list
             log.info("a next-episode card for Continue watching failed; that show is left out",
                      extra={"media_id": row["id"], "error": repr(exc)[:200]})
@@ -785,8 +1003,16 @@ def position(media_id: int, state: StateDep, session: SessionDep) -> dict[str, A
                                   (session.username, media_id)).fetchone()
         except sqlite3.Error:
             picked = None  # day 28 round 2: never fails the resume point; the language rule picks instead
+        # Day 41 round 4 (desk P1, docs/SECURITY.md "Day 41"): the point and tracks read are this session's account
+        # generation's, as the waiting save below is. Was by name alone: an account removed and made again after the
+        # request was let in answered 200 with the new account's 815 s point.
+        if not account_is(conn, state, session.username, session.generation):
+            raise StaleAccount()
     result = dict(row) if row else {"position": 0, "duration": 0, "updated_at": 0}
-    waiting = _saves(state).pending((session.username, media_id))  # day 22: a save not written yet (a disk stall)
+    # Day 22: a save not written yet (a disk stall). Day 41: only this account generation's, never the point a
+    # removed account of the same name left waiting (docs/SECURITY.md "Day 41: a queued save belongs to one account's
+    # lifetime")
+    waiting = _saves(state).pending((session.username, media_id), session.generation)
     if waiting is not None and waiting.updated_at >= result["updated_at"]:
         result = {"position": waiting.position, "duration": waiting.duration, "updated_at": waiting.updated_at}
     # Day 28 round 2 (the lead: a hand-off or resume carries that playback's exact audio and subtitles, films too): what
@@ -807,19 +1033,34 @@ def choose_tracks(media_id: int, body: TrackChoice, state: StateDep, session: Cs
     with state.db.connect() as conn:
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
-    keep_tracks(state.db, session.username, media_id, audio, subtitle)
+    keep_tracks(state.db, session.username, media_id, audio, subtitle,
+                owner=(session.username == state.settings.admin_username, session.generation))
     return Response(status_code=204)
 
 
-def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtitle: str | None) -> None:
+def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtitle: str | None, *,
+                owner: tuple[bool, int], before: float | None = None) -> None:
     """This account's picks in this file (JSON, or "off"; None keeps what was kept). Day 30 round 4: also the found
-    track after the administrator's Find from the player (``media._find_track``). Blocking."""
+    track after the administrator's Find from the player (``media._find_track``). Blocking.
+
+    Day 41 round 4 (the class audit): ``owner`` (administrator, account generation) writes only while that
+    generation's account exists, in the same statement, as a save does (``_write_point``). Was by name alone: a pick
+    sent by a request let in before the account was removed landed on the account made again under its name. The
+    administrator has no ``users`` row and is always written. Day 41 round 5 (desk): ``owner`` is required; a default
+    that skipped the check let a new caller write by name alone."""
+    admin, generation = owner
+    # Only Find consumes this clock. Advance it on every subtitle choice
+    # (including Off again), never on an unrelated soundtrack change.
     with db.connect() as conn:
         conn.execute(
-            "INSERT INTO user_tracks(username, media_id, audio, subtitle, updated_at) VALUES(?,?,?,?,?) "
+            "INSERT INTO user_tracks(username, media_id, audio, subtitle, updated_at) SELECT ?,?,?,?,? "
+            "WHERE ? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?) "
             "ON CONFLICT(username, media_id) DO UPDATE SET audio=COALESCE(excluded.audio, user_tracks.audio), "
-            "subtitle=COALESCE(excluded.subtitle, user_tracks.subtitle), updated_at=excluded.updated_at",
-            (username, media_id, audio, subtitle, time.time()))
+            "subtitle=COALESCE(excluded.subtitle, user_tracks.subtitle), "
+            "updated_at=CASE WHEN excluded.subtitle IS NULL THEN user_tracks.updated_at ELSE excluded.updated_at END "
+            "WHERE ? IS NULL OR user_tracks.updated_at < ?",
+            (username, media_id, audio, subtitle, time.time() if subtitle is not None else 0,
+             1 if admin else 0, username, generation, before, before))
 
 
 def _subtitle_kept(raw: str | None) -> dict[str, Any] | str | None:
@@ -849,9 +1090,10 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     with state.db.connect() as conn:
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
-        kept = None if point >= _continue_line(body.duration) else _kept_point(state, conn, session.username, media_id)
+        kept = None if point >= _continue_line(body.duration) else _kept_point(state, conn, session.username, media_id,
+                                                                            session.generation)
     if (kept is not None and kept[0] > point and continuing_at(kept[0], kept[1]) and kept[2] < updated_at - SEEK_BACK
-            and not _started_over(state, session.username, media_id, point, updated_at)):
+            and not _started_over(state, session.username, media_id, point, updated_at, session.generation)):
         # Day 30 (docs/STREAMING.md "Day 30: a short play keeps the place"): a play short of the Continue watching
         # line never replaces a point on it further on, saved over SEEK_BACK earlier (a seek back to the opening in the
         # same viewing follows a save moments before); once it has played START_OVER_RUN on, it does (a start over)
@@ -860,8 +1102,10 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
         return Response(status_code=204)
     params = (session.username, media_id, point, body.duration, updated_at, 0 if sure else 1, session.digest,
               session.username, 1 if session.username == state.settings.admin_username else 0, session.username)
+    # Day 41: the account generation beside the params (which stay ten, as an earlier image reads them): a write
+    # commits only while that generation's account exists, and replay ranks a later generation's point first
     record = {"key": [session.username, media_id], "position": point, "duration": body.duration,
-              "updated_at": updated_at, "params": list(params)}
+              "updated_at": updated_at, "params": list(params), "generation": session.generation}
 
     # Day 22 (docs/STREAMING.md "Day 22: server", item 2): written by the server's save writer (app/saves.py). The save
     # answers once its point is written or after saves.ANSWER_WAIT; a point still waiting (a root-disk stall held the
@@ -879,16 +1123,19 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     if not saved.wait(left) and not saved.journaled and not saved.wait(SAVE_WAIT_MS / 1000):
         log.warning("resume point not saved yet: the database stayed busy and the journal failed",
                     extra={"media_id": media_id})
-        request.state.refusal = "disk"  # day 26: the 503's access line
-        return JSONResponse({"detail": DISK_BUSY, "retry_after": DISK_BUSY_RETRY_SECONDS, "reason": "disk",
-                             "request_id": getattr(request.state, "request_id", None)},
-                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                            headers={"Retry-After": str(DISK_BUSY_RETRY_SECONDS)})
+        return _disk_busy(request)
     if saved.written.is_set() and saved.error is not None:
         raise saved.error  # not the disk being busy (that is tried again): an error, as before
     # Notify background services AFTER SQLite commit so ReadyAhead reads the committed >=50% position.
     if saved.written.is_set() and (ahead := getattr(state, "_ready_ahead", None)) is not None:
         ahead.progress(session.username, media_id, point, body.duration)
+    if saved.written.is_set():
+        from app.watch import note_played_again
+
+        try:  # day 38, lead's M3: playing a title again ends Back's keep of its download (never fails the save)
+            note_played_again(state, session.username, media_id, updated_at, session.generation)
+        except Exception:  # noqa: BLE001
+            log.warning("could not check the save against Back's keeps", exc_info=True)
     from app import health
 
     health.notify_play()
@@ -907,14 +1154,36 @@ def _rebuilt(record: dict[str, Any], admin_username: str | None = None) -> saves
             list(record["key"]) != [username, params[1]]:
         raise ValueError("a resume point's record names two accounts or files")
     if admin_username is not None:
+        # Replay chooses the newest point before writing it. Reject a corrupt record here so
+        # it cannot evict a good one and then write a different position or fail SQLite binding.
+        media_id, provisional, digest = params[1], params[5], params[6]
+        if (not username or type(media_id) is not int or not 0 < media_id < 2**63
+                or type(provisional) is not int or provisional not in (0, 1)
+                or (digest is not None and not isinstance(digest, str))):
+            raise ValueError("invalid resume point parameters")
+        username.encode()  # SQLite text bindings require valid UTF-8
+        if digest is not None:
+            digest.encode()
+        values = [record["position"], record["duration"], record["updated_at"]]
+        if params[2:5] != values or values[2] is None:
+            raise ValueError("inconsistent resume point")
+        PlaybackPosition.model_validate(
+            {"position": values[0], "duration": values[1], "observed_at": values[2]}, strict=True,
+        )
         params[8] = 1 if username == admin_username else 0
-    point = tuple(params)
+    # Day 41: the account generation the point belongs to; a record from before it has none and is generation 0, as
+    # every account made before it is (so it still replays for its account)
+    generation = record.get("generation", 0)
+    if type(generation) is not int or not 0 <= generation < 2**63:
+        raise ValueError("invalid account generation")
+    point = (*params, generation)
 
     def write(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA busy_timeout={SAVE_WAIT_MS}")
         _write_point(conn, point)
 
-    return saves.Point(float(record["position"]), float(record["duration"]), float(record["updated_at"]), write)
+    return saves.Point(float(record["position"]), float(record["duration"]), float(record["updated_at"]), write,
+                       generation=generation)
 
 
 def replay_saves(state: Any) -> int:
@@ -953,11 +1222,13 @@ def _write_point(conn: sqlite3.Connection, params: tuple[Any, ...]) -> None:
     # Day 20 (Pick up here): with the sign-in that saved it and that sign-in's name, in the same statement
     # Day-22 review (NIT-8): only for an account that still exists (the administrator has no ``users`` row): a point
     # still waiting for the disk when its account was removed wrote a row the removal had just cleared.
+    # Day 41 (docs/SECURITY.md "Day 41: a queued save belongs to one account's lifetime"): and only for the account
+    # generation that saved it: a name removed and made again during the stall gets nothing of the old account's.
     conn.execute(
         "INSERT INTO user_playback(username,media_id,position,duration,updated_at,provisional,saved_by,"
         "saved_from) SELECT ?,?,?,?,?,?,s.rowid,COALESCE(s.client, s.kind) FROM (SELECT 1) "
         "LEFT JOIN sessions s ON s.token_hash=? AND s.username=? "
-        "WHERE ? OR EXISTS (SELECT 1 FROM users u WHERE u.username=?) "
+        "WHERE ? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?) "
         "ON CONFLICT(username,media_id) DO UPDATE SET position=excluded.position, duration=excluded.duration, "
         "updated_at=excluded.updated_at, saved_by=excluded.saved_by, saved_from=excluded.saved_from, "
         "hidden=CASE WHEN abs(excluded.position-user_playback.position) > 30 "
@@ -970,44 +1241,70 @@ def _write_point(conn: sqlite3.Connection, params: tuple[Any, ...]) -> None:
 
 
 def _set_hidden(media_id: int, hidden: int, request: Request, state: StateDep, username: str, what: str,
-                add: bool = False) -> Response:
+                add: bool = False, *, generation: int) -> Response:
     """Day 11 (docs/STREAMING.md "Day 11: server"): dismiss and restore wait out a stalled disk as a resume save does
     (SAVE_WAIT_MS for the write lock, not the pool's 5 s), and past it answer the save's 503 with the disk-busy words.
     Was the pool's 5 s and then a 500 with a traceback (``database is locked``) for what was a slow disk. One
     autocommit statement: a 503 means nothing changed."""
     started = time.monotonic()
     # Day 22: a save of this point still being written goes first (it would bring a hidden title back after this).
-    _saves(state).settle((username, media_id), SAVE_WAIT_MS / 1000)
+    # Day 41 (docs/REVISION-2026-12-13.md finding 4): and when it hasn't landed within the wait, nothing changes: the
+    # same 503 as a held lock. Was: the False was ignored, Hide answered 204 on a free database, and the save landed
+    # after it with ``hidden`` 0 (a point over 30 s on), so the dismissed title came back.
+    # Day 41: only this account generation's save; a removed account's of the same name writes nothing
+    # (``_write_point``)
+    if not _saves(state).settle((username, media_id), SAVE_WAIT_MS / 1000, generation):
+        log.warning("continue-watching change not saved: a save of the point is still waiting for the disk",
+                    extra={"change": what, "waited_s": round(time.monotonic() - started, 1), "media_id": media_id})
+        return _disk_busy(request)
     # Day-22 review (NIT-5): the settle and the lock wait share one SAVE_WAIT_MS (was each its own: up to twice)
     left_ms = max(0, SAVE_WAIT_MS - int((time.monotonic() - started) * 1000))
+    # Day 41 review: the change itself is for this account generation only, in the same statement (as
+    # ``_write_point``'s). Was checked at the settle and then written by name: a request held there while the name
+    # was removed and made again flipped the new account's flag, or gave it a hidden placeholder. The administrator
+    # has no ``users`` row and is always written, as before. Another generation's request changes nothing (204).
+    owner = (1 if username == state.settings.admin_username else 0, username, generation)
     try:
         with state.db.connect() as conn:
             conn.execute(f"PRAGMA busy_timeout={left_ms}")
             if add:  # day 16 (``dismiss``): a hidden point at 0:00, stamped 0 so any save of the file is newer
                 conn.execute("INSERT INTO user_playback(username,media_id,position,duration,updated_at,hidden) "
                              "SELECT ?, id, 0, 0, 0, 1 FROM media WHERE id=? "
-                             "ON CONFLICT(username,media_id) DO UPDATE SET hidden=1", (username, media_id))
+                             "AND (? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?)) "
+                             "ON CONFLICT(username,media_id) DO UPDATE SET hidden=1", (username, media_id, *owner))
             else:
-                conn.execute("UPDATE user_playback SET hidden=? WHERE username=? AND media_id=?",
-                             (hidden, username, media_id))
+                conn.execute("UPDATE user_playback SET hidden=? WHERE username=? AND media_id=? "
+                             "AND (? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?))",
+                             (hidden, username, media_id, *owner))
     except sqlite3.OperationalError as exc:
         if not busy_error(exc):
             raise
         log.warning("continue-watching change not saved: the database stayed busy",
                     extra={"change": what, "waited_s": round(time.monotonic() - started, 1), "media_id": media_id})
-        request.state.refusal = "disk"  # day 26: the 503's access line
-        return JSONResponse({"detail": DISK_BUSY, "retry_after": DISK_BUSY_RETRY_SECONDS, "reason": "disk",
-                             "request_id": getattr(request.state, "request_id", None)},
-                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                            headers={"Retry-After": str(DISK_BUSY_RETRY_SECONDS)})
+        return _disk_busy(request)
     _forget(state, username)
     return Response(status_code=204)
 
 
-def _has_point(state: Any, username: str, media_id: int) -> bool:
+def _disk_busy(request: Request) -> JSONResponse:
+    """The retryable 503 with the disk-busy words (D10-2, day 11): nothing changed, the app tries again."""
+    request.state.refusal = "disk"  # day 26: the 503's access line
+    return JSONResponse({"detail": DISK_BUSY, "retry_after": DISK_BUSY_RETRY_SECONDS, "reason": "disk",
+                         "request_id": getattr(request.state, "request_id", None)},
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        headers={"Retry-After": str(DISK_BUSY_RETRY_SECONDS)})
+
+
+def _has_point(state: Any, username: str, media_id: int, generation: int | None = None) -> bool:
+    """Whether this account has a point in the file. Day 41 round 5 (the re-audit): asked for the request's account
+    generation (StaleAccount, 401, once it was removed meanwhile), so Hide never picks its way by the new account's
+    rows; ``_set_hidden`` writes for that generation only."""
     with state.db.connect() as conn:
-        return conn.execute("SELECT 1 FROM user_playback WHERE username=? AND media_id=?",
-                            (username, media_id)).fetchone() is not None
+        found = conn.execute("SELECT 1 FROM user_playback WHERE username=? AND media_id=?",
+                             (username, media_id)).fetchone() is not None
+        if not account_is(conn, state, username, generation):
+            raise StaleAccount()
+        return found
 
 
 @router.delete("/{media_id}", status_code=204, response_class=Response)
@@ -1020,16 +1317,18 @@ async def dismiss(media_id: int, request: Request, state: StateDep, session: Csr
     this account may reach (PT-13: a point opens a file still downloading to its account, ``media._member_of``); any
     other id changes nothing and answers the same 204 as before. Day 17 (PT-57): that placeholder opens nothing itself
     (``_member_of`` skips duration 0); one stored while qBittorrent stalled kept another account's download open."""
-    if await asyncio.to_thread(_has_point, state, session.username, media_id):
-        return await asyncio.to_thread(_set_hidden, media_id, 1, request, state, session.username, "dismiss")
+    if await asyncio.to_thread(_has_point, state, session.username, media_id, session.generation):
+        return await asyncio.to_thread(_set_hidden, media_id, 1, request, state, session.username, "dismiss",
+                                     generation=session.generation)
     try:
         await media_access(media_id, state, session)
     except HTTPException:
         return Response(status_code=204)
-    return await asyncio.to_thread(_set_hidden, media_id, 1, request, state, session.username, "dismiss", True)
+    return await asyncio.to_thread(_set_hidden, media_id, 1, request, state, session.username, "dismiss", True,
+                                 generation=session.generation)
 
 
 @router.post("/{media_id}/restore", status_code=204, response_class=Response)
 def restore(media_id: int, request: Request, state: StateDep, session: CsrfDep) -> Response:
     """Undo for dismiss(): list the title in Continue watching again."""
-    return _set_hidden(media_id, 0, request, state, session.username, "restore")
+    return _set_hidden(media_id, 0, request, state, session.username, "restore", generation=session.generation)

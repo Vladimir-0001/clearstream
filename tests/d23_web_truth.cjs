@@ -113,6 +113,7 @@ function downloadsPage() {
     emptyState() {}, report() {}, icon: (name) => dom.h('svg', { class: `icon-${name}` }),
   });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), ctx);
+  vm.runInContext(between('function fmtClock(', 'function sheetFor('), ctx); // "updated 0:09 ago"
   // The code before this change has no stale rule: its Downloads code runs alone.
   const stale = source.includes('const DOWNLOADS_STALE_MS');
   vm.runInContext(`${between('let downloadsActive = false', '// Rows are keyed by hash')}

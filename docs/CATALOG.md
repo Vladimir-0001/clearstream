@@ -247,9 +247,9 @@ is `:not(:disabled)`. **Test.** `tests/catalog_web.cjs`.
 `admin`, so family members were steered onto it and their wrong passwords counted against it. `lastUser()` returns
 the last user who signed in on that TV (`cs-tv:user`, written by `signIn()` on success only), or nothing; with
 nothing, the sign-in opens on the username field. **Test.** `tests/catalog_web.cjs`; `apps/tv-web` tests 32/32
-(ES2016 parse included). Not changed (outside this team's files): `apps/tv-web/README.md` still says "`admin` by
-default", and `apps/tv-web/tests/e2e/tv_flow.py` (manual, not CI) types only the password, so on a fresh profile it
-now needs to type "admin" and press Next first.
+(ES2016 parse included). Follow-up (day 39, tv-harness-signin): the README no longer says "`admin` by default", and
+`apps/tv-web/tests/e2e/tv_flow.py` (manual, not CI) now types `--user` (default `admin`) and presses Next when sign-in
+opens on Username, then the password.
 
 ### "More versions may still appear" for ~35 s on a season-pack-only episode (not changed)
 

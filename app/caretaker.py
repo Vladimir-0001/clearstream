@@ -39,14 +39,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import stat
+import tempfile
 import time
 import traceback
 from collections.abc import Collection
@@ -54,7 +57,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app import health, jobs, releases
-from app.indexer import HOLD_FOLDER  # defined there so the indexer never imports the caretaker
+from app.indexer import FAILED_RECHECK, HOLD_FOLDER
+from app.qbit import QbitUnavailable
 
 log = logging.getLogger("clearstream.caretaker")
 
@@ -85,7 +89,6 @@ ACTIONS_PER_TICK = 3
 PROBES_PER_TICK = 20  # round 2 (S4): ffprobes of the timestamp look a tick, and ...
 PROBES_PER_NIGHT = 120  # ... a night, dedupe's included: the first night no longer reads the whole library
 MOVE_WAIT = 300.0  # qBittorrent moves a file in the background: how long to wait for it
-FAILED_RECHECK = 7 * 86400.0  # round 5 (N1): a failed qBittorrent move is looked at again this long
 UNDO_WAIT = 20.0  # round 4: an Undo's own wait (a request; Cloudflare gives up at 100 s); settle finishes the rest
 LATELY = 8
 REMUX_FORMATS = {".mkv": "matroska", ".mp4": "mp4", ".m4v": "mp4", ".webm": "webm"}
@@ -470,13 +473,21 @@ def groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return [g for g in found.values() if len(g) > 1]
 
 
-def playing(state: Any, media_id: int, now: float | None = None) -> bool:
-    """Is someone watching this file, or did they lately (``RECENT_SECONDS``: a paused player saves nothing)?"""
+def active_media(state: Any) -> set[int]:
+    """One snapshot for a whole review, including saves queued during a disk stall."""
     from app import transcode, vod
 
     cutoff = time.monotonic() - transcode.HLS_ACTIVE_SECONDS
     sessions = list(transcode._hls.values()) + list(vod._sessions.values())
-    if any(getattr(s, "media_id", None) == media_id and s.last_access > cutoff for s in sessions):
+    writer = getattr(state, "_saves", None)
+    active = writer.pending_media() if writer else set()
+    active.update(s.media_id for s in sessions if getattr(s, "media_id", None) and s.last_access > cutoff)
+    return active
+
+
+def playing(state: Any, media_id: int, now: float | None = None) -> bool:
+    """Is someone watching this file, or did they lately (RECENT_SECONDS: a paused player saves nothing)?"""
+    if media_id in active_media(state):
         return True
     now = time.time() if now is None else now
     with state.db.connect() as conn:
@@ -484,16 +495,21 @@ def playing(state: Any, media_id: int, now: float | None = None) -> bool:
                             (media_id, now - RECENT_SECONDS)).fetchone() is not None
 
 
-def _holders(state: Any, rel_path: str, torrents: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    from app.watch import _relative
+def by_path(state: Any, torrents: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Index once when checking the entire library. Include packs and downloads rooted at '.'."""
+    from app.watch import download_path
 
-    save_root = state.settings.qbit_save_path
-    out = []
+    found: dict[str, list[dict[str, Any]]] = {}
     for raw in torrents:
-        rel = _relative(str(raw.get("content_path") or ""), save_root, str(raw.get("name", ""))).strip("/")
-        if rel and (rel == "." or rel_path == rel or rel_path.startswith(rel + "/")):
-            out.append({**raw, "_rel": rel})
-    return out
+        rel = download_path(raw, state.settings.qbit_save_path)
+        if rel:
+            found.setdefault(rel, []).append({**raw, "_rel": rel})
+    return found
+
+
+def _holders(state: Any, rel_path: str, torrents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [t for rel, items in by_path(state, torrents).items()
+            if rel == "." or rel_path == rel or rel_path.startswith(rel + "/") for t in items]
 
 
 def left_alone(db: Any) -> set[tuple[int, str]]:
@@ -504,28 +520,46 @@ def left_alone(db: Any) -> set[tuple[int, str]]:
             "SELECT root_index, rel_path FROM caretaker_actions WHERE state = 'restored'")}
 
 
+def download_relative(state: Any, row: dict[str, Any]) -> str | None:
+    """A nested root can index a download the outer root skips, for example an Extras folder."""
+    index, rel = int(row["root_index"]), str(row["rel_path"])
+    if not index:
+        return rel
+    try:
+        path = (_root(state, index) / rel).resolve()
+        return path.relative_to(_root(state, 0).resolve()).as_posix()
+    except ValueError:
+        return None  # outside the downloads tree
+    except (IndexError, OSError, RuntimeError):
+        return "."  # cannot establish where this file lives
+
+
 def kept_because(state: Any, row: dict[str, Any], torrents: list[dict[str, Any]] | None,
-                 alone: Collection[tuple[int, str]] = ()) -> str | None:
+                 alone: Collection[tuple[int, str]] = (), *, active: set[int] | None = None) -> str | None:
     """Why this copy must stay as it is tonight, or None. Round 2: a file put back with Undo (B1), and a file that is
     one of several in a download (a season pack, S6: the caretaker's slice 1 leaves packs alone) or in two downloads."""
     if (int(row["root_index"]), str(row["rel_path"])) in alone:
         return "put back by the administrator"
-    if playing(state, int(row["id"])):
+    mid = int(row["id"])
+    if (mid in active if active is not None else playing(state, mid)):
         return "playing"
-    if int(row["root_index"]) != 0:
+    rel = download_relative(state, row)
+    if rel is None:
         return None
-    if torrents is None:
+    if rel == "." or torrents is None:
         return "downloads unknown"
-    holders = _holders(state, str(row["rel_path"]), torrents)
+    holders = _holders(state, rel, torrents)
     for holder in holders:
         if holder["_rel"] == ".":
             return "download without a folder"
-        if float(holder.get("progress", 0) or 0) < 1:
+        if holder.get("state") == "moving" or float(holder.get("progress", 0) or 0) < 1:
             return "still downloading"
     if len(holders) > 1:
         return "in more than one download"
-    if holders and holders[0]["_rel"] != str(row["rel_path"]):
+    if holders and holders[0]["_rel"] != rel:
         return "part of a season download"
+    if holders and int(row["root_index"]) != 0:
+        return "download under another root"  # never rename a downloader-owned file via the nested root
     return None
 
 
@@ -536,11 +570,12 @@ def unfinished(state: Any, row: dict[str, Any], torrents: list[dict[str, Any]] |
     replaced, remuxed or set aside, and never the copy kept in a group either (it would push a whole one out)."""
     if health.not_downloaded(_root(state, int(row["root_index"])) / str(row["rel_path"])):
         return NOT_DOWNLOADED
-    if int(row["root_index"]) != 0:
+    rel = download_relative(state, row)
+    if rel is None:
         return None
-    if torrents is None:
+    if rel == "." or torrents is None:
         return "downloads unknown"
-    if any(float(t.get("progress", 0) or 0) < 1 for t in _holders(state, str(row["rel_path"]), torrents)):
+    if any(float(t.get("progress", 0) or 0) < 1 for t in _holders(state, rel, torrents)):
         return "still downloading"
     return None
 
@@ -585,6 +620,11 @@ def changed(path: Path, row: dict[str, Any]) -> bool:
     return not stat.S_ISREG(st.st_mode) or st.st_size != int(row["size"]) or st.st_mtime != float(row["mtime"])
 
 
+def file_key(st: os.stat_result) -> tuple[int, int]:
+    """One physical file, including aliases in other library roots."""
+    return st.st_dev, st.st_ino
+
+
 def same_file(a: Path, b: Path) -> bool:
     """Round 2 (B2): two library rows for one file: nested roots, a folder mounted at two paths, or a hard link. Setting
     one aside would set aside the only copy (or free nothing). Unreadable counts as the same, so nothing moves."""
@@ -592,7 +632,7 @@ def same_file(a: Path, b: Path) -> bool:
         x, y = os.stat(a), os.stat(b)
     except OSError:
         return True
-    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+    return file_key(x) == file_key(y)
 
 
 class Leave(Exception):
@@ -627,12 +667,15 @@ def _route(state: Any, row: dict[str, Any], torrents: list[dict[str, Any]] | Non
     download keeps pointing at the file); any other file is renamed by the app ("rename"), only on a writable root and
     the root's own disk. Returns (route, the stamp to keep). Raises Leave."""
     root = _root(state, int(row["root_index"]))
-    holders = _holders(state, str(row["rel_path"]), torrents or []) if int(row["root_index"]) == 0 else []
+    rel = download_relative(state, row)
+    holders = _holders(state, rel, torrents or []) if rel is not None else []
+    if rel is not None and (rel == "." or torrents is None or (holders and int(row["root_index"]) != 0)):
+        raise Leave("This copy may belong to a download.")
     if holders:  # kept_because: one finished single-file download
         return "qbit", {"via": "qbit", "hash": str(holders[0]["hash"]),
                         "save_path": str(holders[0].get("save_path") or state.settings.qbit_save_path)}
     if not _writable(root):
-        raise Leave("The library folder is read-only to Clearstream, so this copy can’t be set aside here.")
+        raise Leave("The library folder is read-only to Static, so this copy can’t be set aside here.")
     try:
         if os.stat(root / str(row["rel_path"])).st_dev != os.stat(root).st_dev:
             raise Leave("This copy is on another disk than its library folder, so it can’t be set aside here.")
@@ -727,11 +770,21 @@ def _move_progress(db: Any, old: int, new: int) -> int:
 
 
 def _resume_points(db: Any, media_id: int) -> list[list[Any]]:
-    """Each account's resume point on a copy about to be set aside: [user, position, duration, updated_at, hidden]."""
+    """Each account's resume point on a copy about to be set aside (``_snapshot``). Keep the verification bit too. An
+    unverified point must never grant access after Undo."""
     with db.connect() as conn:
-        return [[r[0], float(r[1]), float(r[2]), float(r[3]), int(r[4])] for r in conn.execute(
-            "SELECT username, position, duration, updated_at, hidden FROM user_playback WHERE media_id = ?",
-            (media_id,))]
+        return _snapshot(conn, media_id)
+
+
+def _snapshot(conn: Any, media_id: int) -> list[list[Any]]:
+    """[user, position, duration, updated_at, hidden, provisional, generation] for each point on ``media_id``. Day 41:
+    ``generation`` is the account's (``users.generation``; None for the administrator, who has no row), so Undo gives
+    the point back only to that same account, never to a name removed and made again since. Older stamps are shorter:
+    five items (no proof of access, generation 0) or six (provisional, generation 0), as every account made before
+    day 41 has generation 0."""
+    return [[*r[:6], None if r[6] is None else int(r[6])] for r in conn.execute(
+        "SELECT p.username, p.position, p.duration, p.updated_at, p.hidden, p.provisional, u.generation "
+        "FROM user_playback p LEFT JOIN users u ON u.username = p.username WHERE p.media_id = ?", (media_id,))]
 
 
 def _without_resume(raw: Any) -> str | None:
@@ -763,19 +816,20 @@ def _give_back_resume_points(db: Any, action: int, root_index: int, rel_path: st
         found = conn.execute("SELECT id FROM media WHERE root_index = ? AND rel_path = ?", (root_index, rel_path)
                              ).fetchone()
         if found is not None and stamp.get("resume"):
-            members = {admin} | {r[0] for r in conn.execute("SELECT username FROM users")}
-            now = {r[0]: (float(r[1]), float(r[2]), float(r[3]), int(r[4])) for r in conn.execute(
-                "SELECT username, position, duration, updated_at, hidden FROM user_playback WHERE media_id = ?",
-                (int(stamp.get("kept_id") or 0),))}
+            # day 41: each member with the generation it has now; a point goes back only to the same generation
+            members = {r[0]: int(r[1]) for r in conn.execute("SELECT username, generation FROM users")}
+            now = {r[0]: r[1:6] for r in _snapshot(conn, int(stamp.get("kept_id") or 0))}
             rows = []
-            for user, pos, dur, at, hid in stamp["resume"]:
-                if user not in members:
+            for user, pos, dur, at, hid, *flags in stamp["resume"]:
+                generation = flags[1] if len(flags) > 1 else 0
+                if user != admin and (user not in members or members[user] != generation):
                     continue
+                provisional = flags[0] if flags else 1  # older stamps have no proof of access
                 if user in now and now[user][2] > at:
-                    pos, dur, at, hid = now[user]
-                rows.append((user, int(found[0]), pos, dur, at, hid))
+                    pos, dur, at, hid, provisional = now[user]
+                rows.append((user, int(found[0]), pos, dur, at, hid, provisional))
             conn.executemany("INSERT OR IGNORE INTO user_playback(username, media_id, position, duration, updated_at, "
-                             "hidden) VALUES(?,?,?,?,?,?)", rows)
+                             "hidden, provisional) VALUES(?,?,?,?,?,?,?)", rows)
         kept = _without_resume(row[0]) if row is not None else None
         if kept is not None:
             conn.execute("UPDATE caretaker_actions SET stamp = ? WHERE id = ?", (kept, action))
@@ -814,9 +868,20 @@ def _hold_rel(action_id: int, rel_path: str, stamp: dict[str, Any] | None = None
 
 def _rename(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        raise FileExistsError(str(dst))
-    os.rename(src, dst)  # same disk: a rename (EXDEV raises, and nothing moved)
+    # The library may also be written by another process. exists() followed by POSIX rename
+    # overwrites anything that arrived between the two. Linux can test and move in one operation.
+    if os.name == "nt":
+        os.rename(src, dst)  # Windows already refuses an occupied destination.
+        return
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        # A hard link claims the destination exclusively. Never unlink its public source by name.
+        _discard_owned(src, _fingerprint(src.lstat()), link_to=dst)
+        return
+    at_fdcwd, no_replace = -100, 1
+    if rename(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), no_replace) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dst))
 
 
 def _claim(db: Any, action: int, frm: str, to: str) -> bool:
@@ -840,8 +905,6 @@ def _where(state: Any, torrents: list[dict[str, Any]] | None, info_hash: str) ->
     """Where a download's file is now, as a library path ('' when qBittorrent doesn't list it; None: can't be asked,
     or it is moving: qBittorrent 5.1.0 reports a moving download's OLD place until the move ends, measured on the
     Jetson in round 4)."""
-    from app.watch import _relative
-
     if torrents is None:
         return None
     holder = next((t for t in torrents if str(t.get("hash", "")).lower() == info_hash.lower()), None)
@@ -849,8 +912,9 @@ def _where(state: Any, torrents: list[dict[str, Any]] | None, info_hash: str) ->
         return ""
     if str(holder.get("state") or "") == "moving":
         return None
-    return _relative(str(holder.get("content_path") or ""), state.settings.qbit_save_path,
-                     str(holder.get("name", ""))).strip("/")
+    from app.watch import download_path
+
+    return download_path(holder, state.settings.qbit_save_path)
 
 
 async def _torrents_of(state: Any) -> list[dict[str, Any]] | None:
@@ -861,12 +925,26 @@ async def _torrents_of(state: Any) -> list[dict[str, Any]] | None:
 
 
 def _aside_done(db: Any, action: int, stamp: dict[str, Any], root_index: int, rel_path: str,
-                state: str = "held") -> None:
+                state: str = "held", *, now: float | None = None) -> None:
     """The copy is in the holding folder: the action is held (Undo), its library row goes and its resume points move
     to the copy kept (``stamp``'s ``media_id`` and ``kept_id``, kept since round 3 so ``settle`` can finish a slow
     move). Round 6 (S3): also for a set-aside that ends ``lost`` (its download removed meanwhile), so no library row
     points at the empty place and its resume points are with the kept copy."""
     media_id = stamp.get("media_id")
+    if stamp.get("prune") and state == "held":
+        # No surviving copy. Snapshot and delete under the same write lock as account deletion, so a
+        # concurrent deletion cannot leave a forgotten person's progress in a newly created Undo stamp.
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stamp["resume"] = _snapshot(conn, int(media_id))
+            # Start retention only when Undo first becomes possible, even after a restart or a lost reply.
+            held_at = max(time.time(), now or 0)
+            conn.execute("UPDATE caretaker_actions SET state='held', at=?, hold_rel=?, stamp=? WHERE id=?",
+                         (held_at, _hold_rel(action, rel_path, stamp), json.dumps(stamp), action))
+            conn.execute("DELETE FROM media WHERE id=? AND root_index=? AND rel_path=?",
+                         (media_id, root_index, rel_path))
+            conn.execute("COMMIT")
+        return
     if media_id is not None and stamp.get("kept_id") is not None and "resume" not in stamp and state != "lost":
         stamp["resume"] = _resume_points(db, int(media_id))  # day 32: so Undo can give them back to the restored copy
     if state == "lost":
@@ -876,6 +954,11 @@ def _aside_done(db: Any, action: int, stamp: dict[str, Any], root_index: int, re
         _move_progress(db, int(media_id), int(stamp["kept_id"]))
     with db.connect() as conn:  # only its own row (a removal forgets only its own files' rows)
         conn.execute("DELETE FROM media WHERE root_index = ? AND rel_path = ?", (root_index, rel_path))
+
+
+def _unconfirmed_prune(kind: str, route: dict[str, Any], exc: Exception) -> bool:
+    """Manual moves in either direction reconcile even with automatic care switched off."""
+    return kind == "prune" and route.get("via") == "qbit" and isinstance(exc, QbitUnavailable)
 
 
 async def set_aside(state: Any, row: dict[str, Any], kept: dict[str, Any] | None, reason: str,
@@ -889,6 +972,8 @@ async def set_aside(state: Any, row: dict[str, Any], kept: dict[str, Any] | None
     src = root / str(row["rel_path"])
     _via, stamp = await asyncio.to_thread(_route, state, row, torrents)
     stamp |= {"media_id": int(row["id"]), "kept_id": int(kept["id"]) if kept is not None else None}
+    if kind == "prune":
+        stamp["prune"] = True
     if "complete" in row:  # day 32: why this copy lost, kept with the action (the row's health goes with the copy)
         stamp["verdict"] = {"set_aside": _verdict(row), "kept": _verdict(kept) if kept is not None else None}
     action = await asyncio.to_thread(_record, state.db, kind, "moving", row, detail=reason, stamp=stamp)
@@ -904,8 +989,11 @@ async def set_aside(state: Any, row: dict[str, Any], kept: dict[str, Any] | None
             raise
         log.info("caretaker move still under way", extra={"media_id": int(row["id"]), "action": action})
         return action
-    except Exception:
-        await asyncio.to_thread(_finish, state.db, action, "failed")
+    except Exception as exc:
+        # A lost reply cannot say whether the manual move started. Keep it pending until the downloader
+        # and disk agree, including across an outage longer than the failed-action recheck period.
+        if not _unconfirmed_prune(kind, stamp, exc):
+            await asyncio.to_thread(_finish, state.db, action, "failed")
         raise
     await asyncio.to_thread(_aside_done, state.db, action, stamp, int(row["root_index"]), str(row["rel_path"]))
     log.info("caretaker set a copy aside", extra={"media_id": int(row["id"]), "action": action, "reason": reason,
@@ -972,6 +1060,91 @@ def _action(db: Any, action_id: int) -> Any:
 DOWNLOAD_GONE = "This copy’s download was removed in the downloader, so it can’t be put back."
 
 
+def _fingerprint(st: os.stat_result) -> list[int]:
+    """A durable file version. An inode may be reused immediately after unlink."""
+    return [*file_key(st), st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _pin_owned(path: Path, expected: list[int]) -> int:
+    """Pin the verified inode across a rename. The caller closes the descriptor."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or _fingerprint(st) != expected
+                or _fingerprint(path.lstat()) != expected):
+            raise FileExistsError("The file changed.")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _discard_owned(path: Path, expected: list[int], *, link_to: Path | None = None) -> None:
+    """Remove only a verified file, under a private name. A changed public path is never unlinked.
+
+    Rename (and link) updates ctime on Linux. Compare all five recorded fields before the operation,
+    then compare the quarantined file with the pinned descriptor, including the resulting ctime.
+    The open descriptor prevents inode reuse between the two comparisons.
+    """
+    try:
+        fd = _pin_owned(path, expected)
+    except OSError:
+        log.warning("caretaker left an unverified file in place")
+        raise
+    try:
+        if link_to is not None:
+            os.link(path, link_to, follow_symlinks=False)
+            # The link changes ctime. Check both names against the original open file before moving one.
+            linked = _fingerprint(os.fstat(fd))
+            if (linked[:-1] != expected[:-1] or _fingerprint(link_to.lstat()) != linked
+                    or _fingerprint(path.lstat()) != linked):
+                log.warning("caretaker left a changed source after linking")
+                raise FileExistsError("The file changed.")
+        staged = path.with_name(f".clearstream.quarantine.{secrets.token_hex(16)}")
+        # A private name on the same filesystem. Do not use the public hard-link fallback recursively.
+        os.rename(path, staged)
+        try:
+            moved = _fingerprint(os.fstat(fd))
+            if (moved[:-1] != expected[:-1] or _fingerprint(staged.lstat()) != moved
+                    or (link_to is not None and _fingerprint(link_to.lstat()) != moved)):
+                raise FileExistsError("The file changed.")
+            staged.unlink()
+        except OSError:
+            try:
+                _rename(staged, path)  # never overwrite an arrival at the original name
+            except OSError:
+                log.warning("caretaker left a file in quarantine", extra={"quarantine": staged.name})
+            else:
+                log.warning("caretaker put a file back instead of deleting it")
+            raise
+    finally:
+        os.close(fd)
+
+
+def _undo_target(dst: Path, kind: str, stamp: dict[str, Any]) -> list[int] | None:
+    """Only a verified remux may occupy an Undo destination. A symlink counts as a conflict too."""
+    try:
+        st = dst.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise UndoError("Couldn’t check the library folder right now.") from exc
+    if kind != "remux" or not stat.S_ISREG(st.st_mode) or stamp.get("made") != _fingerprint(st):
+        raise UndoError("Another file is in its place now.")
+    return _fingerprint(st)
+
+
+def _prepare_undo(dst: Path, kind: str, stamp: dict[str, Any], expected: list[int] | None) -> None:
+    current = _undo_target(dst, kind, stamp)
+    if current is not None:
+        if current != expected:
+            raise UndoError("Another file is in its place now.")
+        try:
+            _discard_owned(dst, expected)
+        except FileExistsError as exc:
+            raise UndoError("Another file is in its place now.") from exc
+
+
 async def undo(state: Any, action_id: int) -> dict[str, Any]:
     """Put a copy set aside back where it was, in the library again (Settings' Undo; the administrator's act), and
     leave that file alone from then on (B1, ``left_alone``). A remux's Undo puts the original back over the remuxed
@@ -1005,19 +1178,23 @@ async def undo(state: Any, action_id: int) -> dict[str, Any]:
                     raise UndoError(DOWNLOAD_GONE)
         if not await asyncio.to_thread(src.is_file):
             raise UndoError("The removed copy is gone.")
-        if await asyncio.to_thread(dst.exists):
-            made, st = stamp.get("made"), await asyncio.to_thread(dst.stat)
-            if row["kind"] != "remux" or made is None or [st.st_size, st.st_mtime] != made:
-                raise UndoError("Another file is in its place now.")
+        expected = await asyncio.to_thread(_undo_target, dst, row["kind"], stamp)
         if not await asyncio.to_thread(_claim, state.db, action_id, "held", "restoring"):
             raise UndoError("This can’t be undone any more.")
         try:
-            if await asyncio.to_thread(dst.exists):
-                await asyncio.to_thread(dst.unlink)  # the remux the caretaker made (checked above)
+            # The database claim serializes caretakers, not external arrivals. Verify again before
+            # telling the downloader to move or discarding a remux. A prune never unlinks dst.
+            await asyncio.to_thread(_prepare_undo, dst, row["kind"], stamp, expected)
             await _move(state, route, src, dst, str(stamp.get("save_path") or ""), UNDO_WAIT)
+        except (UndoError, FileExistsError) as exc:
+            await asyncio.to_thread(_claim, state.db, action_id, "restoring", "held")
+            raise UndoError("Another file is in its place now.") from exc
         except TimeoutError as exc:
             raise UndoError("The downloader is still moving it back. Look again in a few minutes.") from exc
         except Exception as exc:
+            if _unconfirmed_prune(row["kind"], route, exc):
+                # A lost reply can follow an accepted move. Keep the snapshot for reconciliation.
+                raise UndoError("Couldn’t confirm the move. Look again in a few minutes.") from exc
             await asyncio.to_thread(_claim, state.db, action_id, "restoring", "held")  # settle mends an emptied place
             raise UndoError("Couldn’t put it back right now.") from exc
         await asyncio.to_thread(_restored, state, row, dst)
@@ -1067,10 +1244,10 @@ def _remux_in_place(root: Path, row: Any, stamp: dict[str, Any]) -> bool:
     """Is the remuxed file the caretaker made still at the library path (``made``)? Only then may a remux's original
     be purged (round 3, S-c)."""
     try:
-        st = os.stat(root / str(row["rel_path"]))
+        st = os.lstat(root / str(row["rel_path"]))
     except OSError:
         return False
-    return stamp.get("made") == [st.st_size, st.st_mtime]
+    return stat.S_ISREG(st.st_mode) and stamp.get("made") == _fingerprint(st)
 
 
 async def purge(state: Any, keep_days: int, now: float | None = None) -> int:
@@ -1107,14 +1284,19 @@ async def purge(state: Any, keep_days: int, now: float | None = None) -> int:
                 if via_qbit:
                     await asyncio.to_thread(_claim, state.db, action, "held", "lost")
                 continue
+            local = held_here and not (via_qbit and where)
+            if local:
+                try:
+                    expected = _fingerprint(await asyncio.to_thread(hold.lstat))
+                except OSError:
+                    continue
             if not await asyncio.to_thread(_claim, state.db, action, "held", "purging"):
                 continue
             try:
                 if via_qbit and where:
                     await state.qbit.delete([str(stamp["hash"])], delete_files=True)
-                elif held_here:
-                    with contextlib.suppress(FileNotFoundError):
-                        await asyncio.to_thread(hold.unlink)
+                elif local:
+                    await asyncio.to_thread(_discard_owned, hold, expected)
             except Exception:  # noqa: BLE001 - back to held: the next tick tries again
                 await asyncio.to_thread(_claim, state.db, action, "purging", "held")
                 log.info("caretaker purge failed", extra={"action": action})
@@ -1125,7 +1307,7 @@ async def purge(state: Any, keep_days: int, now: float | None = None) -> int:
     return done
 
 
-async def settle(state: Any) -> int:
+async def settle(state: Any, *, manual_only: bool = False, now: float | None = None) -> int:
     """Each tick and at start-up (rounds 3 and 4): finish or undo what was left half done, deciding only when
     qBittorrent isn't moving the download AND the disk agrees (round 4: a running move reports its old place, so its
     report alone can't say where the file is). Its own list of downloads, taken in its turn. Returns how many rows it
@@ -1142,17 +1324,19 @@ async def settle(state: Any) -> int:
     A remux's hidden temporary file goes with any of them."""
     changed_rows = 0
     async with _moves(state):
+        rows = await asyncio.to_thread(_select, state.db, "SELECT * FROM caretaker_actions WHERE "
+                                       "(? = 0 OR kind='prune') AND (state IN ('moving','restoring','purging','lost') "
+                                       "OR (state='held' AND kind='remux') OR "
+                                       "(state='failed' AND at > ? AND stamp LIKE '%\"qbit\"%'))",
+                                       (manual_only, time.time() - FAILED_RECHECK))
+        if not rows:
+            return 0
         torrents = await _torrents_of(state)
-        rows = await asyncio.to_thread(_select, state.db, "SELECT * FROM caretaker_actions WHERE state IN ('moving', "
-                                       "'restoring', 'purging', 'lost') OR (state = 'held' AND kind = 'remux') OR "
-                                       "(state = 'failed' AND at > ? AND stamp LIKE '%\"qbit\"%')",
-                                       (time.time() - FAILED_RECHECK,))
         for row in rows:
             action, rel, st = int(row["id"]), str(row["rel_path"]), str(row["state"])
             root, stamp = _root(state, int(row["root_index"])), json.loads(row["stamp"] or "{}")
             path, hold_rel = root / rel, _hold_rel(action, rel, stamp)
             hold = root / hold_rel
-            temp = path.with_name(f".{path.stem}.caretaker{path.suffix}")
             if not await asyncio.to_thread(root.is_dir):
                 continue
             here, held_here = await asyncio.to_thread(path.exists), await asyncio.to_thread(hold.is_file)
@@ -1184,7 +1368,7 @@ async def settle(state: Any) -> int:
                         await state.qbit.set_location([str(stamp["hash"])], str(stamp.get("save_path") or ""))
                     await asyncio.to_thread(_update, state.db, action, state="moving")
                 else:
-                    await asyncio.to_thread(_aside_done, state.db, action, stamp, int(row["root_index"]), rel)
+                    await asyncio.to_thread(_aside_done, state.db, action, stamp, int(row["root_index"]), rel, now=now)
                 changed_rows += 1
                 continue
             if st == "purging":
@@ -1196,11 +1380,7 @@ async def settle(state: Any) -> int:
                 continue
             if st == "held":  # a remux original
                 if here:
-                    if stamp.get("made") is None and held_here:  # a crash after the swap, before its stamp (round
-                        # 5, N3: only while the original is held, so a rolled-back original is never "made")
-                        made = await asyncio.to_thread(path.stat)
-                        await asyncio.to_thread(_update, state.db, action, stamp=json.dumps(
-                            stamp | {"made": [made.st_size, made.st_mtime]}))
+                    # Never adopt an arbitrary arrival as our remux after a crash.
                     continue
                 if not held_here or (qbit and where != hold_rel):
                     continue
@@ -1227,7 +1407,7 @@ async def settle(state: Any) -> int:
                         with contextlib.suppress(Exception):
                             await state.qbit.set_location([str(stamp["hash"])], str(stamp.get("save_path") or ""))
                         continue
-                    await asyncio.to_thread(_aside_done, state.db, action, stamp, int(row["root_index"]), rel)
+                    await asyncio.to_thread(_aside_done, state.db, action, stamp, int(row["root_index"]), rel, now=now)
                 elif back and where == rel:
                     await asyncio.to_thread(_finish, state.db, action, "failed")
                 elif where == "" and kept:
@@ -1243,8 +1423,8 @@ async def settle(state: Any) -> int:
                     if not await asyncio.to_thread(path.exists):
                         continue  # round 5 (N2): the rename back failed: still moving, tried again next tick
                 await asyncio.to_thread(_finish, state.db, action, "failed")
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(temp.unlink)
+            if row["kind"] == "remux":
+                await asyncio.to_thread(_discard_remux_temp, path, stamp)
             changed_rows += 1
     return changed_rows
 
@@ -1270,7 +1450,12 @@ async def reconcile(state: Any) -> int:
 
 
 # Settings' words for each row (round 2: here, not in caretaker.js, which is budgeted).
-SAID = {"dedupe held": "Set an extra copy aside", "dedupe purged": "Removed an extra copy",
+SAID = {"prune held": "Set aside from your library", "prune purged": "Removed from your library",
+        "prune restored": "Put back in your library", "prune cleared": "Put back",
+        "prune lost": "Its download was removed", "prune restoring": "Moving it back…",
+        "prune deleted": "Removed from your library", "prune purging": "Removing…",
+        "prune failed": "Couldn’t set it aside",
+        "dedupe held": "Set an extra copy aside", "dedupe purged": "Removed an extra copy",
         "dedupe restored": "Put back; left alone from now on", "dedupe cleared": "Put back",
         "remux held": "Fixed skipping", "remux purged": "Fixed skipping",
         "remux restored": "Fix undone; left alone from now on",
@@ -1312,7 +1497,7 @@ def lately(db: Any, limit: int = LATELY) -> tuple[list[dict[str, Any]], int]:
                             "FROM caretaker_actions "
                             "WHERE state NOT IN ('moving', 'skipped') ORDER BY at DESC, id DESC LIMIT ?",
                             (limit,)).fetchall()
-        freed = conn.execute("SELECT COALESCE(SUM(size), 0) FROM caretaker_actions WHERE kind = 'dedupe' "
+        freed = conn.execute("SELECT COALESCE(SUM(size), 0) FROM caretaker_actions WHERE kind IN ('dedupe','prune') "
                              "AND state = 'purged'").fetchone()[0]
     return [{k: r[k] for k in ("id", "kind", "state", "label", "detail", "size", "at")} | {
         "undo": r["state"] == "held", "again": r["state"] == "restored", "said": _said(r)} for r in rows], int(freed)
@@ -1325,8 +1510,8 @@ def space(db: Any, keep_days: int) -> dict[str, Any]:
     with db.connect() as conn:
         held, lost, freed = (int(conn.execute(
             f"SELECT COALESCE(SUM(size), 0) FROM caretaker_actions WHERE {where}").fetchone()[0])  # noqa: S608
-            for where in ("state = 'held'", "state = 'lost' AND kind = 'dedupe'",
-                          "kind = 'dedupe' AND state = 'purged'"))
+            for where in ("state = 'held'", "state = 'lost' AND kind IN ('dedupe','prune')",
+                          "kind IN ('dedupe','prune') AND state = 'purged'"))
         skipped = int(conn.execute(
             "SELECT COUNT(DISTINCT a.root_index || '/' || a.rel_path) FROM caretaker_actions a "
             "WHERE a.state = 'skipped' AND EXISTS (SELECT 1 FROM media m WHERE m.root_index = a.root_index "
@@ -1335,7 +1520,7 @@ def space(db: Any, keep_days: int) -> dict[str, Any]:
             f"{_gb(lost)} more stays in the hidden removed-copies folder, because its download was removed; delete it "
             "there to free the space." if lost else "",
             f"Freed {_gb(freed)} so far." if freed else "",
-            f"{skipped} extra {'copies' if skipped > 1 else 'copy'} can’t be set aside: Clearstream can’t move "
+            f"{skipped} extra {'copies' if skipped > 1 else 'copy'} can’t be set aside: Static can’t move "
             f"{'them where they are' if skipped > 1 else 'it where it is'}." if skipped else ""]
     return {"held_bytes": held, "lost_bytes": lost, "freed_bytes": freed, "skipped": skipped,
             "summary": " ".join(w for w in said if w)}
@@ -1556,9 +1741,27 @@ def _select(db: Any, sql: str, params: tuple[Any, ...]) -> list[Any]:
         return conn.execute(sql, params).fetchall()
 
 
-def _unlink(path: Path) -> None:
+def _new_remux_temp(path: Path) -> tuple[Path, list[Any]]:
+    """Reserve a private sibling exclusively and remember which file a restart may clean up."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".clearstream.caretaker.", suffix=path.suffix)
+    try:
+        temp = Path(name)
+        return temp, [temp.name, *_fingerprint(os.fstat(fd))]
+    finally:
+        os.close(fd)
+
+
+def _discard_remux_temp(path: Path, stamp: dict[str, Any]) -> None:
+    record = stamp.get("temp")
+    if not isinstance(record, list) or len(record) != 6:
+        log.info("caretaker skipped cleanup without a complete temporary file version")
+        return
+    name = str(record[0])
+    if not name.startswith(".clearstream.caretaker.") or Path(name).name != name:
+        return
     with contextlib.suppress(OSError):
-        path.unlink()
+        _discard_owned(path.with_name(name), record[1:])
+
 
 class Caretaker:
     gated = True  # round 6: a change runs only once shown on the card (``plan_entry``); tests of the passes turn it off
@@ -1717,8 +1920,8 @@ class Caretaker:
                     if done >= limit or not await self._still(cfg):
                         settled, complete = False, False
                         break
-                    why = kept_because(self.state, loser, torrents, alone) or await asyncio.to_thread(
-                        _identity, best, loser)
+                    why = await asyncio.to_thread(kept_because, self.state, loser, torrents, alone)
+                    why = why or await asyncio.to_thread(_identity, best, loser)
                     if why is not None:
                         settled = settled and why not in PASSING
                         if why in PASSING:
@@ -1824,7 +2027,7 @@ class Caretaker:
                 plan = "replace"  # round 2: a remux writes beside the file; a read-only library gets another copy
             if plan is None or (plan == "replace" and str(row["rel_path"]) in asked):
                 continue
-            why = kept_because(self.state, row, torrents) or (
+            why = await asyncio.to_thread(kept_because, self.state, row, torrents) or (
                 "changed since its check" if await asyncio.to_thread(changed, path, row) else None)
             seen.add(_key(row))  # still planned, even when it waits tonight
             if why is not None:
@@ -1863,7 +2066,6 @@ class Caretaker:
         (``reconcile`` cleans up after a kill), the fresh file is synced to disk, the original leaves first and is
         held (Undo) before the fresh file takes its place, and any failure there puts the original back. Returns the
         action's id, or None when it didn't help (then another copy is asked for next)."""
-        temp = path.with_name(f".{path.stem}.caretaker{path.suffix}")  # a dot name: the indexer never lists it
         free = await asyncio.to_thread(lambda: shutil.disk_usage(path.parent).free)
         if free < int(row["size"]) * 1.1:
             raise OSError("not enough space for a remux")
@@ -1871,32 +2073,59 @@ class Caretaker:
         _via, stamp = await asyncio.to_thread(_route, self.state, row, torrents)
         if single:
             stamp = {**stamp, "single": 1}  # recorded with the action itself, so a crash can't under-count the night
-        action = await asyncio.to_thread(_record, self.state.db, "remux", "moving", row, detail="timestamps",
-                                         stamp=stamp)
+        temp, stamp["temp"] = await asyncio.to_thread(_new_remux_temp, path)
+        fd = await asyncio.to_thread(_pin_owned, temp, stamp["temp"][1:])
         try:
-            await jobs.run(_remux, path, temp)
+            return await self._write_remux(row, path, root, stamp, temp, fd)
+        finally:
+            os.close(fd)
+
+    async def _write_remux(self, row: dict[str, Any], path: Path, root: Path, stamp: dict[str, Any],
+                           temp: Path, fd: int) -> int | None:
+        """Track only the file that was opened before FFmpeg started, even if its name changes."""
+        try:
+            action = await asyncio.to_thread(_record, self.state.db, "remux", "moving", row, detail="timestamps",
+                                             stamp=stamp)
+        except BaseException:
+            await asyncio.to_thread(_discard_remux_temp, path, stamp)
+            raise
+        try:
+            try:
+                await jobs.run(_remux, path, temp)
+            finally:
+                # The writer legitimately changes the size and both timestamps. Never trust a
+                # replacement at its path to supply the new version.
+                version = _fingerprint(await asyncio.to_thread(os.fstat, fd))
+                stamp["temp"] = [temp.name, *version]
+            if _fingerprint(await asyncio.to_thread(temp.lstat)) != version:
+                raise Leave("The temporary copy changed.")
+            await asyncio.to_thread(_update, self.state.db, action, stamp=json.dumps(stamp))
             fresh = await jobs.run(health.check, temp, "video")
             await asyncio.to_thread(_fsync, temp)
+            if _fingerprint(await asyncio.to_thread(temp.lstat)) != version:
+                raise Leave("The temporary copy changed.")
         except BaseException:
-            await asyncio.to_thread(_unlink, temp)
+            await asyncio.to_thread(_discard_remux_temp, path, stamp)
             await asyncio.to_thread(_finish, self.state.db, action, "failed")
             raise
         if (not better_or_same(row["result"], fresh) or playing(self.state, int(row["id"]))
                 or await asyncio.to_thread(changed, path, row)):
-            await asyncio.to_thread(_unlink, temp)
+            await asyncio.to_thread(_discard_remux_temp, path, stamp)
             await asyncio.to_thread(_update, self.state.db, action, state="failed", detail="no better")
             return None
         hold = _hold_rel(action, str(row["rel_path"]))
         try:
             await _move(self.state, stamp, path, root / hold, _hold_location(self.state, action))
         except BaseException as exc:
-            await asyncio.to_thread(_unlink, temp)
+            await asyncio.to_thread(_discard_remux_temp, path, stamp)
             if not (isinstance(exc, TimeoutError) and stamp["via"] == "qbit"):
                 await asyncio.to_thread(_finish, self.state.db, action, "failed")
             # round 3 (S-a): a slow qBittorrent move stays ``moving``; settle sends the original back
             raise
         await asyncio.to_thread(_update, self.state.db, action, state="held", hold_rel=hold)
         try:
+            if _fingerprint(await asyncio.to_thread(temp.lstat)) != version:
+                raise Leave("The temporary copy changed.")
             await asyncio.to_thread(_rename, temp, path)
         except BaseException:
             try:
@@ -1904,11 +2133,13 @@ class Caretaker:
                 await asyncio.to_thread(_finish, self.state.db, action, "failed")
             except Exception:  # noqa: BLE001 - round 3: left held with its place empty, which settle mends (S-c)
                 log.info("caretaker remux rollback deferred", extra={"action": action})
-            await asyncio.to_thread(_unlink, temp)
+            await asyncio.to_thread(_discard_remux_temp, path, stamp)
             raise
-        st = await asyncio.to_thread(path.stat)
-        await asyncio.to_thread(_update, self.state.db, action, stamp=json.dumps(stamp | {
-            "made": [st.st_size, st.st_mtime]}))
+        # Publication changes ctime. Only the pinned output can authorize a later Undo or purge.
+        made = _fingerprint(await asyncio.to_thread(os.fstat, fd))
+        if made[:-1] != version[:-1] or _fingerprint(await asyncio.to_thread(path.lstat)) != made:
+            raise Leave("The remuxed copy changed.")
+        await asyncio.to_thread(_update, self.state.db, action, stamp=json.dumps(stamp | {"made": made}))
         await asyncio.to_thread(self.state.indexer.index_file, int(row["root_index"]), path)
         log.info("caretaker remuxed a file", extra={"media_id": int(row["id"]), "action": action})
         return action
@@ -1961,9 +2192,10 @@ class Caretaker:
             present = present or await asyncio.to_thread(_seen_lately, self.state.db, now)
         await asyncio.to_thread(note, self.state.db, present, now)
         cfg = await asyncio.to_thread(config, self.state.db)
+        # Manual moves and Undo must finish even with automatic care disabled. Purge stays off.
+        await settle(self.state, manual_only=not cfg["enabled"], now=now)
         if not cfg["enabled"]:
             return 0
-        await settle(self.state)  # rounds 3-4: what a slow move or a crash left; each asks qBittorrent in its turn
         await purge(self.state, cfg["keep_days"], now)
         await asyncio.to_thread(drop_not_downloaded, self.state)  # day 31: off the card within a tick, any hour
         if present or not self._now_quiet(cfg, now):

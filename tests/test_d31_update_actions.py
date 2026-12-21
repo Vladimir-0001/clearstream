@@ -40,7 +40,7 @@ class Runner:
 
     def __init__(self, answer: dict[str, Any] | None = None) -> None:
         self.calls: list[list[str]] = []
-        self.answer = answer if answer is not None else {"ok": True, "words": "Updated Clearstream from a to b."}
+        self.answer = answer if answer is not None else {"ok": True, "words": "Updated Static from a to b."}
         self.notes: list[tuple[str, str]] = []
 
     def run(self, argv: list[str], timeout: float = 60.0) -> tuple[int, str]:
@@ -73,7 +73,7 @@ def test_s4_connectors_alone_never_switch_on_update_now(configured: Path, monkey
 
 def test_s6_every_compose_file_reaches_the_command(configured: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLEARSTREAM_COMPOSE_FILE", "/srv/c/docker-compose.yml:/srv/c/docker-compose.gpu.yml")
-    assert ua.argv("update-app")[4:8] == ["--compose", "/srv/c/docker-compose.yml",
+    assert ua.argv("update-app")[5:9] == ["--compose", "/srv/c/docker-compose.yml",
                                           "--compose", "/srv/c/docker-compose.gpu.yml"]
 
 
@@ -88,12 +88,20 @@ def test_production_runs_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_each_action_is_one_fixed_command(configured: Path) -> None:
     runner = Runner()
-    assert ua.run("update-app", runner) == (True, "Updated Clearstream from a to b.")
+    assert ua.run("update-app", runner) == (True, "Updated Static from a to b.")
     assert ua.run("undo-update", Runner({"ok": False, "words": "went back by itself"})) == (False,
                                                                                             "went back by itself")
-    assert runner.calls == [[sys.executable, str(ROOT / "deployment/safe-update.py"), "update", "--json", "--compose",
+    assert runner.calls == [[sys.executable, "-I", str(ROOT / "deployment/safe-update.py"), "update", "--json", "--compose",
                              "/srv/clearstream/docker-compose.yml", "--state", str(configured), "--yes"]]
     assert ua.run("restart-vpn", runner) == (False, "not an action")
+
+
+def test_pt103_every_command_runs_python_isolated(configured: Path) -> None:
+    """PT-103 (cycle 33): ``-I`` before the script, so PYTHONPATH/PYTHONSTARTUP, user site-packages and a planted module
+    beside safe-update.py can't run code inside an update the helper starts."""
+    for action in ("update-app", "undo-update", "update-check"):
+        cmd = ua.argv(action)
+        assert cmd[:3] == [sys.executable, "-I", str(ROOT / "deployment/safe-update.py")], cmd
 
 
 def test_a_compose_path_cant_smuggle_in_the_vpn_stack(configured: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,7 +134,7 @@ def test_the_check_reads_at_once_and_says_who_is_watching(configured: Path, tmp_
     assert runner.calls == []  # a fresh check is reused: nothing ran
     (configured / "check.json").write_text(json.dumps({"at": time.time() - ua.CHECK_FRESH - 1}))
     ua.read("update-check", runner, background=False)
-    assert [c[2] for c in runner.calls] == ["check"]
+    assert [c[3] for c in runner.calls] == ["check"]
 
 
 def test_notes_come_from_the_apps_file_and_the_data_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,11 +203,11 @@ def test_joined_a_press_runs_once_alerts_and_counts_against_the_caps(helper: Any
     h = helper.Helper(host, "t" * 43, background=False)
     first = _ask(h, "update-app")
     assert first["ok"] and first["accepted"] and "job" in first
-    assert [c[2] for c in runner.calls] == ["update"]
-    assert runner.notes and "updated Clearstream" in runner.notes[0][0]  # the owner hears of every press
+    assert [c[3] for c in runner.calls] == ["update"]
+    assert runner.notes and "updated Static" in runner.notes[0][0]  # the owner hears of every press
     again = _ask(h, "update-app")
     assert again["error"] == "limited"  # the helper's cool-down: not twice in a row
-    assert [c[2] for c in runner.calls] == ["update"]
+    assert [c[3] for c in runner.calls] == ["update"]
 
 
 def test_s4_joined_without_the_opt_in_a_press_is_an_unknown_action(tmp_path: Path,

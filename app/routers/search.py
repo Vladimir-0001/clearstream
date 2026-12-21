@@ -228,7 +228,7 @@ LOCAL_UNSET = ("Not set up: nothing answers at this address, so searches skip it
                "one (docs/LOCAL-INDEX.md), or set CLEARSTREAM_LOCAL_INDEX_URL empty to hide this.")
 
 
-LOCAL_STARTING = ("Starting or slow: no answer yet since Clearstream started. Lookups don't wait long for it; your "
+LOCAL_STARTING = ("Starting or slow: no answer yet since Static started. Lookups don't wait long for it; your "
                   "other sources answer meanwhile.")
 
 

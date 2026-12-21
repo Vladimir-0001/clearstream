@@ -107,10 +107,10 @@ export function dockVisible(
 }
 // Signed out there is no account menu and no dock, so Servers (where a person who switched to a server they can't sign
 // in to goes back) would be unreachable: a small native pill carries it until a page is signed in. The error screen has
-// its own Servers button, and the keyboard and the player cover it as they cover the dock. It waits for the site's
-// sign-in (or first-run) form to be on show, so a signed-in phone never sees it flash while the session check runs.
+// its own Servers button, and the keyboard and the player cover it as they cover the dock. Wait for the site's
+// sign-in (or first-run) form or a connection notice, so a signed-in phone never sees it flash while the session check runs.
 export const serversPillVisible = (
-  page: Pick<PageState, "authenticated" | "signIn">,
+  page: Pick<PageState, "authenticated" | "signIn" | "reachNote">,
   cover: {
     keyboard: boolean;
     immersive: boolean;
@@ -119,7 +119,7 @@ export const serversPillVisible = (
   },
 ): boolean =>
   !page.authenticated &&
-  page.signIn &&
+  (page.signIn || page.reachNote === true) &&
   !cover.keyboard &&
   !cover.immersive &&
   !cover.error &&
@@ -146,7 +146,7 @@ export type Surface = {
   active: string;
 };
 // iOS 26 and up: the real Liquid Glass material. Anything else, and whenever the person asked for less transparency or
-// more contrast: the web's own solid dock fill (`rgb(26 26 30 / .95)`), with a stronger edge and brighter inactive tabs
+// more contrast: the web's own solid dock fill (`rgb(33 29 25 / .95)`), with a stronger edge and brighter inactive tabs
 // for Increase Contrast.
 export function dockSurface(
   glassAvailable: boolean,
@@ -159,15 +159,15 @@ export function dockSurface(
       glass,
       fill: null,
       border: "rgba(255,255,255,0.14)",
-      inactive: "#b4b4be", // --text-2: the web's --text-3 is too faint over a bright poster seen through glass
-      active: "#f5f5f7",
+      inactive: "#d3cbc1", // Glass: the web's --text-3 is too faint over a bright poster seen through glass
+      active: "#fffaf1",
     };
   return {
     glass,
     fill:
-      reduceTransparency || highContrast ? "#1a1a1e" : "rgba(26,26,30,0.95)",
+      reduceTransparency || highContrast ? "#211d19" : "rgba(33,29,25,0.95)",
     border: highContrast ? "rgba(255,255,255,0.6)" : "rgba(255,255,255,0.1)",
-    inactive: highContrast ? "#d6d6dc" : "#85858f", // --text-3
-    active: "#f5f5f7", // --text
+    inactive: highContrast ? "#efe8e2" : "#b5aba0", // Solid dock
+    active: "#fffaf1", // Selected tab
   };
 }

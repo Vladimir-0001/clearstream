@@ -2,7 +2,7 @@
   "name": "clearstream-desktop",
   "productName": "Clearstream",
   "version": "0.2.0",
-  "description": "Clearstream",
+  "description": "Static",
   "main": "src/main.js",
   "author": "Clearstream",
   "license": "UNLICENSED",
@@ -51,7 +51,7 @@
       "category": "AudioVideo",
       "icon": "build/icon.png",
       "executableName": "clearstream",
-      "synopsis": "Your Clearstream library",
+      "synopsis": "Your Static library",
       "syncDesktopName": true
     },
     "win": {
@@ -70,7 +70,7 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Clearstream",
-      "uninstallDisplayName": "Clearstream",
+      "uninstallDisplayName": "Static",
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
       "artifactName": "Clearstream-Setup-${version}.${ext}"

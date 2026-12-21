@@ -38,7 +38,7 @@ class Day23ReviewTest {
         var asks = 0
         /** What availability says of a started copy once the NAS is back ([back]) or before the drop. */
         var row: (hash: String, back: Boolean) -> DownloadRow = { h, _ -> DownloadRow(h, phase = "preparing", wait = WaitFacts("metadata", true)) }
-        private fun away() { if (clock in down) throw ApiException(0, "Can't reach your Clearstream server (timeout)") }
+        private fun away() { if (clock in down) throw ApiException(0, "Can't reach your Static server (timeout)") }
         override fun now() = clock
         override suspend fun sleep(ms: Long) { clock += ms }
         override suspend fun releases(wait: Double) = Releases(choices = listOf(

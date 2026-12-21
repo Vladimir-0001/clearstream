@@ -78,7 +78,7 @@ class PhoneSignIn(private val signIn: suspend (server: String, user: String, pas
     private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
 
     private fun form(error: String?) = page("Sign in the TV", """
-        <p>Use the same address and account as the Clearstream web app.</p>
+        <p>Use the same address and account as the Static web app.</p>
         ${if (error != null) "<p class=e>${esc(error)}</p>" else ""}
         <form method=post>
           <label>Server address<input name=server autocomplete=url placeholder="nas.your-tailnet.ts.net:8450" required></label>

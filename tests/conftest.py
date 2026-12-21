@@ -8,6 +8,7 @@ import logging
 import os
 import weakref
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,19 @@ ADMIN_PASSWORD = "correct-horse-battery-staple"
 _ADMIN_PASSWORD_HASH = hash_password(ADMIN_PASSWORD, n=2**12)
 FAKE_QBIT_USER = "qbit-user"
 FAKE_QBIT_PASS = "qbit-test-password"  # test-only fixture value, not a real credential
+
+
+@pytest.fixture
+def fixture_account_cost() -> Iterator[None]:
+    """Opt in only where accounts are setup. Keep real salts, verification and login writes.
+    Match the upgrade threshold so signing in does not introduce a spurious rehash.
+    Cost, upgrade and padding tests must run without this fixture.
+    """
+    # Keep the test's own monkeypatch teardown in its original order relative to client shutdown.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(security, "hash_password", partial(security.hash_password, n=security.PAD_N))
+        patch.setattr(security, "SCRYPT_N", security.PAD_N)
+        yield
 
 
 def bencode(value: Any) -> bytes:
@@ -301,6 +315,22 @@ def language_choices() -> Iterator[None]:
     language._known.clear()
     yield
     language._known.clear()
+
+
+@pytest.fixture(autouse=True)
+def boot_heal_verdict(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Day 39: the host helper's watchdog reads the cold-boot self-heal's verdict (/run/clearstream-boot-heal/
+    state.json, rule boot-heal-failed). Never the host's real one: on a box where it says "failed", every watchdog test
+    would get an extra alert. tests/test_d39_boot_heal.py writes its own. Not via monkeypatch: an autouse fixture that
+    takes it first would undo a test's own patches (os.open, in test_d37_qbit_watchdog_helper) only after tmp_path's
+    cleanup ran under them."""
+    key, before = "CLEARSTREAM_HELPER_BOOT_HEAL", os.environ.get("CLEARSTREAM_HELPER_BOOT_HEAL")
+    os.environ[key] = str(tmp_path_factory.getbasetemp() / "no-boot-heal.json")
+    yield
+    if before is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = before
 
 
 @pytest.fixture(autouse=True)

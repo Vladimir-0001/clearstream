@@ -6,8 +6,10 @@ an allowlisted image once, has ffmpeg (already in the image for playback and thu
 widths as WebP, keeps the files in the art cache directory under a size cap, and the route serves them with a
 year-long immutable cache. The browser picks a width with ``srcset``. See docs/ARTWORK.md.
 
-A miss never waits (round-2 audit #2): the route answers 307 to the original image at once and the encode
-runs in the background, under a global cap, at low CPU priority, with every file step off the event loop.
+A miss never waits for the encode (round-2 audit #2): it runs in the background, under a global cap, at low CPU
+priority, with every file step off the event loop. Day 38: the miss no longer answers 307 to the image's own host
+either. The route streams the original through itself as it arrives (``Relay``), so no screen ever contacts
+TMDB or metahub, and that same single fetch feeds the encode. See docs/ARTWORK.md "Day 38".
 On the NAS the cache used to sit on the ntfs-3g drive, where one ``stat``/``rename`` after an encode froze
 every request for about 6 s.
 """
@@ -59,13 +61,26 @@ ENCODE_TIMEOUT = 30
 # Downloads plus encodes at once, across every viewer and the pre-encoder. The ``.src`` file is written inside
 # a slot, so at most this many sources (8 MB each) sit outside the cache cap (round-2 audit, security N6).
 CONCURRENT = 4
-PENDING_MAX = 64  # images queued or being made; past this, pre-encode requests are dropped (a miss still 307s)
+PENDING_MAX = 64  # images queued or being made; past this, pre-encodes are dropped (a miss still gets the original)
 SESSION_NEW_IMAGES = 60  # images one session may have made per SESSION_WINDOW; later misses just get the original
 SESSION_NEW_POSTERS = 200  # posters have their own budget: one Home visit shows ~40
 SESSION_WINDOW = 600
 # Only these decoders ever see the bytes: a forced image demuxer means a file that is really a playlist or
 # some other container can't make ffmpeg open anything else.
 FORMATS = ((b"\xff\xd8\xff", "jpeg_pipe"), (b"\x89PNG\r\n\x1a\n", "png_pipe"))
+MEDIA_TYPES = {"jpeg_pipe": "image/jpeg", "png_pipe": "image/png", "webp_pipe": "image/webp"}
+# Day 38: the pass-through (``Relay``). The route waits at most RELAY_FIRST_BYTE for an image's first bytes, then
+# streams the rest as it arrives; a whole fetch is cut at RELAY_TOTAL. At most RELAY_MAX fetches run for viewers at
+# once (the encoder's own are never refused). A finished fetch stays in memory RELAY_KEEP s (RELAY_KEEP_BYTES in all)
+# so the encode queued behind the viewer, or a second screen, reads it instead of fetching again. A failed one is not
+# fetched again for RELAY_RETRY s, or LASTING_FAILURE_TTL when the image itself is the cause.
+RELAY_FIRST_BYTE = 6.0
+RELAY_TOTAL = 30.0
+RELAY_MAX = 64
+RELAY_KEEP = 30.0
+RELAY_KEEP_BYTES = 32 * 1024 * 1024
+RELAY_RETRY = 60.0
+SNIFF_BYTES = 12  # enough to tell every FORMATS entry and WebP apart
 
 
 class ArtUnavailable(Exception):
@@ -137,6 +152,60 @@ def input_format(data: bytes) -> str | None:
     return None
 
 
+class Relay:
+    """One upstream fetch of an image that any number of readers follow while it arrives (day 38): the viewer's
+    response streams it, and the background encode reads the whole of it, so a miss costs one upstream fetch."""
+
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+        self.size = 0
+        self.media_type: str | None = None
+        self.error: ArtUnavailable | None = None
+        self.done = False
+        self._changed = asyncio.Event()
+
+    def _wake(self) -> None:
+        changed, self._changed = self._changed, asyncio.Event()
+        changed.set()
+
+    def add(self, chunk: bytes) -> None:
+        self.chunks.append(chunk)
+        self.size += len(chunk)
+        self._wake()
+
+    def finish(self, error: ArtUnavailable | None = None) -> None:
+        self.error, self.done = error, True
+        self._wake()
+
+    async def head(self) -> str:
+        """The image's media type, once its first bytes have arrived and are an image; else its failure."""
+        while self.media_type is None and not self.done:
+            await self._changed.wait()
+        if self.media_type is None:
+            raise self.error or ArtUnavailable("Upstream sent nothing")
+        return self.media_type
+
+    async def body(self) -> Any:
+        """Every chunk, as it arrives; raises the fetch's failure if it fails part way."""
+        sent = 0
+        while True:
+            while sent < len(self.chunks):
+                sent += 1
+                yield self.chunks[sent - 1]
+            if self.done:
+                if self.error is not None:
+                    raise self.error
+                return
+            await self._changed.wait()
+
+    async def data(self) -> bytes:
+        while not self.done:
+            await self._changed.wait()
+        if self.error is not None:
+            raise self.error
+        return b"".join(self.chunks)
+
+
 def encode_args(source: Path, fmt: str, outputs: list[tuple[int, Path]]) -> list[str]:
     """One ffmpeg run that writes every width: the source is decoded once and split."""
     labels = "".join(f"[s{i}]" for i in range(len(outputs)))
@@ -165,6 +234,12 @@ class ArtCache:
         self._slots = asyncio.Semaphore(CONCURRENT)
         self._household_task: asyncio.Task[None] | None = None
         self._budget: dict[str, deque[float]] = {}
+        # Day 38: upstream fetches by (scope, canonical URL): running, kept a moment after (RELAY_KEEP), and failed.
+        # The scope is the member's image key (PT-88), so a fetch only one member started is never another's shortcut.
+        self._relays: dict[tuple[str | None, str], Relay] = {}
+        self._kept: deque[tuple[tuple[str | None, str], Relay]] = deque()
+        self._relay_failed: dict[tuple[str | None, str], tuple[float, ArtUnavailable]] = {}
+        self.relaying = 0  # upstream fetches running now
         self.fetches = 0  # upstream downloads, for tests and logs
         self.busy = 0  # downloads + encodes running now, for tests and logs
         self.peak = 0
@@ -191,9 +266,10 @@ class ArtCache:
 
     async def get(self, url: str, width: int, owner: str | None = None, account: str | None = None) -> Path:
         """The cached file: the household one the sweep made (day 29), else the member's own. On a miss this starts
-        the encode in the background and raises ArtUnavailable at once, so the route answers 307 to the original
-        instead of holding the viewer for the fetch and encode (p50 2.8 s, p95 15 s live). Later requests find the
-        file. Day 29 round 3 (the lead): this stays, whatever the page asks through `h()`; a miss never waits.
+        the encode in the background and raises ArtUnavailable at once, so the route streams the original through
+        (``relay``, day 38) instead of holding the viewer for the fetch and encode (p50 2.8 s, p95 15 s live). Later
+        requests find the file. Day 29 round 3 (the lead): this stays, whatever the page asks through `h()`;
+        a miss never waits.
 
         ``owner`` (a per-session key) is charged one of its SESSION_NEW_IMAGES for a new image; once it has
         spent them, its misses aren't encoded (it still gets the original). ``account``: the member's own files."""
@@ -345,7 +421,7 @@ class ArtCache:
                 self.busy += 1
                 self.peak = max(self.peak, self.busy)
                 try:
-                    data = await self._download(url)
+                    data = await self._download(url, key)
                     fmt = input_format(data)
                     if fmt is None:
                         raise ArtUnavailable("Upstream did not return an image", lasting=True)
@@ -361,8 +437,71 @@ class ArtCache:
         if folder is None:  # the household folder is trimmed by its own run (_household)
             await asyncio.to_thread(self.trim)
 
-    async def _download(self, url: str) -> bytes:
-        """The image's bytes; every redirect hop is checked against the allowlist again (anti-SSRF)."""
+    async def _download(self, url: str, scope: str | None = None) -> bytes:
+        """The image's bytes, through the same fetch a viewer's pass-through may already be reading (``relay``)."""
+        return await self.relay(url, scope, capped=False).data()
+
+    def relay(self, url: str, scope: str | None = None, *, capped: bool = True) -> Relay:
+        """The fetch of this image under ``scope``: one already running or just finished, else a new one. Call it
+        before any ``await`` in a route, so the encode a miss just queued finds it. ``capped``: refuse past RELAY_MAX
+        (a viewer's request; the encoder and sweep are never refused). Raises ArtUnavailable for a recent failure."""
+        name = (scope, canonical(url))
+        found = self._relays.get(name)
+        if found is not None:
+            return found
+        failed = self._relay_failed.get(name)
+        if failed is not None:
+            if failed[0] > time.monotonic():
+                raise failed[1]
+            del self._relay_failed[name]
+        if capped and self.relaying >= RELAY_MAX:
+            raise ArtUnavailable("Too many images are being fetched")
+        relay = self._relays[name] = Relay()
+        self.relaying += 1
+        task = asyncio.create_task(self._fetch(name[1], relay))
+        task.add_done_callback(lambda _t: self._settle(name, relay))
+        return relay
+
+    def _settle(self, name: tuple[str | None, str], relay: Relay) -> None:
+        self.relaying -= 1
+        if relay.error is not None:
+            if self._relays.get(name) is relay:
+                del self._relays[name]
+            ttl = LASTING_FAILURE_TTL if relay.error.lasting else RELAY_RETRY
+            self._relay_failed[name] = (time.monotonic() + ttl, relay.error)
+            if len(self._relay_failed) > 1000:
+                self._relay_failed.pop(next(iter(self._relay_failed)))
+            return
+        self._kept.append((name, relay))
+        asyncio.get_running_loop().call_later(RELAY_KEEP, self._forget, name, relay)
+        kept = sum(r.size for _n, r in self._kept)
+        while kept > RELAY_KEEP_BYTES and self._kept:
+            old_name, old = self._kept.popleft()
+            kept -= old.size
+            if self._relays.get(old_name) is old:
+                del self._relays[old_name]
+
+    def _forget(self, name: tuple[str | None, str], relay: Relay) -> None:
+        if self._relays.get(name) is relay:
+            del self._relays[name]
+        with contextlib.suppress(ValueError):
+            self._kept.remove((name, relay))
+
+    async def _fetch(self, url: str, relay: Relay) -> None:
+        try:
+            await asyncio.wait_for(self._stream(url, relay), RELAY_TOTAL)
+        except asyncio.TimeoutError:
+            relay.finish(ArtUnavailable("Artwork host too slow"))
+        except ArtUnavailable as exc:
+            relay.finish(exc)
+        except Exception as exc:  # noqa: BLE001 - anything else is still "no picture from here"
+            relay.finish(ArtUnavailable(str(exc)))
+        else:
+            relay.finish()
+
+    async def _stream(self, url: str, relay: Relay) -> None:
+        """Fetch into ``relay``; every redirect hop is checked against the allowlist again (anti-SSRF), and the bytes
+        must start as an image (FORMATS) before a reader sees any of them."""
         for _hop in range(MAX_REDIRECTS + 1):
             if not allowed(url):
                 raise ArtUnavailable("Artwork redirected off the allowed hosts")
@@ -375,16 +514,32 @@ class ArtCache:
                         missing = response.status_code in (404, 410)
                         raise ArtUnavailable(f"Artwork host answered HTTP {response.status_code}",
                                              lasting=missing, missing=missing)
-                    data = bytearray()
+                    head = b""
                     async for chunk in response.aiter_bytes():
-                        data.extend(chunk)
-                        if len(data) > MAX_SOURCE_BYTES:
+                        if relay.size + len(head) + len(chunk) > MAX_SOURCE_BYTES:
                             raise ArtUnavailable("Artwork is too large", lasting=True)
+                        if relay.media_type is None:
+                            head += chunk
+                            if len(head) < SNIFF_BYTES:
+                                continue
+                            self._sniff(relay, head)
+                            chunk, head = head, b""
+                        relay.add(chunk)
+                    if relay.media_type is None:
+                        self._sniff(relay, head)
+                        relay.add(head)
                     self.fetches += 1
-                    return bytes(data)
+                    return
             except httpx.HTTPError as exc:
                 raise ArtUnavailable(f"Artwork host unreachable: {exc.__class__.__name__}") from exc
         raise ArtUnavailable("Too many redirects")
+
+    @staticmethod
+    def _sniff(relay: Relay, head: bytes) -> None:
+        fmt = input_format(head)
+        if fmt is None:
+            raise ArtUnavailable("Upstream did not return an image", lasting=True)
+        relay.media_type = MEDIA_TYPES[fmt]
 
     @staticmethod
     def _prepare(source: Path, data: bytes) -> None:

@@ -1,0 +1,19 @@
+# Clearstream's App Store review demo (docs/APP-STORE-DEMO.md). Installed by scripts/demo/demo.sh install; registered
+# in the App Directory (clearstream-demo.yaml). Start makes a new database first when the demo has none.
+[Unit]
+Description=Clearstream App Store review demo (free films only, no outbound connections)
+After=default.target
+StartLimitIntervalSec=2h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/share/clearstream-demo/bin/demo.sh up
+ExecStop=%h/.local/share/clearstream-demo/bin/demo.sh down
+TimeoutStartSec=420
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

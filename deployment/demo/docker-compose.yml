@@ -1,0 +1,156 @@
+# Clearstream App Store review demo (docs/APP-STORE-DEMO.md). Its own Compose project: production's and beta's files,
+# networks, data and secrets are never used, joined or mounted. scripts/demo/demo.sh installs this file and door.conf
+# to ~/.config/clearstream-demo/ and writes next to them:
+#   .env      DEMO_IMAGE, DEMO_PORT (appdir port clearstream-demo), DEMO_ROOT, DEMO_SEED (no secrets; Compose reads it)
+#   demo.env  the administrator's hash (of a random password nobody keeps), mode 0600
+#
+# Two containers, two networks:
+#   app   the demo server (CLEARSTREAM_DEMO=true, app/demo.py), only on `inside`, an internal network: no route out of
+#         the box at all, so no torrent, VPN, tracker, indexer, Cinemeta or artwork connection can ever be made.
+#   door  nginx, on `inside` and `edge`; the only published port (127.0.0.1:DEMO_PORT, where the host's cloudflared
+#         sends example.com). It caps what the public internet can take from the host's uplink:
+#         streams at once, the rate of each, sign-in attempts (door.conf).
+name: clearstream-demo
+x-logging: &logging
+  driver: json-file
+  options:
+    mode: non-blocking
+    max-buffer-size: 1m
+    max-size: 5m
+    max-file: '3'
+services:
+  app:
+    image: ${DEMO_IMAGE:?set by demo.sh}
+    container_name: clearstream-demo
+    restart: unless-stopped
+    user: '1000:1000'
+    env_file:
+    - path: demo.env
+      required: true
+    environment:
+      CLEARSTREAM_DEMO: 'true'
+      CLEARSTREAM_DEMO_SEED_DIR: /seed
+      CLEARSTREAM_FREE_DIR: /seed/free-films
+      CLEARSTREAM_CONFIG_DIR: /config
+      CLEARSTREAM_DATA_DIR: /data
+      CLEARSTREAM_DOWNLOADS_DIR: /downloads
+      CLEARSTREAM_CACHE_DIR: /cache
+      CLEARSTREAM_HLS_DIR: /hls
+      CLEARSTREAM_GPU: 'off'
+      CLEARSTREAM_INDEX_ON_STARTUP: 'true'
+      CLEARSTREAM_LOG_TO_FILE: 'false'
+      # Only the demo's own origins: never the family's. 127.0.0.1 is the host's own check (demo.sh status, browser).
+      CLEARSTREAM_PUBLIC_ORIGINS: https://example.com,http://127.0.0.1:${DEMO_PORT:?}
+      CLEARSTREAM_COOKIE_NAME: cs_demo
+      CLEARSTREAM_ALLOW_HTTP_LAN_LOGIN: 'false'
+      # The door is the only proxy: its address on `inside`, so the person's address (Cloudflare's CF-Connecting-IP,
+      # which the door passes as X-Forwarded-For) keys the app's sign-in limits, not the door's.
+      FORWARDED_ALLOW_IPS: 10.239.0.2
+    # Below the family's app for the CPU (nice, cpu_shares) and the disk (blkio weight). The free films are H.264/AAC
+    # under 1 Mbit/s: a stream is a remux, not an encode.
+    command: [nice, -n, '15', python, -m, app.serve]
+    cpus: 1.5
+    cpu_shares: 128
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 256
+    blkio_config:
+      weight: 50
+    volumes:
+    - type: bind
+      source: ${DEMO_ROOT:?}/config
+      target: /config
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${DEMO_ROOT:?}/data
+      target: /data
+      bind:
+        create_host_path: false
+    # The seed (scripts/demo/seed.py): the free films, their details and pictures. Read only.
+    - type: bind
+      source: ${DEMO_SEED:?}
+      target: /seed
+      read_only: true
+      bind:
+        create_host_path: false
+    read_only: true
+    tmpfs:
+    - /tmp:size=64m
+    - /downloads:size=1m,mode=1777
+    - /hls:size=512m,mode=1777
+    - /cache:size=256m,mode=1777
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    healthcheck:
+      test: [CMD, python, -m, app.cli, healthcheck]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    networks:
+      inside:
+        ipv4_address: 10.239.0.3
+  door:
+    # nginx 1.30.6 (stable-alpine), pinned by digest.
+    image: nginx@sha256:47928bf67eb62a1863cb08d9ecb52d3e704304ba614eaee17884204677702951
+    container_name: clearstream-demo-door
+    restart: unless-stopped
+    user: '101:101'
+    entrypoint: [nginx, -c, /etc/nginx/door.conf, -g, 'daemon off;']
+    depends_on:
+      app:
+        condition: service_started
+    ports:
+    - 127.0.0.1:${DEMO_PORT:?}:8080
+    volumes:
+    - type: bind
+      source: ./door.conf
+      target: /etc/nginx/door.conf
+      read_only: true
+    - type: bind
+      source: ./site
+      target: /etc/nginx/site
+      read_only: true
+    read_only: true
+    tmpfs:
+    - /tmp:size=16m,uid=101,gid=101
+    cpus: 0.25
+    mem_limit: 64m
+    pids_limit: 32
+    security_opt:
+    - no-new-privileges:true
+    cap_drop:
+    - ALL
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    networks:
+      inside:
+        ipv4_address: 10.239.0.2
+      edge: {}
+networks:
+  # No route out: Docker gives an internal network no gateway to the host's interfaces. inhibit_ipv4 also leaves the
+  # host without an address on this bridge: otherwise the app reached the host's own services that listen on every
+  # address (10.239.0.1:1716, KDE Connect, answered; isolation probe, day 39).
+  inside:
+    name: clearstream-demo-inside
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: 'true'
+    ipam:
+      config:
+      - subnet: 10.239.0.0/24
+  # The door's published port only (Docker publishes ports through a bridge network).
+  edge:
+    name: clearstream-demo-edge
+    ipam:
+      config:
+      - subnet: 10.239.1.0/24

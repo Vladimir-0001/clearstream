@@ -147,10 +147,10 @@ SHELF_TEXT = "Public-domain and openly licensed films from the Internet Archive.
 ARCHIVE_DOWN = "The Internet Archive didn’t answer just now. Try again in a moment."
 NOT_A_VIDEO = "What the Internet Archive sent wasn’t a video, so it was thrown away. Try again later."
 CUT_SHORT = "The film stopped arriving part-way, so it wasn’t kept. Try again."
-ELSEWHERE = "The Internet Archive pointed somewhere else, so Clearstream stopped. Try again later."
-CANT_SAVE = "Clearstream couldn’t save the film to this drive. Check that the drive has room and isn’t read-only."
+ELSEWHERE = "The Internet Archive pointed somewhere else, so Static stopped. Try again later."
+CANT_SAVE = "Static couldn’t save the film to this drive. Check that the drive has room and isn’t read-only."
 NO_ROOM = "There isn’t room on this drive for the film. Free some space, then try again."
-WRONG_FILE = ("What arrived wasn’t the film Clearstream expected (the Internet Archive’s copy has changed), so it was "
+WRONG_FILE = ("What arrived wasn’t the film Static expected (the Internet Archive’s copy has changed), so it was "
               "thrown away. Nothing was kept.")
 BUSY = "Two free films are already on their way. Try again in a minute."
 
@@ -278,7 +278,8 @@ async def library_empty(state: Any) -> bool:
     return not await asyncio.to_thread(household_has_films, state, any_root=True)
 
 
-def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool) -> dict[str, Any]:
+def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool, *,
+               demo: bool = False) -> dict[str, Any]:
     """Day 32 (docs/FREE-FILMS.md): Home's setup hero (app/grab.py hero) on a fresh install. With the free films on, it
     says what plays right now and opens the quickest one (a member is told whom to ask for more); an
     empty library never offers "Play your files" (a member met it with nothing to explain it, user team P1-1). That
@@ -287,8 +288,13 @@ def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool) 
     if not free:
         return {**setup, "actions": actions}
     first = free["films"][0]
+    if demo:  # day 39 (docs/APP-STORE-DEMO.md): the public demo says what it is; it has no one to ask, no downloads
+        return {"title": "Welcome to the Static demo",
+                "text": ("Static plays your own films on your own server. This demo server holds a few "
+                         "public-domain and openly licensed films: pick one and press Play."),
+                "actions": [{"label": f"Play {first['title']}", "href": f"#/title/movie/{first['id']}"}]}
     admin = any(a["href"] in ("#/connections", "#/system") for a in actions)
-    more = "" if admin else " For more, ask whoever runs Clearstream here to set up downloads."
+    more = "" if admin else " For more, ask whoever runs Static here to set up downloads."
     return {"title": "Watch something free, right now",
             "text": ("Public-domain and openly licensed films from the Internet Archive play straight away, with no "
                      f"download client and no VPN.{more}"),

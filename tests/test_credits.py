@@ -374,8 +374,9 @@ def test_downloading_episode_skips_credits_and_uses_live_stat_once_complete(auth
     assert len(keys) == 1 and keys[0][3] > 0, "cached under real disk size, never 0"
 
 
-def test_version_3_answers_are_rechecked_on_play_not_background_sweep(authed, monkeypatch):
-    """Bumping VERSION to 4 re-detects stale v3 answers on play while keeping warmup off the disk."""
+@pytest.mark.parametrize("version", [3, 4])
+def test_old_answers_are_rechecked_on_play_not_background_sweep(authed, monkeypatch, version):
+    """A new detector revisits old late markers on play while keeping warmup off the disk."""
     state = authed.app.state.cs
     mid = _episode(authed, "ShowA.S01E03.mkv")
     _probe(monkeypatch, duration="1317.0")
@@ -384,7 +385,7 @@ def test_version_3_answers_are_rechecked_on_play_not_background_sweep(authed, mo
     authed.portal.call(warmup.probe_library, state)
     path, stamp = _stamp(state, mid)
     credits._memory.clear()
-    _remember(state, path, stamp, 3, 1251.0)
+    _remember(state, path, stamp, version, 1251.0)
     calls = []
     monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1230.0)
     assert authed.portal.call(warmup.credits_library, state) == 0 and calls == []
@@ -483,3 +484,53 @@ def test_qbit_timeout_fails_closed_without_poisoning_credits_cache(authed, monke
     with state.db.connect() as conn:
         cached_rows = conn.execute("SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'").fetchall()
     assert cached_rows == [], "must not poison probe_cache during qBit timeout"
+
+
+def test_sparse_titles_before_a_dense_crew_roll_and_localisation(monkeypatch):
+    # Measured pilot. Opening credits at -244 s, 86 s of small moving type, localisations at -130 s.
+    # At 64x36 areas of fine print measure as dim. They must never start a card by themselves.
+    sparse = bytes([0] * 2264 + [52] * 40)
+    roll = bytes(([0] * 8 + [0] * 36 + [26] * 9 + [64] * 3 + [0] * 8) * 36)
+    assert not credits.is_credits_frame(roll)
+    frames = [SCENE] * 88 + [sparse] * 14 + [roll] * 43 + [CREDITS] * 65
+    monkeypatch.setattr(credits, "_frames", lambda *_: frames)
+    assert credits.detect(Path("Pilot.mkv"), 3600) == 3600 - 244
+
+    for other in (SCENE, DARK_SCENE, bytes(2304), bytes([0] * 1900 + [35] * 404), roll[-8:] + roll[:-8]):
+        # A scene or fade anywhere in the middle breaks the link. A pure black fade can already
+        # match the strict classifier, so check it as an interruption inside the dense section.
+        frames[115:124] = [other] * 9
+        assert credits.detect(Path("Pilot.mkv"), 3600) == 3600 - 130
+    frames[102:145] = [roll] * 43
+    frames[88:102] = [bytes(2304)] * 14
+    assert credits.detect(Path("Pilot.mkv"), 3600) == 3600 - 130, "no lettering in the earlier run"
+
+
+def test_only_a_named_terminal_credits_chapter_can_rescue_a_patterned_background(monkeypatch):
+    chapter = {"start_time": "707.0", "end_time": "727.1", "tags": {"title": "Credits"}}
+    logo = {"start_time": "727.1", "end_time": "730.3", "tags": {"title": "Chapter 2"}}
+    monkeypatch.setattr(credits, "_frames", lambda *_: [SCENE] * 100)
+    monkeypatch.setattr(credits, "_chapters", lambda *_: [chapter, logo])
+    path = Path("Pattern.mkv")
+    assert credits.detect(path, 730.3) == 707
+    for bad in ({"tags": {"title": "Opening Credits"}}, {"tags": {"title": "Chapter 10"}},
+                {"end_time": "710"}, {"start_time": "500"}, {"start_time": "NaN"}, {"start_time": "oops"}):
+        monkeypatch.setattr(credits, "_chapters", lambda *_, bad=bad: [chapter | bad, logo])
+        assert credits.detect(path, 730.3) is None
+
+
+def test_ffprobe_reads_the_closing_label_on_a_colour_end_card(tmp_path):
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("requires ffmpeg and ffprobe")
+    meta = tmp_path / "chapters.txt"
+    meta.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=157000\nEND=180000\ntitle=End Credits\n")
+    clip = tmp_path / "colour.mkv"
+    subprocess.run(  # noqa: S603 - synthetic test clip
+        [ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=white:s=64x36:r=1:d=180",
+         "-i", str(meta), "-map", "0:v", "-map_chapters", "1", "-c:v", "ffv1", str(clip)],
+        check=True, timeout=20,
+    )
+    assert credits.detect(clip, 180.0) == pytest.approx(157)

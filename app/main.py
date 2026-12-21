@@ -25,7 +25,9 @@ from app import (
     artsource,
     arttint,
     caretaker,
+    demo,
     diskguard,
+    ffjail,
     follow,
     freefilms,
     gpu,
@@ -39,6 +41,7 @@ from app import (
     smartget,
     sourcehealth,
     subfinder,
+    subtitle_recheck,
     transcode,
     trickplay,
     vod,
@@ -50,10 +53,11 @@ from app.config import Settings, get_settings
 from app.db import Database
 from app.deps import AppState
 from app.engine import DeadlineEngine, EngineRouter
-from app.entertainment import ART_HOSTS, EntertainmentCatalog, TitleNotFound
+from app.entertainment import EntertainmentCatalog, TitleNotFound
 from app.indexer import MediaIndexer
 from app.logging_setup import configure_logging, flush_logging, request_id_var
 from app.middleware import (
+    AccountGuard,
     AppGZipMiddleware,
     BodyLimitMiddleware,
     RateLimitMiddleware,
@@ -74,8 +78,9 @@ from app.routers import follow as follow_routes
 from app.routers import health as health_routes
 from app.routers import hosthealth as hosthealth_routes
 from app.routers import readyahead as readyahead_routes
+from app.routers import screens as screens_routes
 from app.routers import smartget as smartget_routes
-from app.security import AuthService
+from app.security import AuthService, track_threads
 from app.watch import ReleaseFinder
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -96,6 +101,11 @@ def build_state(
     engine_transport: httpx.AsyncBaseTransport | None = None,
 ) -> AppState:
     db = Database(settings.db_path)
+    if settings.demo and settings.demo_seed_dir is not None:  # (Settings refuses the demo without its seed)
+        # Day 39 (app/demo.py, docs/APP-STORE-DEMO.md): the demo's outbound requests are answered from its seed or
+        # refused, and its torrent client is an empty one; whatever transports a caller passed are not used.
+        http_transport = demo.SeedTransport(demo.Seed.load(settings.demo_seed_dir))
+        qbit_transport = demo.EmptyQbitTransport()
     # Beta's public-domain downloader (docs/BETA-DOWNLOADS.md): qBittorrent takes only the list's info-hashes
     public_domain = PublicDomainList.load(settings.public_domain_list) if settings.public_domain_list else None
     if public_domain is not None and (bad := public_domain.verify_files()):
@@ -140,6 +150,7 @@ def build_state(
     )
     registry = build_registry(settings, http, public_domain)
     catalog = EntertainmentCatalog(http, db)
+    catalog.lists_may_be_empty = settings.demo
     state = AppState(
         settings=settings,
         db=db,
@@ -234,6 +245,7 @@ _API_ROUTERS = (
     media.router,
     library.router,
     free.router,  # day 32: free films (404 unless CLEARSTREAM_FREE_FILMS)
+    screens_routes.router,  # Static Play on: hand playback between a member's open screens (docs/SCREENS-API.md)
 )
 
 
@@ -283,11 +295,14 @@ def create_app(
     app_state = state or build_state(settings)
     subfinder.configure(settings.data_dir)  # day 28: the writable folder found subtitles are kept in
     gpu.configure(settings.data_dir)  # persist CUDA_CACHE_PATH in data_dir across container recreates
+    ffjail.export_policy(settings)  # these Settings' folders, not get_settings()'s (docs/SECURITY.md "ffmpeg jail")
     # Day-22 review (SHOULD-1): every full list qBittorrent answers is the last one a stall decides by (PT-75).
     app_state.qbit.on_torrents = functools.partial(media.remember_coming, weakref.proxy(app_state))  # no cycle
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        track_threads(asyncio.get_running_loop())  # day 41 round 6: a request's to_thread work counts as the request
+        log.info(ffjail.status())
         for d in (settings.config_dir, settings.data_dir):
             d.mkdir(parents=True, exist_ok=True)
         app_state.db.initialize(owner=app_state.settings.admin_username)
@@ -308,6 +323,7 @@ def create_app(
         await asyncio.to_thread(grab.apply_off, app_state)
         if settings.free_films:  # day 32: half files of a fetch a stop interrupted (docs/FREE-FILMS.md)
             await asyncio.to_thread(freefilms.sweep, settings)
+        monitor = subtitle_recheck.attach(health.service(app_state))
         tasks: list[asyncio.Task[None]] = []
         if start_background or warm_catalog:
             # Browse's first page of films and shows, after startup (docs/CATALOG.md "Round 5"): never awaited here.
@@ -343,11 +359,12 @@ def create_app(
                 tasks.append(asyncio.create_task(warmup.run_forever(app_state)))
             tasks.append(asyncio.create_task(artsource.run_forever(app_state)))  # day 29: while a connector is on
             tasks.append(asyncio.create_task(arttint.run_forever(app_state)))  # day 34: the card glow's colours
-            monitor = health.service(app_state)
             app_state.indexer.listeners.append(monitor.poke)
             tasks.append(asyncio.create_task(monitor.run_forever()))
             if settings.trickplay_enabled:
                 tasks.append(asyncio.create_task(trickplay.service(app_state).run_forever()))
+        if settings.demo:  # day 39: every seeded picture made once, so the reviewer's first view is a hit
+            demo.prewarm(app_state)
         log.info("clearstream started", extra={"version": __version__, "providers": app_state.registry.enabled})
         try:
             yield
@@ -377,7 +394,7 @@ def create_app(
             flush_logging()
 
     app = FastAPI(
-        title="Clearstream NAS",
+        title="Static",
         version=__version__,
         description="Lawful torrent discovery, qBittorrent download management and media streaming.",
         lifespan=lifespan,
@@ -387,15 +404,21 @@ def create_app(
         redoc_url=None,
     )
     app.state.cs = app_state
-    app.state.csp = build_csp(app_state.registry.image_hosts | ART_HOSTS)
+    # Day 38 (docs/ARTWORK.md "Day 38"): the catalog image hosts are not in img-src; every catalog picture
+    # comes through /api/entertainment/art, so a page that slipped a raw URL shows its placeholder, never contacts them.
+    app.state.csp = build_csp(app_state.registry.image_hosts)
 
     # Order matters: the last added middleware is outermost, so request IDs wrap rate limiting, and an
     # oversized body is refused before any route reads it.
+    # Day 41 round 5: innermost, so it sees each answer as the route made it (``AccountGuard``)
+    app.add_middleware(AccountGuard)
     app.add_middleware(AppGZipMiddleware, minimum_size=1000)
     app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(RateLimitMiddleware)
     # PT-20/PT-22 (day 8): outside the rate limiter, so another site's refused requests spend no account's budget.
     app.add_middleware(SiteGuardMiddleware)
+    if settings.demo:  # day 39 (app/demo.py): outside the rate limiter and the routes, inside the request id
+        app.add_middleware(demo.DemoGuard)
     app.add_middleware(RequestContextMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -426,7 +449,7 @@ def create_app(
     @app.exception_handler(QbitAuthError)
     async def qbit_auth(request: Request, exc: QbitAuthError) -> JSONResponse:
         log.error("qbittorrent auth failed", extra={"error": str(exc)})
-        return _error(request, 502, "qBittorrent rejected Clearstream's credentials. Check QBIT settings.")
+        return _error(request, 502, "qBittorrent rejected Static's credentials. Check QBIT settings.")
 
     @app.exception_handler(QbitRequestError)
     async def qbit_request(request: Request, exc: QbitRequestError) -> JSONResponse:

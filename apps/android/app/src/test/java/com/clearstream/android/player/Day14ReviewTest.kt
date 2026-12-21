@@ -158,7 +158,7 @@ class Day14ReviewTest {
         assertEquals("S1 E4 is still downloading to your library. It plays here once finished.", downloading.next)
         val missing = TitleMain.pick(show(*watched), catalog(ep(1, 4, null, status = "missing")))!!
         assertEquals("Next: S1 E4 · not downloaded", missing.label)
-        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Clearstream on the web.", missing.next)
+        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Static on the web.", missing.next)
         val upcoming = TitleMain.pick(show(*watched), catalog(ep(1, 4, null, status = "upcoming", released = "2026-12-01T00:00:00")))!!
         // Day 18 (item 2): the date in the web's words, and what the button beside it does (Day18AppsTest pins the day).
         assertEquals("S1 E4 hasn't aired yet: it airs on Dec 1, 2026. Start over plays the show again from S1 E1.",

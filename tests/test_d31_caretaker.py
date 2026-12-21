@@ -813,20 +813,33 @@ def test_a_remux_swap_that_fails_puts_the_original_back(tmp_path: Path, monkeypa
         assert [r[0] for r in conn.execute("SELECT state FROM caretaker_actions")] == ["failed"]
 
 
-def test_reconcile_after_a_kill_puts_a_moved_copy_back(tmp_path: Path) -> None:
-    """S1 at start-up: an action killed while ``moving`` (the copy already held, its place empty, a temp file left):
-    the copy goes back, the temporary file goes, the action is failed."""
+@pytest.mark.parametrize("ownership", ["ours", "unknown", "replaced", "interrupted"])
+def test_reconcile_after_a_kill_puts_a_moved_copy_back(tmp_path: Path, ownership: str) -> None:
+    """S1 at start-up: put the original back and remove only a temporary file this remux created."""
     state = make_state(tmp_path)
     row = add_file(state, "Arrival.2016.1080p.mkv", 3000)
+    stamp: dict[str, Any] = {"via": "rename"}
+    if ownership == "unknown":
+        temp = row["path"].with_name(".Arrival.2016.1080p.caretaker.mkv")
+    else:
+        temp, stamp["temp"] = caretaker._new_remux_temp(row["path"])
+    temp.write_bytes(b"half")
+    if ownership in ("ours", "replaced"):
+        stamp["temp"] = [temp.name, *caretaker._fingerprint(temp.stat())]
+    if ownership == "replaced":
+        temp.rename(temp.with_suffix(".elsewhere"))
+        temp.write_bytes(b"independent")
     action = caretaker._record(state.db, "remux", "moving", {**row, "root_index": 0, "rel_path": row["rel"],
-                                                             "kind": "video", "size": 3000}, stamp={"via": "rename"})
+                                                             "kind": "video", "size": 3000}, stamp=stamp)
     hold = state.root / caretaker._hold_rel(action, row["rel"])
     hold.parent.mkdir(parents=True)
     row["path"].rename(hold)
-    temp = row["path"].with_name(".Arrival.2016.1080p.caretaker.mkv")
-    temp.write_bytes(b"half")
     assert asyncio.run(caretaker.reconcile(state)) == 1
-    assert row["path"].is_file() and not hold.exists() and not temp.exists()
+    assert row["path"].is_file() and not hold.exists()
+    if ownership == "ours":
+        assert not temp.exists()
+    else:
+        assert temp.read_bytes() == (b"independent" if ownership == "replaced" else b"half")
 
 
 ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs FFmpeg")

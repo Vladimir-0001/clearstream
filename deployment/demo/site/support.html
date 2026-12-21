@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Static support</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f6f3; --fg: #1b1b1f; --dim: #5d5d66; --line: #dddbd5; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0f1014; --fg: #ececf1; --dim: #a1a1ad; --line: #2a2b33; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 -apple-system, system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 48px 16px 64px; }
+  h1 { font-size: 30px; margin: 0 0 4px; } h2 { font-size: 19px; margin: 32px 0 6px; }
+  .dim { color: var(--dim); font-size: 15px; } a { color: inherit; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 32px 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Support</h1>
+<p class="dim">Static for iPhone and iPad.</p>
+
+<h2>What Static is</h2>
+<p>Hear of it, watch it. Static plays the films and shows on your own home server, on your phone, your iPad
+or your TV. The app connects to a Static server you run; it doesn't sell or stream anything itself.</p>
+
+<h2>Connecting</h2>
+<ul>
+  <li>On your server, open Settings, then Devices, then Connect your phone, and tap Scan QR in the app.</li>
+  <li>Or type your server's address in the app's Servers menu.</li>
+  <li>Not finding it at home? Check that your phone is on the same Wi-Fi as the server, and that you allowed
+    Local Network for Static in the iPhone's Settings.</li>
+</ul>
+
+<h2>Something wrong?</h2>
+<p>Tell us what you pressed and what happened:
+<a href="https://github.com/Vladimir-0001/clearstream/issues">open an issue</a>.</p>
+
+<hr>
+<p class="dim"><a href="/privacy">Privacy</a></p>
+</main>
+</body>
+</html>

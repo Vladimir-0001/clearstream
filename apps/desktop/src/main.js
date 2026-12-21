@@ -19,6 +19,7 @@ const titlebar = require('./lib/titlebar');
 const thumbar = require('./lib/thumbar');
 const update = require('./lib/update');
 
+// Keep the installed profile and native app identity. Use the display name for windows and menus.
 app.setName('Clearstream');
 if (process.platform === 'win32') app.setAppUserModelId('app.clearstream.desktop');
 // Tests and side-by-side profiles: CLEARSTREAM_USER_DATA points the app at another folder.
@@ -57,6 +58,7 @@ const overlayTitleBar = titlebar.enabled(process.platform, process.env);
 function server() { return config.get('server') || null; }
 
 function start() {
+  app.setAboutPanelOptions({ applicationName: 'Static', applicationVersion: app.getVersion() });
   config = new JsonStore(path.join(app.getPath('userData'), 'clearstream-desktop.json'));
   if (process.env.CLEARSTREAM_SERVER && !server()) {
     const origin = serverUrl.normalize(process.env.CLEARSTREAM_SERVER);
@@ -78,7 +80,7 @@ function createWindow() {
   win = new BrowserWindow({
     x: saved.x, y: saved.y, width: saved.width, height: saved.height,
     minWidth: windowState.MIN.width, minHeight: windowState.MIN.height,
-    title: 'Clearstream',
+    title: 'Static',
     backgroundColor: '#0b0b0f',
     show: false,
     autoHideMenuBar: true,
@@ -229,8 +231,9 @@ async function openDeepLink(link) {
     const origin = serverUrl.normalize(target.server);
     if (!origin || origin === server()) return;
     const { response } = await dialog.showMessageBox(win, {
+      title: 'Static',
       type: 'question', buttons: ['Switch', 'Cancel'], defaultId: 1, cancelId: 1,
-      message: `Switch to the Clearstream server at ${origin}?`,
+      message: `Switch to the Static server at ${origin}?`,
       detail: 'A link asked to change the server this app uses. Only switch if you trust it: you will sign in there.',
     });
     if (response === 0) { config.set('server', origin); loadServer(); }
@@ -271,7 +274,7 @@ ipcMain.handle('connect:test', async (e, input) => {
     }
   }
   const messages = {
-    'not-clearstream': 'Something answered at that address, but it isn’t a Clearstream server.',
+    'not-clearstream': 'Something answered at that address, but it isn’t a Static server.',
     certificate: 'The server’s security certificate isn’t valid for that address.',
     unreachable: 'Couldn’t reach that address. Check that the server is on and that this computer is on the same network or Tailscale.',
   };
@@ -343,8 +346,8 @@ const updater = new update.Updater({
   fetchManifest,
   filmOpen,
   canShow: () => !!win && !win.isDestroyed(),
-  ask: async ({ message, detail }) => (await dialog.showMessageBox(win, { type: 'info', buttons: ['Download', 'Not now'], defaultId: 0, cancelId: 1, message, detail })).response === 0,
-  tell: ({ message, detail }) => dialog.showMessageBox(win, { type: 'info', buttons: ['OK'], message, detail }),
+  ask: async ({ message, detail }) => (await dialog.showMessageBox(win, { title: 'Static', type: 'info', buttons: ['Download', 'Not now'], defaultId: 0, cancelId: 1, message, detail })).response === 0,
+  tell: ({ message, detail }) => dialog.showMessageBox(win, { title: 'Static', type: 'info', buttons: ['OK'], message, detail }),
   openUrl: openExternal,
   store: { get: () => config.get('updateDismissed'), set: (version) => config.set('updateDismissed', version) },
 });
@@ -388,8 +391,8 @@ function buildMenu() {
     { label: 'Check for Updates…', click: () => checkForUpdates(true) },
   ];
   const template = [
-    ...(mac ? [{ label: app.name, submenu: [{ role: 'about' }, { type: 'separator' }, ...serverItems, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] }] : []),
-    ...(!mac ? [{ label: 'File', submenu: [...serverItems, { type: 'separator' }, { role: 'quit' }] }] : []),
+    ...(mac ? [{ label: 'Static', submenu: [{ role: 'about', label: 'About Static' }, { type: 'separator' }, ...serverItems, { type: 'separator' }, { role: 'hide', label: 'Hide Static' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit', label: 'Quit Static' }] }] : []),
+    ...(!mac ? [{ label: 'File', submenu: [...serverItems, { type: 'separator' }, { role: 'quit', label: 'Quit Static' }] }] : []),
     { role: 'editMenu' },
     {
       label: 'View',

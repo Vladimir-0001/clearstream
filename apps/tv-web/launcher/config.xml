@@ -7,8 +7,8 @@
   <content src="index.html"/>
   <feature name="http://tizen.org/feature/screen.size.all"/>
   <icon src="icon-tizen.png"/>
-  <name>Clearstream</name>
-  <description>Clearstream: your self-hosted films and series on the TV.</description>
+  <name>Static</name>
+  <description>Watch your self-hosted films and series with Static.</description>
   <access origin="*" subdomains="true"/>
   <tizen:allow-navigation>*</tizen:allow-navigation>
   <tizen:privilege name="http://tizen.org/privilege/internet"/>

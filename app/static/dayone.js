@@ -4,7 +4,12 @@
 // server's (app/grab.py hero), this file lays them out in the hero's own place and classes.
 try {
   const sheet = new CSSStyleSheet();
-  sheet.replaceSync(".hero.is-setup{min-height:auto;height:auto}.hero.is-setup .hero-desc{display:block}.hero.is-setup{background:radial-gradient(120% 140% at 0 0,color-mix(in srgb,var(--accent,#5eead4) 18%,transparent),transparent 60%),var(--surface)}.hero.is-setup .hero-desc{max-width:40rem}");
+  sheet.replaceSync(`
+    .hero.is-setup{min-height:auto;height:auto;background:var(--grain) 0 0/var(--grain-size),radial-gradient(at 0 0,#195361,transparent 70%)}
+    .hero.is-setup .hero-desc{display:block;max-width:48ch}
+    .hero.is-setup .hero-actions .btn{flex-basis:auto}
+    @media(max-width:767px){.hero.is-setup{padding-top:32px}}
+  `);
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
 } catch { /* an older browser: the hero's own look */ }
 

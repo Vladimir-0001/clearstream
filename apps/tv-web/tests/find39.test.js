@@ -33,7 +33,7 @@ const row = (t) => playerEl(t).querySelector(".osd-buttons");
 
 // ----- 1. the player's row
 
-test("the row: transport left, then a gap, then Audio, Subtitles, Quality as named icons and Next episode last", async () => {
+test("the row: transport left, then a gap, then Episodes, Audio, Subtitles, Quality as named icons and Next episode last", async () => {
   const t = await app({ library: [series(11, 3)], info: { duration: 1300, mode: "remux", audio: [{ language: "eng" }, { language: "spa" }] } });
   await t.open(11, { startAt: 0 });
   await t.answer();
@@ -45,15 +45,15 @@ test("the row: transport left, then a gap, then Audio, Subtitles, Quality as nam
   const left = kids.slice(0, gap), right = kids.slice(gap + 1);
   assert.equal(left.length, 4, "play, back 10, forward 10, Start over");
   assert.equal(left[3].getAttribute("aria-label"), "Start over");
-  assert.deepEqual(right.map((k) => k.getAttribute("aria-label") || k.textContent), ["Audio", "Subtitles", "Quality", "Next episode"]);
-  for (const b of [left[3]].concat(right.slice(0, 3))) {
+  assert.deepEqual(right.map((k) => k.getAttribute("aria-label") || k.textContent), ["Episodes", "Audio", "Subtitles", "Quality", "Next episode"]);
+  for (const b of [left[3]].concat(right.slice(0, 4))) {
     assert.ok(b.classList.contains("round"), b.getAttribute("aria-label") + " is a round icon");
     const cap = b.querySelector(".cap");
     assert.ok(cap, "with its name kept as a caption");
     assert.equal(cap.textContent, b.getAttribute("aria-label"), "the caption says what the label reads aloud");
     assert.ok(b.querySelector(".ico"), "and an icon");
   }
-  const next = right[3];
+  const next = right[4];
   assert.ok(next.classList.contains("next") && !next.classList.contains("round"), "Next episode keeps its words");
   assert.match(next.textContent, /Next episode/);
   // The download's words and the clock share one line above the bar; the row holds buttons only.
@@ -119,6 +119,16 @@ const nextUp = (titleId, name, afterId, playedAt) => ({ title: { id: titleId, ti
   state: "ready", after_media_id: afterId, played_at: playedAt, words: "Next: S1 E2", display: { title: name, kind: "series", title_id: titleId } });
 const watchingAnswers = () => ({ "/api/playback": [point(170, 3000, "tt08", "Brannock"), point(1, 2000, null, "Arrival")],
   "/api/playback/next-up": [nextUp("tt03", "Kestrelyn", 120, 2500)] });
+
+test("Home keeps the remaining time separate from a long episode caption", async () => {
+  const resume = point(11, 1000, "tt0000002", "Sandbox Show");
+  resume.display.subtitle = "S1 · E1 · A very long title that would otherwise push the time off the card";
+  const t = await app({ library: [series()], answers: { "/api/playback": [resume] } });
+  const sub = t.H.screens.home.el.querySelector(".timed");
+  assert.deepEqual(sub.children.map(n => n.textContent),
+    ["S1 E1 · A very long title that would otherwise push the time off the card", " · 20 min left"]);
+  assert.deepEqual(t.said, []);
+});
 
 test.skip("Series: what you've been watching leads (newest first), then every series A–Z", async () => {
   const t = await app({ library: shelf(), answers: watchingAnswers() });
@@ -195,4 +205,175 @@ test.skip("core: nameRank and rankByName", () => {
   const w = ["b1"];
   assert.deepEqual(CS.rankByName(["a1", "b1", "c1"], "1", (x) => x, w), ["b1", "a1", "c1"], "watching first among equals, then order");
   assert.deepEqual(CS.watchingItems([{ k: 1 }, { k: 2 }, { k: 1 }, null], (r) => (r.k === 2 ? null : "one")), ["one"], "each once, misses left out");
+});
+
+async function openEpisodes(t) {
+  const btn = row(t).children.find(n => n.getAttribute("aria-label") === "Episodes");
+  assert.ok(!btn.classList.contains("hidden"));
+  assert.equal(t.asked(/\/episodes$/).length, 0);
+  t.H.nav.current = btn;
+  await t.tap("ok");
+  const script = t.document.head.querySelector("script");
+  assert.equal(script.getAttribute("src"), "/static/episodes.js");
+  const source = fs.readFileSync(path.join(__dirname, "../../../app/static/episodes.js"), "utf8");
+  require("node:vm").runInContext(source, t.ctx);
+  script.emit("load");
+  await t.flush();
+  return btn;
+}
+
+test("Episodes loads on demand, leaves playback running, returns focus and uses the title's Get & play", async () => {
+  const show = series(), route = "/api/library/series/tt0000002/episodes";
+  const episodes = [
+    { season: 1, episode: 1, status: "ready", media_ids: [11] },
+    { season: 1, episode: 4, status: "missing" },
+    { season: 1, episode: 5, status: "upcoming" },
+  ];
+  const t = await app({ library: [show, film()], answers: { [route]: { title: show.title, episodes } } });
+  await t.open(11);
+  await t.answer();
+  await t.manifest();
+  await t.plays(10);
+  const btn = await openEpisodes(t);
+  assert.equal(t.video().paused, false);
+  assert.match(t.focused().text, /S1 E1Now playing/);
+  await t.tap("back");
+  assert.equal(t.H.nav.current, btn);
+  await t.tap("ok");
+  const menu = playerEl(t).querySelector(".menu");
+  const items = menu.querySelectorAll(".menu-item");
+  assert.ok(items.every(item => item.style.height === "96px" && item.style.marginTop === "10px"));
+  assert.equal(items[0].style.boxShadow, "inset 0 0 0 4px var(--focus)");
+  await t.tap("right"); // the harness lays out siblings horizontally
+  assert.equal(t.H.nav.current, items[1]);
+  assert.equal(items[0].style.boxShadow, "");
+  assert.equal(items[1].style.boxShadow, "inset 0 0 0 4px var(--focus)");
+  assert.equal(items[2].textContent, "S1 E5Not aired yet");
+  assert.ok(!items[2]._activate);
+  assert.equal(items[1].textContent, "S1 E4Get & play");
+  items[1]._activate();
+  await t.flush();
+  assert.equal(t.screen(), "title");
+  assert.match(t.document.body.textContent, /Before your first new title/);
+  assert.deepEqual(t.said, []);
+});
+
+test("Films have no visible Episodes control, even after playing a show", async () => {
+  const t = await app({ library: [series(), film()] });
+  await t.open(11);
+  await t.open(1);
+  assert.ok(!row(t).children.some(n => n.getAttribute("aria-label") === "Episodes" && !n.classList.contains("hidden")));
+  assert.deepEqual(t.said, []);
+});
+
+// The web side of the same script uses native buttons and a dialog. Render it in the
+// harness DOM too, including a late response to an already dismissed dialog.
+test("Web Episodes marks the playing row, changes season and sends a ready file to the player", async () => {
+  const t = await app({ library: [] });
+  const source = fs.readFileSync(path.join(__dirname, "../../../app/static/episodes.js"), "utf8");
+  require("node:vm").runInContext(source, t.ctx);
+  const menu = t.document.createElement("dialog");
+  menu.open = true;
+  menu.close = () => { menu.open = false; };
+  menu.textContent = "Loading";
+  const title = { title: "Example", id: "tt0000002" };
+  const episodes = [
+    { season: 1, episode: 1, media_ids: [11] },
+    { season: 2, episode: 3, media_ids: [23] },
+    { season: 2, episode: 4, status: "upcoming" },
+  ];
+  const played = [];
+  const open = () => t.ctx.playerEpisodes({ menu, current: { title, season: 1, episode: 1 },
+    api: async () => ({ title, episodes }), epShort: (s, e) => "S" + s + " E" + e,
+    playNext: (auto, choice) => played.push([auto, choice.media.id, choice.ep.episode]) });
+  const buttons = () => menu.querySelectorAll("button");
+  open();
+  await t.flush();
+  assert.equal(t.document.activeElement, buttons()[1]);
+  assert.equal(buttons()[1].getAttribute("aria-current"), "true");
+  buttons()[0].onclick();
+  buttons()[1].onclick();
+  assert.equal(buttons()[1].textContent, "S2 E3Ready");
+  assert.equal(buttons()[2].disabled, true);
+  buttons()[1].onclick();
+  assert.deepEqual(played, [[false, 23, 3]]);
+  assert.equal(menu.open, false);
+  menu.open = true;
+  menu.textContent = "Loading";
+  open();
+  menu.close();
+  await t.flush();
+  assert.equal(menu.textContent, "Loading");
+  assert.deepEqual(t.said, []);
+});
+
+test("Episodes resumes E2 at the same saved point as opening its file, while Next starts at zero", async () => {
+  const show = series(11, 2);
+  const episodes = show.files.map(file => ({ season: 1, episode: file.episodes[0], status: "ready", media_ids: [file.media.id] }));
+  let saved = { position: 0 };
+  const answers = {
+    "/api/library/series/tt0000002/episodes": { title: show.title, episodes },
+    "/api/playback/12": req => {
+      if (req.method === "PUT") saved = req.body;
+      return saved;
+    },
+  };
+  const t = await app({ library: [show], info: { duration: 1320 }, answers });
+  await t.open(12);
+  await t.answer();
+  await t.manifest();
+  await t.plays(600);
+  await t.tap("back");
+  assert.equal(saved.position, 600);
+  const start = u => Number(new URLSearchParams(u.sessions.at(-1).query).get("start"));
+  const normal = await app({ library: [show], info: { duration: 1320 }, answers });
+  await normal.open(12);
+  assert.equal(start(normal), 597);
+  await t.open(11);
+  await t.answer();
+  await t.manifest();
+  await t.plays(10);
+  await openEpisodes(t);
+  const second = playerEl(t).querySelector(".menu").querySelectorAll(".menu-item")[1];
+  assert.match(second.textContent, /S1 E2Ready/);
+  t.H.nav.current = second;
+  await t.tap("ok");
+  assert.equal(t.sessions.at(-1).path, "/api/media/12/hls");
+  assert.equal(start(t), start(normal));
+  const next = await app({ library: [show], info: { duration: 1320 }, answers });
+  await next.open(11);
+  next.H.nav.current = row(next).querySelector(".next");
+  await next.tap("ok");
+  assert.equal(next.sessions.at(-1).path, "/api/media/12/hls");
+  assert.equal(start(next), 0);
+  assert.deepEqual([...t.said, ...normal.said, ...next.said], []);
+});
+
+test("An unmatched multi-episode file has one current row and picking it preserves playback", async () => {
+  const group = series(11, 2);
+  group.title = null;
+  group.files[0].episodes = [1, 2];
+  group.files[1].episodes = [3];
+  const t = await app({ library: [group], answers: {
+    "/api/media/11/display": { kind: "series", title: group.name, season: 1, episode: 2, subtitle: "S1 E1–2" },
+  } });
+  await t.open(11);
+  await t.answer();
+  await t.manifest();
+  await t.plays(90);
+  const video = t.video();
+  const btn = await openEpisodes(t);
+  const menu = playerEl(t).querySelector(".menu");
+  const rows = menu.querySelectorAll(".menu-item");
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(r => r.getAttribute("aria-current")), ["true", null]);
+  assert.match(t.focused().text, /S1 E1–2Now playing/);
+  assert.match(rows[1].textContent, /S1 E3Ready/);
+  await t.tap("ok");
+  assert.equal(t.H.nav.current, btn);
+  assert.equal(menu.classList.contains("hidden"), true);
+  assert.equal(t.video(), video);
+  assert.equal(t.video().paused, false);
+  assert.equal(t.sessions.length, 1);
+  assert.deepEqual(t.said, []);
 });

@@ -17,6 +17,7 @@ from app.engine import EngineRouter
 from app.entertainment import EntertainmentCatalog
 from app.indexer import MediaIndexer
 from app.middleware import (
+    ACCOUNT_SCOPE_KEY,
     HOST_PREFIX,
     direct_port,
     lan_http,
@@ -28,7 +29,7 @@ from app.middleware import (
 from app.providers import ProviderRegistry
 from app.qbit import ACCOUNT, QbitClient
 from app.ratelimit import LoginGuard, RateLimiter
-from app.security import MEMBER_VIEW, AuthService, Session
+from app.security import ACCOUNT_GENERATION, MEMBER_VIEW, AuthService, Session
 from app.watch import ReleaseFinder
 
 CSRF_HEADER = "X-CSRF-Token"
@@ -125,9 +126,13 @@ async def session_for(request: Request, state: StateDep) -> Session:
     (docs/SECURITY.md "Day 22: security"): the administrator's account on a session that doesn't administer (a TV's,
     the LAN port) gets a member's view and rights in every route: ``is_admin`` answers False for it in this request.
     Async so the mark is set in the request's own context (a worker thread's changes stay in the thread)."""
+    removals = getattr(state.auth, "removals", 0)  # day 41 round 5: noted before the sign-in is read (AccountGuard)
     session = await run_in_threadpool(require_session, request, state)
     owner = session.username == state.settings.admin_username
+    if not owner:  # the administrator has no ``users`` row and is never removed
+        request.scope[ACCOUNT_SCOPE_KEY] = (session.username, session.generation, removals)
     MEMBER_VIEW.set(session.username if owner and not _administers(request, session, state) else None)
+    ACCOUNT_GENERATION.set((session.username, session.generation))  # day 41 round 3: Continue's read is bound to it
     ACCOUNT.set(session.username)  # release channels: beta refuses its agent accounts' qBittorrent changes
     return session
 

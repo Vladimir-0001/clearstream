@@ -321,6 +321,7 @@ function sheetPage({ title, local, downloads = [], display = {}, partial = true,
   vm.runInContext(`const responses = new Map(); let sessionGeneration = 0; const warmed = new Map(); const warmedPlayback = new Map();
     const state = { admin: false, titleSeq: 0, username: 'ana', tracked: new Map() };
     ${between('const savedKey = ', '// Public release searches are expensive')}
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('const epShort = ', '\n')}
     ${between('function fmtClock(', 'function sheetFor(')}
     ${between('const DAY_FORMAT = ', '\n}\n')}\n}

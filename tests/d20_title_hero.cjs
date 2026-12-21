@@ -22,7 +22,7 @@ test('a title without a backdrop shows its poster as the display image, so the h
   assert.ok(start > 0);
   const art = source.slice(start, source.indexOf('content.replaceChildren(', start));
   assert.match(art, /title\.backdrop \? "title-art" : "title-art is-poster"/);
-  assert.match(art, /\{ src: title\.poster \}/);
+  assert.match(art, /\{ src: artSrc\(title\.poster\) \}/); // day 38: through the NAS's art route
   assert.match(art, /"data-src": heroArt/, 'the same image is reused when the sheet re-renders');
   assert.match(css, /\.title-art\.is-poster \{/);
 });

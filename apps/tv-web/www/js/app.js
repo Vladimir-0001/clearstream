@@ -6,64 +6,53 @@
   const CS = window.CS;
   const VERSION = "0.1.0";
   const app = document.getElementById("app");
-  const params = parseQuery(location.search);
+  const params = {};
+  for (const pair of location.search.slice(1).split("&")) {
+    const [name, ...value] = pair.split("=");
+    params[decodeURIComponent(name)] = decodeURIComponent(value.join("="));
+  }
   const platform = params.launcher || CS.platformOf(navigator.userAgent, window);
   const LS = "cs-tv:";
 
-  function parseQuery(q) {
-    const out = {};
-    q.replace(/^\?/, "").split("&").forEach((pair) => {
-      if (!pair) return;
-      const i = pair.indexOf("=");
-      out[decodeURIComponent(i < 0 ? pair : pair.slice(0, i))] = i < 0 ? "" : decodeURIComponent(pair.slice(i + 1));
-    });
-    return out;
-  }
   function lsGet(key, fallback) {
     try {
       const v = localStorage.getItem(LS + key);
       return v == null ? fallback : v;
     } catch (e) { return fallback; }
   }
+  function lsJson(key) {
+    try { return JSON.parse(lsGet(key, "null")); } catch (e) { return null; }
+  }
   function lsSet(key, value) {
-    try { if (value == null) localStorage.removeItem(LS + key); else localStorage.setItem(LS + key, value); } catch (e) { /* optional */ }
+    try { if (value == null) localStorage.removeItem(LS + key); else localStorage.setItem(LS + key, value); return true; } catch (e) { /* optional */ }
   }
-  // Day 30 (the desk's review): the kept pictures of these names only.
-  function keepPics(names) {
+  // Visit this namespace backwards so a caller can remove a matching key.
+  function lsSome(prefix, visit) {
     try {
-      for (let i = localStorage.length - 1; i >= 0; i--) {
+      for (let i = localStorage.length; i--;) {
         const k = localStorage.key(i);
-        if (k && k.indexOf(LS + "pic:") === 0 && names.indexOf(k.slice((LS + "pic:").length)) < 0) localStorage.removeItem(k);
+        if (k.startsWith(LS + prefix) && visit(k)) return true;
       }
-    } catch (e) { /* optional */ }
-  }
-  // Every kept key that starts with `prefix` (day 9 review fixes: an account's soundtrack picks at sign-out).
-  function lsForget(prefix) {
-    try {
-      for (let i = localStorage.length - 1; i >= 0; i--) {
-        const k = localStorage.key(i);
-        if (k && k.indexOf(LS + prefix) === 0) localStorage.removeItem(k);
-      }
-    } catch (e) { /* optional */ }
+    } catch (e) { return true; } // cannot rule out a saved Off
   }
 
   // ---------- DOM helpers (no inline style attributes: the server's CSP forbids them) ----------
-  function h(tag, attrs) {
+  function h(tag, attrs, ...kids) {
     const el = document.createElement(tag);
-    const a = attrs || {};
+    const a = typeof attrs === "string" ? { class: attrs } : attrs || {};
     Object.keys(a).forEach((k) => {
       const v = a[k];
       if (v == null || v === false) return;
       if (k === "class") el.className = v;
       else if (k === "text") el.textContent = v;
-      else if (k === "css") Object.keys(v).forEach((p) => { el.style[p] = v[p]; });
+      else if (k === "css") Object.assign(el.style, v);
       else if (k === "on") Object.keys(v).forEach((ev) => el.addEventListener(ev, v[ev]));
-      else if (k === "activate") el._activate = v;
       else el.setAttribute(k, v === true ? "" : v);
     });
-    for (let i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    add(el, kids);
     return el;
   }
+  const div = h.bind(null, "div"), span = h.bind(null, "span");
   function add(el, child) {
     if (child == null || child === false) return;
     if (Array.isArray(child)) child.forEach((c) => add(el, c));
@@ -73,43 +62,39 @@
     while (el.firstChild) el.removeChild(el.firstChild);
     return el;
   }
-  function fill(el) {
+  function fill(el, ...kids) {
     clear(el);
-    for (let i = 1; i < arguments.length; i++) add(el, arguments[i]);
+    add(el, kids);
     return el;
   }
   const SVG = "http://www.w3.org/2000/svg";
+  // h() for SVG: every attribute set as given.
+  function sv(tag, attrs, ...kids) {
+    const el = document.createElementNS(SVG, tag);
+    Object.keys(attrs).forEach((k) => el.setAttribute(k, attrs[k]));
+    add(el, kids);
+    return el;
+  }
   function icon(name, cls) {
-    const svg = document.createElementNS(SVG, "svg");
-    svg.setAttribute("class", "ico " + (cls || ""));
-    svg.setAttribute("viewBox", "0 0 24 24");
-    const use = document.createElementNS(SVG, "use");
+    const use = sv("use", {});
     use.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "#i-" + name);
-    svg.appendChild(use);
-    return svg;
+    return sv("svg", { class: "ico " + (cls || ""), viewBox: "0 0 24 24" }, use);
   }
   // Day 21 (U21-7): a link as a QR code (CS.qrCode, made on the TV; the link carries a sign-in code, so no outside
   // service draws it). Dark modules on a white card with the four-module quiet zone a phone's camera needs (tv.css .qr).
   function qrImage(text, label) {
     const m = text ? CS.qrCode(text) : null;
     if (!m) return null;
-    const n = m.length + 8, svg = document.createElementNS(SVG, "svg");
-    svg.setAttribute("class", "qr");
-    svg.setAttribute("viewBox", "0 0 " + n + " " + n);
-    svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", label);
-    const card = document.createElementNS(SVG, "rect");
-    card.setAttribute("class", "qr-card");
-    card.setAttribute("width", String(n));
-    card.setAttribute("height", String(n));
-    svg.appendChild(card);
+    const n = m.length + 8;
     let d = "";
     m.forEach((row, y) => row.forEach((on, x) => { if (on) d += "M" + (x + 4) + " " + (y + 4) + "h1v1h-1z"; }));
-    const dots = document.createElementNS(SVG, "path");
-    dots.setAttribute("class", "qr-dots");
-    dots.setAttribute("d", d);
-    svg.appendChild(dots);
-    return svg;
+    return sv("svg", { class: "qr", viewBox: "0 0 " + n + " " + n, role: "img", "aria-label": label },
+      sv("rect", { class: "qr-card", width: n, height: n }), sv("path", { class: "qr-dots", d }));
+  }
+  // Day 38 (the owner: the TV talks to the LAN only; docs/ARTWORK.md "Day 38"): a catalog picture is always asked of
+  // this server, which serves its WebP or streams the original through; the TV never contacts the picture's own site.
+  function art(url, w) {
+    return /^https?:/i.test(url || "") ? "/api/entertainment/art?u=" + encodeURIComponent(url) + "&w=" + w : url;
   }
   function img(src, cls, onFail) {
     const el = h("img", { class: cls || "art", alt: "" });
@@ -132,15 +117,34 @@
   // ---------- toast ----------
   let toastEl = null, toastTimer = null;
   function toast(text, error) {
-    if (!toastEl) { toastEl = h("div", { class: "toast" }); app.appendChild(toastEl); }
+    if (!toastEl) { toastEl = div("toast"); add(app, toastEl); }
     toastEl.textContent = text;
     toastEl.className = "toast show" + (error ? " error" : "");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastEl.className = "toast"; }, 3500);
   }
 
+  // The exit message owns only its own toast. A later error or a new film always wins.
+  let exitSave = null;
+  function clearExitSave() {
+    if (!exitSave) return;
+    clearTimeout(exitSave.timer);
+    if (exitSave.toast === toastTimer) toastEl.className = "toast";
+    exitSave = null;
+  }
+  function exitPending() {
+    if (!exitSave) return false;
+    if (lsGet(exitSave.key, "") === exitSave.raw) return true;
+    clearExitSave();
+    return false;
+  }
+  window.addEventListener("storage", exitPending);
+
   // ---------- server API ----------
-  let csrf = "", username = "", me = {};
+  // Each session reply is a credential version. Keep its token in one place so
+  // choosing the current profile and sending a request always use the same one.
+  // A token refresh replaces me without ending this viewer's playback generation.
+  let username = "", me = {}, sessionGeneration = 0, refreshes = 0;
   // Every identity answer (the start's session, a sign-in, a switch, a code sign-in) comes through here. Day 30
   // (clearstream-nas/docs/UI.md "Day 30: the TV catches up"): it carries the account's subtitle look ("l-box", put on
   // <html data-sub> as the web does; tv.css sizes and backs the words by it) and its picture, which this TV keeps by
@@ -148,34 +152,63 @@
   // screen last saw.
   // The desk's review: signed out, nothing of the last person stays on screen (their look, their answer).
   function forgetAccount() {
+    newSession();
     me = {};
+    username = "";
     document.documentElement.setAttribute("data-sub", "");
   }
+  // Day 41 round 2: whose rows this TV holds (Home's, the library, the point just watched). A sign-in as anyone else
+  // forgets them first (forgetPerson); the sign-in form after a session ended went straight to account() and showed
+  // the last person's Continue row and My List to the next one while the server answered 429.
+  let heldFor = "";
   function account(s) {
+    if (heldFor && s.username !== heldFor) forgetPerson();
+    if (s.username !== username || s.csrf_token !== me.csrf_token) newSession(); // #626's rule
+    heldFor = s.username;
     me = s;
-    csrf = s.csrf_token;
     username = s.username;
     document.documentElement.setAttribute("data-sub", s.subtitle_look || "");
     lsSet("pic:" + username, s.avatar);
   }
+  // Round 5 (docs/STREAMING.md "Day 41: round 5"): one session generation, #626's sessionGeneration, started anew by a
+  // sign-in as someone else or with a new CSRF token (account) and by every sign-out (forgetAccount). A request belongs
+  // to the one it was asked in (`opts.gen`: a queued write's, a press's). Asked or answered in another, it never
+  // settles, its failures too: nothing of the last person is drawn or followed up, no write goes out with the next
+  // one's token, and a late 401 never ends the next session. What waited on the last one starts again empty, its busy
+  // flags too (round 6: a pick held across the 401 never answers, so Who's watching takes the next pick), and #626's
+  // exit notice goes (clearExitSave).
+  function newSession() {
+    sessionGeneration = ++refreshes;
+    clearExitSave();
+    lib.loading = who.asking = screens.title.gp = screens.title.queued = screens.whos.picking = screens.whoskey.busy = null;
+  }
+  const never = () => new Promise(() => {});
+  // Round 9 (WEB-UX.md): token refreshes can overlap and answer in either order. One counter numbers every refresh
+  // and every new session generation (account, forgetAccount), so a refresh may install its answer only while it is
+  // the newest of all of them: a later refresh, sign-in, switch or sign-out wins. A refresh keeps the generation.
+  // Run it with yield* inside a CS.task. A refused or failed read installs nothing and never rejects. The server
+  // sends a username only with a signed-in session and its token (auth.py session_info), so the username match
+  // also refuses a signed-out answer.
+  function* refreshToken() {
+    const n = ++refreshes, s = yield api("/api/auth/session").catch(() => null);
+    if (n === refreshes && s && s.username === username && s.csrf_token !== me.csrf_token) me = s;
+  }
   function api(path, opts) {
     opts = opts || {};
-    const method = opts.method || "GET";
+    const gen = opts.gen || sessionGeneration, ours = (f) => (v) => (gen === sessionGeneration ? f(v) : never());
+    if (gen !== sessionGeneration) return never();
+    const credential = me, method = opts.method || "GET";
     const headers = { Accept: "application/json" };
-    if (method !== "GET") headers["X-CSRF-Token"] = csrf;
+    if (method !== "GET") headers["X-CSRF-Token"] = credential.csrf_token || "";
     let body;
     if (opts.json !== undefined) {
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.json);
     }
     // Day 10: `keepalive` (the park as the TV leaves the app) outlives the page's suspension.
-    return fetch(path, { method, headers, body, credentials: "same-origin", keepalive: !!opts.keepalive }).then((res) => {
-      if (res.status === 401 && !opts.noAuthRedirect) {
-        signedOut();
-        const e = new Error("Signed out");
-        e.status = 401;
-        throw e;
-      }
+    return fetch(path, { method, headers, body, credentials: "same-origin", keepalive: !!opts.keepalive }).then(ours((res) => {
+      // #626: a 401 to a token a refresh has since replaced ends nothing.
+      if (res.status === 401 && !opts.noAuthRedirect && credential === me) signedOut();
       if (!res.ok) {
         return res.text().then((text) => {
           let detail = text;
@@ -188,12 +221,12 @@
       }
       if (res.status === 204) return null;
       return res.json();
-    }, (err) => {
-      const e = new Error("Can’t reach the Clearstream server.");
+    }), (err) => {
+      const e = new Error("Can’t reach the Static server.");
       e.status = 0;
       e.cause = err;
       throw e;
-    });
+    }).then(ours((v) => v), ours((e) => { throw e; }));
   }
 
   // Device sign-in asks every 3 s for up to 10 minutes, and "not yet" is the usual answer. The server says it with a
@@ -231,6 +264,7 @@
   function focus(el) {
     if (nav.current && nav.current !== el) nav.current.classList.remove("is-focus");
     nav.current = el;
+    warm.focused(el); // day 40: a card the focus rests on is warmed
     if (!el) return;
     el.classList.add("is-focus");
     const g = groupOf(el);
@@ -242,10 +276,6 @@
       node = node.parentNode;
     }
     if (el._onfocus) el._onfocus();
-  }
-  function rectOf(el) {
-    const r = el.getBoundingClientRect();
-    return { left: r.left, top: r.top, width: r.width, height: r.height };
   }
   function move(dir) {
     const cur = nav.current;
@@ -259,14 +289,14 @@
     // Subtitles was, so Right went up to it and nothing past the gap could be reached (docs/TV-FINDING-AND-PLAYER.md).
     const row = groupOf(cur), along = (dir === "left" || dir === "right") && row
       && (row.classList.contains("row") || row.hasAttribute("data-along"));
-    const cands = focusables(along ? row : null).filter((el) => el !== cur).map((el) => ({ el, rect: rectOf(el) }));
-    const pick = CS.pickNext(rectOf(cur), cands, dir);
+    const cands = focusables(along ? row : null).filter((el) => el !== cur).map((el) => ({ el, rect: el.getBoundingClientRect() }));
+    const pick = CS.pickNext(cur.getBoundingClientRect(), cands, dir);
     if (!pick) return false;
     let target = pick.el;
     // Coming back to a row puts the focus where it was in that row (as TV apps do).
     if (dir === "up" || dir === "down") {
       const g = groupOf(target);
-      if (g && g !== groupOf(cur)) {
+      if (g && g !== row) {
         const remembered = nav.memory.get(g);
         if (remembered && g.contains(remembered) && visible(remembered)) target = remembered;
       }
@@ -296,8 +326,7 @@
     return viewport;
   }
   // Vertical page: keep the focused element inside the viewport with a margin.
-  function makePage(viewport, page, margin) {
-    margin = margin || 140;
+  function makePage(viewport, page, margin = 140) {
     page._y = 0;
     page._follow = (el) => {
       let top = 0, y = page._y; // top: el's offset within the page
@@ -312,13 +341,21 @@
   }
 
   // ---------- screens and history ----------
+  // Older TV browsers can block text while fetching a font. Start in the system face,
+  // then adopt Inter only at a screen boundary, never during a read.
+  let displayReady = false;
+  if (document.fonts && document.fonts.load) {
+    document.fonts.load("700 1em Inter").then((faces) => {
+      displayReady = faces.length > 0;
+    }).catch(() => { /* The system font remains available offline. */ });
+  }
   const screens = {};
   const stack = [];
   let modal = null;
   const pointerHover = { armed: true, at: null }; // see the mouseover handler (day 10)
   function screen(name, def) {
-    def.el = h("div", { class: "screen " + name });
-    app.appendChild(def.el);
+    def.el = div({ class: "screen " + name });
+    add(app, def.el);
     screens[name] = def;
     return def;
   }
@@ -337,7 +374,9 @@
     if (boot) boot.parentNode.removeChild(boot);
     Object.keys(screens).forEach((k) => screens[k].el.classList.toggle("active", k === name));
     const s = screens[name];
+    if (displayReady) app.classList.add("display-ready");
     nav.layer = s.el;
+    warm.screen(name); // day 40: a title page left lets its unpressed warm go
     if (fresh) s.show(p);
   }
   function back() {
@@ -362,16 +401,16 @@
   // `said`: a second line under the text (day 8: why "Play here instead" didn't work).
   function openModal(title, text, buttons, said) {
     closeModal();
-    const box = h("div", { class: "box" }, h("h2", { text: title }), text ? h("p", { text }) : null,
+    const box = div("box", h("h2", null, title), text ? h("p", { text }) : null,
       said ? h("p", { class: "said", role: "status", text: said }) : null);
-    const row = h("div", { class: "t-actions", "data-group": "" });
-    buttons.forEach((b) => row.appendChild(f(h("div", { class: "btn" + (b.primary ? " primary" : "") }, b.label), () => {
+    const row = div({ class: "t-actions", "data-group": "" });
+    buttons.forEach((b) => add(row, f(div({ class: "btn" + (b.primary ? " primary" : "") }, b.label), () => {
       closeModal();
       b.run();
     })));
-    box.appendChild(row);
-    modal = { el: h("div", { class: "modal" }, box), prevLayer: nav.layer, prevFocus: nav.current };
-    app.appendChild(modal.el);
+    add(box, row);
+    modal = { el: div("modal", box), prevLayer: nav.layer, prevFocus: nav.current };
+    add(app, modal.el);
     nav.layer = modal.el; // the modal is the layer the keys move in, its first button focused
     focus(focusables(modal.el)[0] || null);
   }
@@ -386,6 +425,12 @@
   // Day 26 (apps/android/README.md "Day 26"): the Android TV app is a WebView around this page; its bridge leaves the
   // app and asks for another address (there is no launcher page to go back to).
   const shell = platform === "android" && window.ClearstreamShell ? window.ClearstreamShell : null;
+  // Day 38 (apps/android/README.md "Day 38: the native video plane"): what this TV's decoders play in the WebView and
+  // in the shell's own player ({web, hw}: the tallest AVC height each hardware-decodes); null on an older APK.
+  const planeCaps = (function () {
+    try { return shell && shell.planeCaps ? JSON.parse(shell.planeCaps()) : null; } catch (e) { return null; }
+  })();
+  const planeOn = () => CS.planeWanted(planeCaps, lsGet("plane", "auto"));
   // Day 34 (docs/TV-HOME-SCREENS.md): the shell shows this person's Continue watching on the TV's own home screen. Only
   // when the shell has the calls (an older APK has not), one write when the list changed, and cleared the moment the
   // TV stops being this person's (switch, sign-out, Who's watching?). The row is device-wide (docs/TV-HOME-ROW-PROBES.md).
@@ -426,7 +471,7 @@
     if (shell) buttons.push({ label: "Change server", run: () => shell.changeServer() });
     else if (params.launcher) buttons.push({ label: "Change server", run: () => history.back() });
     buttons.push({ label: "Cancel", run: () => {} });
-    openModal("Exit Clearstream?", "", buttons);
+    openModal("Exit Static?", "", buttons);
   }
   function exitApp() {
     if (shell) { shell.exit(); return; }
@@ -438,7 +483,7 @@
     }
     // Still here: the launcher (previous page) offers Exit with one press.
     if (params.launcher) { setTimeout(() => history.back(), 300); return; }
-    toast("Close this tab to leave Clearstream.");
+    toast("Close this tab to leave Static.");
   }
 
   // ---------- keys ----------
@@ -540,13 +585,12 @@
   }
 
   // ---------- library and catalog data ----------
-  // `gen` (day 20, Who's watching?): counts the people chosen on this TV, so an answer asked for the person before
-  // (the library, Home's rows) is never drawn for the next one (forgetPerson).
-  const lib = { items: [], byTitle: {}, byMedia: {}, loadedAt: 0, loading: null, gen: 0 };
+  // An answer asked for the person before (the library, Home's rows) is never drawn for the next one (sessionGeneration).
+  const lib = { items: [], byTitle: {}, byMedia: {}, loadedAt: 0, loading: null };
   function loadLibrary(force) {
     if (!force && lib.loading) return lib.loading;
     if (!force && Date.now() - lib.loadedAt < 60000) return Promise.resolve(lib);
-    const gen = lib.gen;
+    const gen = sessionGeneration;
     lib.loading = CS.task(function* () {
       const items = [];
       for (let page = 1; page < 50; page++) {
@@ -554,7 +598,7 @@
         items.push.apply(items, data.items);
         if (items.length >= data.total || !data.items.length) break;
       }
-      if (gen !== lib.gen) return lib; // another person was chosen meanwhile: theirs is loading
+      if (gen !== sessionGeneration) return lib; // another person was chosen meanwhile: theirs is loading
       lib.items = items;
       lib.byTitle = {};
       lib.byMedia = {};
@@ -564,23 +608,26 @@
       });
       lib.loadedAt = Date.now();
       return lib;
-    }).then((r) => { if (gen === lib.gen) lib.loading = null; return r; }, (e) => { if (gen === lib.gen) lib.loading = null; throw e; });
+    }).then((r) => { lib.loading = null; return r; }, (e) => { lib.loading = null; throw e; });
     return lib.loading;
   }
   function posterOf(entry) {
-    if (entry.title && entry.title.poster) return entry.title.poster.replace("/poster/small/", "/poster/medium/");
+    if (entry.title && entry.title.poster) return art(entry.title.poster.replace("/poster/small/", "/poster/medium/"), 342);
     const file = entry.lib && entry.lib.files[0];
     if (file) return "/api/media/" + file.media.id + "/" + (file.media.has_poster ? "poster" : "thumbnail") + "?v=" + encodeURIComponent(file.media.mtime);
     return "";
   }
   // One shape for every card: a catalog title (maybe in the library), a library group, or a resume point.
   // Catalog text can arrive HTML-escaped; decode once where titles enter the app.
+  function cleanEpisode(e) {
+    return Object.assign({}, e, { title: CS.decodeEntities(e.title), overview: CS.decodeEntities(e.overview) });
+  }
   function cleanTitle(t) {
     if (!t || t._clean) return t;
     const d = CS.decodeEntities;
     const out = Object.assign({}, t, { title: d(t.title), description: d(t.description),
       cast: (t.cast || []).map(d), directors: (t.directors || []).map(d), _clean: true });
-    if (t.episodes) out.episodes = t.episodes.map((e) => Object.assign({}, e, { title: d(e.title), overview: d(e.overview) }));
+    if (t.episodes) out.episodes = t.episodes.map(cleanEpisode);
     return out;
   }
   function entryFromTitle(t) {
@@ -629,42 +676,38 @@
   }
   function ratedLabel(r) { return "Rated " + r.c + (r.w.length ? ": " + r.w.join(", ") : ""); }
   function metaEl(entry, extra, rated) {
-    const el = h("div", { class: "meta" });
+    const el = div("meta");
     const state = libState(entry);
-    if (state === "ready") el.appendChild(h("span", { class: "pill good", text: "In your library" }));
-    else if (state === "downloading") el.appendChild(h("span", { class: "pill coming", text: dlWord(entry.lib) }));
-    else if (entry.title) el.appendChild(h("span", { class: "pill", text: "Not downloaded" }));
-    if (rated) el.appendChild(h("span", { class: "cert", role: "img", "aria-label": ratedLabel(rated), text: rated.c }));
+    if (state === "ready") add(el, span("pill good", "In your library"));
+    else if (state === "downloading") add(el, span("pill coming", dlWord(entry.lib)));
+    else if (entry.title) add(el, span("pill", "Not downloaded"));
+    if (rated) add(el, span({ class: "cert", role: "img", "aria-label": ratedLabel(rated), text: rated.c }));
     const parts = metaLine(entry).concat(extra || []);
     parts.forEach((p, i) => {
       // Day 11 (U11-9): each part is one piece (tv.css `.meta .part`, nowrap): the line broke inside "7 episodes".
       // Day 12 (U12-5): the "·" belongs to the part before it, inside that piece, and the line breaks only at the space
       // after it, so a wrapped line ends with "·" and the next starts with a word. Day 11 broke before the "·", and
       // the second line started "· 7 episodes" (title page) or "· S2 · E2 · …" (Home).
-      if (i) el.appendChild(document.createTextNode(" "));
-      el.appendChild(h("span", { class: "part" }, String(p), i < parts.length - 1 ? h("span", { class: "sep", text: "·" }) : null));
+      if (i) add(el, document.createTextNode(" "));
+      add(el, span("part", String(p), i < parts.length - 1 ? span("sep", "·") : null));
     });
     return el;
   }
 
   // ---------- cards ----------
   function posterCard(entry, onActivate, badge) {
-    const card = h("div", { class: "card" });
-    const label = entry.name + (entry.year ? " (" + entry.year + ")" : "");
-    card.setAttribute("aria-label", label);
-    const fallback = h("div", { class: "fallback", text: entry.name });
-    card.appendChild(fallback);
+    const card = div({ class: "card", "aria-label": entry.name + (entry.year ? " (" + entry.year + ")" : "") }, div("fallback", entry.name));
     const src = posterOf(entry);
     if (src) {
       const pic = img(null, "art");
       pic._src = src;
-      card.appendChild(pic);
+      add(card, pic);
     }
     const state = libState(entry);
     if (badge !== false && state && entry.title) {
       // Day 28 round 2 (docs/UI.md): a check for a title that's here, not "In library" on every card; one on its
       // way still says how far.
-      card.appendChild(h("div", { class: "badge " + (state === "ready" ? "local" : "coming"), text: state === "ready" ? "✓" : dlWord(entry.lib) }));
+      add(card, div({ class: "badge " + (state === "ready" ? "local" : "coming"), text: state === "ready" ? "✓" : dlWord(entry.lib) }));
     }
     card._entry = entry;
     return f(card, onActivate || (() => openTitle(entry)));
@@ -672,47 +715,36 @@
   // `pick` (day 20, CS.pickupOf): this card is the film another screen played lately: "From your iPhone · 4 min ago"
   // on it and "1:12:04 · OK continues here" under its name. OK plays it as any Continue card does.
   function continueCard(row, pick) {
-    const d = row.display || {};
-    const entry = { title: null, lib: lib.byMedia[row.media.id] || null, name: d.title || row.media.title, year: "", resume: row };
-    if (entry.lib) entry.title = entry.lib.title;
-    const card = h("div", { class: "card wide", "aria-label": "Continue " + entry.name });
-    if (pick) return pickupCard(card, row, entry, pick);
+    const d = row.display || {}, group = lib.byMedia[row.media.id] || null;
+    const entry = { title: group && group.title, lib: group, name: d.title || row.media.title, year: "", resume: row };
+    const card = div({ class: "card wide", "aria-label": "Continue " + entry.name });
     // Day 21 (U21-7): no name in the art's place: the caption says it, and while the art loaded the two overlapped
     // ("The Matrix" across "3:06 · OK continues here"). The same for the pick-up and next-episode cards.
-    card.appendChild(h("div", { class: "fallback" }));
+    add(card, div("fallback"));
     const pic = img(null, "art");
-    pic._src = d.backdrop || "/api/media/" + row.media.id + "/thumbnail?v=" + encodeURIComponent(row.media.mtime);
-    card.appendChild(pic);
-    // Day 12 (U12-4): minutes left rounded up, as the web's (app.js episodeSeen and its Continue card): 85.9 s left
-    // read "1 min left" here and "2 min left" on the web.
-    const left = Math.max(0, row.duration - row.position);
-    // Day 16 (docs/EPISODES.md "Day 16: the next episode in Continue watching"): a show's next episode after one watched
-    // to the end comes at 0:00 with the server's words ("Next: S2 E4 · Title"): no "min left" and no bar for it.
-    const next = row.up_next && row.up_next.words ? row.up_next : null;
-    const fresh = next && !(row.position > 0);
-    const said = next ? [next.words, next.status_words].filter(Boolean).join(" · ") : (d.subtitle ? CS.episodeText(d.subtitle) : "");
-    card.appendChild(h("div", { class: "caption" }, entry.name,
-      h("span", { class: "sub", text: fresh ? said : (said ? said + " · " : "") + Math.max(1, Math.ceil(left / 60)) + " min left" })));
-    if (!fresh) card.appendChild(h("div", { class: "progress" }, h("i", { css: { width: Math.min(100, 100 * row.position / row.duration) + "%" } })));
-    card._entry = entry;
-    // Netflix-like: Continue watching plays at once; Info (or the title) is one key away.
-    return f(card, () => player.open({ media: row.media, group: entry.lib, display: d }));
-  }
-  function pickupCard(card, row, entry, pick) {
-    const d = row.display || {}, said = CS.pickupWords(pick, Date.now());
-    card.classList.add("pickup");
-    card.setAttribute("aria-label", "Continue " + entry.name + " here. " + said);
-    card.appendChild(h("div", { class: "fallback" }));
-    const pic = img(null, "art");
-    pic._src = d.backdrop || "/api/media/" + row.media.id + "/thumbnail?v=" + encodeURIComponent(row.media.mtime);
-    card.appendChild(pic);
-    const badge = h("div", { class: "badge pickup", text: said });
-    card.appendChild(badge);
-    card._pickupBadge = badge;
-    const episode = d.kind === "series" && d.subtitle ? CS.episodeText(d.subtitle).split(" · ")[0] + " · " : ""; // "S2 E3"
-    card.appendChild(h("div", { class: "caption" }, entry.name,
-      h("span", { class: "sub", text: episode + CS.fmtTime(row.position) + " · OK continues here" })));
-    card.appendChild(h("div", { class: "progress" }, h("i", { css: { width: Math.min(100, 100 * row.position / row.duration) + "%" } })));
+    pic._src = art(d.backdrop, 828) || "/api/media/" + row.media.id + "/thumbnail?v=" + encodeURIComponent(row.media.mtime);
+    add(card, pic);
+    const next = row.up_next || {}, fresh = !pick && next.words && !(row.position > 0);
+    let sub;
+    if (pick) {
+      const said = CS.pickupWords(pick, Date.now());
+      card.classList.add("pickup");
+      card.setAttribute("aria-label", "Continue " + entry.name + " here. " + said);
+      card._pickupBadge = div("badge pickup", said);
+      add(card, card._pickupBadge);
+      const episode = d.kind === "series" && d.subtitle ? CS.episodeText(d.subtitle).split(" · ")[0] + " · " : "";
+      sub = span("sub", episode + CS.fmtTime(row.position) + " · OK continues here");
+    } else {
+      // A next episode at 0:00 has the server's words and no time left or progress bar.
+      const left = Math.max(1, Math.ceil(row.duration - row.position));
+      const parts = next.words ? [next.words, next.status_words] : [d.subtitle && CS.episodeText(d.subtitle)];
+      if (!fresh) parts.push(left < 60 ? left + " sec left" : Math.ceil(left / 60) + " min left");
+      // Keep remaining time visible even when the episode title is ellipsized.
+      sub = next.words || !parts[0] ? span("sub", parts.filter(Boolean).join(" · "))
+        : span("sub timed", span(null, parts[0]), span(null, " · " + parts[1]));
+    }
+    add(card, div("caption", entry.name, sub));
+    if (!fresh) add(card, div("progress", h("i", { css: { width: Math.min(100, 100 * row.position / row.duration) + "%" } })));
     card._entry = entry;
     return f(card, () => player.open({ media: row.media, group: entry.lib, display: d }));
   }
@@ -724,15 +756,15 @@
     const t = cleanTitle(e.title);
     const entry = { title: t, lib: lib.byTitle[t.id] || null, name: e.show || t.title, year: "", nextUp: e };
     const said = [e.words, e.status_words].filter(Boolean).join(" · ");
-    const card = h("div", { class: "card wide next-up", "aria-label": entry.name + ", " + said });
-    card.appendChild(h("div", { class: "fallback" }));
-    const art = t.backdrop || (e.display && e.display.backdrop) || "";
-    if (art) {
+    const card = div({ class: "card wide next-up", "aria-label": entry.name + ", " + said });
+    add(card, div("fallback"));
+    const back = t.backdrop || (e.display && e.display.backdrop) || "";
+    if (back) {
       const pic = img(null, "art");
-      pic._src = art;
-      card.appendChild(pic);
+      pic._src = art(back, 828);
+      add(card, pic);
     }
-    card.appendChild(h("div", { class: "caption" }, entry.name, h("span", { class: "sub", text: said })));
+    add(card, div("caption", entry.name, span("sub", said)));
     card._entry = entry;
     return f(card, () => openTitle(entry));
   }
@@ -752,13 +784,11 @@
     { id: "settings", label: "Settings", icon: "settings" },
   ];
   function topbar(current) {
-    const bar = h("nav", { class: "topbar", "data-group": "" }, h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Clearstream" }));
+    const bar = h("nav", { class: "topbar", "data-group": "" }, h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Static" }));
     TABS.forEach((t) => {
-      const tab = f(h("div", { class: "tab" + (t.id === current ? " current" : "") }, icon(t.icon), t.label), () => openTab(t.id));
-      tab.setAttribute("data-tab", t.id);
-      bar.appendChild(tab);
+      add(bar, f(div({ class: "tab" + (t.id === current ? " current" : ""), "data-tab": t.id }, icon(t.icon), t.label), () => openTab(t.id)));
     });
-    const clock = h("div", { class: "clock" });
+    const clock = div("clock");
     const tickClock = () => {
       const d = new Date();
       const m = d.getMinutes();
@@ -766,7 +796,7 @@
     };
     tickClock();
     setInterval(tickClock, 30000);
-    bar.appendChild(clock);
+    add(bar, clock);
     return bar;
   }
   function openTab(id) {
@@ -777,7 +807,7 @@
       return;
     }
     const top = stack[stack.length - 1];
-    const opts = top && top.name !== "home" && ["grid", "search", "settings"].indexOf(top.name) >= 0 ? { replace: true } : {};
+    const opts = top && ["grid", "search", "settings"].indexOf(top.name) >= 0 ? { replace: true } : {};
     if (id === "search") show("search", {}, opts);
     else if (id === "settings") show("settings", {}, opts);
     else show("grid", { tab: id }, opts);
@@ -786,19 +816,27 @@
     return root.querySelector('.tab[data-tab="' + id + '"]');
   }
 
+  // A row can contain different films with the same name, or several files of a show.
+  function libraryRow(row) { return row === "new" || row === "series" || row === "films"; }
+  function homeKey(entry, row) {
+    if (entry.resume && entry.resume.media) return "m:" + entry.resume.media.id;
+    if (!libraryRow(row) && entry.title && entry.title.id) return "t:" + entry.title.id;
+    return entry.lib && entry.lib.key != null ? "l:" + entry.lib.key : "";
+  }
+
   // ---------- home ----------
   screen("home", {
     show() {
       const el = this.el;
       this.hero = {
-        bg: h("div", { class: "hero-bg" }), title: h("div", { class: "hero-title" }), meta: h("div", { class: "meta" }),
-        desc: h("p", { class: "desc" }),
+        bg: div("hero-bg"), shade: div("hero-shade"), point: div("resume-point"),
+        title: div("hero-title"), meta: div("meta"), desc: h("p", "desc"),
       };
-      this.rows = h("div", { class: "rows" });
-      this.viewport = h("div", { class: "rows-viewport" }, this.rows);
+      this.rows = div("rows");
+      this.viewport = div("rows-viewport", this.rows);
       fill(el,
-        h("div", { class: "hero" }, this.hero.bg, h("div", { class: "hero-shade" }),
-          h("div", { class: "hero-info" }, this.hero.title, this.hero.meta, this.hero.desc)),
+        div("hero", this.hero.bg, this.hero.shade,
+          div("hero-info", this.hero.point, this.hero.title, this.hero.meta, this.hero.desc)),
         topbar("home"), this.viewport);
       this.rows._follow = (target) => {
         let row = target;
@@ -813,7 +851,18 @@
       this.hero.title.textContent = "Welcome back";
       this.load(true);
     },
-    resume() { this.load(false); },
+    // Day 41 (README "Day 41: Back shows what was just watched"): Continue watching shows the episode just left at once
+    // (CS.rowsWithLeft), before the asks below come back (a busy server's library took 14 s on beta).
+    resume() {
+      const self = this, left = CS.leftFresh(player.left, username), gen = sessionGeneration;
+      // After back() has put the focus back on the card it left (so render keeps it, or the same title's other card).
+      if (left && this.answeredAt) Promise.resolve().then(() => {
+        if (gen !== sessionGeneration || currentScreen() !== self) return;
+        self.resumeRows = CS.rowsWithLeft(self.resumeRows, left);
+        self.render();
+      });
+      this.load(false);
+    },
     // Day 18 (clearstream-nas/docs/PLAY-NOW.md "Day 18: apps", item 1): Hide on a Continue watching card, as the phone's
     // long press and the web's ×. A remote has no long press of its own: Info, or OK held for 600 ms (keys.held),
     // opens a small menu on the card: its own action first (Resume, Play, or the title page: a key release this TV lost
@@ -845,29 +894,26 @@
     // web hides it), then the card: "Hidden “Larkspur” · OK: Undo" in its place, with the focus, for CONTINUE_UNDO_MS (the
     // web's 6 s). A Hide the server refused says so and changes nothing (the next refresh would bring the card back).
     hide(card) {
-      const self = this, r = card._row, name = card._entry.name;
+      const self = this, r = card._row, name = card._entry.name, gen = sessionGeneration; // round 3: answers for another person do nothing
       const id = r.next_up ? r.after_media_id : r.media.id;
       // Day 18 review (item 3): the row in the lists as they are now, by what the server hides: a Home refresh replaces
       // both lists while the server answers, and a next-up card's row is a copy (CS.continueRows), never in nextUps.
       const list = () => (r.next_up ? self.nextUps : self.resumeRows);
-      const indexNow = () => {
-        const l = list();
-        for (let i = 0; i < l.length; i++) if (l[i] && (r.next_up ? l[i].after_media_id : l[i].media && l[i].media.id) === id) return i;
-        return -1;
-      };
+      const indexNow = () => list().findIndex(x => x && (r.next_up ? x.after_media_id : x.media && x.media.id) === id);
       api("/api/playback/" + id, { method: "DELETE" }).then(() => {
         const at = indexNow();
         if (at >= 0) list().splice(at, 1); // a later draw (recommendations arriving) leaves it out too
+        if (player.left && player.left.id === id) player.left.hidden = true; // round 2: CS.rowsWithLeft won't bring it back
         if (!self.rows.contains(card)) { // a refresh drew the rows again meanwhile: the card it drew for this row, if any
-          const again = Array.from(self.rows.querySelectorAll(".card")).filter((c) => c._row && !!c._row.next_up === !!r.next_up &&
-            (r.next_up ? c._row.after_media_id : c._row.media.id) === id)[0];
+          const again = Array.from(self.rows.querySelectorAll(".card")).find(c => c._row && !!c._row.next_up === !!r.next_up &&
+            (r.next_up ? c._row.after_media_id : c._row.media.id) === id);
           if (!again) return;
           card = again;
         }
         // Day 19 (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps", item 2): the Hide's Undo lives on the screen
         // (`self.undos`), not in the tile, so a Home redraw (a refresh, recommendations arriving) draws the tile again in
         // its place, with the focus it had (render). `pos`: its place in the row.
-        const hd = { id, r, name, entry: card._entry, at, list, indexNow,
+        const hd = { id, r, name, gen, entry: card._entry, at, list, indexNow,
           pos: Array.prototype.indexOf.call(card.parentNode.childNodes, card), timer: 0, busy: false, tile: null };
         self.undos = (self.undos || []).concat([hd]);
         const tile = self.hiddenTile(hd);
@@ -880,8 +926,8 @@
     // "Hidden “Larkspur” from Continue watching · OK: Undo" for the Hide `hd` (hide); OK restores it.
     hiddenTile(hd) {
       const self = this, name = hd.name;
-      const tile = h("div", { class: "card wide hidden-tile", role: "status", "aria-label": "Hidden " + name + " from Continue watching. OK: Undo" },
-        h("div", { class: "caption" }, "Hidden “" + name + "” from Continue watching", h("span", { class: "sub", text: "OK: Undo" })));
+      const tile = div({ class: "card wide hidden-tile", role: "status", "aria-label": "Hidden " + name + " from Continue watching. OK: Undo" },
+        div("caption", "Hidden “" + name + "” from Continue watching", span("sub", "OK: Undo")));
       tile._entry = hd.entry;
       tile._hidden = hd;
       hd.tile = tile;
@@ -889,11 +935,12 @@
         if (hd.busy) return;
         hd.busy = true;
         clearTimeout(hd.timer);
-        api("/api/playback/" + hd.id + "/restore", { method: "POST" }).then(() => {
+        api("/api/playback/" + hd.id + "/restore", { method: "POST", gen: hd.gen }).then(() => {
           self.undos = (self.undos || []).filter((u) => u !== hd);
+          if (player.left && player.left.id === hd.id) player.left.hidden = false;
           if (hd.indexNow() < 0) hd.list().splice(Math.min(hd.at < 0 ? 0 : hd.at, hd.list().length), 0, hd.r);
           if (nav.current === hd.tile) focus(hd.tile); // render keeps the card of this name in this row (keepEntry)
-          self.render(self.resumeRows, self.watchlist, self.recs || null);
+          self.render();
         }, (e) => {
           hd.busy = false;
           hd.timer = setTimeout(() => self.foldHidden(hd), CONTINUE_UNDO_MS - CONTINUE_FOLD_MS);
@@ -915,7 +962,7 @@
       const had = nav.current === tile;
       if (!near) { // the row's last card: the row goes
         tile.parentNode.removeChild(tile);
-        this.render(this.resumeRows, this.watchlist, this.recs || null);
+        this.render();
         return;
       }
       tile.classList.remove("f", "is-focus");
@@ -931,46 +978,60 @@
       if (!p) return;
       pendingPlay = null;
       if (Date.now() - p.at > 60000 || player.active || modal) return;
-      const row = (rows || []).filter((r) => r && r.media && r.media.id === p.id)[0];
+      const row = (rows || []).find(r => r && r.media && r.media.id === p.id);
       if (row) player.open({ media: row.media, group: lib.byMedia[row.media.id] || null, display: row.display || {} });
     },
     // Library rows first; recommendations (catalog lookups, slower) join when they arrive.
     load(first) {
       const self = this;
       const recs = this.recs && !first ? Promise.resolve(this.recs) : api("/api/entertainment/recommendations").catch(() => null);
-      const gen = lib.gen; // day 20: rows asked for the person before a switch are never drawn
-      this.playbackFailed = false; // day 34: an unanswered ask must not empty the TV's home row
+      const gen = sessionGeneration, seq = this.seq = (this.seq || 0) + 1; // day 20: rows asked for the person before a switch are never drawn
+      // (round 3: nor an older load's answer over a newer one: `seq`)
       CS.task(function* () {
-        const results = yield Promise.all([
-          loadLibrary(!first).catch(() => null),
-          api("/api/playback").catch(() => { self.playbackFailed = true; return []; }),
-          api("/api/entertainment/watchlist").catch(() => []),
+        // Day 41: back on Home (not its first load), the rows are drawn once these answer, not after the library too.
+        const library = loadLibrary(!first).catch(() => null);
+        const asks = [
+          api("/api/playback").catch(() => null), // day 34: unanswered, the TV's home row is kept (round 4: this load's own)
+          api("/api/entertainment/watchlist").catch(() => null), // day 41: unanswered (429): My List stays as shown
           // Day 17: next episodes not on the NAS; the server answers both from one lookup. An older server has no route.
           api("/api/playback/next-up").catch(() => []),
-        ]);
-        if (gen !== lib.gen) return;
-        self.resumeRows = results[1] || [];
+        ];
+        const results = [null].concat(yield Promise.all(first ? [library].concat(asks) : asks).then((r) => (first ? r.slice(1) : r)));
+        if (seq !== self.seq) return; // (round 4: another session's asks never answer: api)
+        self.playbackFailed = !results[1];
+        // Day 41: the point the player saved as it closed, when this list was asked alongside its PUT; an unanswered
+        // ask (429) keeps the rows shown.
+        self.resumeRows = CS.rowsWithLeft(self.playbackFailed ? self.resumeRows : results[1] || [], CS.leftFresh(player.left, username));
         self.answeredAt = Date.now(); // day 20: `saved_from.ago` counts from this answer (CS.pickupOf)
-        self.watchlist = results[2] || [];
+        self.watchlist = results[2] || self.watchlist || [];
         self.nextUps = results[3] || [];
-        self.render(self.resumeRows, self.watchlist, self.recs || null);
+        self.render();
         self.playPending(self.resumeRows);
+        if (!first) { // day 41: the library's word joins when it comes (the cards' pages)
+          yield library;
+          self.render();
+        }
+        // Round 4: the refresh is this session's (gen): set out before a newer load can end this one.
+        if (first) setTimeout(() => api("/api/entertainment/recommendations", { gen }).then((fresh) => { self.recs = fresh; }, () => {}), 60000);
         const r = yield recs;
-        if (gen !== lib.gen) return;
+        if (seq !== self.seq) return; // round 4: an older load's recommendations never replace a newer one's
         if (r && r !== self.recs) {
           self.recs = r;
           self.render(self.resumeRows, self.watchlist, r);
         }
-        if (first) setTimeout(() => api("/api/entertainment/recommendations").then((fresh) => { if (gen === lib.gen) self.recs = fresh; }, () => {}), 60000);
       }).catch((e) => toast(e.message, true));
     },
-    render(resume, watchlist, recs) {
-      const keepEntry = nav.current && nav.current._entry;
-      const keepRow = nav.current && groupOf(nav.current) && groupOf(nav.current).getAttribute("data-row");
+    render(resume = this.resumeRows, watchlist = this.watchlist, recs = this.recs || null) {
+      // A late row can replace the card behind details. Keep the stack's return address on the new rail.
+      const saved = currentScreen() !== this && stack[0] && stack[0].name === "home" && stack[0];
+      const current = saved ? saved.focus : nav.current;
+      const keepEntry = current && current._entry;
+      const group = current && groupOf(current);
+      const keepRow = group && group.getAttribute("data-row");
       const rows = [];
-      const keepTile = nav.current && nav.current._hidden; // day 19: the Undo tile had the focus
+      const keepTile = current && current._hidden; // day 19: the Undo tile had the focus
       const undos = this.undos || [];
-      const undone = (r) => undos.filter((u) => !!u.r.next_up === !!r.next_up && (r.next_up ? r.after_media_id : r.media && r.media.id) === u.id)[0];
+      const undone = r => undos.some(u => !!u.r.next_up === !!r.next_up && (r.next_up ? r.after_media_id : r.media && r.media.id) === u.id);
       // Day 19 (item 2): an Undo still offered keeps its tile, in its place; a list that still has its row (asked
       // before the Hide) shows the tile there instead of the card.
       const going = CS.continueRows(resume, this.nextUps).filter((r) => !undone(r)); // day 17: with the next episodes not on the NAS
@@ -990,7 +1051,7 @@
           return card;
         });
         undos.slice().sort((a, b) => a.pos - b.pos).forEach((u) => cards.splice(Math.min(Math.max(0, u.pos), cards.length), 0, this.hiddenTile(u)));
-        rows.push({ id: "continue", title: "Continue watching", cards: cards });
+        rows.push({ id: "continue", title: "Continue watching", cards });
       }
       if (watchlist.length) rows.push({ id: "mylist", title: "My List", cards: watchlist.map((t) => posterCard(entryFromTitle(t))) });
       const recent = lib.items.filter((it) => it.kind !== "audio" && it.files.length).slice(0, 30);
@@ -1003,23 +1064,34 @@
       if (recs && recs.explore && recs.explore.length) rows.push({ id: "explore", title: "Something different", cards: recs.explore.map((t) => posterCard(entryFromTitle(t))) });
       clear(this.rows);
       if (!rows.length) {
-        this.rows.appendChild(h("section", { class: "row" }, h("h2", { text: "Nothing here yet" }),
-          h("p", { class: "empty-row", text: "Add films and series from your phone or computer." })));
+        add(this.rows, h("section", "row", h("h2", null, "Nothing here yet"),
+          h("p", "empty-row", "Add films and series from your phone or computer.")));
       }
       // Day 11 (U11-6): when the focused card is gone (a film's Continue card once it is finished), the same title's
       // card in another row (New in your library, Films) keeps the focus, not the first card on the page.
       let refocus = null, sameTitle = null;
       rows.forEach((r) => {
-        const rail = h("div", { class: "rail" }, r.cards);
+        const rail = div("rail", r.cards);
         const section = h("section", { class: "row", "data-group": "", "data-row": r.id },
-          h("h2", { text: r.title }), // day 28: no card count beside a row's name
-          makeRail(h("div", { class: "rail-viewport" }, rail), rail));
-        this.rows.appendChild(section);
+          h("h2", null, r.title), // day 28: no card count beside a row's name
+          makeRail(div("rail-viewport", rail), rail));
+        add(this.rows, section);
+        const key = keepEntry && r.id === keepRow && homeKey(keepEntry, r.id);
+        let named = null, matches = 0;
         r.cards.forEach((c) => {
           c._onfocus = () => this.preview(c._entry);
-          if (keepEntry && r.id === keepRow && c._entry.name === keepEntry.name) refocus = c;
-          else if (keepEntry && !sameTitle && sameItem(c._entry.lib, keepEntry.lib)) sameTitle = c;
+          if (!keepEntry || !c._entry) return;
+          if (key && homeKey(c._entry, r.id) === key) refocus = c;
+          if (r.id === keepRow && c._entry.name === keepEntry.name) { named = c; matches++; }
+          if (!sameTitle && sameItem(c._entry.lib, keepEntry.lib)) sameTitle = c;
         });
+        if (!refocus && r.id === keepRow && libraryRow(r.id) && keepEntry && keepEntry.lib) {
+          // A catalog match can rename the group. A shared file identifies it only if one card owns it.
+          const ids = new Set(keepEntry.lib.files.map((file) => file.media.id));
+          const shared = r.cards.filter((c) => c._entry.lib.files.some((file) => ids.has(file.media.id)));
+          if (shared.length === 1) refocus = shared[0];
+        }
+        if (!refocus && matches === 1 && (!key || !homeKey(named._entry, r.id))) refocus = named;
       });
       if (keepTile && keepTile.tile && this.rows.contains(keepTile.tile)) refocus = keepTile.tile;
       if (pickCard) {
@@ -1030,12 +1102,13 @@
         const self = this;
         this.pickTimer = setInterval(() => {
           if (!self.rows.contains(pickCard)) return clearInterval(self.pickTimer);
-          if (Date.now() - pick.at >= CS.PICKUP_MAX_MS) return self.render(self.resumeRows, self.watchlist, self.recs || null);
+          if (Date.now() - pick.at >= CS.PICKUP_MAX_MS) return self.render();
           pickCard._pickupBadge.textContent = CS.pickupWords(pick, Date.now());
         }, 30000);
       }
       const first = this.rows.firstChild;
       if (first) { loadImages(first); if (first.nextSibling) loadImages(first.nextSibling); }
+      if (saved && keepEntry) saved.focus = refocus || sameTitle || current;
       if (screens.home.el.classList.contains("active") && !modal) {
         focus(refocus || (nav.current && this.el.contains(nav.current) && visible(nav.current) ? nav.current : null) || sameTitle ||
           this.rows.querySelector(".f") || focusTab(this.el, "home"));
@@ -1045,7 +1118,13 @@
       clearTimeout(this.heroTimer);
       this.heroTimer = setTimeout(() => {
         const t = entry.title || {};
+        const r = entry.resume;
+        this.hero.point.textContent = CS.resumePoint(r) ? "Resume at " + CS.fmtTime(r.position) : "";
+        // Use the poster's existing corner colour. A new focus always clears the previous tint.
+        this.hero.shade.style.color = typeof t.tint === "string" && /^[0-9a-f]{6}(-[0-9a-f]{6}){3}$/i.test(t.tint)
+          ? "#" + t.tint.slice(0, 6) : "";
         this.hero.title.textContent = entry.name;
+        this.hero.title.classList.toggle("long", entry.name.length > 18 || !!entry.nextUp);
         const extra = [];
         if (entry.resume && entry.resume.display && entry.resume.display.subtitle) extra.push(CS.episodeText(entry.resume.display.subtitle));
         if (entry.nextUp && entry.nextUp.words) extra.push(entry.nextUp.words); // day 17: "Next: S2 E4 · Title"
@@ -1058,28 +1137,28 @@
         // Day 28 round 3 (docs/UI.md): Home's hero is the art, the name and its facts; only a next-up card's note
         // (where its episode is) is said here. The synopsis is the title page's.
         this.hero.desc.textContent = entry.nextUp ? CS.nextUpNote(entry.nextUp) : "";
-        const back = (entry.resume && entry.resume.display && entry.resume.display.backdrop) || t.backdrop;
+        const back = (r && r.display && r.display.backdrop) || t.backdrop;
+        const source = back || t.poster || (r && r.display && r.display.poster);
         const bg = this.hero.bg;
         bg.classList.remove("show");
         clear(bg);
-        if (back) {
-          const pic = h("img", { alt: "" });
-          pic.onload = () => bg.classList.add("show");
-          pic.src = back;
-          bg.appendChild(pic);
+        if (source) {
+          const pic = h("img", { alt: "", class: back ? "" : "portrait" });
+          pic.onload = () => { if (pic.parentNode === bg) bg.classList.add("show"); };
+          pic.src = art(source, back ? 1280 : 828);
+          add(bg, pic);
         }
       }, 180);
     },
   });
 
   // ---------- grids: films, series, my list ----------
-  const GRID_WATCHING_MAX = 12; // day 39: two rows of six at most
   screen("grid", {
     show(p) {
       const titles = { films: "Films", series: "Series", mylist: "My List" };
       this.tab = p.tab;
-      const page = h("div", { class: "grid-page" }, h("h1", { text: titles[p.tab] }));
-      const viewport = h("div", { class: "grid-viewport" }, page);
+      const page = div("grid-page", h("h1", null, titles[p.tab]));
+      const viewport = div("grid-viewport", page);
       makePage(viewport, page, 160);
       this.page = page;
       fill(this.el, topbar(p.tab), viewport);
@@ -1099,16 +1178,16 @@
             .sort((a, b) => a.name.localeCompare(b.name));
           // Day 39 (docs/TV-FINDING-AND-PLAYER.md): the ones the person has been watching lead, newest first, so a show
           // they're in the middle of is the first card, not somewhere down an A–Z wall; the full A–Z follows, complete.
-          watching = watchingLib(kind).slice(0, GRID_WATCHING_MAX).map(entryFromLib);
+          watching = watchingLib(kind).slice(0, 12).map(entryFromLib); // two rows of six
         }
-        const grid = h("div", { class: "cards-grid", "data-group": "" });
+        const grid = div({ class: "cards-grid", "data-group": "" });
         if (watching.length) {
-          grid.appendChild(h("div", { class: "section-label", text: "You’ve been watching" }));
-          watching.forEach((e) => grid.appendChild(posterCard(e, null, false)));
-          grid.appendChild(h("div", { class: "section-label", text: self.tab === "films" ? "All films A–Z" : "All series A–Z" }));
+          add(grid, div("section-label", "You’ve been watching"));
+          watching.forEach((e) => add(grid, posterCard(e, null, false)));
+          add(grid, div("section-label", self.tab === "films" ? "All films A–Z" : "All series A–Z"));
         }
-        entries.forEach((e) => grid.appendChild(posterCard(e, null, self.tab === "mylist")));
-        self.page.appendChild(entries.length ? grid : h("p", { class: "grid-note", text: self.tab === "mylist"
+        entries.forEach((e) => add(grid, posterCard(e, null, self.tab === "mylist")));
+        add(self.page, entries.length ? grid : h("p", { class: "grid-note", text: self.tab === "mylist"
           ? "Your list is empty." // day 28 round 2: the title page's My List button says how
           : "None in your library yet." }));
         loadImages(self.page);
@@ -1126,24 +1205,24 @@
   };
   function makeOsk(opts) {
     let page = "abc";
-    const root = h("div", { class: "osk", "data-group": "" });
+    const root = div({ class: "osk", "data-group": "" });
     function key(label, value, cls, run) {
-      return f(h("div", { class: "key " + (cls || "") }, label), run || (() => opts.type(value)));
+      return f(div({ class: "key " + (cls || "") }, label), run || (() => opts.type(value)));
     }
     function render() {
-      const keep = nav.current && root.contains(nav.current) ? Array.from(root.querySelectorAll(".key")).indexOf(nav.current) : -1;
+      const keep = Array.from(root.querySelectorAll(".key")).indexOf(nav.current);
       clear(root);
       OSK_PAGES[page].forEach((chars) => {
-        const row = h("div", { class: "osk-row" });
-        chars.split("").forEach((c) => row.appendChild(key(c, c)));
-        root.appendChild(row);
+        const row = div("osk-row");
+        chars.split("").forEach((c) => add(row, key(c, c)));
+        add(root, row);
       });
-      root.appendChild(h("div", { class: "osk-row" },
+      add(root, div("osk-row",
         key(page === "ABC" ? "abc" : "ABC", null, "wide" + (page === "ABC" ? " on" : ""), () => { page = page === "ABC" ? "abc" : "ABC"; render(); }),
         key(page === "sym" ? "abc" : "123 #+=", null, "wide" + (page === "sym" ? " on" : ""), () => { page = page === "sym" ? "abc" : "sym"; render(); }),
         key("Space", " ", "wide"),
         key(icon("arrow-left"), null, "", () => opts.erase())));
-      root.appendChild(h("div", { class: "osk-row" },
+      add(root, div("osk-row",
         key("Clear", null, "wide", () => opts.clearAll()),
         key("@", "@"), key(".", "."),
         key(opts.doneLabel ? opts.doneLabel() : "Done", null, "xwide osk-done", () => opts.done())));
@@ -1165,7 +1244,7 @@
     try { return JSON.parse(atob(lsGet("cred", "") || "")) || null; } catch (e) { return null; }
   }
   function signIn(user, password, remember) {
-    return api("/api/auth/login", { method: "POST", json: { username: user, password: password }, noAuthRedirect: true }).then((s) => {
+    return api("/api/auth/login", { method: "POST", json: { username: user, password }, noAuthRedirect: true }).then((s) => {
       account(s);
       who.chose(username); // day 20: whoever types their password is the one watching
       lsSet("user", user);
@@ -1182,10 +1261,9 @@
     const done = () => { signingOut = false; };
     // Day 20: this person's TV session ended (they took the TV off in Settings → Devices, a password reset, 90 days
     // unused). Whoever else linked this TV is still on Who's watching; with nobody, the sign-in as before.
-    csrf = "";
-    username = "";
     forgetAccount();
-    homeRow.clear(); // day 34
+    forgetPerson(); // day 41 round 2: an ended session keeps nothing of the person (homeRow too, day 34)
+    heldFor = "";
     askWho().then((asked) => {
       const cred = asked ? null : remembered();
       if (asked) done();
@@ -1205,8 +1283,8 @@
       this.showPassword = false;
       this.remember = lsGet("cred", "") !== "";
       const field = (id, label) => {
-        const value = h("span", { class: "value" });
-        const el = f(h("div", { class: "field" }, h("span", { class: "label", text: label }), value), () => {
+        const value = span("value");
+        const el = f(div("field", span("label", label), value), () => {
           self.editing = id;
           self.paint();
           focus(self.osk.querySelector(".key"));
@@ -1215,14 +1293,14 @@
         return el;
       };
       this.fields = { user: field("user", "Username"), password: field("password", "Password") };
-      this.showBox = f(h("div", { class: "check" }, h("span", { class: "box" }), "Show password"), () => { self.showPassword = !self.showPassword; self.paint(); });
-      this.rememberBox = f(h("div", { class: "check" }, h("span", { class: "box" }), "Sign in automatically on this TV"), () => { self.remember = !self.remember; self.paint(); });
-      this.error = h("div", { class: "form-error" });
-      this.submitBtn = f(h("div", { class: "btn primary" }, "Sign in"), () => self.submit());
+      this.showBox = f(div("check", span("box"), "Show password"), () => { self.showPassword = !self.showPassword; self.paint(); });
+      this.rememberBox = f(div("check", span("box"), "Sign in automatically on this TV"), () => { self.remember = !self.remember; self.paint(); });
+      this.error = div("form-error");
+      this.submitBtn = f(div("btn primary", "Sign in"), () => self.submit());
       this.native = h("input", { class: "native-input", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
       this.native.addEventListener("input", () => { self.values[self.editing] = self.native.value; self.paint(); });
       this.native.addEventListener("blur", () => { self.native.classList.remove("show"); focus(self.fields[self.editing]); });
-      const nativeBtn = f(h("div", { class: "btn" }, "Use the TV’s keyboard"), () => {
+      const nativeBtn = f(div("btn", "Use the TV’s keyboard"), () => {
         self.native.type = self.editing === "password" && !self.showPassword ? "password" : "text";
         self.native.value = self.values[self.editing];
         self.native.classList.add("show");
@@ -1237,17 +1315,17 @@
           if (self.editing === "user") { self.editing = "password"; self.paint(); } else self.submit();
         },
       });
-      this.device = h("div", { class: "device-code hidden" });
-      fill(this.el, this.native, h("div", { class: "signin-wrap" },
-        h("div", { class: "signin-left", "data-group": "" },
-          h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Clearstream" }),
-          h("h1", { text: "Sign in" }),
-          h("p", { text: "Use your Clearstream account." }), // day 28: the keyboard beside it needs no instructions
+      this.device = div("device-code hidden");
+      fill(this.el, this.native, div("signin-wrap",
+        div({ class: "signin-left", "data-group": "" },
+          h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Static" }),
+          h("h1", null, "Sign in"),
+          h("p", null, "Use your Static account."), // day 28: the keyboard beside it needs no instructions
           this.fields.user, this.fields.password, this.showBox, this.rememberBox,
-          h("div", { class: "t-actions" }, this.submitBtn, nativeBtn), this.error),
+          div("t-actions", this.submitBtn, nativeBtn), this.error),
         // Day 21 (U21-7): the phone's way in (now with a QR code) under the keyboard. Under the form it made the column
         // taller than the screen: the wordmark and the code were both cut off at 1920x1080.
-        h("div", { class: "signin-right" }, this.osk, this.device)));
+        div("signin-right", this.osk, this.device)));
       this.paint();
       focus(this.osk.querySelector(".key"));
       this.tryDeviceLogin();
@@ -1258,8 +1336,8 @@
         const el = this.fields[id];
         const v = this.values[id];
         el.classList.toggle("editing", this.editing === id);
-        fill(el._value, id === "password" && !this.showPassword ? new Array(v.length + 1).join("•") : v,
-          this.editing === id ? h("span", { class: "caret" }) : null);
+        fill(el._value, id === "password" && !this.showPassword ? "•".repeat(v.length) : v,
+          this.editing === id ? span("caret") : null);
       });
       this.showBox.classList.toggle("on", this.showPassword);
       this.rememberBox.classList.toggle("on", this.remember);
@@ -1305,12 +1383,12 @@
         // Day 8: a poll the server answers 503 "disk" (a disk stall held the session write; day 7) said nothing, and the
         // TV seemed to ignore the phone's approval for up to half a minute. It keeps polling (the approval waits for
         // the next poll), and says why it is slow until a poll gets another answer.
-        const busy = h("span", { class: "device-busy" });
+        const busy = span("device-busy");
         // Day 21 (U21-7): with a QR code of the link and its code, as Add a person has.
         const qr = qrImage(d.verification_uri_complete, "QR code: scan it with your phone to sign in");
-        fill(self.device, qr, h("div", { class: "code-words" },
-          h("span", { text: (qr ? "Or scan this with your phone’s camera, or open " : "Or sign in on your phone: open ") + (d.verification_uri || location.origin + "/#link") + " and enter" }),
-          h("b", { text: d.user_code }), busy));
+        fill(self.device, qr, div("code-words",
+          span(null, (qr ? "Or scan this with your phone’s camera, or open " : "Or sign in on your phone: open ") + (d.verification_uri || location.origin + "/#link") + " and enter"),
+          h("b", null, d.user_code), busy));
         self.device.classList.toggle("has-qr", !!qr);
         self.device.classList.remove("hidden");
         const onBusy = (on) => { busy.textContent = on ? "Your library is busy writing to its disk. This TV keeps checking…" : ""; };
@@ -1333,9 +1411,7 @@
   // is chosen (who.here).
   const who = {
     asking: null,
-    kept() {
-      try { return JSON.parse(lsGet("who", "null")); } catch (e) { return null; }
-    },
+    kept() { return lsJson("who"); },
     chose(user) { lsSet("who", user ? JSON.stringify({ user, at: Date.now() }) : null); },
     // The TV is in use: a key, or the player open (every minute). Written at most every 15 s.
     touch() {
@@ -1371,7 +1447,10 @@
   // next one.
   function forgetPerson() {
     homeRow.clear(); // day 34: the TV's home row was the last person's
-    lib.gen += 1;
+    // Round 4: nor the hero's preview still to come, an Info box, or the focus on a card of theirs.
+    closeModal(); // (it focuses the card it opened from: a preview of theirs, cleared next)
+    clearTimeout(screens.home.heroTimer);
+    focus(null);
     lib.items = [];
     lib.byTitle = {};
     lib.byMedia = {};
@@ -1381,6 +1460,9 @@
     ["recs", "resumeRows", "watchlist", "nextUps", "undos", "pickedFor"].forEach((k) => { home[k] = null; });
     home.answeredAt = 0;
     clearInterval(home.pickTimer);
+    if (home.rows) clear(home.rows); // round 3: not on screen while Who's watching is asked
+    player.left = null; // day 41: the last person's just-watched point
+    screens.title.savedFor = screens.title.inventoryFor = null;
   }
   function watchAs(session) {
     if (session.username !== username) forgetPerson();
@@ -1398,24 +1480,24 @@
   // Day 30: a person's picture, the web's (its face on a glossy tile of its colour; CS.faceOf).
   function avatar(name) {
     const p = CS.faceOf(name, lsGet("pic:" + name)), hsl = (d, s, l) => "hsl(" + (p[1] + d) + "," + s + "%," + l + "%)";
-    return h("div", { class: "avatar pic", css: { background: "radial-gradient(circle at 30% 18%," + hsl(0, 95, 80) + "," + hsl(0, 85, 58) + " 50%," + hsl(35, 80, 40) + ")" } },
+    return div({ class: "avatar pic", css: { background: "radial-gradient(circle at 30% 18%," + hsl(0, 95, 80) + "," + hsl(0, 85, 58) + " 50%," + hsl(35, 80, 40) + ")" } },
       icon("face" + p[0]));
   }
   function personTile(tile, onPick) {
     // Day 21 (U21-7): the name in its display form ("Sbx member", not "sbx-member"); tile.name stays the account's.
     const shown = tile.add ? "Add a person" : CS.personName(tile.name);
-    const el = f(h("div", { class: "person" + (tile.add ? " add" : ""), "aria-label": shown },
-      tile.add ? h("div", { class: "avatar" }, icon("plus")) : avatar(tile.name),
-      h("div", { class: "person-name", text: shown })), onPick);
+    const el = f(div({ class: "person" + (tile.add ? " add" : ""), "aria-label": shown },
+      tile.add ? div("avatar", icon("plus")) : avatar(tile.name),
+      div("person-name", shown)), onPick);
     el._tile = tile;
     return el;
   }
   screen("whos", {
     show(p) {
-      this.row = h("div", { class: "whos-row", "data-group": "" });
-      fill(this.el, h("div", { class: "whos-wrap" },
-        h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Clearstream" }),
-        h("h1", { text: "Who’s watching?" }), this.row));
+      this.row = div({ class: "whos-row", "data-group": "" });
+      fill(this.el, div("whos-wrap",
+        h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Static" }),
+        h("h1", null, "Who’s watching?"), this.row));
       this.paint(p.tiles);
     },
     // Back from Add a person: the list again (a person removed from their phone meanwhile is gone).
@@ -1424,7 +1506,10 @@
       who.people().catch(() => null).then((listed) => {
         // The desk's review: a person taken off this TV (or whose account went) leaves no picture behind for a name
         // made again later. Only from a list the NAS gave: an unanswered ask forgets nothing.
-        if (listed) keepPics((listed || []).filter((p) => p && p.name).map((p) => String(p.name)).concat(username ? [username] : []));
+        if (listed) lsSome("pic:", k => {
+          const name = k.slice(LS.length + 4);
+          if (name !== username && !listed.some(p => p && p.name === name)) localStorage.removeItem(k);
+        });
         self.paint(CS.whoTiles(listed, username, (who.kept() || {}).user));
       });
     },
@@ -1463,9 +1548,9 @@
       this.keyWords = p.tile.pin ? "password or PIN" : "password"; // the administrator's tile takes the password only
       this.key = "";
       this.reveal = false;
-      this.value = h("span", { class: "value" });
-      this.error = h("div", { class: "form-error", role: "status" });
-      this.showBox = f(h("div", { class: "check" }, h("span", { class: "box" }), "Show what I type"), () => { self.reveal = !self.reveal; self.paint(); });
+      this.value = span("value");
+      this.error = div({ class: "form-error", role: "status" });
+      this.showBox = f(div("check", span("box"), "Show what I type"), () => { self.reveal = !self.reveal; self.paint(); });
       this.osk = makeOsk({
         type: (c) => self.onType(c),
         erase: () => { self.key = self.key.slice(0, -1); self.paint(); },
@@ -1473,19 +1558,19 @@
         doneLabel: () => "Switch",
         done: () => self.submit(),
       });
-      fill(this.el, h("div", { class: "signin-wrap" },
-        h("div", { class: "signin-left", "data-group": "" },
-          h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Clearstream" }),
-          h("h1", { text: "Enter the " + this.keyWords + " to switch" }),
-          h("p", { text: "Switching to " + CS.personName(p.tile.name) + " needs a grown-up." }),
-          h("div", { class: "field editing" }, h("span", { class: "label", text: this.keyWords === "password" ? "Password" : "Password or PIN" }), this.value),
-          this.showBox, h("div", { class: "t-actions" }, f(h("div", { class: "btn" }, "Cancel"), () => back())), this.error),
-        h("div", { class: "signin-right" }, this.osk)));
+      fill(this.el, div("signin-wrap",
+        div({ class: "signin-left", "data-group": "" },
+          h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Static" }),
+          h("h1", null, "Enter the " + this.keyWords + " to switch"),
+          h("p", null, "Switching to " + CS.personName(p.tile.name) + " needs a grown-up."),
+          div("field editing", span("label", this.keyWords === "password" ? "Password" : "Password or PIN"), this.value),
+          this.showBox, div("t-actions", f(div("btn", "Cancel"), () => back())), this.error),
+        div("signin-right", this.osk)));
       this.paint();
       focus(this.osk.querySelector(".key"));
     },
     paint() {
-      fill(this.value, this.reveal ? this.key : new Array(this.key.length + 1).join("•"), h("span", { class: "caret" }));
+      fill(this.value, this.reveal ? this.key : "•".repeat(this.key.length), span("caret"));
       this.showBox.classList.toggle("on", this.reveal);
     },
     onType(c) {
@@ -1521,14 +1606,14 @@
   screen("whosadd", {
     show() {
       this.cancelled = false;
-      this.code = h("div", { class: "whos-code" });
+      this.code = div("whos-code");
       this.note = h("p", { class: "whos-note", role: "status" });
-      const cancel = f(h("div", { class: "btn" }, "Cancel"), () => back());
-      fill(this.el, h("div", { class: "whos-wrap add" },
-        h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Clearstream" }),
-        h("h1", { text: "Add a person" }),
-        h("p", { class: "whos-lead", text: "Each person links this TV once, with their own phone." }),
-        this.code, this.note, h("div", { class: "t-actions", "data-group": "" }, cancel)));
+      const cancel = f(div("btn", "Cancel"), () => back());
+      fill(this.el, div("whos-wrap add",
+        h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Static" }),
+        h("h1", null, "Add a person"),
+        h("p", "whos-lead", "Each person links this TV once, with their own phone."),
+        this.code, this.note, div({ class: "t-actions", "data-group": "" }, cancel)));
       focus(cancel);
       this.start("");
     },
@@ -1536,15 +1621,15 @@
     start(said) {
       const self = this;
       this.note.textContent = said;
-      fill(this.code, h("span", { text: "Getting a code…" }));
+      fill(this.code, span(null, "Getting a code…"));
       api("/api/auth/device/start", { method: "POST", json: { client: "Clearstream TV (" + platform + ")" }, noAuthRedirect: true }).then((d) => {
         if (self.cancelled) return null;
         // Day 21 (U21-7): a QR code of the link with its code, so their phone's camera opens it; the address and the code
         // stay beside it for a phone that can't scan.
         const qr = qrImage(d.verification_uri_complete, "QR code: scan it with their phone to link this TV");
-        fill(self.code, qr, h("div", { class: "code-words" },
-          h("span", { text: (qr ? "Scan this with their phone’s camera, or open " : "On their phone, open ") + (d.verification_uri || location.origin + "/#link") + " and enter" }),
-          h("b", { text: d.user_code })));
+        fill(self.code, qr, div("code-words",
+          span(null, (qr ? "Scan this with their phone’s camera, or open " : "On their phone, open ") + (d.verification_uri || location.origin + "/#link") + " and enter"),
+          h("b", null, d.user_code)));
         self.code.classList.toggle("has-qr", !!qr);
         const onBusy = (on) => { self.note.textContent = on ? "Your library is busy writing to its disk. This TV keeps checking…" : said; };
         return CS.pollDeviceLogin(devicePollPost, d.device_code, { interval: d.interval, expiresIn: d.expires_in, cancelled: () => self.cancelled, onBusy })
@@ -1555,7 +1640,7 @@
             return self.start(r.status === "denied" ? "The phone said no. Here is a new code." : "");
           });
       }, (e) => {
-        if (!self.cancelled) fill(self.code, h("span", { text: e.status === 0 ? e.message : "This TV couldn’t get a code just now. Press Cancel and try again." }));
+        if (!self.cancelled) fill(self.code, span(null, e.status === 0 ? e.message : "This TV couldn’t get a code just now. Press Cancel and try again."));
       });
     },
   });
@@ -1563,7 +1648,8 @@
   // A film plays for hours without a key: the player counts as use, so its end doesn't ask again.
   setInterval(() => { if (player.active) who.touch(); }, 60000);
   // The TV comes back to the front (webOS and Tizen keep the app when the TV is off): ask then, not at the next key.
-  function whoBack() { if (!(document.hidden || document.webkitHidden) && who.due()) askWho(); }
+  function pageHidden() { return document.hidden || document.webkitHidden; }
+  function whoBack() { if (!pageHidden() && who.due()) askWho(); }
   document.addEventListener("visibilitychange", whoBack);
   document.addEventListener("webkitvisibilitychange", whoBack);
 
@@ -1572,9 +1658,9 @@
     show() {
       const self = this;
       this.query = "";
-      this.box = h("div", { class: "search-box" });
-      this.results = h("div", { class: "grid-page" });
-      const right = h("div", { class: "search-right" }, this.results);
+      this.box = div("search-box");
+      this.results = div("grid-page");
+      const right = div("search-right", this.results);
       makePage(right, this.results, 120);
       this.osk = makeOsk({
         type: (c) => self.set(self.query + c),
@@ -1583,7 +1669,7 @@
         doneLabel: () => "Results",
         done: () => { const first = self.results.querySelector(".f"); if (first) focus(first); },
       });
-      fill(this.el, topbar("search"), h("div", { class: "search-left" }, this.box, this.osk), right);
+      fill(this.el, topbar("search"), div("search-left", this.box, this.osk), right);
       this.set("");
       focus(this.osk.querySelector(".key"));
       loadLibrary().catch(() => null);
@@ -1596,7 +1682,7 @@
     },
     set(q) {
       this.query = q;
-      fill(this.box, q ? q : h("span", { class: "placeholder", text: "Search films and series" }), h("span", { class: "caret" }));
+      fill(this.box, q ? q : span("placeholder", "Search films and series"), span("caret"));
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.run(q), 350);
     },
@@ -1643,20 +1729,20 @@
       clear(this.results);
       this.results._y = 0;
       this.results.style.transform = "";
-      const grid = h("div", { class: "cards-grid", "data-group": "" });
+      const grid = div({ class: "cards-grid", "data-group": "" });
       const section = (label, entries) => {
         if (!entries || !entries.length) return;
-        grid.appendChild(h("div", { class: "section-label", text: label }));
-        entries.forEach((e) => grid.appendChild(posterCard(e)));
+        add(grid, div("section-label", label));
+        entries.forEach((e) => add(grid, posterCard(e)));
       };
       section("You’ve been watching", groups.watching); // day 39
       if (groups.recent) section(recentLabel, groups.recent);
-      if (groups.fixed) grid.appendChild(h("div", { class: "section-label fixed", text: groups.fixed }));
+      if (groups.fixed) add(grid, div("section-label fixed", groups.fixed));
       section("In your library", groups.local);
       section("Still downloading", groups.coming); // day 26: your own plays now (title page), not only once finished
       section("Not downloaded yet: Get & play on its page", (groups.more || []).slice(0, 30)); // day 27
-      if (!grid.firstChild) grid.appendChild(h("div", { class: "section-label", text: pending ? "Searching…" : "No matches. Try fewer letters." }));
-      this.results.appendChild(grid);
+      if (!grid.firstChild) add(grid, div("section-label", pending ? "Searching…" : "No matches. Try fewer letters."));
+      add(this.results, grid);
       loadImages(this.results);
       if (keepFocus) focus(this.osk.querySelector(".key"));
     },
@@ -1668,11 +1754,11 @@
   }
   // Day 27 (clearstream-nas/docs/GET-AND-PLAY.md "Day 27: Get & play on the TV"): the phone's rights question before a
   // title's first Get & play, asked once per account on this TV (the web keeps its answer per account and device).
-  function getPlay(page, target) {
+  function getPlay(page, target, extra) {
     const key = "rights:" + username;
-    if (lsGet(key)) return page.get(target);
+    if (lsGet(key)) return page.get(target, extra);
     openModal("Before your first new title", "Titles that aren’t in your library yet are fetched from the sources you connected when you press Get & play. Only play what you have the right to download. You won’t be asked again on this TV.",
-      [{ label: "I have the right: Get & play", primary: true, run: () => { lsSet(key, 1); page.get(target); } }, { label: "Cancel", run: () => {} }]);
+      [{ label: "I have the right: Get & play", primary: true, run: () => { lsSet(key, 1); page.get(target, extra); } }, { label: "Cancel", run: () => {} }]);
   }
   // `catalog`: the show's listed episodes (the title page's inventory), for CS.showTarget. Day 10 (U10-4): a show's
   // file is the episode its Play offers, as on the web; null when that episode isn't on this NAS.
@@ -1705,10 +1791,25 @@
   // (P.open's rule: CS.pickProgress, then CS.resumePoint). `spot`: the saved point itself, which the button names
   // (day 11, U11-5: the web's number; the player starts a few seconds before it).
   function savedPoint(mediaId, server) {
-    let local = null;
-    try { local = JSON.parse(lsGet("resume:" + username + ":" + mediaId, "null")); } catch (e) { local = null; }
-    const progress = CS.pickProgress(server, local, Date.now()).progress;
-    return { at: CS.resumePoint(progress, progress && progress.duration), spot: (progress && progress.position) || 0 };
+    const progress = pickPoint(mediaId, server).progress;
+    return { p: progress, at: CS.resumePoint(progress, progress && progress.duration), spot: (progress && progress.position) || 0,
+      updated_at: (progress && progress.updated_at) || 0 };
+  }
+  // CS.pickProgress over the server's answer (`server`, null when it failed) and this TV's own word: its unsent point,
+  // and (day 41) the point the player saved as it closed (sent, so no longer in local storage). Day 41 round 2: the
+  // player's own open read only local storage, so after the close's PUT and a failed GET the page said "Resume 5:15"
+  // and the player started at 0:00. An unanswered ask has no server_time: the clock the close saved by (left.offset)
+  // stands in, so a TV clock 5 minutes behind the server doesn't read its own point as from the future.
+  function pickPoint(mediaId, server) {
+    let local = lsJson("resume:" + username + ":" + mediaId);
+    const left = CS.leftFresh(player.left, username);
+    if (left && left.id === mediaId && (!local || left.played_at > local.updated_at)) {
+      local = { position: left.position, duration: left.duration, updated_at: left.played_at };
+    }
+    if (left && (!server || !server.server_time)) {
+      server = Object.assign({ position: 0, duration: 0, updated_at: 0 }, server || {}, { server_time: (Date.now() + (left.offset || 0)) / 1000 });
+    }
+    return CS.pickProgress(server, local, Date.now());
   }
   screen("title", {
     show(p) {
@@ -1723,19 +1824,23 @@
       this.afterLast = null; // D14-9: /display of the file watched to the end, for this show only (R10-1)
       this.ready = false; // the refresh hasn't come back for this show: Play waits for it (see render)
       this.queued = false;
+      warm.leave(); // day 40: another title's warm ends here
       this.stop(); // day 27: another title's Get & play wait ends here
       this.render();
       this.refresh();
     },
+    hide() { this.queued = false; }, // Back withdraws a Play pressed while this title was pending.
     resume() { this.refresh(true); },
     // Day 27: Get & play waits on this page, the wait's words in its note and Cancel as its one button; Back cancels too
     // (CS.letGo: the copy this press started is cancelled, or kept paused when some of it is on the NAS) and stays here,
     // Get & play focused again. Its opening in, the player opens over this page, on the file still downloading.
-    get(target) {
-      const self = this, entry = this.entry, t = entry.title;
+    // Day 41: `extra.unattended`, the episodes played on with no key pressed, for the player's cap (the player's getGap).
+    get(target, extra) {
+      const self = this, entry = this.entry, t = entry.title, unattended = (extra && extra.unattended) || 0;
       this.stop();
+      warm.pressed(); // day 40: the copy this page warmed is Get & play's now, not let go on leaving
       // alive(): this press, on this page, for this person (a sign-out or another person ends it).
-      const who = username, o = this.gp = { api, title: t, target, alive: () => self.gp === o && username === who,
+      const gen = sessionGeneration, o = this.gp = { api: (p, q) => api(p, Object.assign({ gen }, q)), title: t, target, alive: () => self.gp === o,
         say: (words) => { self.said = words; if (self.gp === o) self.note.textContent = words; } };
       this.render();
       CS.getPlayRun(o).then((media) => {
@@ -1743,7 +1848,7 @@
         self.gp = null;
         if (media) self.said = "";
         self.render(); // before the player, which takes the focus
-        if (media) player.open({ media, display: { title: t.title, kind: t.kind } });
+        if (media) player.open({ media, catalog: t, unattended, subsOff: extra && extra.subsOff });
       }, (e) => { if (self.gp === o) { self.gp = null; self.said = e.message; self.render(); } });
     },
     stop() { CS.letGo(this.gp); this.gp = null; this.said = ""; },
@@ -1758,57 +1863,75 @@
       CS.task(function* () {
         yield loadLibrary(quiet).catch(() => null);
         if (t && lib.byTitle[t.id]) entry.lib = lib.byTitle[t.id];
-        else if (entry.lib && entry.lib.key) entry.lib = lib.items.filter((it) => it.key === entry.lib.key)[0] || entry.lib;
+        else if (entry.lib && entry.lib.key) entry.lib = lib.items.find(it => it.key === entry.lib.key) || entry.lib;
+        // Day 41: the episode just watched, over a library that can still say the one before it (entry.lib stays the
+        // library's own object: Home's focus and the player's "own page" find it by identity).
+        const group = CS.withLeft(entry.lib, CS.leftFresh(player.left, username));
         const jobs = [];
         let refused = ""; // day 36: a restricted person's refusal ("This one is rated R. Ask a grown-up…"), said as the server did
         if (t && t.id) jobs.push(api("/api/entertainment/title/" + t.kind + "/" + t.id).catch((e) => { if (e.status === 403) refused = e.message; return null; }));
         else jobs.push(Promise.resolve(null));
         if (t && t.kind === "series" && entry.lib) jobs.push(api("/api/library/series/" + t.id + "/episodes").catch(() => null));
         else jobs.push(Promise.resolve(null));
-        jobs.push(api("/api/entertainment/watchlist").catch(() => []));
+        // Day 41: an unanswered ask (429 on a busy server) is no answer: My List stays as this page last knew it.
+        jobs.push(api("/api/entertainment/watchlist").catch(() => null));
         // Day 9 follow-up (U9-9): the saved point of the file Play opens, as the player reads it (the server's, or this
         // TV's newer unsent one). The library list can be a minute old, and has no unsent point: the title offered
         // "Play" at 0:00 while Continue watching said "2 min left".
         // Asked alongside the rest with the inventory this page has (none on a fresh open: the files on disk stand
         // in), and asked again below when the show's own list picks another file (R10-1).
-        const chosen = bestFile(entry.lib, self.inventory && self.inventory.episodes);
+        const chosen = bestFile(group, self.inventory && self.inventory.episodes);
         jobs.push(chosen ? api("/api/playback/" + chosen.media.id).catch(() => null) : Promise.resolve(null));
+        const before = self.point;
         const r = yield Promise.all(jobs);
         if (self.entry !== entry) return;
         if (refused) { self.said = refused; toast(refused, true); }
-        const inventory = r[1] && Object.assign({}, r[1], { episodes: (r[1].episodes || []).map((e) =>
-          Object.assign({}, e, { title: CS.decodeEntities(e.title), overview: CS.decodeEntities(e.overview) })) });
+        const inventory = r[1] && Object.assign({}, r[1], { episodes: (r[1].episodes || []).map(cleanEpisode) });
         // Day 15 (D14-9): the next episode isn't on this TV's list of files: ask the server where it is (/display's
         // `next_status` for the file watched to the end), as Android does. Within /display's own 2.5 s bound.
-        const target = entry.lib && entry.lib.kind === "series" ? CS.showTarget(entry.lib.files, inventory && inventory.episodes) : null;
+        const target = group && group.kind === "series" ? CS.showTarget(group.files, inventory && inventory.episodes) : null;
         let display = null;
         // Day 17 apps 2 (docs/PLAY-NOW.md "Day 17: apps 2"): the library's resume already names that episode with the
         // server's word (`up_next`, CS.upNextStatus): no /display.
         // Day 18: not for the first episode Start over offers while the next one hasn't aired (target.upcoming).
-        if (target && !target.file && target.after && !target.upcoming && !CS.upNextStatus(target, entry.lib.resume)) {
+        if (target && !target.file && target.after && !target.upcoming && !CS.upNextStatus(target, group.resume)) {
           display = yield api("/api/media/" + target.after.media.id + "/display").catch(() => null);
           if (self.entry !== entry) return;
         }
-        const file = mainFile(entry.lib, inventory && inventory.episodes, display);
+        const file = mainFile(group, inventory && inventory.episodes, display);
         let saved = r[3];
         if (file && (!chosen || chosen.media.id !== file.media.id)) {
           saved = yield api("/api/playback/" + file.media.id).catch(() => null);
           if (self.entry !== entry) return;
         }
-        self.point = file && saved ? Object.assign({ media: file.media.id }, savedPoint(file.media.id, saved)) : null;
+        // Day 41: no answer for the point (429): the one this TV knows (the close's, CS.leftFresh), else the one shown.
+        // Round 2: never an older point over a newer one shown (a 10:00 from the phone, then a 429: not the close's 5:15).
+        const left = CS.leftFresh(player.left, username);
+        const kept = file && before && before.media === file.media.id ? before : null;
+        const mine = file && left && left.id === file.media.id ? Object.assign({ media: file.media.id }, savedPoint(file.media.id, null)) : null;
+        if (file && saved) self.point = Object.assign({ media: file.media.id }, savedPoint(file.media.id, saved));
+        else self.point = kept && (!mine || kept.updated_at >= mine.updated_at) ? kept : mine;
         if (r[0]) entry.title = cleanTitle(r[0]);
-        self.inventory = inventory;
+        if (inventory || !r[1] && self.inventoryFor !== (t && t.id)) self.inventory = inventory; // day 41: kept on a failed ask
+        self.inventoryFor = t && t.id;
         self.afterLast = display; // D14-9
-        self.saved = (r[2] || []).some((w) => entry.title && w.id === entry.title.id);
+        const id = entry.title && entry.title.id, list = r[2] || (self.savedFor !== id && screens.home.watchlist) || null;
+        if (list) self.saved = list.some((w) => w.id === id);
+        else if (self.savedFor !== id) self.saved = false;
+        self.savedFor = id;
         self.ready = true;
         self.render();
+        // Day 40: Get & play's copy asked for while the page is read; before a press queued below, which then owns it.
+        if (!quiet) warm.title(self);
         if (self.queued) { // OK was pressed on Play while it waited: act on what Play is now
           self.queued = false;
-          if (self.primary) self.primary();
+          if (self.primary && currentScreen() === self) self.primary();
         }
         if (file && !quiet) {
-          // Read the start of the file into the server's memory before Play (as the web app does).
-          api("/api/media/" + file.media.id + "/warm", { method: "POST" }).catch(() => {});
+          // Read the start of the file into the server's memory before Play (as the web app does). Day 40: from where
+          // Play starts (its resume point), as a Continue card's warm does.
+          const at = self.point && self.point.media === file.media.id ? Math.floor(self.point.at) : 0;
+          api("/api/media/" + file.media.id + "/warm" + (at ? "?at=" + at : ""), { method: "POST" }).catch(() => {});
           api("/api/media/" + file.media.id + "/health").then((hres) => {
             if (self.entry !== entry || !hres || ["bad", "unreadable", "warning"].indexOf(hres.status) < 0) return;
             const msg = (hres.issues || []).map((i) => i.message).filter(Boolean)[0] || "The library check found a problem with this copy.";
@@ -1823,39 +1946,44 @@
     },
     render() {
       const self = this, entry = this.entry, t = entry.title || {}, group = entry.lib;
-      const keepIndex = nav.current && this.el.contains(nav.current) ? focusables(this.el).indexOf(nav.current) : -1;
-      const backdrop = h("div", { class: "backdrop" });
+      const shown = CS.withLeft(group, CS.leftFresh(player.left, username)); // day 41: with the point just watched
+      const keepIndex = focusables(this.el).indexOf(nav.current);
+      const backdrop = div("backdrop");
       if (t.backdrop) {
         const pic = h("img", { alt: "" });
         pic.onload = () => backdrop.classList.add("show");
-        pic.src = t.backdrop.replace("/background/medium/", "/background/large/");
-        pic.onerror = () => { pic.onerror = null; pic.src = t.backdrop; };
-        backdrop.appendChild(pic);
+        pic.src = art(t.backdrop.replace("/background/medium/", "/background/large/"), 1920);
+        pic.onerror = () => { pic.onerror = null; pic.src = art(t.backdrop, 1920); };
+        add(backdrop, pic);
       }
-      const page = h("div", { class: "title-page" });
-      const viewport = h("div", { class: "title-viewport" }, page);
+      const page = div("title-page");
+      const viewport = div("title-viewport", page);
       makePage(viewport, page, 120);
-      const actions = h("div", { class: "t-actions", "data-group": "" });
+      const actions = div({ class: "t-actions", "data-group": "" });
       const catalog = this.inventory && this.inventory.episodes;
-      const target = group && group.kind === "series" ? CS.showTarget(playable(group), catalog) : null;
+      const target = group && group.kind === "series" ? CS.showTarget(playable(shown), catalog) : null;
       // D14-9: the next episode not on this TV's list, by the server's word (CS.waitingTarget); null when it is.
-      const waiting = group && group.files.length ? CS.waitingTarget(target, catalog, group.files, this.afterLast, group.resume) : null;
-      const file = mainFile(group, catalog, this.afterLast);
+      const waiting = group && group.files.length ? CS.waitingTarget(target, catalog, shown.files, this.afterLast, shown.resume) : null;
+      const file = mainFile(shown, catalog, this.afterLast);
       const instead = waiting && !waiting.file && waiting.instead; // missing: Play offers the next one on the NAS
       const ahead = CS.airsNext(target, waiting); // day 18: the next episode hasn't aired
-      this.note = h("div", { class: "t-note" });
+      this.note = div("t-note");
       this.primary = null;
+      this.getting = null; // day 40: what Get & play would get (warm.title)
       // Day 27: not on this NAS, Get & play (a show from its first episode); `ep` the episode, or null for a film.
-      const getBtn = (ep) => f(h("div", { class: "btn primary" }, icon("play"), "Get & play", ep ? h("span", { class: "sub", text: CS.episodeShort(ep) }) : null),
-        this.primary = () => getPlay(self, ep));
+      const getBtn = (ep) => {
+        this.getting = { ep };
+        return f(div("btn primary", icon("play"), "Get & play", ep ? span("sub", CS.episodeShort(ep)) : null),
+          this.primary = () => getPlay(self, ep));
+      };
       const first = !group && t.kind === "series" && (t.episodes || []).filter((e) => e.season > 0).sort((a, b) => a.season - b.season || a.episode - b.episode)[0];
       if (this.gp) {
-        actions.appendChild(f(h("div", { class: "btn primary" }, "Cancel"), this.primary = () => { self.stop(); self.render(); }));
+        add(actions, f(div("btn primary", "Cancel"), this.primary = () => { self.stop(); self.render(); }));
       } else if (!this.ready && (file || target || !group)) {
         // R10-1: which episode Play opens, and from where, waits for the show's own list and saved point (1-2 s).
         // A press meanwhile is kept and acted on when they arrive; nothing plays from a guess. Review: nor downloads: a
         // title not on the NAS (no group) drops it, so a button reading Play never starts a Get & play.
-        actions.appendChild(f(h("div", { class: "btn primary pending" }, icon("play"), "Play", h("span", { class: "sub", text: "Loading…" })),
+        add(actions, f(div("btn primary pending", icon("play"), "Play", span("sub", "Loading…")),
           () => { self.queued = !!group; }));
       } else if (ahead) {
         // Day 18 (clearstream-nas/docs/PLAY-NOW.md "Day 18: apps", item 2; the web's U17-10): the episode after the one
@@ -1869,14 +1997,14 @@
         const own = startFile && this.point && this.point.media === startFile.media.id;
         const resumeAt = !startFile ? 0 : own ? this.point.at : CS.resumePoint({ position: startFile.position, duration: startFile.duration }, startFile.duration);
         const spot = resumeAt ? (own ? this.point.spot : startFile.position) : 0;
-        const how = !startFile ? startLabel + " isn’t in your library yet. Download it from Clearstream on your phone or computer."
+        const how = !startFile ? startLabel + " isn’t in your library yet. Download it from Static on your phone or computer."
           : resumeAt ? "Resume plays " + startLabel + " from " + CS.fmtTime(spot) + "." : "Start over plays the show again from " + startLabel + ".";
         this.primary = () => toast(words.said);
-        const main = h("div", { class: "btn primary disabled", "data-primary": "upcoming", "aria-disabled": "true" }, words.label);
-        actions.appendChild(f(main, this.primary));
+        const main = div({ class: "btn primary disabled", "data-primary": "upcoming", "aria-disabled": "true" }, words.label);
+        add(actions, f(main, this.primary));
         if (start) {
-          actions.appendChild(f(h("div", { class: "btn", "data-row": "start-over" }, icon(resumeAt ? "play" : "refresh"), resumeAt ? "Resume" : "Start over",
-            resumeAt ? h("span", { class: "sub", text: startLabel }) : null),
+          add(actions, f(div({ class: "btn", "data-row": "start-over" }, icon(resumeAt ? "play" : "refresh"), resumeAt ? "Resume" : "Start over",
+            resumeAt ? span("sub", startLabel) : null),
             () => (startFile ? player.open(Object.assign({ media: startFile.media, group }, resumeAt ? {} : { startAt: 0 })) : toast(how))));
         }
         this.note.textContent = words.said + (start ? " " + how : "");
@@ -1890,7 +2018,7 @@
         const sub = state === "downloading" ? "downloading" + (typeof waiting.progress === "number" && waiting.progress > 0 && waiting.progress < 1 ? " · " + Math.floor(waiting.progress * 100) + " %" : "")
           : state === "upcoming" ? "not aired yet" : null;
         this.primary = () => toast(how);
-        actions.appendChild(sub ? f(h("div", { class: "btn primary" }, "Next: " + heading, h("span", { class: "sub", text: sub })),
+        add(actions, sub ? f(div("btn primary", "Next: " + heading, span("sub", sub)),
           this.primary) : getBtn(target));
         this.note.textContent = how;
       } else if (file) {
@@ -1909,15 +2037,16 @@
         else if (!group.files.length) this.note.textContent = file.label === "Ready to play" ? "Ready to play." : (file.label || "Downloading")
           + (file.progress > 0 && file.progress < 1 ? " · " + Math.floor(file.progress * 100) + " %" : "") + ". You can watch what has downloaded so far.";
         const sub = CS.resumeLabel(epLabel, spot);
-        actions.appendChild(f(h("div", { class: "btn primary" }, icon("play"), resumeAt ? "Resume" : "Play",
-          sub ? h("span", { class: "sub", text: sub }) : null),
-          this.primary = () => player.open({ media: file.media, group })));
-        if (resumeAt) actions.appendChild(f(h("div", { class: "btn" }, icon("refresh"), "Start over"), () => player.open({ media: file.media, group, startAt: 0 })));
+        add(actions, f(div("btn primary", icon("play"), resumeAt ? "Resume" : "Play",
+          sub ? span("sub", sub) : null),
+          this.primary = () => player.open({ media: file.media, group,
+            seen: resumeAt && { position: spot, duration: file.duration, updated_at: own && this.point.updated_at } }))); // round 4: the point named
+        if (resumeAt) add(actions, f(div("btn", icon("refresh"), "Start over"), () => player.open({ media: file.media, group, startAt: 0 })));
         if (group.kind !== "series" && group.files.length > 1) {
-          actions.appendChild(f(h("div", { class: "btn" }, "Versions", h("span", { class: "sub", text: String(group.files.length) })), () => self.versions()));
+          add(actions, f(div("btn", "Versions", span("sub", String(group.files.length))), () => self.versions()));
         }
       } else if (!group && t.id && (t.kind !== "series" || first)) {
-        actions.appendChild(getBtn(first || null));
+        add(actions, getBtn(first || null));
         this.note.textContent = "Not in your library yet. " + CS.GET_WAIT;
       } else {
         // Day 9 follow-up (U9-5): a library title still downloading said "Not in your library yet" under its own
@@ -1929,74 +2058,103 @@
       }
       if (this.said) this.note.textContent = this.said; // day 27: Get & play's words, while it waits and after it stopped
       if (t.id) {
-        actions.appendChild(f(h("div", { class: "btn" }, icon(this.saved ? "check" : "plus"), this.saved ? "On My List" : "My List"), () => self.toggleList()));
+        add(actions, f(div("btn", icon(this.saved ? "check" : "plus"), this.saved ? "On My List" : "My List"), () => self.toggleList()));
       }
-      const head = h("div", { class: "t-head" },
-        h("h1", { text: entry.name || t.title }),
+      const head = div("t-head",
+        h("h1", null, entry.name || t.title),
         // Day 12 (U12-5): the web's count, specials named apart ("6 episodes + 1 special"), not the files.
         metaEl({ title: t, lib: group, year: entry.year || t.year }, group ? [group.kind === "series" ? CS.episodeCount(CS.libraryEpisodes(group.files, this.inventory)) : ""].filter(Boolean) : [], ratedOf(t)),
-        t.description ? h("p", { class: "desc", text: t.description }) : null,
+        t.description ? h("p", "desc", t.description) : null,
         actions, this.note,
-        t.cast && t.cast.length ? h("div", { class: "t-people", text: "With " + t.cast.slice(0, 4).join(", ") + (t.directors && t.directors.length ? " · Directed by " + t.directors.join(", ") : "") }) : null);
-      page.appendChild(head);
-      if (group && group.kind === "series") this.renderEpisodes(page, group, ahead || instead || target); // D15-6: the button's episode (day 18: the one that airs)
-      fill(this.el, backdrop, h("div", { class: "shade" }), viewport);
+        t.cast && t.cast.length ? div("t-people", "With " + t.cast.slice(0, 4).join(", ") + (t.directors && t.directors.length ? " · Directed by " + t.directors.join(", ") : "")) : null);
+      add(page, head);
+      if (group && group.kind === "series") this.renderEpisodes(page, shown, ahead || instead || target); // D15-6: the button's episode (day 18: the one that airs)
+      // Day 40 (README "Day 40: a show not in the library lists its episodes"): one not here has its rail too, from the
+      // show's own list (`episodes` in the title it just fetched, so once ready), opening on Get & play's season.
+      else if (!group && t.kind === "series" && this.ready) this.renderEpisodes(page, null, first);
+      fill(this.el, backdrop, div("shade"), viewport);
+      if (currentScreen() !== this) return; // A late title reply after Back must not clear Home's focus.
       const items = focusables(this.el);
       focus(items[keepIndex >= 0 ? Math.min(keepIndex, items.length - 1) : 0] || null);
     },
     renderEpisodes(page, group, main) {
-      const self = this;
-      const local = CS.sortedEpisodes(group.files);
-      const meta = (this.inventory && this.inventory.episodes) || [];
-      const seasons = {};
-      local.forEach((e) => { seasons[e.season] = true; });
-      meta.forEach((e) => { if (e.season > 0) seasons[e.season] = true; });
-      const list = Object.keys(seasons).map(Number).sort((a, b) => a - b);
+      const self = this, t = this.entry.title || {};
+      const local = CS.sortedEpisodes(group ? group.files : []);
+      // The library's list (with what is here); without it, the catalog's (the title's `episodes`), as the web's list.
+      const meta = this.inventory && this.inventory.episodes || t.episodes || [];
+      // Day 40: nothing of the show here: no chip dimmed, no card dimmed, no "Not downloaded" on every card (the web's
+      // day 37 rule: it says nothing that is true of the whole show on each row).
+      const none = !local.length;
+      const seasons = new Set(local.map(e => e.season));
+      for (const e of meta) if (e.season > 0) seasons.add(e.season);
+      const list = Array.from(seasons).sort((a, b) => a - b);
       if (!list.length) return;
       // The season Play's episode is in (day 10). Day 16 (D15-6): of the episode the main button is about (`main`: S1 E4
       // on its way, or S2 E1 that plays instead of a missing S1 E4), on every draw until a chip is picked. The season
       // stuck at the first draw's, made before the show's own list came: from the files alone, S1 E3's next is S2 E1.
       this.season = CS.openingSeason(list, main, this.picked);
-      const chips = h("div", { class: "seasons", "data-group": "" });
+      const chips = div({ class: "seasons", "data-group": "" });
       list.forEach((s) => {
-        const have = local.filter((e) => e.season === s).length;
+        const have = local.some(e => e.season === s);
         // Day 28 round 2: one line each (8 seasons wrapped "Season / 1"); a season with nothing here is dimmed, not
         // "· none here"; past 8 seasons a chip is "S9".
-        const chip = f(h("div", { class: "chip" + (s === self.season ? " current" : "") + (have ? "" : " none") }, (list.length > 8 ? "S" : "Season ") + s), () => {
-          self.season = s;
-          self.picked = s;
+        const chip = f(div({ class: "chip" + (s === self.season ? " current" : "") + (have || none ? "" : " none") }, (list.length > 8 ? "S" : "Season ") + s), () => {
+          self.season = self.picked = s;
           self.render();
           focus(self.el.querySelector(".chip.current"));
         });
-        chips.appendChild(chip);
+        add(chips, chip);
       });
-      page.appendChild(chips);
-      const rail = h("div", { class: "rail" });
+      add(page, chips);
+      const rail = div("rail");
       const byNumber = {};
-      meta.filter((e) => e.season === this.season).forEach((e) => { byNumber[e.episode] = e; });
-      local.filter((e) => e.season === this.season).forEach((e) => {
-        byNumber[e.episode] = Object.assign({}, byNumber[e.episode] || { season: e.season, episode: e.episode, title: "" }, { local: e.file });
-      });
+      for (const e of meta) if (e.season === this.season) byNumber[e.episode] = e;
+      for (const {season, episode, file} of local) if (season === this.season) {
+        byNumber[episode] = Object.assign({ season, episode, title: "" }, byNumber[episode], { local: file });
+      }
+      // Day 40 P0 (README "Day 40: every episode has its picture and its synopsis"; the owner: "10foot ui no thumbnails
+      // on episodes you don't have downloaded and or no synopsis"). An episode not on the NAS showed a bare "E3" and the
+      // words "Not downloaded" in place of its synopsis, though the show's list (/api/library/series/ID/episodes) carries
+      // both: `still` (TMDB's picture, asked of this server, never of TMDB: art()) and `overview`. As the web's list
+      // (app.js epThumb): the file's own frame when it is here, else the catalog's still, else a calm placeholder, the
+      // show's backdrop dimmed under a film mark (also where a still fails to load). Where it is says one quiet line,
+      // and the synopsis follows, two lines.
+      const back = (this.entry.title && this.entry.title.backdrop) || "";
       Object.keys(byNumber).map(Number).sort((a, b) => a - b).forEach((n) => {
         const e = byNumber[n];
         const fileHere = e.local || null;
-        const thumb = h("div", { class: "thumb" }, h("span", { class: "num", text: "E" + n }));
-        if (fileHere) {
-          thumb.insertBefore(img("/api/media/" + fileHere.media.id + "/thumbnail?v=" + encodeURIComponent(fileHere.media.mtime), ""), thumb.firstChild);
-          if (fileHere.position > 5 && fileHere.duration) {
-            thumb.appendChild(h("div", { class: "progress" }, h("i", { css: { width: Math.min(100, 100 * fileHere.position / fileHere.duration) + "%" } })));
-          }
+        const thumb = div("thumb", span("num", "E" + n));
+        const blank = () => {
+          if (thumb.querySelector(".ph")) return;
+          thumb.insertBefore(div("ph", back ? img(art(back, 480), "ph-bg") : null, icon("film", "ph-mark")), thumb.firstChild);
+        };
+        const pic = fileHere ? "/api/media/" + fileHere.media.id + "/thumbnail?v=" + encodeURIComponent(fileHere.media.mtime)
+          : art(e.still, 480);
+        if (pic) thumb.insertBefore(img(pic, "", fileHere ? null : blank), thumb.firstChild);
+        else blank();
+        if (fileHere && fileHere.position > 5 && fileHere.duration) {
+          add(thumb, div("progress", h("i", { css: { width: Math.min(100, 100 * fileHere.position / fileHere.duration) + "%" } })));
         }
         const released = e.released ? new Date(e.released) : null;
-        const sub = fileHere ? (e.overview || (fileHere.duration ? CS.fmtTime(fileHere.duration) : ""))
-          : released && released > new Date() ? "Coming " + released.toDateString().slice(4) : "Not downloaded";
-        const card = h("div", { class: "ep" + (fileHere ? "" : " missing") }, thumb,
-          h("div", { class: "body" }, h("b", { text: n + ". " + (e.title || "Episode " + n) }), h("span", { text: sub })));
+        const where = fileHere ? (fileHere.duration ? CS.fmtTime(fileHere.duration) : "")
+          : released && released > new Date() ? "Coming " + released.toDateString().slice(4) : none ? "" : "Not downloaded";
+        const card = div({ class: "ep" + (fileHere || none ? "" : " missing") }, thumb,
+          div("body", h("b", null, n + ". " + (e.title || "Episode " + n)),
+            where ? h("i", "where", where) : null,
+            e.overview ? span("syn", e.overview) : null));
         // Day 27: an episode not here is its Get & play; one not aired yet says so.
-        rail.appendChild(f(card, fileHere ? () => { self.stop(); player.open({ media: fileHere.media, group }); }
-          : released && released > new Date() ? () => toast(sub + ".") : () => getPlay(self, { season: e.season, episode: n })));
+        add(rail, f(card, fileHere ? () => { self.stop(); player.open({ media: fileHere.media, group: self.entry.lib || group }); }
+          : released && released > new Date() ? () => toast(where + ".") : () => getPlay(self, { season: e.season, episode: n })));
+        // Day 40: the focus resting on an episode warms it (its resume point, or the local index's copy) and the next
+        // one when that isn't here yet, the episode a binge goes to.
+        const after = byNumber[n + 1], unaired = (x) => x.released && new Date(x.released) > new Date();
+        if (fileHere || (t.id && !unaired(e))) card._warm = () => {
+          if (fileHere) warm.file(fileHere.media.id, CS.resumePoint({ position: fileHere.position, duration: fileHere.duration }, fileHere.duration));
+          else warm.prefetch(t, { season: e.season, episode: n });
+          if (fileHere && t.id && after && !after.local && !unaired(after)) warm.prefetch(t, { season: e.season, episode: n + 1 });
+        };
       });
-      page.appendChild(h("div", { class: "row ep-rail", "data-group": "" }, makeRail(h("div", { class: "rail-viewport" }, rail), rail)));
+      add(page, div({ class: "row ep-rail", "data-group": "" }, makeRail(div("rail-viewport", rail), rail)));
     },
     versions() {
       const group = this.entry.lib;
@@ -2020,6 +2178,105 @@
     },
   });
 
+  // ---------- Day 40: TV warm-ups (apps/tv-web/README.md "Day 40: TV warm-ups") ----------
+  // The owner: "we have so so much more warms on big committed screens people actually read synopsis and click around".
+  // A card the focus rests on (700 ms), an episode it rests on (EP_DWELL) and the title page being read are each a
+  // warm-up, so Play starts from memory or a copy already asked for. A library file: its resume point read into the
+  // server's memory (POST /api/media/{id}/warm?at=). A title not on the NAS: the local index asked for it
+  // (releases?prefetch=true, never a public source); the title page then asks Get & play's own lookup (play=true), which
+  // starts the copy Play would take (app/greedy.py, one per account), re-asked every minute while it is read, and
+  // cancelled (DELETE /api/entertainment/warm) when it is left without a press. That lookup waits for the rights answer:
+  // before it, only the local index. Scrolling a rail never floods anything: a warm only after the focus rests, 2 at
+  // once, 12 a minute, each the once per 5 min; none while signed out, in the player or with the page hidden.
+  const warm = (function () {
+    const EP_DWELL = 1000;
+    const W = { timer: 0, live: 0, times: [], seen: {}, gen: 0, sheet: null };
+    function quiet() { return !username || pageHidden() || player.active; }
+    function ask(key, path, opts) {
+      if (W.gen !== sessionGeneration) { W.gen = sessionGeneration; W.seen = {}; W.times = []; W.live = 0; } // round 5: an old one's in flight never settle
+      const now = Date.now();
+      W.times = W.times.filter((at) => now - at < 60000);
+      if (quiet() || (W.seen[key] && now - W.seen[key] < 5 * 60000) || W.live >= 2 || W.times.length >= 12) return false;
+      W.seen[key] = now;
+      W.times.push(now);
+      W.live++;
+      const done = () => { W.live--; };
+      (typeof path === "function" ? path() : api(path, opts)).then(done, done);
+      return true;
+    }
+    function file(id, at) {
+      at = Math.floor(at || 0);
+      return ask("m:" + id + ":" + at, "/api/media/" + id + "/warm" + (at ? "?at=" + at : ""), { method: "POST" });
+    }
+    function releases(t, ep) {
+      return "/api/entertainment/releases/" + t.kind + "/" + t.id + "?" + (ep ? "season=" + ep.season + "&episode=" + ep.episode + "&" : "");
+    }
+    function prefetch(t, ep) {
+      return ask("r:" + t.kind + ":" + t.id + (ep ? ":" + ep.season + ":" + ep.episode : ""), releases(t, ep) + "wait=0&prefetch=true");
+    }
+    function firstAired(t) {
+      const now = Date.now();
+      return (t.episodes || []).filter((e) => e.season > 0 && (!e.released || new Date(e.released).getTime() <= now))
+        .sort((a, b) => a.season - b.season || a.episode - b.episode)[0] || null;
+    }
+    // What a card's warm is: the file Play or Continue opens, at its point; else the title's copy from the local index.
+    function card(entry) {
+      if (entry.resume) {
+        const r = entry.resume;
+        return () => file(r.media.id, CS.resumePoint(r, r.duration));
+      }
+      const t = entry.title;
+      // A show's next episode not on the NAS (Continue's next-up card): that episode, even with the show in the library.
+      if (entry.nextUp && t && t.id) return () => prefetch(t, { season: entry.nextUp.season, episode: entry.nextUp.episode });
+      const pick = entry.lib && bestFile(entry.lib, null);
+      if (pick) return () => file(pick.media.id, 0); // Play's file from its start (a point it has is Continue's card)
+      if (!t || !t.id || entry.lib) return null;
+      if (t.kind !== "series") return () => prefetch(t, null);
+      const first = firstAired(t);
+      if (first) return () => prefetch(t, first);
+      // A show's card lists no episodes: its title (which the title page then has at once), then its first episode.
+      return () => ask("t:" + t.id, () => api("/api/entertainment/title/series/" + t.id).then((full) => {
+        const ep = full && firstAired(full);
+        if (ep && !quiet()) prefetch(t, ep);
+      }));
+    }
+    function focused(el) {
+      clearTimeout(W.timer);
+      const job = el && (el._warm || (el._entry && card(el._entry)));
+      if (!job || quiet()) return;
+      W.timer = setTimeout(() => { if (nav.current === el) job(); }, el._warm ? EP_DWELL : 700);
+    }
+    // The title page, once its refresh is in: Get & play's lookup for what its button would get (page.getting), kept
+    // alive while it is read. Its rights answer not given yet: the local index only.
+    function title(page) {
+      leave();
+      const t = page.entry.title, g = page.getting;
+      if (!g || !t || !t.id || quiet()) return;
+      const s = W.sheet = { entry: page.entry, who: username, pressed: !!page.gp, play: !!lsGet("rights:" + username), at: Date.now(), timer: 0 };
+      const path = releases(t, g.ep) + (s.play ? "play=true&wait=0" : "wait=0&prefetch=true");
+      api(path).catch(() => null);
+      if (!s.play) return;
+      s.timer = setInterval(() => {
+        if (W.sheet !== s || Date.now() - s.at > 10 * 60000) { clearInterval(s.timer); return; }
+        if (!quiet() && screens.title.el.classList.contains("active")) api(path).catch(() => null);
+      }, 60000);
+    }
+    function pressed() { if (W.sheet) W.sheet.pressed = true; }
+    // The title page left (another screen, another title, a sign-out): its copy let go unless Get & play was pressed.
+    function leave() {
+      const s = W.sheet;
+      W.sheet = null;
+      if (!s) return;
+      clearInterval(s.timer);
+      if (s.play && !s.pressed && s.who === username) api("/api/entertainment/warm", { method: "DELETE" }).catch(() => {});
+    }
+    function screen(name) {
+      clearTimeout(W.timer);
+      if (name !== "title") leave();
+    }
+    return { focused, file, prefetch, title, pressed, leave, screen, EP_DWELL };
+  })();
+
   // ---------- greedy cache storage ----------
   const cache = { store: null, budget: 0, quota: null, usage: null, source: "" };
   function estimateStorage() {
@@ -2031,7 +2288,7 @@
         }
         const legacy = navigator.webkitTemporaryStorage;
         if (legacy && legacy.queryUsageAndQuota) {
-          legacy.queryUsageAndQuota((usage, quota) => resolve({ quota: quota, usage: usage, source: "webkitTemporaryStorage" }), () => resolve(null));
+          legacy.queryUsageAndQuota((usage, quota) => resolve({ quota, usage, source: "webkitTemporaryStorage" }), () => resolve(null));
           return;
         }
       } catch (e) { /* unavailable */ }
@@ -2061,92 +2318,134 @@
   const player = (function () {
     const P = { active: false };
     let el, video, subsEl, osdTop, osdBottom, titleEl, subEl, scrub, track, cachedEl, playedEl, knob, targetEl, bubble,
-      times, status, buttons, playBtn, audioBtn, subsBtn, qualityBtn, nextBtn, centerIcon, spinner, noteEl, upnext, menuEl, endEl, ratingEl;
+      times, status, buttons, playBtn, audioBtn, subsBtn, qualityBtn, episodesBtn, nextBtn, centerIcon, spinner, noteEl, upnext, menuEl, endEl, ratingEl;
+    // Count this episode provisionally. A resume or real input makes it partial.
+    // Once the question is visible, navigation alone must never restart autoplay.
+    function present() {
+      if (!s) return;
+      s.unattended = 0;
+    }
+    function asking() {
+      return s.ask || (s.ask = s.unattended >= 2);
+    }
     let s = null; // the current playback
+    let plane = null; // day 38: the shell's player driving `video` (CS.nativePlane), while planeOn()
+    // Day 38: the picture is the shell's, under the page; the page is see-through while it plays (tv.css "native-plane").
+    function planeFor(on) {
+      if (!on === !plane) return;
+      if (plane) { plane.stop(); plane.detach(); plane = null; window.__csPlane = null; return; }
+      plane = CS.nativePlane(video, shell, (name) => video.dispatchEvent(new Event(name)),
+        (shown) => document.documentElement.classList.toggle("native-plane", shown));
+      window.__csPlane = (report) => {
+        if (!plane) return;
+        const current = plane.receive(typeof report === "string" ? JSON.parse(report) : report);
+        // Pause acknowledges the exact frame without another timeupdate.
+        if (current && s && s.sub && video.paused) drawSubs();
+      };
+    }
     let osdTimer = null, peekTimer = null, statusTimer = null, ratingTimer = null;
     let statusShown = { text: "", at: 0 }; // what the corner shows, and when it was written (renderStatus)
-    const STATUS_EVERY_MS = 1000;
-    const RATING_CARD_MS = 4000, RATING_AGAIN_MS = 30 * 60000; // day 36
+    // Day 40 (the owner: "why no keyframes on 10foot"): the seek bubble shows the frame it aims at, from the server's
+    // scrub thumbnails (docs/TRICKPLAY.md). Asked once per viewing, 4000 ms after the picture first plays, so
+    // it never stands in front of a start, a seek or a Get & play; a 202 (not drawn yet), a 404 or no answer leaves the
+    // bubble as it always was. THUMB_W fits the 300 px bubble (tv.css .scrub-thumb).
+    const THUMB_W = 288;
+    const sheets = new CS.TrickplaySheets(() => (typeof Image === "function" ? new Image() : null), () => {
+      if (s && s.tp && acc.target != null) renderBar();
+    }, 3);
     const acc = new CS.SeekAccumulator({
       onCommit: (t) => seekTo(t),
       onChange: () => renderBar(),
       holdFor: () => startHold(), // day 12: the start limit (startHold)
     });
 
-    const CAP_ICONS = { "Audio": "music", "Subtitles": "subtitles", "Quality": "settings", "Start over": "refresh" };
+    function horizontal(change) {
+      return dir => {
+        if (dir !== "left" && dir !== "right") return false;
+        change(dir === "left" ? -1 : 1);
+        return true;
+      };
+    }
+    function hide(el, on = true) { el.classList.toggle("hidden", on); }
     function build() {
       el = screens.player.el;
+      el.addEventListener("mousedown", present);
       video = h("video", { preload: "auto" });
-      subsEl = h("div", { class: "subs" });
+      subsEl = div("subs");
       titleEl = h("h1");
-      subEl = h("div", { class: "sub" });
-      osdTop = h("div", { class: "osd-top" }, titleEl, subEl);
+      subEl = div("sub");
+      osdTop = div("osd-top", titleEl, subEl);
       cachedEl = h("div");
-      playedEl = h("div", { class: "played" });
-      knob = h("div", { class: "knob" });
-      targetEl = h("div", { class: "target hidden" });
-      bubble = h("div", { class: "scrub-bubble hidden" });
-      track = h("div", { class: "track" }, cachedEl, playedEl);
+      playedEl = div("played");
+      knob = div("knob");
+      targetEl = div("target hidden");
+      bubble = div("scrub-bubble hidden");
+      track = div("track", cachedEl, playedEl);
       // Day 9 follow-up (U9-8, a day-8 finding): the four OSD controls drawn as icons alone say what they are.
-      scrub = f(h("div", { class: "scrub", "aria-label": "Playback position" }, track, knob, targetEl, bubble), () => {
+      scrub = f(div({ class: "scrub", "aria-label": "Playback position" }, track, knob, targetEl, bubble), () => {
         if (acc.target != null) acc.commit();
         else togglePlay();
       });
-      scrub._move = (dir) => {
-        if (dir === "left" || dir === "right") {
-          acc.nudge(dir === "left" ? -1 : 1, now(), total(), P.repeat);
-          return true;
-        }
-        return false;
-      };
-      times = h("div", { class: "times" });
-      playBtn = f(h("div", { class: "osd-btn", "aria-label": "Pause" }, icon("pause")), togglePlay);
-      const back10 = f(h("div", { class: "osd-btn", "aria-label": "Back 10 seconds" }, icon("back-10")), () => acc.nudge(-1, now(), total(), false));
-      const fwd10 = f(h("div", { class: "osd-btn", "aria-label": "Forward 10 seconds" }, icon("fwd-10")), () => acc.nudge(1, now(), total(), false));
+      scrub._move = horizontal(by => acc.nudge(by, now(), total(), P.repeat));
+      times = div("times");
+      playBtn = f(div({ class: "osd-btn", "aria-label": "Pause" }, icon("pause")), togglePlay);
+      const back10 = f(div({ class: "osd-btn", "aria-label": "Back 10 seconds" }, icon("back-10")), () => acc.nudge(-1, now(), total(), false));
+      const fwd10 = f(div({ class: "osd-btn", "aria-label": "Forward 10 seconds" }, icon("fwd-10")), () => acc.nudge(1, now(), total(), false));
       // Day 39 (docs/TV-FINDING-AND-PLAYER.md, the owner on the projector: "the bottom gets very crowded"): Start over,
       // Audio, Subtitles and Quality are round icons whose name shows under the one with the focus (`.cap`, drawn
       // out of the row so nothing moves); Next episode keeps its words, last on the right.
-      const capBtn = (cls, name, run) => f(h("div", { class: "osd-btn round" + cls, "aria-label": name }, icon(CAP_ICONS[name]), h("span", { class: "cap", text: name })), run);
-      audioBtn = capBtn(" hidden", "Audio", () => openMenu("audio"));
-      subsBtn = capBtn(" hidden", "Subtitles", () => openMenu("subs"));
-      qualityBtn = capBtn(" hidden", "Quality", () => openMenu("quality")); // day 9
-      const restartBtn = capBtn("", "Start over", () => seekTo(0));
-      nextBtn = f(h("div", { class: "osd-btn next hidden" }, icon("skip-next"), h("span", { text: "Next episode" })), () => playNext());
+      const capBtn = (name, glyph, run) => f(div({ class: "osd-btn round", "aria-label": name }, icon(glyph), span("cap", name)), run || (() => openMenu(name)));
+      episodesBtn = capBtn("Episodes", "tv", openEpisodes);
+      audioBtn = capBtn("Audio", "music");
+      subsBtn = capBtn("Subtitles", "subtitles");
+      qualityBtn = capBtn("Quality", "settings"); // day 9
+      const restartBtn = capBtn("Start over", "refresh", () => seekTo(0));
+      nextBtn = f(div("osd-btn next hidden", icon("skip-next"), span(null, "Next episode")), nextPressed);
       // Day 39: the download's words ("0:48 ahead on this TV") sit beside the clock, above the bar, not in the row.
-      status = h("div", { class: "osd-status" });
-      buttons = h("div", { class: "osd-buttons", "data-group": "", "data-along": "" }, playBtn, back10, fwd10, restartBtn, h("div", { class: "osd-gap" }),
-        audioBtn, subsBtn, qualityBtn, nextBtn);
-      osdBottom = h("div", { class: "osd-bottom" }, scrub, h("div", { class: "osd-meta" }, status, times), buttons);
-      centerIcon = h("div", { class: "center-icon" }, icon("play"));
-      spinner = h("div", { class: "spinner hidden" });
-      ratingEl = h("div", { class: "rating-card hidden" }); // day 36: before the note (tv.css moves the note under it)
-      noteEl = h("div", { class: "player-note hidden" });
-      upnext = h("div", { class: "upnext hidden" });
-      endEl = h("div", { class: "end-card hidden" }); // day 12: the end of a film (endCard)
-      menuEl = h("div", { class: "menu hidden", "data-group": "" });
+      status = div("osd-status");
+      buttons = div({ class: "osd-buttons", "data-group": "", "data-along": "" }, playBtn, back10, fwd10, restartBtn, div("osd-gap"),
+        episodesBtn, audioBtn, subsBtn, qualityBtn, nextBtn);
+      osdBottom = div("osd-bottom", scrub, div("osd-meta", status, times), buttons);
+      centerIcon = div("center-icon", icon("play"));
+      spinner = div("spinner hidden");
+      ratingEl = div("rating-card hidden"); // day 36: before the note (tv.css moves the note under it)
+      noteEl = div("player-note hidden");
+      upnext = div("upnext hidden");
+      endEl = div("end-card hidden"); // day 12: the end of a film (endCard)
+      menuEl = div({ class: "menu hidden", "data-group": "" });
+      menuEl._follow = row => { menuEl.scrollTop = row.offsetTop - 300; };
+      el.addEventListener("click", (e) => {
+        if (menuOpen() && !menuEl.contains(e.target)) { e.stopPropagation(); closeMenu(); }
+      }, true);
       fill(el, video, subsEl, osdTop, osdBottom, centerIcon, spinner, ratingEl, noteEl, upnext, endEl, menuEl);
-      ["timeupdate", "seeked"].forEach((ev) => video.addEventListener(ev, () => { if (s) onTime(); }));
-      video.addEventListener("playing", () => { if (s) onPlaying(); });
-      video.addEventListener("waiting", () => { if (s) { spinner.classList.remove("hidden"); encoderDue(); } });
+      const on = (event, fn) => video.addEventListener(event, () => { if (s) fn(); });
+      on("timeupdate", onTime);
+      on("seeked", onTime);
+      on("playing", () => { onPlaying(); sampleSubs(); });
+      on("seeking", sampleSubs);
+      on("ratechange", sampleSubs);
+      on("waiting", () => { sampleSubs(); hide(spinner, false); encoderDue(); });
       // The viewer's pause ends the spinner (U6-1 sandbox run: a "waiting" just before the pause kept it turning over a
       // paused film with 2:36 held, as if stuck); a Play that finds no data says "waiting" again.
       // Day 7: a pause from outside the app (a webOS overlay, media keys) while the film plays is the viewer's too.
-      video.addEventListener("pause", () => {
-        if (!s) return;
+      on("pause", () => {
+        if (plane) clearTimeout(subTimer); // keep the interpolated cue until the pause acknowledgement
+        else sampleSubs();
         if (!s.pausedAt) s.pausedAt = Date.now(); // day 36: ratingDue
         if (CS.outsidePause({ own: s.ownPause, started: s.started, ended: video.ended, error: video.error })) s.viewerPaused = true;
         s.ownPause = false;
-        if (s.viewerPaused) spinner.classList.add("hidden");
+        if (s.viewerPaused) hide(spinner);
         paintPlay(); save(true); showOsd();
+        if (pageHidden()) parkLeft();
       });
       // The app plays only when the viewer hasn't paused (load, playIt), so a "play" with the pause kept is the system
       // resuming the element (after its overlay): the viewer's pause is over too.
       // A "play" also ends the app's own pause: a load right after it cancels the queued "pause" event (the media load
       // algorithm drops the element's queued events; Chrome probe, PLAY-NOW.md "Day 7: apps"), so `ownPause` can't
       // wait for that event to clear.
-      video.addEventListener("play", () => { if (s) { s.viewerPaused = false; s.ownPause = false; paintPlay(); } });
-      video.addEventListener("ended", () => { if (s) onEnded(); });
-      video.addEventListener("error", () => { if (s && !s.hls) nativeError(); });
+      on("play", () => { s.viewerPaused = s.ownPause = false; paintPlay(); loadBack(); replayDue(); });
+      on("ended", onEnded);
+      video.addEventListener("error", () => { if (!inactive() && !s.hls) nativeError(); });
       // The playing heartbeat, and the TV's own player's or a stored film's way to hear it was stopped (day 3).
       const beat = CS.sessionBeat({
         session: () => (s && s.started ? s.session : null),
@@ -2154,6 +2453,7 @@
         fetch: (url) => fetch(url, { credentials: "same-origin" }),
         onStopped: () => restartStopped(now()),
         onEnded: () => encoderEnded(null), // its encoder stopped (day 6): what is held plays first
+        onGone: sessionGone, // day 41: the NAS lost it (a restart): a fresh one where the picture is
         onAudio: (value) => { if (s) { s.sound = value; soundDue(); } }, // native VOD says the sound only here
       });
       setInterval(beat, CS.BEAT_MS);
@@ -2161,11 +2461,8 @@
       // Day 10: leaving the app with the film paused parks its session (parkLeft); a pause while away parks it then.
       document.addEventListener("visibilitychange", visibility);
       document.addEventListener("webkitvisibilitychange", visibility); // older webOS and Tizen browsers
-      video.addEventListener("pause", () => { if (s && pageHidden()) parkLeft(); });
-      video.addEventListener("play", () => { if (s) loadBack(); });
-      video.addEventListener("play", () => { if (s) replayDue(); }); // day 11: Replay is the film's 0:00
       // Day 12: a play, a seek or a new load takes the end card away, and the play button says Play or Pause again.
-      ["play", "seeking", "emptied"].forEach((ev) => video.addEventListener(ev, () => { if (s) { endGone(); paintPlay(); } }));
+      ["play", "seeking", "emptied"].forEach(ev => on(ev, () => { endGone(); paintPlay(); }));
     }
 
     // ----- Replay (day 11; clearstream-nas/docs/PLAY-NOW.md "Day 11: apps"; the web player's day-10 rule,
@@ -2195,7 +2492,6 @@
     // ends it), once a leave (`parkedFor`). The feed and hls.js stop loading first, or their next fragment would revive
     // it at once, out of sight; they go on when the TV comes back or plays (loadBack).
     let backAt = -Infinity;
-    function pageHidden() { return !!(document.hidden || document.webkitHidden); }
     function parkLeft() {
       const cur = s;
       if (!cur || !cur.session || cur.vodSession !== cur.session || cur.parkedFor === cur.session || !video.paused || !cur.positionReady) return;
@@ -2225,9 +2521,9 @@
     // window started the film again at 0:00 (recover(now()), restartStopped(now())), and a key moved from 0:00.
     const now = () => (s ? (s.positionReady ? s.offset + (video.currentTime || 0) : s.loadStart) : 0);
     function note(text) {
-      if (!text) { noteEl.classList.add("hidden"); return; }
+      if (!text) { hide(noteEl); return; }
       noteEl.textContent = text;
-      noteEl.classList.remove("hidden");
+      hide(noteEl, false);
     }
     function paintPlay() {
       // Day 12: at a real end of this load, Play is Replay (replaying), and says so: "Watch again".
@@ -2254,10 +2550,32 @@
     function togglePlay() {
       if (video.paused) playIt(); else pauseIt();
     }
+    // Day 40 (owner P0, README "Day 40: the wall lifts"): a film still downloading at its open is capped at what was on
+    // disk then (s.limit); the cap was never asked again, so a file that finished during play still walled on "Still
+    // downloading" until a close and resume. While capped, ask playback-info every 10 s (as the web player does) and at
+    // the wall: no `downloading` lifts the cap, more playable_seconds raises it, a quiet qBittorrent is no news. A
+    // lifted wall (or one 10 s+ ahead) plays on unless the viewer paused; a small move keeps the wall, new words.
+    function dlAsk(cur) {
+      if (cur !== s || !cur.limit || cur.dlAsking) return;
+      cur.dlAsking = true;
+      api("/api/media/" + cur.media.id + "/playback-info").then((next) => {
+        cur.dlAsking = false;
+        const dl = next && next.downloading, to = dl ? dl.playable_seconds : 0;
+        if (cur !== s || !cur.limit || !next || next.download_unknown || (dl && !(to > cur.limit))) return;
+        cur.limit = to;
+        cur.info.downloading = dl;
+        if (!dl) { clearInterval(cur.dlTimer); cur.creditsWait -= 6e4; } // TV-CREDITS.md: a finished file's credits now
+        if (!cur.walled) return;
+        if (!to || to - 2 > now() + 10) { cur.walled = false; note(""); if (!cur.viewerPaused) playIt(); }
+        else note(dlWords(to));
+      }, () => { cur.dlAsking = false; });
+    }
+    function dlWords(t) { return "Still downloading. You can watch up to " + CS.fmtTime(t) + "."; }
     function osdOn() { return el.classList.contains("osd-on"); }
     function showOsd(focusEl) {
       el.classList.add("osd-on");
       el.classList.remove("osd-peek");
+      if (s && s.tp) trickplayNear(now()); // day 40: the sheet around here, before ◀/▶ asks for it
       // The scrubber has the focus by default, so ◀/▶ always seek; ▼ reaches the buttons.
       if (!menuOpen() && (focusEl || !nav.current || !el.contains(nav.current) || upnext.contains(nav.current))) focus(focusEl || scrub);
       armOsd();
@@ -2292,139 +2610,136 @@
         knob.style.left = "0px";
         return;
       }
-      const pos = Math.min(s && !s.positionReady ? s.loadStart : now(), d);
+      const pos = Math.min(now(), d);
       playedEl.style.width = (100 * pos / d) + "%";
       knob.style.left = (1728 * pos / d) + "px";
       clear(cachedEl);
       if (s && s.feed) {
         s.feed.ranges().forEach((r) => {
-          cachedEl.appendChild(h("div", { class: "cached", css: { left: (100 * r[0] / d) + "%", width: (100 * (r[1] - r[0]) / d) + "%" } }));
+          add(cachedEl, div({ class: "cached", css: { left: (100 * r[0] / d) + "%", width: (100 * (r[1] - r[0]) / d) + "%" } }));
         });
       }
       times.textContent = CS.fmtTime(pos) + " / " + CS.fmtTime(d);
       if (acc.target != null) {
         const x = 1728 * acc.target / d;
         targetEl.style.left = x + "px";
-        targetEl.classList.remove("hidden");
+        hide(targetEl, false);
         bubble.style.left = Math.max(150, Math.min(1728 - 150, x)) + "px";
         const instant = s && s.feed && s.feed.has(acc.target);
-        fill(bubble, CS.fmtTime(acc.target), h("span", { class: instant ? "instant" : "", text: instant ? "On this TV · instant" : (acc.target > pos ? "+" : "−") + CS.fmtTime(Math.abs(acc.target - pos)) }));
-        bubble.classList.remove("hidden");
+        const thumb = trickplayThumb(acc.target, acc.target >= pos ? 1 : -1);
+        bubble.classList.toggle("with-thumb", !!thumb);
+        fill(bubble, thumb, CS.fmtTime(acc.target), span({ class: instant ? "instant" : "", text: instant ? "On this TV · instant" : (acc.target > pos ? "+" : "−") + CS.fmtTime(Math.abs(acc.target - pos)) }));
+        hide(bubble, false);
         peek();
       } else {
-        targetEl.classList.add("hidden");
-        bubble.classList.add("hidden");
+        hide(targetEl);
+        hide(bubble);
+        if (s) s.tpShown = null; // the next scrub doesn't start on this one's last frame
       }
+    }
+    // ----- scrub thumbnails (day 40). trickplayDue: the index, once per viewing, after the picture plays. Only a film
+    // the NAS holds whole (a download still arriving has no thumbnails yet, as on the web player) and only while the
+    // server draws them (playback-info's `trickplay`). A 401 here isn't a sign-out: the bubble just goes without.
+    function trickplayDue() {
+      const cur = s;
+      if (!cur || cur.tpAsked || cur.media.kind !== "video" || cur.info.downloading || cur.info.trickplay === false) return;
+      cur.tpAsked = true;
+      setTimeout(() => {
+        if (s !== cur) return;
+        api("/api/media/" + cur.media.id + "/trickplay.json", { noAuthRedirect: true }).then((data) => {
+          if (s !== cur || !CS.trickplayUsable(data)) return; // a 202 {status} is no index: nothing changes
+          cur.tp = data;
+          if (osdOn()) trickplayNear(acc.target != null ? acc.target : now());
+        }).catch(() => {});
+      }, 4000);
+    }
+    function trickplayNear(t) {
+      const tile = CS.trickplayTile(s.tp, t, THUMB_W);
+      if (tile) sheets.want(tile.url);
+    }
+    // The frame for `t`, with the next sheet the way the viewer moves (`dir`) loading behind it. Until a sheet is in,
+    // the last frame drawn stays (the web player's rule), and with none drawn yet the bubble has no picture.
+    function trickplayThumb(t, dir) {
+      if (!s || !s.tp) return null;
+      const tile = CS.trickplayTile(s.tp, t, THUMB_W);
+      if (!tile) return null;
+      sheets.want(tile.url);
+      const ahead = s.tp.sheets[tile.sheet + dir];
+      if (ahead) sheets.want(ahead);
+      sheets.want(tile.url); // the one aimed at stays the newest held
+      if (sheets.ready(tile.url)) s.tpShown = tile;
+      const shown = s.tpShown;
+      if (!shown) return null;
+      return div({ class: "scrub-thumb", css: { backgroundImage: "url(\"" + shown.url + "\")", backgroundSize: shown.size, backgroundPosition: shown.position } });
     }
     // Day 7 (user team U7-6): only what a family member reads. The size, "storage full, memory only" and the engine
     // ("275 MB · hls.js + greedy cache") were ours; the engine stays in Settings' "Last start", the feed's numbers in
     // window.__csTv. Without a download ahead the corner is empty.
     // Day 19, apps 2 (U19-9): the feed's onChange comes ~20 times a second while it downloads, and "0:06 ahead on this
     // TV" raced under the buttons. The words are written only when they change, and at most once a second
-    // (STATUS_EVERY_MS; the 1 s refresh brings the last ones); `atOnce`: the OSD just came up, write them now.
+    // (1000 ms; the 1 s refresh brings the last ones); `atOnce`: the OSD just came up, write them now.
     function renderStatus(atOnce) {
       if (!s) return;
       const feed = s.feed;
       const whole = s.episode ? "Whole episode on this TV" : "Whole film on this TV"; // day 9 follow-up (U9-8)
       const text = feed ? (feed.complete ? whole : CS.fmtTime(feed.aheadOf(now())) + " ahead on this TV") : "";
-      if (text === statusShown.text || (!atOnce && Date.now() - statusShown.at < STATUS_EVERY_MS)) return;
+      if (text === statusShown.text || (!atOnce && Date.now() - statusShown.at < 1000)) return;
       statusShown = { text, at: Date.now() };
       fill(status, text ? h("b", { text }) : null);
     }
 
-    // ----- menus (audio, subtitles)
-    function menuOpen() { return !menuEl.classList.contains("hidden"); }
-    function openMenu(kind) {
-      const items = [];
-      if (kind === "audio") {
-        s.info.audio.forEach((a, i) => items.push({ label: CS.audioLabel(a, i), on: i === s.audio, run: () => switchAudio(i) }));
-      } else if (kind === "quality") {
-        // Day 12: Lower greyed out, with the NAS's words under the menu, when it can never be given (lowRefused).
-        ["auto", "low"].forEach((v) => items.push({ label: v === "low" ? "Lower" : "Auto", on: s.pick === v, off: v === "low" && !!lowRefusedNow(), run: () => pickQuality(v) }));
-      } else {
-        items.push({ label: "Off", on: !s.sub, run: () => selectSub(null, true) });
-        (s.subtitles || []).forEach((t) => items.push({ label: t.label + (t.forced ? " (forced)" : ""), on: s.sub === t, run: () => selectSub(t, true) }));
-      }
-      fill(menuEl, h("h3", { text: kind === "audio" ? "Audio" : kind === "quality" ? "Quality" : "Subtitles" }));
-      let current = null;
-      items.forEach((it) => {
-        // A greyed-out item can be reached (its words are under the menu) but OK on it does nothing (day 12).
-        const row = f(h("div", { class: "menu-item" + (it.off ? " off" : ""), "aria-disabled": it.off ? "true" : null }, h("span", { class: "tick", text: it.on ? "✓" : "" }), it.label),
-          () => { if (it.off) return; closeMenu(); it.run(); });
-        if (it.on) current = row;
-        menuEl.appendChild(row);
-      });
-      if (kind === "quality" && lowRefusedNow()) menuEl.appendChild(h("div", { class: "menu-note", text: lowRefusedNow() })); // day 12
-      P.menuReturn = nav.current;
-      menuEl.classList.remove("hidden");
-      nav.layer = menuEl;
-      focus(current || menuEl.querySelector(".f"));
-      clearTimeout(osdTimer);
-    }
-    function closeMenu() {
-      if (!menuOpen()) return;
-      menuEl.classList.add("hidden");
-      nav.layer = el;
-      focus(P.menuReturn && el.contains(P.menuReturn) ? P.menuReturn : playBtn);
-      armOsd();
-    }
-
     // ----- open / close
-    // The show's key for its kept soundtrack (day 9 follow-up), or null for a film: the caller's heading when it names
-    // a series (Continue watching, the server's next), else the library's show.
-    function audioShowKey(display, group) {
-      const name = display && display.kind === "series" && display.title ? display.title : group && group.kind === "series" ? group.name : "";
-      return name ? "audio:" + username + ":" + String(name).toLowerCase().replace(/\s+/g, " ").trim() : null;
+    // One confirmed show key for both audio and subtitles. Undefined is pending, null is a film.
+    function audioShowKey(d, kind = d.kind) {
+      if (d.title) return kind === "series" ? "audio:" + username + ":" + d.title.toLowerCase().replace(/\s+/g, " ").trim() : null;
     }
     P.open = function (o) {
+      clearExitSave();
       if (!el) build();
       if (s) teardown(false);
       // Day 26 (P0 review): a paused copy of the viewer's own (`resume`, the server's) is resumed first, as the phone's Play does
-      const dl = ((o.group && o.group.downloading) || []).find((d) => d.resume && d.media.id === o.media.id);
+      const media = o.media, display = o.catalog || o.display || {}, group = o.group || lib.byMedia[media.id];
+      const dl = (o.group && o.group.downloading || []).find(d => d.resume && d.media.id === media.id);
       if (dl) api("/api/torrents/" + dl.resume + "/resume", { method: "POST" }).catch(() => {});
-      const fromPlayer = currentScreen() === screens.player;
-      show("player", {}, fromPlayer ? { replace: true } : {});
-      const pressedAt = Date.now();
-      const media = o.media;
-      const display = o.display || {};
-      const group = o.group || lib.byMedia[media.id] || null;
+      show("player", {}, currentScreen() === screens.player ? { replace: true } : {});
+      // Optional notices, timers and pending writes start absent on each new player.
       s = {
-        media, group, token: {}, seq: 0, offset: 0, audio: 0, engine: "", feed: null, hls: null, session: null,
-        pressedAt, started: false, info: { audio: [], duration: 0 }, progress: null, clockOffset: 0,
-        savedAt: 0, checkpointAt: 0, inFlight: false, pending: null, flushAfter: false, positionReady: false,
-        cues: [], sub: null, subtitles: [], next: null, upnextShown: false, upnextDismissed: false, recoveries: [],
-        loadStart: 0, encoderEnd: null, encoderStop: null, encoderTimer: null, listedTo: null, sound: "", soundNoted: "",
-        viewerPaused: false, spotDue: null, ownPause: false, damageReported: {}, finished: null, // day 11: replayDue
-        lowRefused: "", lowRefusedUntil: 0, slowShown: null, // day 12: the NAS's words for a Lower it can't give (CS.lowForGood), until when (follow-up); steady speeds
-        // Day 9 (quality): the viewer's pick, this load asks `low`, Auto stepped down this viewing, its note said; the
-        // link's measure (load), the slow seconds counted (slowTicks), the words showing, a busy page's last late tick.
-        pick: "auto", low: false, stepped: false, steppedSaid: false, qualityNote: null,
-        link: null, slowTicks: [], slowSaid: "", watchLate: -1e12, stillSince: 0, lastTime: -1,
-        // Day 9 follow-up (U9-4, U9-8): the soundtrack the viewer chose in this run of episodes (CS.audioWant), carried by
-        // Next; the words when this episode has none in that language; an episode (its words say "episode").
-        audioWant: o.audio || null, audioNote: "", episode: !!o.episode || !!(group && group.kind === "series"),
-        audioKey: audioShowKey(display, group), rated: ratedOf(display), ratingShown: false, pausedAt: 0, // day 36
+        media, group, key: "resume:" + username + ":" + media.id, generation: sessionGeneration,
+        seq: 0, offset: 0, audio: 0, engine: "", pressedAt: Date.now(), started: false, info: { audio: [], duration: 0 },
+        clockOffset: 0, savedAt: 0, checkpointAt: 0, loadStart: 0, cues: [], recoveries: [], exits: 0, damageReported: {},
+        pick: "auto", low: false, slowTicks: [], watchLate: -1e12, lastTime: -1,
+        audioWant: o.audio || null, episode: o.episode || group && group.kind === "series",
+        rated: ratedOf(display), pausedAt: 0,
+        // Day 41: what Back's pages name (P.left), /display's last ask, the episodes played on with no key pressed.
+        sub: null, subsOff: o.subsOff, subSeq: 0,
+        openDisplay: display, unattended: (o.unattended || 0) + 1,
       };
       clearTimeout(ratingTimer);
       ratingEl.className = "rating-card hidden";
       // As the web player (docs/IOS-PLAYBACK.md "Day 9 follow-up"): the pick is kept for the show, on this TV and per
       // account, so the next viewing of the same show starts in it too, not only Next.
-      if (!s.audioWant && s.audioKey) { try { s.audioWant = JSON.parse(lsGet(s.audioKey, "null")); } catch (e) { s.audioWant = null; } }
+      // Only a catalog match may name a show before /display. A filename
+      // or Continue heading is provisional. Undefined waits, null means film.
+      if (o.catalog) s.audioKey = audioShowKey(display);
+      else if (!o.display && group && group.title) s.audioKey = audioShowKey(group.title, group.kind);
       P.active = true;
-      const ep = group ? CS.episodeOf(group.files.filter((x) => x.media.id === media.id)[0]) : null;
+      const ep = group && group.kind === "series" && CS.episodeOf(group.files.find((x) => x.media.id === media.id));
       titleEl.textContent = display.title || (group ? group.name : media.title);
       // Day 9 follow-up (U9-8): one form for an episode's heading, the server's ("S2 · E1 · Second Thoughts",
       // docs/EPISODES.md). The library's guess says "S2 · E1" until /display names it; it said "Season 2 · Episode 1".
       // Day 14: in the web sheet's form, "S2 E1 · Second Thoughts" (CS.episodeText).
       subEl.textContent = CS.episodeText(display.subtitle) || (ep ? CS.episodeShort(ep) : (group && group.year) || "");
-      if (ep) s.episode = true;
-      s.next = group && group.kind === "series" ? CS.nextEpisodeFile(group.files, media.id) : null;
-      nextBtn.classList.toggle("hidden", !s.next);
-      qualityBtn.classList.add("hidden"); // markQuality, once playback-info says the NAS can convert it
+      hide(episodesBtn, !ep);
+      // Day 41: only the very next episode (CS.nextInOrder): the next file on the list jumped S2 E3 to S2 E7.
+      // Round 2: with the show's listed episodes when the title page has them (not past a season's missing last ones).
+      const tp = screens.title, listed = group && group.title && tp.inventoryFor === group.title.id && (tp.inventory || tp.entry.title); // round 3: else the title's
+      s.next = group && group.kind === "series" ? CS.nextInOrder(group.files, media.id, listed && listed.episodes) : null;
+      hide(nextBtn, !s.next);
+      [audioBtn, subsBtn, qualityBtn].forEach((b) => hide(b)); // markQuality, once playback-info says the NAS can convert it
       hideUpnext();
       note(null);
       clear(subsEl);
-      spinner.classList.remove("hidden");
+      hide(spinner, false);
       el.classList.remove("osd-peek");
       showOsd(scrub);
       paintPlay();
@@ -2435,18 +2750,7 @@
       // server, or none: the library's, as before.
       // Day 9: an answer that says `next: null` (none on the NAS, or the next one still downloading) is the server's
       // rule too, so the library's guess goes: it offered the episode the server left out on purpose.
-      api("/api/media/" + media.id + "/display").then((d) => {
-        if (cur === s && d && d.kind === "series") {
-          cur.episode = true;
-          if (!display.subtitle && d.subtitle) subEl.textContent = CS.episodeText(d.subtitle);
-        }
-        if (cur === s && ratedOf(d)) { s.rated = ratedOf(d); if (s.started) ratingDue(); } // day 36: the server's word wins
-        const next = CS.nextFromDisplay(d && d.next, media.id, lib.byMedia);
-        if (cur !== s || (!next && !CS.nextSaid(d))) return;
-        s.next = next;
-        nextBtn.classList.toggle("hidden", !next);
-        if (!next && !upnext.classList.contains("hidden")) { hideUpnext(); if (upnext.contains(nav.current)) focus(playBtn); }
-      }).catch(() => {});
+      askNext(cur);
       CS.task(function* () {
         const r = yield Promise.all([
           // Day 27 review (M1): `play`, the player's own ask: a file whose start isn't here resumes its paused download
@@ -2454,28 +2758,30 @@
             if (e.status === 403) throw e; // day 36: a restricted person's refusal, in the server's words (the catch below)
             return { mode: "direct", audio: [], convertible: false };
           }),
-          api("/api/playback/" + media.id).catch(() => ({ position: 0, duration: 0 })),
+          // round 2: pickPoint's rule; round 3: the point Resume named (round 4: whose server_time is old, so not its clock)
+          api("/api/playback/" + media.id).catch(() => o.seen || null),
           cache.budget || !cache.store ? Promise.resolve() : setupCache().catch(() => null),
         ]);
-        if (cur !== s) return;
+        if (cur !== s || cur.generation !== sessionGeneration) return;
         const info = r[0];
-        let local = null;
-        try { local = JSON.parse(lsGet("resume:" + username + ":" + media.id, "null")); } catch (e) { local = null; }
-        const picked = CS.pickProgress(r[1], local, Date.now());
+        const picked = pickPoint(media.id, r[1]);
         s.info = info;
         s.progress = picked.progress;
         s.clockOffset = picked.offset;
-        if (info.mode === "unreadable") { spinner.classList.add("hidden"); note(info.reason); return; }
+        s.deviceTime = !(r[1] && r[1].server_time) && !CS.leftFresh(P.left, username); // #626; day 41: left's clock stands in (pickPoint)
+        if (info.mode === "unreadable") { hide(spinner); note(info.reason); return; }
         // Day 9 follow-up (U9-4): the language chosen in the last episode, when this one has it; else its default
         // track, saying so once it plays (audioDue). Day 28 round 2: what was picked in this very file on any screen
         // comes first (a hand-off or resume keeps its language; `tracks` from the NAS).
-        s.tracks = (r[1] && r[1].tracks) || null;
-        if (s.tracks && s.tracks.audio) s.audioWant = CS.audioWant(s.tracks.audio);
+        s.tracks = r[1] && r[1].tracks || {};
+        if (s.tracks.audio) s.audioWant = CS.audioWant(s.tracks.audio);
+        // Continue may have confirmed the show while the plan was loading.
+        if (!s.audioWant && s.audioKey) s.audioWant = lsJson(s.audioKey);
         const wanted = CS.pickAudio(info.audio, s.audioWant);
         // Day 28: else the account's language (`audio_pick`, app/language.py), not the file's default flag.
         s.audio = wanted >= 0 ? wanted : info.audio_pick != null ? info.audio_pick : Math.max(0, info.audio.findIndex((a) => a.default));
         if (s.audioWant && wanted < 0) s.audioNote = CS.audioMissing(info.audio, s.audioWant, s.audio);
-        audioBtn.classList.toggle("hidden", info.audio.length < 2);
+        hide(audioBtn, info.audio.length < 2);
         // Day 12: a lower quality the NAS can never give this film (already small: `not_lower`) is greyed out from the
         // start with its words, so neither Lower nor Auto's step down asks for it.
         // Day 12 follow-up: `no_gpu` too (this NAS has no GPU it can use), now one of CS.lowForGood's codes.
@@ -2485,7 +2791,11 @@
         }
         markQuality();
         const start = o.startAt != null ? o.startAt : CS.resumePoint(s.progress, info.duration);
-        if (info.downloading && info.downloading.playable_seconds) s.limit = info.downloading.playable_seconds;
+        if (start > 0) s.unattended = 0;
+        if (info.downloading && info.downloading.playable_seconds) {
+          s.limit = info.downloading.playable_seconds;
+          s.dlTimer = setInterval(() => dlAsk(cur), 10000); // day 40: the cap lifts when it finishes
+        }
         yield load(Math.min(start, s.limit ? Math.max(0, s.limit - 10) : start));
         loadSubtitles(cur);
         api("/api/media/" + media.id + "/health").then((hres) => {
@@ -2493,7 +2803,7 @@
             note("This copy has a problem: " + ((hres.issues || [])[0] || {}).message);
           }
         }).catch(() => {});
-      }).catch((e) => { if (cur === s) { spinner.classList.add("hidden"); note(e.message || "This can’t be played right now."); } });
+      }).catch((e) => { if (cur === s) { hide(spinner); note(e.message || "This can’t be played right now."); } });
     };
     P.close = function (silent) {
       if (!s) return;
@@ -2503,13 +2813,25 @@
     };
     screens.player.hide = function () { if (s) { teardown(true); P.active = false; } };
 
+    // Day 41 (README "Day 41: Back shows what was just watched"): the point this close saved, for the page Back shows
+    // (CS.withLeft, CS.rowsWithLeft): asked as the PUT goes, its library and /api/playback can still say the last one.
+    function leaving(cur) {
+      const p = cur.last, d = Object.assign({}, cur.openDisplay || {}, cur.shown || {}), g = cur.group;
+      if (!p) return;
+      const series = d.kind === "series" || !!(g && g.kind === "series");
+      if (!d.title_id && g && g.title) d.title_id = g.title.id;
+      if (series) d.kind = "series";
+      P.left = { user: username, id: cur.media.id, title_id: d.title_id || null, series, position: p.position, duration: p.duration,
+        played_at: p.updated_at, at: Date.now(), offset: cur.clockOffset || 0, media: cur.media, display: d };
+    }
     function teardown(saveFirst) {
-      if (saveFirst) save(true);
+      if (saveFirst) { save(true, true); if (s) leaving(s); }
       acc.reset();
       clearTimeout(osdTimer);
       clearTimeout(ratingTimer);
       if (ratingEl) ratingEl.className = "rating-card hidden";
       clearInterval(statusTimer);
+      if (s) clearInterval(s.dlTimer); // day 40
       statusTimer = null; // day 19, apps 2: kept, the next film never started its refresh again (statusTimer ||)
       endGone(true); // day 12
       endHls();
@@ -2517,6 +2839,8 @@
       video.removeAttribute("src");
       try { video.load(); } catch (e) { /* ignore */ }
       closeMenu();
+      sheets.clear(); // day 40: the next film has its own
+      clearTimeout(subTimer);
       s = null;
     }
     function endHls() {
@@ -2529,8 +2853,12 @@
       }
     }
 
+    // The third exit ends this viewing until Try again. Queued events can still have the same player.
+    function inactive() { return !s || s.exits >= 3; }
+
     // ----- loading a session
     function load(start) {
+      if (inactive()) return Promise.resolve();
       // Day 12: while the NAS's start limit holds (slowDown), a load only moves the spot the wait will load.
       if (s.limitedUntil && Date.now() < s.limitedUntil) {
         s.limitedSpot = s.loadStart = start;
@@ -2542,6 +2870,7 @@
       const cur = s;
       const seq = ++s.seq;
       s.positionReady = false;
+      drawSubs();
       s.spotDue = null; // a paused start waiting for the element to reach its point (readyPaused)
       s.loadStart = start;
       s.seeked = false; // day 12: no move of the viewer's in this load yet (seekTo, writeCheckpoint)
@@ -2549,13 +2878,15 @@
       s.link = { seq, frags: [], flight: null, netError: false }; // day 9: this load's slow-link measure
       s.stillSince = 0;
       slowGone();
-      spinner.classList.remove("hidden");
+      hide(spinner, false);
       save(true);
       pauseOwn(); // first, while it may still play: an engine that fires "pause" on hls.js's detach then fires none
       endHls();
       video.removeAttribute("src");
+      planeFor(planeOn());
+      cur.plane = !!plane;
       return CS.task(function* () {
-        const mse = !!(window.Hls && window.Hls.isSupported && window.Hls.isSupported()) && lsGet("engine", "auto") !== "native";
+        const mse = !plane && !!(window.Hls && window.Hls.isSupported && window.Hls.isSupported()) && lsGet("engine", "auto") !== "native";
         // Day 9: the lower quality is an event session. The server refuses native VOD's `low` for a film it copies
         // (its runs restart on every seek without the GPU check: docs/STREAMING.md "Day 8 review fixes (server B)"),
         // which is most films on a TV; event HLS checks for a free GPU session and plays the copy when there is none.
@@ -2574,7 +2905,7 @@
           // The screen limit (day 8): which screen took this one's place, and "Play here instead". Not another account's
           // conversion ("Your library converts 2 films at once…", "The NAS converts" before): no screen of this account to take back from.
           if (e.status === 409 && !/^(?:The NAS|Your library) converts \d+ films at once/.test(e.message || "")) { screensTaken(cur, seq, start, e.message); return; }
-          spinner.classList.add("hidden");
+          hide(spinner);
           note(e.message || "This can’t be played right now.");
           return;
         }
@@ -2587,11 +2918,11 @@
         cur.offset = session.timeline === "vod" ? 0 : (isFinite(session.start) ? session.start : start);
         const localStart = Math.max(0, start - cur.offset);
         // A busy disk can delay the first fragments: wait for the playlist here (503 = still preparing).
-        let text = "";
+        let text;
         const deadline = Date.now() + 90000;
-        for (;;) {
+        while (cur === s && seq === cur.seq) {
           let res = null;
-          try { res = yield fetch(session.playlist, { credentials: "same-origin" }); } catch (e) { res = null; }
+          try { res = yield fetch(session.playlist, { credentials: "same-origin" }); } catch (e) {}
           if (cur !== s || seq !== cur.seq) return;
           if (res && res.ok) {
             cur.sound = (res.headers && res.headers.get && res.headers.get("X-Clearstream-Audio")) || cur.sound;
@@ -2642,7 +2973,7 @@
               onChange: () => { if (cur === s && cur.feed === feed && osdOn()) { renderBar(); renderStatus(); } },
             });
             feed.start();
-            window.__csTv = Object.assign(window.__csTv || {}, { feed: feed }); // diagnostics and tests
+            window.__csTv = Object.assign(window.__csTv || {}, { feed }); // diagnostics and tests
             // Depth comes from the feed (storage reads are instant), so hls.js keeps a small buffer in RAM.
             config = Object.assign(config, { maxBufferLength: 30, maxMaxBufferLength: 60, fLoader: CS.greedyLoader(feed, window.Hls.DefaultConfig.loader) });
           }
@@ -2676,7 +3007,7 @@
               cur.triedNative = true;
               lsSet("engine", "native");
               recover(now(), "Switching to the TV’s own player…");
-            } else { spinner.classList.add("hidden"); note("This video can’t be played on this TV."); }
+            } else { hide(spinner); note("This video can’t be played on this TV."); }
           });
           // Where an event playlist's listing ends, in film time (day 6, as the web player's day-5 review): when the
           // next playlist ask says the encoder stopped, that is where it stopped.
@@ -2691,7 +3022,7 @@
           const linkOf = () => (cur === s && seq === cur.seq && cur.link && cur.link.seq === seq ? cur.link : null);
           if (!greedy && window.Hls.Events.FRAG_LOADING) hls.on(window.Hls.Events.FRAG_LOADING, (_ev, data) => {
             const link = linkOf(), frag = data && data.frag;
-            if (link && frag) link.flight = { frag: frag, at: Date.now(), mark: "", movedAt: Date.now(), duration: frag.duration };
+            if (link && frag) link.flight = { frag, at: Date.now(), mark: "", movedAt: Date.now(), duration: frag.duration };
           });
           if (!greedy && window.Hls.Events.FRAG_LOADED) hls.on(window.Hls.Events.FRAG_LOADED, (_ev, data) => {
             const link = linkOf(), frag = data && data.frag, stats = frag && frag.stats, loading = stats && stats.loading;
@@ -2712,13 +3043,13 @@
             arrived(cur, localStart); // day 12 (U12-1): hls.js gets to startPosition after this event
             video.play().catch(() => {
               // Ready but not allowed to start on its own: "Reconnecting…" would no longer be true.
-              spinner.classList.add("hidden");
+              hide(spinner);
               if (cur.retryNote && noteEl.textContent === cur.retryNote) note(null);
               showOsd(playBtn);
             });
           });
         } else {
-          cur.engine = "TV’s own HLS player";
+          cur.engine = plane ? "Android player" : "TV’s own HLS player";
           video.src = session.playlist;
           video.addEventListener("loadedmetadata", function once() {
             video.removeEventListener("loadedmetadata", once);
@@ -2729,7 +3060,7 @@
             video.play().catch(() => {
               // As the hls.js branch (day-5 review F6): ready but not allowed to start on its own, so a reconnect's
               // words would no longer be true. The play button shows instead.
-              spinner.classList.add("hidden");
+              hide(spinner);
               if (cur.retryNote && noteEl.textContent === cur.retryNote) note(null);
               showOsd(playBtn);
             });
@@ -2754,7 +3085,8 @@
     }
     function readyPaused(cur, localStart) {
       arrived(cur, localStart);
-      spinner.classList.add("hidden");
+      drawSubs();
+      hide(spinner);
       if (cur.retryNote && noteEl.textContent === cur.retryNote) note("Ready. Paused at " + CS.fmtTime(cur.loadStart) + ".");
       paintPlay();
       showOsd(playBtn);
@@ -2771,13 +3103,28 @@
       s.session = null; // already gone on the server: no DELETE for it
       load(at);
     }
+    // Day 41 (README "Day 41: a lost session picks itself up"): the NAS no longer knows this session at all (its plain
+    // 404s, CS.sessionBeat). A restart or a deploy forgets every session; a TV playing what it holds (a stored film, a
+    // long run ahead) fetched nothing, so nothing failed, and it played on with no session: the NAS couldn't see the
+    // watcher or hand the film to another screen, and the 12-12 Nebula ended on Home when its run did. Now a fresh
+    // session starts where the picture is, in the web player's calm words (its pickUp), with the stored fragments
+    // read again from storage (the feed's name is the film's, not the session's). Once per load, as restartStopped.
+    function sessionGone(id) {
+      if (!s || s.session !== id || s.restartedSeq === s.seq) return;
+      s.restartedSeq = s.seq;
+      s.session = null; // already gone on the server: no DELETE for it
+      const text = "Picking it up again where you are…";
+      note(text);
+      s.retryNote = text; // the note goes once the picture plays (onPlaying)
+      load(now());
+    }
     // Day 8 (docs/PLAY-NOW.md "Day 8: apps"; the web player's card, "Day 7: screens"): the screen limit's 409 was a dead
     // end here, the same answer for 10 minutes. The server names the screen that took this one's place and when
     // (/screens/taken), and "Play here instead" takes it back (/screens/take-back; that screen then shows this card).
     // Only the viewer's press asks for it: a reconnect, a restart for another screen or a reload never does, so two
     // screens never take turns by themselves. An older server, or no record: the 409's own words, as before.
     function screensTaken(cur, seq, start, refused) {
-      spinner.classList.add("hidden");
+      hide(spinner);
       note(refused || "This can’t be played right now.");
       api("/api/media/screens/taken").catch(() => null).then((taken) => {
         if (cur !== s || seq !== cur.seq || !taken || !taken.text) return; // left, or another load since: nothing opens
@@ -2819,7 +3166,7 @@
     // one's place any more, so the start goes ahead and shows its own answer. Any other failure says why, on the card.
     function takeBack(cur, seq, start, text) {
       if (cur !== s || seq !== cur.seq) return;
-      spinner.classList.remove("hidden");
+      hide(spinner, false);
       note(null);
       const again = () => {
         if (cur !== s || seq !== cur.seq) return;
@@ -2829,7 +3176,7 @@
       api("/api/media/screens/take-back", { method: "POST" }).then(again, (failure) => {
         if (failure && failure.status === 409) return again();
         if (cur !== s || seq !== cur.seq) return;
-        spinner.classList.add("hidden");
+        hide(spinner);
         note(text);
         screensCard(cur, seq, start, text, failure && failure.status === 0
           ? "Can’t reach your library. Check the TV’s connection, then try again."
@@ -2855,9 +3202,9 @@
     // the same mode, saying what happened. Never "Reconnecting…". A second stop within ENCODER_AGAIN s of film of the
     // first, or a start there that the server can't convert (422), is the copy: "This copy is damaged around …", with a
     // way out (a minute further on, or Back). One stop is not damage (a killed encoder is no damaged file), and the web
-    // player's repair chain (re-encode, skips) is not repeated here. A file still downloading only starts again (its
-    // encoder waits on pieces); near the film's end nothing is done: it ends there.
-    const ENCODER_AGAIN = 30, ENCODER_SKIP = 60;
+    // player's repair chain (re-encode, skips) is not repeated here. A download gets two restarts between pictures;
+    // near the film's end nothing is done: it ends there.
+    const ENCODER_AGAIN = 30;
     const encoderWords = (at) => "Your library stopped preparing the film at " + CS.fmtTime(at) + ". Starting it again…";
     function heldAhead() {
       const b = video.buffered, t = video.currentTime || 0;
@@ -2885,7 +3232,7 @@
     // `spot`: the film time of a fragment it never wrote, when known; else where this load's live playlist was listed
     // to; else (the TV's own player, the greedy feed) where the load runs out. The earliest known wins.
     function encoderEnded(spot) {
-      if (!s) return;
+      if (inactive()) return;
       if (!s.encoderEnd || s.encoderEnd.seq !== s.seq) s.encoderEnd = { seq: s.seq, spot: null };
       const e = s.encoderEnd;
       const known = [e.spot, spot, s.listedTo && s.listedTo.seq === s.seq ? s.listedTo.at : null]
@@ -2907,9 +3254,26 @@
       }
       s.encoderEnd = null;
       // `at`: where the film starts again; `stop`: where its encoder stopped (the words, and the ENCODER_AGAIN rule).
-      const at = s.positionReady ? now() : s.loadStart, end = total(), stop = e.spot != null ? e.spot : at;
+      const at = now(), end = total(), stop = e.spot != null ? e.spot : at;
       if (s.started && end && at >= end - Math.max(10, end * 0.02)) return false;
-      if (s.info.downloading) { recover(at, encoderWords(stop)); return true; }
+      if (s.info.downloading) {
+        // Give a download two restarts between pictures. A failed read is no evidence of damage.
+        s.exits++;
+        if (!inactive()) recover(at, encoderWords(stop));
+        else {
+          const cur = s;
+          cur.seq++;
+          acc.reset();
+          endHls();
+          hide(spinner);
+          note(null);
+          openModal("Not ready to play yet", "", [
+            { label: "Try again", primary: true, run: () => { if (cur === s) { s.exits = 0; load(at); } } },
+            { label: "Back", run: () => { if (cur === s) P.close(); } },
+          ]);
+        }
+        return true;
+      }
       if (s.encoderStop && Math.abs(stop - s.encoderStop.at) < ENCODER_AGAIN) { encoderDamage(stop); return true; }
       s.encoderStop = { at: stop };
       note(encoderWords(stop));
@@ -2925,13 +3289,12 @@
       cur.encoderEnd = null;
       clearTimeout(cur.encoderTimer);
       cur.seq++; // nothing still on its way for this load starts the film again behind the card
-      cur.damagedAt = spot;
       reportDamage(cur, spot, refused); // before endHls: the report names the engine that played it
       pauseOwn();
       endHls();
-      spinner.classList.add("hidden");
+      hide(spinner);
       note("This copy is damaged around " + CS.fmtTime(spot) + ".");
-      const end = total(), past = spot + ENCODER_SKIP, buttons = [];
+      const end = total(), past = spot + 60, buttons = [];
       if (!end || past < end - 10) {
         buttons.push({ label: "Skip ahead 1 minute", primary: true, run: () => { if (cur === s) { note(null); cur.viewerPaused = false; load(past); } } }); // going on: it plays
       }
@@ -2943,7 +3306,7 @@
     // Day 7: the card's spot goes to library health, as the web player's reportDamaged, once a viewing for each spot.
     function reportDamage(cur, spot, refused) {
       const body = CS.damageReport(spot, refused, {
-        mode: cur.info.mode || "", native: !cur.hls, engine: cur.hls ? "mse" : "native", greedy: !!cur.feed, position: spot,
+        mode: cur.info.mode || "", native: !cur.hls, engine: cur.hls ? "mse" : cur.plane ? "plane" : "native", greedy: !!cur.feed, position: spot,
         agent: ("Clearstream TV " + VERSION + " (" + platform + ") " + navigator.userAgent).slice(0, 160),
       });
       if (!body || cur.damageReported[body.damaged_at]) return;
@@ -2951,7 +3314,7 @@
       api("/api/media/" + cur.media.id + "/diagnostic", { method: "POST", json: body }).catch(() => {});
     }
     function recover(at, text) {
-      if (!s) return;
+      if (inactive()) return;
       const cur = s;
       // Day 10: within 5 s of coming back, a reconnect is the leave's (the session ended while the TV was away), not a
       // lost connection: the leave's words. A real outage later still says "Reconnecting…".
@@ -2967,7 +3330,7 @@
       // screen with no words.
       setTimeout(() => {
         if (cur === s && seq === cur.seq) {
-          load(at).catch((e) => { if (cur === s) { spinner.classList.add("hidden"); note(e.message || "This can’t be played right now."); } });
+          load(at).catch((e) => { if (cur === s) { hide(spinner); note(e.message || "This can’t be played right now."); } });
         }
       }, wait);
     }
@@ -2993,7 +3356,7 @@
         if (cur !== s || seq !== cur.seq) return;
         cur.limitedUntil = 0;
         if (acc.target != null) { acc.commit(); return; } // presses still adding up: their target is the newest spot
-        load(cur.limitedSpot).catch((e) => { if (cur === s) { spinner.classList.add("hidden"); note(e.message || "This can’t be played right now."); } });
+        load(cur.limitedSpot).catch((e) => { if (cur === s) { hide(spinner); note(e.message || "This can’t be played right now."); } });
       }, wait);
     }
     // The ms a committed seek must still wait: the NAS's Retry-After while it holds, and 2 s since the last
@@ -3032,9 +3395,9 @@
     function lowRefusedNow() { return s && s.lowRefused && Date.now() < s.lowRefusedUntil ? s.lowRefused : ""; }
     function markQuality() {
       if (!s) return;
-      qualityBtn.classList.toggle("hidden", !qualityCan());
+      hide(qualityBtn, !qualityCan());
       qualityBtn.classList.toggle("on", !!s.low);
-      fill(qualityBtn, icon("settings"), h("span", { class: "cap", text: s.low ? "Quality (Lower)" : "Quality" }));
+      fill(qualityBtn, icon("settings"), span("cap", s.low ? "Quality (Lower)" : "Quality"));
       qualityBtn.setAttribute("aria-label", s.low ? "Quality (Lower)" : "Quality");
     }
     // Lower: the lower quality at the same spot, with no note (the viewer chose it). Auto: the film's own quality, and
@@ -3133,10 +3496,10 @@
         const stats = f.frag.stats || {}, loading = stats.loading || {};
         const mark = (loading.first || 0) + ":" + (stats.loaded || 0);
         if (mark !== f.mark) { f.mark = mark; f.movedAt = t; }
-        first = loading.first > 0 ? t - ((typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - loading.first) : 0;
+        first = loading.first > 0 ? t - (subClock() - loading.first) : 0;
         loaded = stats.loaded || 0;
       }
-      return { duration: f.duration, arriving: first ? t - first : 0, loaded: loaded, moving: first > 0 && t - f.movedAt < CS.ARRIVING_MS,
+      return { duration: f.duration, arriving: first ? t - first : 0, loaded, moving: first > 0 && t - f.movedAt < CS.ARRIVING_MS,
         asked: t - f.at, netError: link.netError };
     }
     function slowGone() {
@@ -3206,7 +3569,9 @@
 
     // ----- playing
     function onPlaying() {
-      spinner.classList.add("hidden");
+      if (inactive()) return;
+      s.exits = 0;
+      hide(spinner);
       // Played on from a paused start, once at its start (day 12: 'playing' alone isn't there yet: `reached`).
       if (s.spotDue != null && reached(s.spotDue)) { s.spotDue = null; s.positionReady = true; }
       // Every note ends when the picture plays, except the `replaced` one, which keeps its 12 s through a short stall
@@ -3226,33 +3591,34 @@
         window.__csTv = Object.assign(window.__csTv || {}, { last: metrics, feed: s.feed });
         lsSet("lastStart", JSON.stringify(metrics));
         api("/api/media/" + s.media.id + "/diagnostic", { method: "POST", json: {
-          event: "start", mode: s.info.mode || "", native: !s.hls, engine: s.hls ? "mse" : "native", greedy: !!s.feed,
+          event: "start", mode: s.info.mode || "", native: !s.hls, engine: s.hls ? "mse" : s.plane ? "plane" : "native", greedy: !!s.feed,
           cached_fragments: s.feed ? s.feed.stored : null, position: now(),
           agent: ("Clearstream TV " + VERSION + " (" + platform + ") " + navigator.userAgent).slice(0, 160),
         } }).catch(() => {});
         armOsd();
+        trickplayDue(); // day 40
       }
       soundDue();
       audioDue();
-      statusTimer = statusTimer || setInterval(() => { if (s && osdOn()) renderStatus(); }, STATUS_EVERY_MS);
+      statusTimer = statusTimer || setInterval(() => { if (s && osdOn()) renderStatus(); }, 1000);
     }
     // Day 36 (docs/PARENTAL.md "The lock on switching people"): the film's rating, top left for 4 s at the first picture of a viewing and
     // again when it plays on after a pause of more than 30 minutes. Not focusable, nothing waits on it, nothing for an
     // unrated film. Called as the picture plays and when /display answers (which can be after the first picture).
     function ratingDue() {
       if (video.paused) return;
-      const long = !!s.pausedAt && Date.now() - s.pausedAt > RATING_AGAIN_MS;
+      const long = !!s.pausedAt && Date.now() - s.pausedAt > 30 * 60000;
       s.pausedAt = 0;
       if (!s.rated || (s.ratingShown && !long)) return;
       s.ratingShown = true;
-      fill(ratingEl, h("b", { class: "cert", text: s.rated.c }), s.rated.w.length ? h("span", { class: "words", text: s.rated.w.join(" · ") }) : null);
+      fill(ratingEl, h("b", "cert", s.rated.c), s.rated.w.length ? span("words", s.rated.w.join(" · ")) : null);
       ratingEl.setAttribute("aria-label", ratedLabel(s.rated));
       ratingEl.className = "rating-card";
       clearTimeout(ratingTimer);
       ratingTimer = setTimeout(() => {
         ratingEl.className = "rating-card out";
         ratingTimer = setTimeout(() => { ratingEl.className = "rating-card hidden"; }, 600);
-      }, RATING_CARD_MS);
+      }, 4000);
     }
     // A note that keeps its time through a short stall (`s.held`); when it ends, a sound note may follow.
     function holding() { return !!(s && s.held && Date.now() < s.held.until && noteEl.textContent === s.held.text); }
@@ -3285,35 +3651,45 @@
     }
     function onTime() {
       if (s.spotDue != null && reached(s.spotDue)) { s.spotDue = null; s.positionReady = true; }
-      if (CS.playingNow(video)) { spinner.classList.add("hidden"); slowGone(); } // the picture moves: a "waiting" with no "playing" is over
+      if (CS.playingNow(video)) { hide(spinner); slowGone(); } // the picture moves: a "waiting" with no "playing" is over
       const t = now();
       if (s.feed) s.feed.position(t);
       // Played on well past where its encoder stopped (day 6): a later stop is a new spot.
       if (s.encoderStop && s.positionReady && !video.paused && t > s.encoderStop.at + ENCODER_AGAIN) s.encoderStop = null;
       renderBar();
-      if (s.sub) subsEl.textContent = CS.cueAt(s.cues, t);
+      sampleSubs();
       if (!replaying()) save(false); // day 11: back at this load's 0:00 after its end is no place to resume
       const d = total();
-      // Day 19 (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps", item 3): where the closing credits start, asked once
+      // Day 19 (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps", item 3): where the closing credits start, asked
       // near the end (the web's ask; the server samples the file's end once and keeps it), so Up next and the end's
       // save (writeCheckpoint) come at the credits when the server knows them (CS.upNextDue), else as before.
-      if (s.next && s.creditsAt === undefined && d > 0 && d - t < CS.CREDITS_ASK_LEFT) {
+      // Owner P0 (clearstream-nas/docs/TV-CREDITS.md): a start or `guess` is final; anything else is asked again.
+      if ((s.next || s.gap) && d - t < CS.CREDITS_ASK_LEFT && d - t > 20 && !(Date.now() < s.creditsWait)) {
         const cur = s;
-        cur.creditsAt = null;
+        cur.creditsWait = Infinity;
         api("/api/media/" + cur.media.id + "/credits").then((r) => {
-          if (cur === s && r && typeof r.start === "number" && isFinite(r.start)) cur.creditsAt = r.start;
-        }, () => {});
+          cur.creditsAt = r.start;
+          if (r.start == null && !("guess" in r)) throw 0;
+        }).catch(() => { cur.creditsWait = Date.now() + 6e4; });
       }
-      if (s.next && CS.upNextDue(t, d, s.creditsAt) && !s.upnextShown && !s.upnextDismissed && !video.paused) showUpnext();
-      if (s.limit && t > s.limit - 2) { pauseOwn(); note("Still downloading. You can watch up to " + CS.fmtTime(s.limit) + "."); }
+      // Day 41: the missing episode may be on its way by now (binge-ahead fetches it while this one plays): asked once more.
+      if (s.gap && !s.nextAgain && d > 0 && d - t < CS.CREDITS_ASK_LEFT && Date.now() - s.nextAskedAt > 30000) { s.nextAgain = true; askNext(s); }
+      if ((s.next || s.gap) && CS.upNextDue(t, d, s.creditsAt) && !s.upnextShown && !s.upnextDismissed && !video.paused) showUpnext();
+      if (s.limit && t > s.limit - 2) {
+        pauseOwn();
+        s.walled = true;
+        note(dlWords(s.limit));
+        dlAsk(s); // day 40: ask now, the file may have finished since the last refresh
+      }
     }
     function onEnded() {
+      drawSubs();
       const d = total();
       if (d && now() >= d - Math.max(10, d * 0.02)) s.finished = s.seq; // a real end of this load: Play is Replay
       save(true);
-      if (s.next && !s.upnextDismissed) playNext();
-      else if (!s.next) closeAtEnd();
-      else endCard(); // day 12: the credits were watched to the end
+      if (!s.upnextDismissed && canAdvance()) advance(); // day 41: the real next one, never a later one
+      else if (s.next || (s.gap && s.finished === s.seq)) { endCard(); if (s.gap) askNext(s); } // day 12; day 41: the choice stays
+      else closeAtEnd();
     }
     // Day 12 (docs/PLAY-NOW.md "Day 12: apps"; the web player's end card, docs/IOS-PLAYBACK.md "Day 11 follow-up"
     // item 3). The TV stays at the end only for an episode whose Up next was dismissed to watch the credits. There it
@@ -3323,14 +3699,10 @@
     // "Watch again" too (paintPlay). A play, a seek or a new load takes the card away.
     function endCard() {
       if (!s || s.finished !== s.seq) return;
-      const again = f(h("div", { class: "btn" }, icon("refresh"), h("span", { text: "Watch again" })), () => { endGone(); watchAgain(); });
-      const go = s.next ? f(h("div", { class: "btn primary" }, icon("skip-next"), h("span", { text: "Next episode" })), () => playNext()) : null;
-      const shut = f(h("div", { class: "btn" }, h("span", { text: "Close" })), () => P.close());
-      fill(endEl, h("div", { class: "label", text: s.episode ? "End of this episode" : "End of this film" }),
-        h("h3", { text: s.next ? "Next: " + nextLabel() : titleEl.textContent }),
-        h("div", { class: "t-actions", "data-group": "" }, go, again, shut));
+      const again = f(div("btn", icon("refresh"), span(null, "Watch again")), () => { endGone(); watchAgain(); });
+      const shut = f(div("btn", span(null, "Close")), () => P.close());
+      const go = nextCard(endEl, s.episode ? "End of this episode" : "End of this film", again, shut);
       hideUpnext();
-      endEl.classList.remove("hidden");
       paintPlay();
       focus(go || again);
     }
@@ -3341,6 +3713,7 @@
     // the viewer's 0:00 (U12-1's guard). A "play" that does come later finds `s.finished` spent and does nothing.
     function watchAgain() {
       if (!s) return;
+      s.ask = false;
       s.viewerPaused = false;
       if (replaying() && s.offset > 0) { replayDue(); flash("play"); return; }
       s.finished = null;
@@ -3350,7 +3723,7 @@
     function endGone(closing) {
       if (endEl.classList.contains("hidden")) return;
       const had = endEl.contains(nav.current);
-      endEl.classList.add("hidden");
+      hide(endEl);
       clear(endEl);
       if (had && s && !closing) focus(playBtn);
     }
@@ -3370,11 +3743,11 @@
       show("title", { entry: entryFromLib(group) }, { replace: true });
     }
     function seekTo(t) {
-      if (!s) return;
+      if (inactive()) return;
       const d = total();
       t = Math.max(0, Math.min(d ? d - 1 : t, t));
       if (s.limit) t = Math.min(t, Math.max(0, s.limit - 10));
-      s.upnextShown = false;
+      s.ask = s.upnextShown = false;
       hideUpnext();
       if (s.offset === 0 && (s.hls || video.src)) {
         // Day 12: the viewer moved, so this is where the film is, start reached or not, 0:00 included (writeCheckpoint).
@@ -3388,6 +3761,75 @@
       renderBar();
     }
 
+    // ----- menus (audio, subtitles)
+    function menuOpen() { return !menuEl.classList.contains("hidden"); }
+    function openMenu(kind) {
+      fill(menuEl, h("h3", null, kind));
+      let current;
+      function option(label, on, run, off) {
+        const row = f(div({ class: off ? "menu-item off" : "menu-item", "aria-disabled": off ? "true" : null },
+          span("tick", on ? "✓" : ""), label), () => { if (!off) { present(); closeMenu(); run(); } });
+        if (on) current = row;
+        add(menuEl, row);
+      }
+      if (kind === "Audio") {
+        s.info.audio.forEach((a, i) => option(CS.audioLabel(a, i), i === s.audio, () => switchAudio(i)));
+      } else if (kind === "Quality") {
+        const why = lowRefusedNow();
+        option("Auto", s.pick === "auto", () => pickQuality("auto"));
+        option("Lower", s.pick === "low", () => pickQuality("low"), why);
+        if (why) add(menuEl, div("menu-note", why));
+      } else {
+        [null].concat(s.subtitles || []).forEach(t => option(t ? t.label + (t.forced ? " (forced)" : "") : "Off",
+          t === s.sub, () => selectSub(t)));
+        if (s.sub) {
+          // One remote row. Left and right change timing, OK resets it.
+          const step = f(div("menu-item"), () => adjust(0));
+          const paint = () => { step.textContent = "‹ Earlier   " + -s.subShift + " s   Later ›"; };
+          function adjust(by) {
+            if (!s.sub) return;
+            s.subShift = by && Math.max(-30, Math.min(30, s.subShift - by / 2));
+            paint();
+            drawSubs();
+            saveSubtitle();
+          }
+          step._move = horizontal(adjust);
+          paint();
+          add(menuEl, step);
+        }
+      }
+      showMenu(current);
+    }
+    function showMenu(current) {
+      P.menuReturn = nav.current;
+      hide(menuEl, false);
+      nav.layer = menuEl;
+      focus(current || menuEl.querySelector(".f"));
+      clearTimeout(osdTimer);
+    }
+    function openEpisodes() {
+      const loading = f(div("menu-item", "Loading episodes…"));
+      fill(menuEl, loading);
+      showMenu(loading);
+      const draw = () => {
+        if (!menuOpen() || menuEl.firstChild !== loading) return;
+        window.playerEpisodes({ api, menu: menuEl, f, focus, close: closeMenu, s, playNext, getGap, CS,
+          row: () => div({ class: "menu-item", css: { height: "96px", marginTop: "10px" } }),
+          label: text => span({ text, css: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }) });
+      };
+      if (window.playerEpisodes) return draw();
+      add(document.head, h("script", { src: "/static/episodes.js",
+        on: { load: draw, error: () => { loading.textContent = "Episodes unavailable"; } } }));
+    }
+    function closeMenu() {
+      if (!menuOpen()) return;
+      hide(menuEl);
+      clear(menuEl);
+      nav.layer = el;
+      focus(P.menuReturn && el.contains(P.menuReturn) ? P.menuReturn : playBtn);
+      armOsd();
+    }
+
     // ----- audio and subtitles
     function switchAudio(i) {
       if (!s || i === s.audio) return;
@@ -3395,44 +3837,108 @@
       s.audioWant = CS.audioWant(s.info.audio[i]); // day 9 follow-up: Next plays the next episode in it too
       s.audioNote = "";
       if (s.audioKey) lsSet(s.audioKey, JSON.stringify(s.audioWant));
-      lsSet("audioLang", (s.info.audio[i] || {}).language || "");
-      const a = s.info.audio[i] || {};
-      keepTracks(s, { audio: { language: a.language || "", title: a.title || "" } });
+      const a = s.info.audio[i] || {}, language = a.language || "";
+      lsSet("audioLang", language);
+      keepTracks({ audio: { language, title: a.title || "" } });
       load(now());
     }
     // Day 28 round 2: a pick is kept by the NAS for this file, so the next screen's hand-off or resume keeps it.
-    function keepTracks(cur, json) {
-      api("/api/playback/" + cur.media.id + "/tracks", { method: "PUT", json: json }).catch(() => {});
+    function keepTracks(json) {
+      api("/api/playback/" + s.media.id + "/tracks", { method: "PUT", json }).catch(() => {});
+    }
+    // HTML exposes a running media clock. The shell reports only four times a second:
+    // interpolate at most one tick for captions alone, never for seeks or saves.
+    let subTimer;
+    const subClock = () => window.performance && performance.now ? performance.now() : Date.now();
+    function sampleSubs() {
+      if (!s) return;
+      if (s.plane) s.sampleAt = subClock();
+      if (s.sub) drawSubs();
+    }
+    function drawSubs() {
+      clearTimeout(subTimer);
+      if (!s || !s.sub || !s.positionReady || video.ended || video.seeking || !s.cues.length) {
+        subsEl.textContent = "";
+        return;
+      }
+      const moving = CS.playingNow(video);
+      const age = moving && s.plane && s.sampleAt != null ? Math.min(250, subClock() - s.sampleAt) : 0;
+      const t = now() + s.subShift + age / 1000;
+      const text = CS.cueAt(s.cues, t, s);
+      if (text && s.sub.warning && !s.warnedSub) {
+        s.warnedSub = true;
+        hold(s.sub.warning, 4000);
+      }
+      if (subsEl.textContent !== text) subsEl.textContent = text;
+      if (!moving) return;
+      // Wake at the next start or end, including overlaps. Recheck the clock in case it stalled.
+      const ms = (s.nextCue - t) * 1000 / (video.playbackRate || 1);
+      if (ms <= (s.plane ? 250 - age : 1000)) subTimer = setTimeout(drawSubs, Math.max(8, Math.ceil(ms)));
+    }
+    function autoSubs() {
+      const key = s.audioKey && s.audioKey + ":subs";
+      // Only the viewer locks the choice. A request number just orders VTT replies.
+      if (key && s.showPick) lsSet(key, s.showPick);
+      if (!s.tracks || s.manual || s.subsOff) return;
+      const show = key && lsGet(key), kept = s.tracks.subtitle || show, list = s.subtitles;
+      s.subsOff = show === "off" || kept === "off";
+      if (s.subsOff || !list) return;
+      if (key === undefined && lsSome("audio:" + username + ":", k =>
+        k.endsWith(":subs") && localStorage.getItem(k) === "off")) {
+        const cur = s;
+        for (let i = 1; i <= 3; i++) setTimeout(() => {
+          if (cur === s && s.audioKey === undefined && !s.manual)
+            i < 3 ? askNext(s) : toast("Open Subtitles to choose a track.");
+        }, 2000 * i);
+        return;
+      }
+      const match = kept ? CS.rememberedSubtitle(list, kept)
+        : CS.autoSubtitle(list, (s.info.audio[s.audio] || {}).language, s.info.language);
+      const pick = match && (list.find(t => t.id === match.prefer) || match);
+      if (pick !== s.sub) selectSub(pick, false);
     }
     function loadSubtitles(cur) {
-      api("/api/media/" + cur.media.id + "/subtitles").then((all) => {
-        const list = CS.textSubtitles(all); // picture subtitles can't be drawn as text: never offered
-        if (cur !== s || !list.length) return;
+      if (cur !== s) return;
+      autoSubs(); // Carry Off across Next even before the list.
+      api("/api/media/" + cur.media.id + "/subtitles").then(all => {
+        if (cur !== s) return;
+        const list = CS.textSubtitles(all);
+        if (!list.length) return;
         s.subtitles = list;
-        subsBtn.classList.remove("hidden");
-        // Day 28: a pick is kept for its show only (never carried to another title); else the server's rule.
-        const kept = (s.tracks && s.tracks.subtitle) || (s.audioKey ? lsGet(s.audioKey + ":subs", "") : "");
-        const match = kept ? CS.rememberedSubtitle(list, kept)
-          : CS.autoSubtitle(list, (s.info.audio[s.audio] || {}).language, s.info.language);
-        if (match) selectSub(match, false);
+        hide(subsBtn, false);
+        autoSubs();
       }).catch(() => {});
     }
-    function selectSub(track, remember) {
-      if (!s) return;
-      const cur = s;
-      s.sub = track;
-      s.cues = [];
-      subsEl.textContent = "";
-      if (remember) {
-        const kept = track ? JSON.stringify({ language: track.language || track.id, forced: !!track.forced }) : "off";
-        if (s.audioKey) lsSet(s.audioKey + ":subs", kept);
-        keepTracks(cur, { subtitle: track ? { id: track.id, language: track.language || "", forced: !!track.forced } : kept });
+    function saveSubtitle(pick) {
+      const t = s.sub;
+      s.manual = true;
+      if (pick) {
+        s.subsOff = !t;
+        s.showPick = t ? JSON.stringify({ language: t.language || t.id, forced: !!t.forced }) : "off";
+        autoSubs();
       }
-      if (!track) return;
-      fetch("/api/media/" + cur.media.id + "/subtitles/" + track.id + ".vtt", { credentials: "same-origin" })
-        .then((r) => { if (!r.ok) throw new Error(r.status); return r.text(); })
-        .then((text) => { if (cur === s && s.sub === track) s.cues = CS.parseVtt(text); })
-        .catch(() => { if (cur === s) { s.sub = null; toast("Those subtitles couldn’t be loaded.", true); } });
+      keepTracks({ subtitle: t ? { id: t.id, language: t.language || "", forced: !!t.forced, shift: s.subShift } : "off" });
+    }
+    function selectSub(t, remember = true) {
+      if (!s) return;
+      const cur = s, request = ++s.subSeq, saved = s.tracks.subtitle;
+      // The first pick may precede automatic selection.
+      if (t !== s.sub) s.subShift = request === 1 && saved && t && saved.id === t.id && +saved.shift || 0;
+      s.sub = t;
+      s.cues = [];
+      drawSubs();
+      if (remember) saveSubtitle(true);
+      if (!t) return;
+      const current = () => cur === s && request === s.subSeq;
+      fetch("/api/media/" + cur.media.id + "/subtitles/" + t.id + ".vtt", { credentials: "same-origin" })
+        .then(r => r.ok ? r.text() : Promise.reject(r))
+        .then((text) => { if (current()) { s.cues = CS.parseVtt(text); drawSubs(); } })
+        .catch(() => {
+          if (!current()) return;
+          s.sub = null;
+          drawSubs();
+          toast("Those subtitles couldn’t be loaded.", true);
+        });
     }
 
     // ----- next episode
@@ -3441,80 +3947,257 @@
       return CS.episodeText(n.display && n.display.subtitle) || CS.episodeShort(n); // the heading's own form (day 9 follow-up; day 14: "S1 E3")
     }
     function hideUpnext() {
-      upnext.classList.add("hidden");
+      hide(upnext);
       el.classList.remove("upnext-on");
     }
-    function showUpnext() {
-      s.upnextShown = true;
-      const go = f(h("div", { class: "btn primary" }, h("div", { class: "fill" }), h("span", { text: "Next episode" })), playNext);
-      const credits = f(h("div", { class: "btn" }, h("span", { text: "Watch credits" })), () => {
-        s.upnextDismissed = true;
+    // `auto`: played on with no key pressed (the countdown, the end), counted for the Get & play cap (day 41).
+    function playNext(auto, picked) {
+      // A manual Episodes selection resumes like a title-page open. Next still starts at zero.
+      const next = picked || (s && s.next);
+      if (!s || !next) return;
+      const group = next.display ? next.group : s.group; // the server's (day 8): its own show's
+      save(true);
+      P.open({ media: next.file.media, group, display: next.display, startAt: picked ? null : 0, audio: s.audioWant, episode: true, subsOff: s.subsOff,
+        unattended: auto ? s.unattended : 0 });
+    }
+
+    // ----- day 41: the real next episode isn't here (apps/tv-web/README.md "Day 41: a missing next episode")
+    // /display's `next` is the next file on the NAS, which skips missing episodes: S2 E3 played on into S2 E7 with no
+    // word. CS.nextOrGap keeps `next` for the real next episode only; else `gap` names it, and the card offers its
+    // Get & play and, as a button only, the later episode on the NAS. A Get & play with no key pressed counts as one
+    // more episode played on: after two full episodes without input the TV asks (nobody may be watching; each one downloads).
+    function readNext(cur, d) {
+      const ng = CS.nextOrGap(d, cur.media.id, lib.byMedia);
+      if (!ng.next && !ng.gap && !CS.nextSaid(d)) return; // an older server's silence: the library's guess stays
+      // Review: the skip's own episode is in the key (a refresh that moved it from E5 to E7 redraws the card), and an
+      // unchanged gap keeps its object, so a running Get & play countdown (showGap's `s.gap !== g`) isn't stopped.
+      const key = (x) => (x.next ? "n" + x.next.file.media.id : x.gap ? "g" + x.gap.state + x.gap.season + "." + x.gap.episode
+        + (x.gap.skip ? "s" + x.gap.skip.file.media.id : "") : "");
+      const changed = key(cur) !== key(ng);
+      if (!changed && cur.gap && ng.gap) ng.gap = Object.assign(cur.gap, ng.gap);
+      cur.next = ng.next;
+      cur.gap = ng.gap;
+      hide(nextBtn, !ng.next && !ng.gap);
+      if (!changed) return;
+      if (!upnext.classList.contains("hidden")) {
+        const had = upnext.contains(nav.current);
+        hideUpnext();
+        cur.upnextShown = false; // shown again, with the news, when due (onTime)
+        if (had) focus(playBtn);
+      }
+      if (!endEl.classList.contains("hidden")) endCard();
+    }
+    function askNext(cur) {
+      cur.nextAskedAt = Date.now();
+      api("/api/media/" + cur.media.id + "/display").then(d => {
+        if (cur !== s || !d) return;
+        s.shown = d;
+        if (d.kind === "series") {
+          s.episode = true;
+          if (d.episode != null && d.title_id) hide(episodesBtn, false);
+          if (!s.openDisplay.subtitle && d.subtitle) subEl.textContent = CS.episodeText(d.subtitle);
+        }
+        if (d.title_id && s.audioKey === undefined) { s.audioKey = audioShowKey(d); autoSubs(); }
+        if (ratedOf(d)) { s.rated = ratedOf(d); if (s.started) ratingDue(); }
+        readNext(cur, d);
+      }).catch(() => {});
+    }
+    function gapHead(g) { return CS.episodeShort(g) + (g.title ? " · " + g.title : ""); }
+    function canAdvance() {
+      return (s.next || (s.gap && s.gap.fetch && lsGet("rights:" + username))) && !asking();
+    }
+    function advance() { if (s.next) playNext(true); else getGap(true); }
+    function nextPressed() {
+      if (!s) return;
+      if (s.next) playNext();
+      else if (s.gap && upnext.classList.contains("hidden")) showUpnext(true);
+    }
+    // Use the same choices at the credits and at the actual end.
+    function nextCard(box, label, ...actions) {
+      const g = s.next ? null : s.gap, end = box === endEl;
+      const go = s.next || (g && g.fetch) ? f(div("btn primary", end ? !g && icon("skip-next") : div("fill"),
+        span(null, g ? "Get & play " + CS.episodeShort(g) : "Next episode")), () => g ? getGap(false) : playNext()) : null;
+      const skip = g && g.skip ? f(div("btn", span(null, "Skip to " + CS.episodeShort(g.skip))), skipGap) : null;
+      const name = g ? gapHead(g) : s.next ? nextLabel() : "";
+      fill(box, div("label", s.ask ? "Still watching?" : label), h("h3", null, name ? (end ? "Next: " : "") + name : titleEl.textContent),
+        g && h("p", "words", CS.gapWords(g)), div({ class: "t-actions", "data-group": "" }, go, skip, ...actions));
+      hide(box, false);
+      return go;
+    }
+    // `early`: the viewer's Next before the end; its dismissal leaves the end's own card due.
+    function showUpnext(early) {
+      const cur = s, g = s.next ? null : s.gap;
+      if (!early) s.upnextShown = true;
+      s.upnextEarly = !!early;
+      const stay = f(div("btn", span(null, early ? "Keep watching" : "Watch credits")), () => {
+        if (!early) s.upnextDismissed = true;
         hideUpnext();
         focus(playBtn);
       });
-      fill(upnext, h("div", { class: "label", text: "Up next" }), h("h3", { text: nextLabel() }), h("div", { class: "t-actions", "data-group": "" }, go, credits));
-      upnext.classList.remove("hidden");
-      el.classList.add("upnext-on"); // day 39: tv.css lifts the card over the controls and hides their Next episode
-      focus(go);
-      const fillEl = go.querySelector(".fill");
-      const started = Date.now();
-      const cur = s;
+      const auto = !early && canAdvance();
+      const get = nextCard(upnext, "Up next", stay);
+      el.classList.add("upnext-on");
+      if (!menuOpen()) focus(get || stay);
+      if (!get || !auto) return; // the countdown only for a Get & play this account has said yes to
+      const fillEl = get.querySelector(".fill"), started = Date.now();
       const tickUp = () => {
-        if (cur !== s || upnext.classList.contains("hidden")) return;
+        if (cur !== s || upnext.classList.contains("hidden") || (g && s.gap !== g)) return;
         const p = Math.min(1, (Date.now() - started) / 10000);
         fillEl.style.width = (100 * p) + "%";
-        if (p >= 1) playNext();
+        if (p >= 1) advance();
         else setTimeout(tickUp, 100);
       };
       tickUp();
     }
-    function playNext() {
-      if (!s || !s.next) return;
-      const next = s.next, group = next.display ? next.group : s.group; // the server's (day 8): its own show's
+    function skipGap() {
+      if (!s || !s.gap || !s.gap.skip) return;
+      s.next = s.gap.skip;
+      playNext();
+    }
+    // Get & play of the missing episode on the show's own page (its wait, words and Cancel; day 27), as its episode
+    // row's Get & play does: the page under the player when it is the show's, else in the player's place.
+    function getGap(auto, g = s && s.gap) {
+      if (!s || !g || !g.fetch) return;
+      const group = lib.byTitle[g.titleId] || s.group, subsOff = s.subsOff;
+      const unattended = auto ? s.unattended : 0;
       save(true);
-      P.open({ media: next.file.media, group, display: next.display, startAt: 0, audio: s.audioWant, episode: true });
+      const under = stack[stack.length - 2];
+      const e = under && under.name === "title" && under.params.entry;
+      if (e && ((e.title && e.title.id === g.titleId) || sameItem(e.lib, group)) && currentScreen() === screens.player) P.close();
+      else {
+        teardown(true);
+        P.active = false;
+        const entry = group ? entryFromLib(group) : { title: null, lib: null, name: g.show };
+        show("title", { entry }, { replace: true });
+      }
+      const page = screens.title, t = page.entry && page.entry.title;
+      // A library title may not say its kind; Get & play asks /releases/series/<id> (CS.getPlayRun).
+      page.entry.title = Object.assign({}, t || {}, { id: g.titleId, kind: "series", title: (t && t.title) || g.show });
+      getPlay(page, { season: g.season, episode: g.episode }, { unattended, subsOff });
     }
 
     // ----- progress (server first, local checkpoint while a write is pending)
-    function writeCheckpoint(force) {
+    function writeCheckpoint(force, exiting) {
       const end = total();
-      if (!s || !s.positionReady || !end || (!force && Date.now() - s.checkpointAt < 1000)) return;
+      if (!s || s.generation !== sessionGeneration || !s.positionReady || !end || (!force && Date.now() - s.checkpointAt < 1000)) return;
       // Day 12 (U12-1): never 0:00 over the point this load started from unless the viewer went there (seekTo). A
       // ready position at the element's 0:00 is one it hasn't reached yet (a recovery, a detach), not the viewer's.
       // Day 18 (item 3): once the Up next card is due, the episode's end (CS.watchPoint), as the web player's at the credits.
-      const at = CS.watchPoint(now(), end, !!s.next, s.creditsAt); // day 19: at the server's credits when it has them
+      const at = CS.watchPoint(now(), end, !!(s.next || s.gap), s.creditsAt); // day 19: at the server's credits when it has them
       if (at < 1 && s.loadStart >= 1 && !s.seeked) return;
       s.checkpointAt = Date.now();
-      s.pending = { position: at, duration: end, updated_at: (Date.now() + s.clockOffset) / 1000 };
-      lsSet("resume:" + username + ":" + s.media.id, JSON.stringify(s.pending));
-    }
-    function flush(cur) {
-      if (cur.inFlight || !cur.pending) return Promise.resolve();
-      const snap = cur.pending;
-      cur.pending = null;
-      const key = "resume:" + username + ":" + cur.media.id;
-      // Back used to send one point up to three times (day 5, TV harness): the close's save, the pause it causes,
-      // and a save already in flight. A point the server already has (within 0.5 s) isn't sent again; a failed
-      // one is, since `sent` moves only on success.
-      const last = cur.sent;
-      if (last && Math.abs(last.position - snap.position) < 0.5 && last.duration === snap.duration) {
-        if (lsGet(key, "") === JSON.stringify(snap)) lsSet(key, null);
-        return Promise.resolve();
+      // Keep the original stamp when joining an uninterrupted pause. A return
+      // to that position after a different PUT is a new observation.
+      const previous = s.inFlight || s.sent;
+      if (previous && previous.position === at && previous.duration === end) s.pending = previous;
+      else {
+        s.lastStamp = Math.max((s.lastStamp || 0) + 0.001, (s.checkpointAt + s.clockOffset) / 1000);
+        s.pending = { position: at, duration: end, updated_at: s.lastStamp };
+        if (s.deviceTime) s.pending.deviceTime = true;
       }
-      cur.inFlight = true;
-      cur.savedAt = Date.now();
-      return api("/api/playback/" + cur.media.id, { method: "PUT", json: { position: snap.position, duration: snap.duration, observed_at: snap.updated_at } })
-        .then(() => { cur.sent = snap; if (lsGet(key, "") === JSON.stringify(snap)) lsSet(key, null); }, () => { if (!cur.pending) cur.pending = snap; })
-        .then(() => {
-          cur.inFlight = false;
-          if (cur.flushAfter) { cur.flushAfter = false; return flush(cur); }
-          return undefined;
-        });
+      s.last = s.pending; // day 41: P.left's point
+      const key = s.key, raw = JSON.stringify(s.pending);
+      s.stored = lsSet(key, raw);
+      if (!s.stored || !exiting) return;
+      clearExitSave();
+      // Keep only the data needed for a reconnect, not the closed player's tracks or HLS.
+      // A held pause and a reconnect must drain one exit point. The closed player never owns a
+      // second copy to replay after the exit was already accepted, replaced or retired.
+      s.exit = exitSave = { key, raw, generation: s.generation, media: s.media,
+        pending: s.pending, sent: s.sent, waiting: s.inFlight === s.pending, owed: true };
+      s.pending = null;
+      exitSave.timer = setTimeout(() => {
+        if (!exitPending() || s || (toastEl && toastEl.classList.contains("show"))) return;
+        toast("Saved on this device");
+        exitSave.toast = toastTimer;
+      }, 800);
     }
-    function save(force) {
+    window.addEventListener("online", () => {
+      if (!exitPending() || exitSave.waiting) return;
+      if (exitSave.inFlight) exitSave.flushAfter = true;
+      else flush(exitSave, true);
+    });
+    function confirmed(key, snap) {
+      const raw = JSON.stringify(snap);
+      if (exitSave && key === exitSave.key && raw === exitSave.raw) clearExitSave();
+      if (lsGet(key, "") === raw) lsSet(key, null);
+    }
+    function flush(cur, deferred) {
+      // The player owes one forced send even if a new title dismissed its notice.
+      // A reconnect may already have taken that send while an older pause was pending.
+      if (cur.exit) {
+        if (!cur.exit.owed) return;
+        cur.exit.waiting = false;
+        cur.exit.sent = cur.sent;
+        cur = cur.exit;
+      }
+      const snap = cur.pending, key = cur.key;
+      // Every account change advances the generation, even a return to the same viewer.
+      const owns = () => cur.generation === sessionGeneration;
+      const current = () => {
+        if (!owns()) return false;
+        if (cur.raw) return cur === exitSave ? exitPending() : cur.owed && lsGet(key, "") === cur.raw;
+        // Back without storage and Next may still owe one send after teardown.
+        return (cur === s || deferred) && (!cur.stored || lsGet(key, "") === JSON.stringify(snap));
+      };
+      if (cur.inFlight || !snap || !current()) return;
+      cur.pending = null;
+      if (cur.sent === snap) {
+        cur.owed = false;
+        return confirmed(key, snap);
+      }
+      cur.inFlight = snap;
+      cur.savedAt = Date.now();
+      const path = "/api/playback/" + cur.media.id;
+      CS.task(function* () {
+        let at = snap.updated_at, uncalibrated = snap.deviceTime;
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if ((deferred || attempt) && uncalibrated) {
+              const point = yield api(path);
+              if (!point.server_time || !current() || cur.pending) throw new Error();
+              at += point.server_time - Date.now() / 1000;
+              uncalibrated = false;
+            }
+            // Neither a clock read nor a token refresh acknowledges the point.
+            // The exception for a closed player covers only its first forced PUT.
+            deferred = false;
+            cur.owed = false;
+            cur.sent = null;
+            const credential = me;
+            try {
+              yield api(path, { method: "PUT", json: { position: snap.position, duration: snap.duration, observed_at: at } });
+              if (owns()) {
+                cur.sent = snap;
+                confirmed(key, snap);
+              }
+              return;
+            } catch (e) {
+              if (e.status !== 403 || e.message !== "Missing or invalid CSRF token") throw e;
+              if (attempt) throw new Error();
+              // Progress can advance while the session read waits. refreshToken installs
+              // a fresh credential on its own, unless another response already won. Every
+              // generation change replaces me, so credential === me also means this save
+              // still owns the session; current() rechecks it after the read.
+              if (credential === me) yield* refreshToken();
+              if (credential.csrf_token === me.csrf_token || !current() || cur.pending) throw new Error();
+            }
+          }
+        } catch (e) {
+          if (owns()) {
+            if ([403, 404, 422].includes(e.status)) confirmed(key, snap);
+            else if (!cur.pending && (cur === s || cur === exitSave || cur.owed)) cur.pending = snap;
+          }
+        } finally {
+          cur.inFlight = false;
+          if (cur.flushAfter) { cur.flushAfter = false; flush(cur, true); }
+        }
+      });
+    }
+    function save(force, exiting) {
       if (!s) return;
       const cur = s;
-      writeCheckpoint(force);
+      writeCheckpoint(force, exiting);
       if (cur.inFlight) { cur.flushAfter = cur.flushAfter || force; return; }
       if (!force && Date.now() - cur.savedAt < 15000) return;
       flush(cur);
@@ -3524,12 +4207,14 @@
     screens.player.onKey = function (action, e) {
       if (!s) return action !== "back";
       P.repeat = keys.repeat; // day 24: also a repeat whose `repeat` is false (CS.PressGate)
+      present();
+
       if (menuOpen()) {
-        if (action === "back" || action === "left") { closeMenu(); return true; }
+        if (action === "back" || (action === "left" && !(nav.current && nav.current._move))) { closeMenu(); return true; }
         return false; // up/down/ok inside the menu
       }
       if (!upnext.classList.contains("hidden") && upnext.contains(nav.current)) {
-        if (action === "back") { s.upnextDismissed = true; hideUpnext(); focus(playBtn); return true; }
+        if (action === "back") { if (!s.upnextEarly) s.upnextDismissed = true; hideUpnext(); focus(playBtn); return true; }
         if (action === "left" || action === "right" || action === "ok") return false;
       }
       if (!endEl.classList.contains("hidden") && endEl.contains(nav.current)) { // day 12: the end card's buttons
@@ -3539,35 +4224,29 @@
         case "play": playIt(); peek(); return true;
         case "pause": pauseIt(); return true;
         case "playpause": togglePlay(); return true;
-        case "stop": P.close(); return true;
-        case "ff": acc.nudge(1, now(), total(), P.repeat); return true;
-        case "rw": acc.nudge(-1, now(), total(), P.repeat); return true;
-        case "next": if (s.next) playNext(); return true;
-        case "back": P.close(); return true;
-        case "left": case "right":
-          if (!osdOn()) { acc.nudge(action === "left" ? -1 : 1, now(), total(), P.repeat); return true; }
-          armOsd();
-          return false;
-        case "up": case "down":
-          if (!osdOn()) { showOsd(action === "down" ? playBtn : scrub); return true; }
-          armOsd();
-          return false;
-        case "ok":
-          if (!osdOn()) { togglePlay(); showOsd(scrub); return true; }
-          armOsd();
-          return false;
+        case "stop": case "back": P.close(); return true;
+        case "ff": case "rw": acc.nudge(action === "ff" ? 1 : -1, now(), total(), P.repeat); return true;
+        case "next": nextPressed(); return true;
+        case "left": case "right": case "up": case "down": case "ok":
+          if (osdOn()) { armOsd(); return false; }
+          if (action === "ok") { togglePlay(); showOsd(scrub); }
+          else if (action === "up" || action === "down") showOsd(action === "down" ? playBtn : scrub);
+          else acc.nudge(action === "left" ? -1 : 1, now(), total(), P.repeat);
+          return true;
         case "info": if (osdOn()) hideOsd(); else showOsd(); return true;
         default: return false;
       }
     };
+    // Static Play (clearstream-nas/docs/SCREENS-CLIENT.md): this player, for /static/screens-listen.js.
+    P.now = () => s && { s, media: s.media.id, now, paused: video.paused, pauseIt, playIt, seekTo };
     return P;
   })();
 
   // ---------- settings ----------
   screen("settings", {
     show() {
-      const page = h("div", { class: "grid-page settings-page" }, h("h1", { text: "Settings" }), this.body = h("div", { class: "settings-list" }));
-      const viewport = h("div", { class: "grid-viewport" }, page);
+      const page = div("grid-page settings-page", h("h1", null, "Settings"), this.body = div("settings-list"));
+      const viewport = div("grid-viewport", page);
       makePage(viewport, page, 160);
       fill(this.el, topbar("settings"), viewport);
       focus(focusTab(this.el, "settings"));
@@ -3578,66 +4257,69 @@
       const self = this;
       CS.task(function* () {
         yield setupCache().catch(() => null);
-        const keep = nav.current && self.body.contains(nav.current) ? focusables(self.body).indexOf(nav.current) : -1;
+        const keep = focusables(self.body).indexOf(nav.current);
         const used = cache.store ? cache.store.usage() : 0;
         const films = cache.store ? Object.keys(cache.store.index).length : 0;
         const choice = lsGet("budget", "auto");
-        const choices = h("div", { class: "choices", "data-group": "" });
-        [["auto", "Automatic"], ["0.5", "0.5 GB"], ["1", "1 GB"], ["2", "2 GB"], ["4", "4 GB"], ["8", "8 GB"]].forEach((c) => {
-          choices.appendChild(f(h("div", { class: "chip" + (choice === c[0] ? " current" : "") }, c[1]), () => {
-            lsSet("budget", c[0]);
+        const choices = div({ class: "choices", "data-group": "" });
+        ["auto", "0.5", "1", "2", "4", "8"].forEach(c => {
+          add(choices, f(div(choice === c ? "chip current" : "chip", c === "auto" ? "Automatic" : c + " GB"), () => {
+            lsSet("budget", c);
             cache.budget = 0;
             self.paint();
           }));
         });
-        let last = null;
-        try { last = JSON.parse(lsGet("lastStart", "null")); } catch (e) { last = null; }
+        const last = lsJson("lastStart");
         const greedy = greedyOn();
         fill(self.body,
-          h("h2", { text: "Account" }),
+          h("h2", null, "Account"),
           // Day 21 (U21-6): the person in words; the NAS's address is in About (it read "127.0.0.1:20289" here). Day 30:
           // with their picture.
-          h("div", { class: "setting static" }, username && avatar(username), "Signed in as " + (CS.personName(username) || "…")),
+          div("setting static", username && avatar(username), "Signed in as " + (CS.personName(username) || "…")),
           // Day 20: Who's watching? from here too (someone else sits down before the TV asks by itself).
-          f(h("div", { class: "setting" }, icon("user"), " Switch person", h("span", { class: "sub", text: "Who’s watching?" })), () => askWho()),
-          f(h("div", { class: "setting" }, icon("logout"), " Sign out", h("span", { class: "sub", text: "Takes " + (CS.personName(username) || "you") + " off this TV" })), () => {
+          f(div("setting", icon("user"), " Switch person", span("sub", "Who’s watching?")), () => askWho()),
+          f(div("setting", icon("logout"), " Sign out", span("sub", "Takes " + (CS.personName(username) || "you") + " off this TV")), () => {
             lsSet("cred", null);
             // Day 9 review fixes (apps): the shows this account picked a soundtrack for (audio:<user>:<show>, the
             // day-9 follow-up) said what it watched to whoever signs in next; the web forgets its own at sign-out too.
-            if (username) lsForget("audio:" + username + ":");
+            if (username) lsSome("audio:" + username + ":", k => { localStorage.removeItem(k); });
             lsSet("pic:" + username, null); // day 30: and the picture it kept for them
             // Day 20: the session ends, so the list drops this person; anyone else on this TV is asked for.
             api("/api/auth/logout", { method: "POST", noAuthRedirect: true }).catch(() => {}).then(() => {
               forgetPerson();
-              csrf = "";
-              username = "";
               forgetAccount();
               who.chose(null);
               return askWho();
             }).then((asked) => { if (!asked) show("signin", {}, { reset: true }); });
           }),
           // Day 21 (U21-6): plain words; "greedy cache" was the team's name for it.
-          h("h2", { text: "Video saved on this TV" }),
-          f(h("div", { class: "setting" }, "Download ahead while watching", h("span", { class: "sub", text: greedy ? "On" : "Off" })), () => {
+          h("h2", null, "Video saved on this TV"),
+          f(div("setting", "Download ahead while watching", span("sub", greedy ? "On" : "Off")), () => {
             lsSet("greedy", greedy ? "off" : "on");
             self.paint();
           }),
-          h("div", { class: "setting static" }, "Space for downloaded video", h("span", { class: "sub", text: CS.fmtBytes(cache.budget) + (choice === "auto" ? " (automatic)" : "") })),
+          div("setting static", "Space for downloaded video", span("sub", CS.fmtBytes(cache.budget) + (choice === "auto" ? " (automatic)" : ""))),
           choices,
-          h("div", { class: "setting static" }, "On this TV now", h("span", { class: "sub", text: CS.fmtBytes(used) + " in " + films + (films === 1 ? " film" : " films") })),
-          f(h("div", { class: "setting" }, icon("trash"), " Clear downloaded video"), () => {
+          div("setting static", "On this TV now", span("sub", CS.fmtBytes(used) + " in " + films + (films === 1 ? " film" : " films"))),
+          f(div("setting", icon("trash"), " Clear downloaded video"), () => {
             if (!cache.store) return;
             cache.store.clear().then(() => { toast("Downloaded video cleared."); self.paint(); });
           }),
-          h("h2", { text: "Playback" }),
-          f(h("div", { class: "setting" }, "Player", h("span", { class: "sub", text: lsGet("engine", "auto") === "native" ? "TV’s own player" : "Clearstream" })), () => { // day 28: not the library's name
+          h("h2", null, "Playback"),
+          f(div("setting", "Player", span("sub", lsGet("engine", "auto") === "native" ? "TV’s own player" : "Static")), () => { // day 28: not the library's name
             lsSet("engine", lsGet("engine", "auto") === "native" ? "auto" : "native");
             self.paint();
           }),
-          h("div", { class: "setting static" }, "Last start", h("span", { class: "sub", text: last ? (last.pressToPicture / 1000).toFixed(2) + " s from Play to picture · " + last.engine : "—" })),
-          h("h2", { text: "About" }),
-          h("div", { class: "setting static" }, "Clearstream TV " + VERSION, h("span", { class: "sub", text: platform + " · " + (navigator.userAgent.match(/Chrome\/[\d.]+/) || [""])[0] })),
-          h("div", { class: "setting static" }, "Your NAS", h("span", { class: "sub", text: location.host })));
+          // Day 38: the shell's player where this TV has one (planeCaps); its own rule decides unless chosen here.
+          planeCaps && planeCaps.hw > 0 ? f(div("setting", "Android player", span("sub", planeOn() ? "On" : "Off")), () => {
+            const rule = CS.planeWanted(planeCaps, "auto");
+            lsSet("plane", planeOn() === rule ? (rule ? "off" : "on") : "auto");
+            self.paint();
+          }) : null,
+          div("setting static", "Last start", span("sub", last ? (last.pressToPicture / 1000).toFixed(2) + " s from Play to picture · " + last.engine : "—")),
+          h("h2", null, "About"),
+          div("setting static", "Static " + VERSION, span("sub", platform + " · " + (navigator.userAgent.match(/Chrome\/[\d.]+/) || [""])[0])),
+          div("setting static", "Your NAS", span("sub", location.host)));
         if (keep >= 0) focus(focusables(self.body)[keep]);
       }).catch((e) => toast(e.message, true));
     },
@@ -3649,26 +4331,21 @@
   // use); the slides are the server's, per account. The first key wakes the TV on Home as it was and is not used for
   // anything else; OK opens the slide's title page, where Play or Resume is the focused button. A TV left past
   // CS.WHO_IDLE_MS then asks Who's watching? at the wake, as it would at any first key.
-  const idle = (function () {
+  // Home is what shows, nothing over it, Who's watching neither asking nor due: the idle screen and Static Play's open.
+  function home() {
+    const top = stack[stack.length - 1];
+    return !!username && !!top && top.name === "home" && !modal && !player.active && !who.asking && !who.due() && !document.hidden;
+  }
+  (function () {
     const IDLE_MS = 45000;
     let last = Date.now(), running = false, timer = 0, assets = null;
     function use() { last = Date.now(); }
     ["keydown", "mousemove", "mousedown", "wheel"].forEach((type) => document.addEventListener(type, use, true));
-    function may() {
-      const top = stack[stack.length - 1];
-      return !!username && !running && !!top && top.name === "home" && !modal && !player.active && !who.asking &&
-        !who.due() && !document.hidden;
-    }
+    function may() { return !running && home(); }
     function load() {
       if (assets) return assets;
-      assets = new Promise((resolve, reject) => {
-        const css = h("link", { rel: "stylesheet", href: "/static/idle.css" });
-        const js = h("script", { src: "/static/idle.js" });
-        js.onload = () => resolve(window.ClearstreamIdle);
-        js.onerror = () => { assets = null; reject(new Error("idle.js")); };
-        document.head.appendChild(css);
-        document.head.appendChild(js);
-      });
+      assets = new Promise((resolve, reject) => add(document.head, [h("link", { rel: "stylesheet", href: "/static/idle.css" }),
+        h("script", { src: "/static/idle.js", on: { load: () => resolve(window.ClearstreamIdle), error: () => { assets = null; reject(new Error("idle.js")); } } })]));
       return assets;
     }
     function arm(ms) { clearTimeout(timer); timer = setTimeout(tick, Math.max(1000, ms)); }
@@ -3689,8 +4366,11 @@
       }).catch(() => null).then(() => { if (!running) arm(IDLE_MS); });
     }
     arm(IDLE_MS);
-    return { tick };
+    // Static Play (clearstream-nas/docs/SCREENS-CLIENT.md): another screen of this person opens a film here, on Home
+    // (the idle screen ends), or pauses, resumes or moves the one playing; /static/screens-listen.js listens.
+    window.ClearstreamTv.screens = { api, player: player.now, idle: home, gen: () => sessionGeneration, open: player.open };
   })();
+
 
   // ---------- boot ----------
   function bootMessage(text) {
@@ -3705,7 +4385,7 @@
         session = yield api("/api/auth/session", { noAuthRedirect: true });
         break;
       } catch (e) {
-        bootMessage("Can’t reach the Clearstream server at " + location.host + ". Trying again…");
+        bootMessage("Can’t reach the Static server at " + location.host + ". Trying again…");
         yield CS.delay(Math.min(10000, 1000 * (attempt + 1)));
       }
     }
@@ -3722,7 +4402,7 @@
     }
     if (yield askWho()) return;
     if (session.setup_required) {
-      bootMessage("Finish setting up Clearstream in a web browser first, then come back.");
+      bootMessage("Finish setting up Static in a web browser first, then come back.");
       return;
     }
     const cred = remembered();

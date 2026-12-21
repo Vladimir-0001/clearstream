@@ -107,6 +107,7 @@ function device(storage = {}) {
   const off = new Proxy({}, { get() { throw new Error('storage off'); }, set() { throw new Error('storage off'); } });
   // day 30: setIdentity puts the account's subtitle look on <html data-sub>
   const ctx = vm.createContext({ h, $, $$: () => [], icon: (n) => h('svg', { class: `icon-${n}` }), state: {}, JSON, document: { documentElement: { dataset: {} } },
+    sessionGeneration: 1, pending: new Map(), // day 41 r4: a sign-in of another person starts a session
     api: (url) => { calls.push(url); return Promise.resolve({}); }, closeMenu: () => calls.push('close menu'),
     switchAccount: (name) => calls.push(`switch ${name}`), addAccount: () => calls.push('add'), localStorage: storage === null ? off : storage });
   vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('function avatar(', '\n}\n')}
@@ -193,8 +194,8 @@ test('S. the Options Speed row shows its name and current value; accessible and 
 });
 
 test('G. sign-in says "Sign in" under the wordmark; linking a TV keeps its own heading', () => {
-  assert.match(html, /<h1 id="login-heading">Sign in<\/h1>/, 'before: "Sign in to Clearstream" under the CLEARSTREAM wordmark');
-  assert.match(html, /<svg class="auth-wordmark" role="img" aria-label="Clearstream">/, 'the wordmark still names the app');
+  assert.match(html, /<h1 id="login-heading">Sign in<\/h1>/, 'before: "Sign in to Static" under the wordmark');
+  assert.match(html, /<svg class="auth-wordmark" role="img" aria-label="Static">/, 'the wordmark still names the app');
   const line = source.split('\n').find((l) => l.includes('$("#login-heading").textContent ='));
   assert.ok(line, 'showAuth sets the heading');
   const ctx = vm.createContext({ location: { hash: '' }, out: null });
@@ -208,7 +209,7 @@ function wideCard(item, resume) {
   const ctx = vm.createContext({ h, icon: (name) => h('svg', { class: `icon-${name}` }), artAttrs: (src) => ({ src }),
     episodeText: (s) => s, fmtBytes: (n) => `${n} B`, openPlayer() {}, attachCardPreview() {} });
   vm.runInContext(`${between('function hueFor(', '\n}\n')}${between('const TYPE_ICON = {', '};\n')}
-    ${between('const WIDE_CARD_SIZES = ', ';\n')}${between('function posterEl(', '\n}\n')}${between('function libraryCard(', '\n}\n')}
+    ${between('const WIDE_CARD_SIZES = ', ';\n')}${between('function posterEl(', '\n}\n')}${between('function libraryCard(', '// Hiding keeps the resume point')}
     this.libraryCard = libraryCard;`, ctx);
   return ctx.libraryCard(item, resume);
 }

@@ -171,16 +171,32 @@ async def index_library(state: Any) -> int:
 
 async def credits_library(state: Any) -> int:
     """Detect the closing credits of library episodes ahead of Play. Stops while someone watches (it reads the
-    last minutes of each file). Returns how many episodes were looked at."""
+    last minutes of each file). Returns how many episodes were looked at.
+
+    Never an episode still downloading (docs/CREDITS.md "Unfinished downloads in the background pass"): its tail is
+    not written yet, and "no credits" kept under its indexed stamp was answered after it finished. While
+    qBittorrent doesn't answer, nothing on the downloads drive is looked at (unlike ``probe_library``, which then
+    probes everything): any of it may be downloading."""
     from app import credits, health, transcode
     from app.routers.library import file_identity
     from app.routers.media import _resolve
+    from app.watch import finished_files, unfinished_local
 
-    rows = await asyncio.to_thread(_video_rows, state, "id, rel_path, kind, mime, size, mtime")
+    rows = await asyncio.to_thread(_video_rows, state, "id, root_index, rel_path, kind, mime, size, mtime")
+    torrents: list[dict[str, Any]] | None = None
+    with contextlib.suppress(Exception):
+        torrents = await state.qbit.torrents()
+    finished: set[str] = set()
+    if torrents:
+        with contextlib.suppress(Exception):  # unknown: a pack's finished episode waits for the next pass
+            finished = await finished_files(state, torrents, {r["rel_path"] for r in rows if r["root_index"] == 0})
     done = 0
     for row in rows:
         if int(row["size"]) <= 0 or file_identity(row)[0] != "series":
             continue
+        if row["root_index"] == 0 and (
+                torrents is None or unfinished_local(row, torrents, state.settings.qbit_save_path, finished)):
+            continue  # downloading, or can't tell: the next pass, or the player's own ask once it has finished
         stamp = (int(row["size"]), float(row["mtime"]))
         with contextlib.suppress(Exception):
             path, _ = await asyncio.to_thread(_resolve, state, int(row["id"]))

@@ -46,18 +46,20 @@ def test_a_cold_tmdb_logo_falls_back_to_the_500_px_rendition() -> None:
 
 def test_the_route_redirects_a_cold_logo_to_the_small_rendition_and_a_cold_backdrop_to_itself(
         authed: TestClient, upstream: Upstream, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The browser is sent to a 33 KB picture, not a 133 KB (up to 1.7 MB) one, while the WebP is made behind it."""
+    """The browser gets a 33 KB picture, not a 133 KB (up to 1.7 MB) one, while the WebP is made behind it. Day 38:
+    streamed through the NAS, never a redirect to TMDB."""
     async def never_made(self: artwork.ArtCache, *_args: Any, **_kwargs: Any) -> None:
         raise artwork.ArtUnavailable("not made in this test")
 
     monkeypatch.setattr(artwork.ArtCache, "_render", never_made)
     upstream.routes["image.tmdb.org/t/p/original/logo.png"] = lambda r: httpx.Response(200, content=b"\x89PNG\r\n\x1a\n")
+    upstream.routes["image.tmdb.org/t/p/w500/logo.png"] = lambda r: httpx.Response(200, content=b"\x89PNG\r\n\x1a\nsmall")
     upstream.routes["image.tmdb.org/t/p/w1280/bd.jpg"] = lambda r: httpx.Response(200, content=b"\xff\xd8\xff")
     logo = authed.get("/api/entertainment/art", params={"u": LOGO, "w": 800}, follow_redirects=False)
-    assert logo.status_code == 307 and logo.headers["location"] == f"{IMG}w500/logo.png"
-    assert logo.headers["cache-control"] == "no-store"
+    assert logo.status_code == 200 and "location" not in logo.headers and logo.content.endswith(b"small")
+    assert logo.headers["cache-control"] == "no-store" and logo.headers["content-type"] == "image/png"
     back = authed.get("/api/entertainment/art", params={"u": BACKDROP, "w": 1280}, follow_redirects=False)
-    assert back.status_code == 307 and back.headers["location"] == BACKDROP
+    assert back.status_code == 200 and "location" not in back.headers and back.content == b"\xff\xd8\xff"
 
 
 def hook(monkeypatch: pytest.MonkeyPatch) -> list[list[str | None]]:

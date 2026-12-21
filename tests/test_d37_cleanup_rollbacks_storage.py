@@ -76,12 +76,12 @@ def test_b_production_the_row_names_the_downloads_drive_and_its_free_space() -> 
 def test_b_the_database_disk_when_it_is_the_one_over_its_line() -> None:
     volumes = [_vol("downloads", 1900, 900), _vol("data", 230, 20.0)]
     row = hosthealth._storage(None, volumes, 5 * GB)
-    assert (row["state"], row["words"]) == ("look", "The disk with Clearstream’s database is getting full: 20 GB free.")
+    assert (row["state"], row["words"]) == ("look", "The disk with Static’s database is getting full: 20 GB free.")
 
 
 def test_b_almost_full_names_the_drive_too() -> None:
     volumes = [_vol("downloads", 1900, 3.0), _vol("data", 230, 2.5)]
     row = hosthealth._storage(None, volumes, 5 * GB)
     assert row["state"] == "broken"
-    assert row["words"].startswith("The downloads drive (3.0 GB free) and the disk with Clearstream’s database (2.5 GB "
+    assert row["words"].startswith("The downloads drive (3.0 GB free) and the disk with Static’s database (2.5 GB "
                                    "free) are both almost full.")

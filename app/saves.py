@@ -54,6 +54,13 @@ class Point:
     written: threading.Event = field(default_factory=threading.Event)
     error: BaseException | None = None  # set when the write failed for good
     journaled: bool = False  # day 23: in the journal, so a restart before its write doesn't lose it
+    # Day 41 (docs/SECURITY.md "Day 41: a queued save belongs to one account's lifetime"): the account's generation
+    # (users.generation, 0 for the administrator and accounts made before it). A later generation of the name always
+    # stands over an earlier one's point, whatever its time; reads and waits see only their own generation's.
+    generation: int = 0
+
+    def rank(self) -> tuple[int, float]:
+        return (self.generation, self.updated_at)
 
     def wait(self, timeout: float) -> bool:
         """Whether the point was written (or failed for good, ``error``) within ``timeout`` seconds."""
@@ -110,7 +117,7 @@ class Saves:
     def _older(self, key: Key, point: Point) -> bool:
         """(Under ``_cond``.) Whether ``point`` is older than the one waiting for ``key``: then answered at once."""
         newest = self._newest.get(key)
-        if newest is not None and point.updated_at < newest.updated_at:
+        if newest is not None and point.rank() < newest.rank():
             point.written.set()
             return True
         return False
@@ -157,11 +164,21 @@ class Saves:
         try:
             with self._disk:
                 journal.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, JOURNAL_MODE)
+                flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+                fd = os.open(journal, flags, JOURNAL_MODE)
                 try:
                     refused = _private(fd)
                     if refused is None:
-                        os.write(fd, line)
+                        # ENOSPC can leave a prefix even without a restart. Separate it here, under
+                        # _disk, so replay never needs free space to recover the preceding records.
+                        size = os.fstat(fd).st_size
+                        if size and os.pread(fd, 1, size - 1) != b"\n":
+                            line = b"\n" + line
+                        while line:
+                            count = os.write(fd, line)
+                            if not count:
+                                raise OSError("journal write made no progress")
+                            line = line[count:]
                 finally:
                     os.close(fd)
             ok = refused is None
@@ -229,7 +246,7 @@ class Saves:
     def replay(self) -> int:
         """Queue the journal's points again (start-up): the newest per account and file, each written as soon as the
         disk lets it and read back meanwhile (``pending``). How many. A line cut short by a crash is skipped.
-        Day-23 review (NIT-1, NIT-2): such a line is ended, so the next append doesn't join it; and only a plain file
+        Day-23 review (NIT-1, NIT-2): the next append separates a cut line; only a plain file
         of this process's user is read (not a link), narrowed to JOURNAL_MODE.
         Day 24: the ``retired`` journals too (an earlier release's, answered before the deploy that moved it), each
         removed once nothing waits."""
@@ -253,14 +270,14 @@ class Saves:
                 record = json.loads(line)
                 point = self.rebuild(record)
                 key = (str(record["key"][0]), int(record["key"][1]))
-            except (ValueError, TypeError, KeyError, IndexError):
+            except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
                 continue
-            if key not in newest or point.updated_at >= newest[key][1].updated_at:
+            if key not in newest or point.rank() >= newest[key][1].rank():
                 newest[key] = (record, point)
         with self._cond:
             for key, (_record, point) in newest.items():
                 waiting = self._newest.get(key)
-                if waiting is None or point.updated_at > waiting.updated_at:
+                if waiting is None or point.rank() > waiting.rank():
                     point.journaled = True
                     self._enqueue(key, point)
             self._journal_dirty = self._journal_dirty or bool(lines) or bool(self._drop)
@@ -271,9 +288,9 @@ class Saves:
 
     @staticmethod
     def _read_journal(journal: Path) -> bytes:
-        """``replay``'s read: the journal's bytes, with a last line cut short ended. OSError for a file it won't
+        """``replay``'s read: the journal's bytes, even when the disk is full. OSError for a file it won't
         trust (a link, not a plain file, another user's)."""
-        fd = os.open(journal, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
@@ -285,24 +302,30 @@ class Saves:
             chunks = []
             while chunk := os.read(fd, 1 << 20):
                 chunks.append(chunk)
-            data = b"".join(chunks)
-            if data and not data.endswith(b"\n"):
-                os.write(fd, b"\n")
-            return data
+            return b"".join(chunks)
         finally:
             os.close(fd)
 
-    def pending(self, key: Key) -> Point | None:
-        """The newest point for ``key`` not written yet, or None."""
+    def pending_media(self) -> set[int]:
+        """Files whose progress hasn't reached SQLite yet. Keep them out of a cleanup review."""
         with self._cond:
-            return self._newest.get(key)
+            return {mid for _, mid in self._newest}
 
-    def settle(self, key: Key, timeout: float) -> bool:
+    def pending(self, key: Key, generation: int | None = None) -> Point | None:
+        """The newest point for ``key`` not written yet, or None. Day 41: with ``generation``, only that account
+        generation's (another's is a removed account's of the same name: never this one's to read)."""
+        with self._cond:
+            point = self._newest.get(key)
+        return point if point is None or generation is None or point.generation == generation else None
+
+    def settle(self, key: Key, timeout: float, generation: int | None = None) -> bool:
         """Wait up to ``timeout`` seconds until no point for ``key`` is waiting (a change to the same row must follow
-        the save it came after). Whether none is."""
+        the save it came after). Whether none is. Day 41: with ``generation``, only that generation's point counts
+        (an earlier one's write commits nothing for this account: ``_write_point`` checks the generation)."""
         end = time.monotonic() + timeout
         with self._cond:
-            while key in self._newest:
+            while (waiting := self._newest.get(key)) is not None and (
+                    generation is None or waiting.generation == generation):
                 left = end - time.monotonic()
                 if left <= 0:
                     return False

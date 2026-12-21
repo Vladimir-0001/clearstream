@@ -218,9 +218,9 @@ test('the wordmark and icons stay readable (AA) over a white, a yellow and a dar
       await b.evaluate(() => { document.querySelector('.appbar-inner').style.visibility = 'hidden'; });
       const marks = await b.evaluate(() => {
         const box = (e) => { const r = e.getBoundingClientRect(); return { x0: Math.floor(r.left), x1: Math.ceil(r.right), y0: Math.floor(r.top), y1: Math.ceil(r.bottom) }; };
-        const stops = [...document.querySelectorAll('#brand-gradient-h stop')].map((s) => getComputedStyle(s).stopColor);
-        return [{ what: 'wordmark', box: box(document.querySelector('.brand-wordmark')), colours: stops },
-          ...[...document.querySelectorAll('#appbar .search .icon, #appbar .appbar-actions > a[href="#/downloads"] .icon')].filter((e) => e.getBoundingClientRect().width > 0).map((e) => ({ what: 'icon', box: box(e), colours: [getComputedStyle(e).color] }))];
+        const ink = getComputedStyle(document.querySelector('#i-wordmark path')).fill;
+        return [{ what: 'wordmark', box: box(document.querySelector('.brand-wordmark')), colours: [ink] },
+          ...[...document.querySelectorAll('#appbar .search .icon, #appbar .appbar-actions > a[href="#/downloads"] .icon')].filter((e) => e.getBoundingClientRect().width > 0).map((e) => ({ what: e.closest('.search') ? 'search icon' : 'downloads icon', box: box(e), colours: [getComputedStyle(e).color] }))];
       });
       assert.equal(marks.length, 3, 'wordmark, search icon, downloads icon');
       const img = await shot(b);
@@ -232,6 +232,7 @@ test('the wordmark and icons stay readable (AA) over a white, a yellow and a dar
         const contrast = (lum(weakest) + 0.05) / (worst + 0.05);
         assert.ok(contrast >= 4.5, `${name}: the ${m.what} against its brightest background pixel is ${contrast.toFixed(2)}:1 (needs 4.5; bg about ${bg[0]})`);
       }
+      assert.deepEqual(await b.evaluate(() => window.__sbxErrors), []);
     } finally { await b.close(); }
   }
 });

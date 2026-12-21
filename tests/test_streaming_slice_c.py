@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -97,32 +98,47 @@ def test_p0_3_enabling_ep2_clears_completion_on_and_stops_handover_loop(tmp_path
 
 
 @needs_libtorrent
-def test_p0_3_queued_warm_finished_alert_after_adopt_never_sets_completion_on(tmp_path: Path) -> None:
+def test_p0_3_queued_warm_finished_alert_after_adopt_never_sets_completion_on(tmp_path: Path, monkeypatch) -> None:
     """A warm torrent whose opening completed queues ``torrent_finished_alert``. If ``adopt_warm()`` runs before
     ``_pump()`` drains that alert, ``completion_on`` must stay 0 (never falsely mark an incomplete adopted copy done)."""
-    with engine_swarm.swarm(tmp_path, [2 * MiB], rate=4 * MiB, name="SliceC.Warm.P03", piece=64 * KiB) as (
-            run, film, _seeder, _tracker):
+    import libtorrent as lt
+
+    # A loopback seed can finish the whole file between adoption and the pump. Supply only
+    # the four warm pieces to the real handle, so true completion is impossible.
+    film = make(tmp_path / "seeds", "SliceC.Warm.P03", [2 * MiB], piece=64 * KiB)
+    with closing(engine_swarm.Tracker()) as tracker, closing(Running(tmp_path / "engine", tracker)) as run:
         e = run.engine
-        key = e.add(torrent=None, magnet=film.magnet(), save_path=str(run.downloads / ".cs-warm" / "0"),
+        quiet_tick(e)
+        key = e.add(torrent=film.torrent, magnet=None, save_path=str(run.downloads / ".cs-warm" / "0"),
                     category="c", play=False, warming=lease.Warm(until=1e12, bytes=128 * KiB))
         entry = e.entry(key)
-        until(lambda: entry.handle.status().has_metadata, 30, what="metadata")
-        # Stop tick so torrent_finished_alert stays queued in libtorrent when the warm's opening finishes.
-        quiet_tick(e)
-        # If quiet_tick() stopped the tick before _pump() processed metadata_received_alert, shape the warm now so
-        # upload_mode is lifted and the warm downloads its opening pieces deterministically.
-        if entry.warm is not None and entry.warm.to_shape:
-            e._pump()
-            if entry.warm.to_shape:
-                e._refresh(entry)
-        assert entry.warm is not None and not entry.warm.to_shape, "warm must be shaped before waiting for opening"
-        until(lambda: (p := e.piece_states(key)) and all(p[i] == 2 for i in (0, 1, len(p) - 2, len(p) - 1)),
-              30, what="warm opening downloaded")
-        until(lambda: entry.handle.status().is_finished, 15, what="warm finished alert queued")
+        assert entry.warm is not None
+        assert entry.warm.keep == {0, 1, film.num_pieces - 2, film.num_pieces - 1}
+        # add_piece can be ignored during the asynchronous initial disk check.
+        until(lambda: entry.handle.status().state == lt.torrent_status.states.downloading,
+              15, what="handle ready to accept pieces")
+        data = film.files[0].read_bytes()
+        for index in sorted(entry.warm.keep):
+            start = index * film.piece_length
+            entry.handle.add_piece(index, data[start:start + film.piece_length], 0)
+        until(lambda: entry.handle.status().is_finished and sum(_have(run, key)) == 4,
+              15, what="warm finished with only the opening and tail")
+        assert {i for i, have in enumerate(_have(run, key)) if have} == entry.warm.keep
+        delivered = False
+        original = e._alert
+
+        def observe(alert: Any) -> None:
+            nonlocal delivered
+            if isinstance(alert, lt.torrent_finished_alert) and alert.handle == entry.handle:
+                delivered = True
+            original(alert)
+
+        monkeypatch.setattr(e, "_alert", observe)
         entry.completion_on = 12345  # even a pre-existing stale value must be cleared on adopt_warm
         e.adopt_warm(key, str(run.downloads))
         assert entry.completion_on == 0, "adopt_warm must clear completion_on"
         e._pump()
+        assert delivered, "the real queued finish alert reached the engine"
         assert entry.completion_on == 0, "queued warm torrent_finished_alert must not set completion_on after adopt"
 
 
@@ -385,7 +401,7 @@ def test_p0_5_release_flush_timeout_defers_handover_and_locks_cancel_forget(tmp_
         monkeypatch.setattr("opening_engine.engine.threading.Event", real_event)
         assert added == [], "must never call q.add(skip_checking=true) when flush timed out"
         assert entry.completion_on == saved_completion, "flush timeout must keep completion_on for retry"
-        assert key not in e._resume_waiters, "timed-out waiter event must be cleaned up"
+        assert not any(entry.saves), "timed-out waiter event must be cleaned up"
     finally:
         run.close()
         if seeder is not None:
@@ -964,8 +980,13 @@ def test_r2_handover_toctou_aborts_cleanly_and_post_handed_over_error_prevents_s
         e.set_file_priority(key, [1], 1)  # queued into entry.handover_prios
         finish_recheck.set()
         worker.join(15)
+        assert not worker.is_alive(), "the hand-over finished"
         assert key not in e.entries, "post-handed_over QbitError must still remove engine entry (no split-brain)"
-        assert not entry.handle.is_valid(), "engine handle must be removed from libtorrent once qBit owns the files"
+        # Day 39 (KNOWN-FLAKES): ses.remove_torrent() is asynchronous: the handle turns invalid only once libtorrent's
+        # session thread takes the removal, which under load came after this check (about 1 run in 8 failed with
+        # is_valid() still True). The removal was asked for; wait for libtorrent to do it, as the r6 and warm tests do.
+        until(lambda: not entry.handle.is_valid(), 15,
+              what="engine handle removed from libtorrent once qBit owns the files")
     finally:
         run.close()
         if seeder is not None:
@@ -1032,8 +1053,8 @@ def test_r2_minor_zero_byte_mkv_and_save_resume_failed_alert(tmp_path: Path) -> 
 
     # Verify save_resume_data_failed_alert sets event.failed=True so release() reports flushed=False
     class FakeFailedAlert:
-        def __init__(self, key: str) -> None:
-            self.handle = NS(info_hash=lambda: key)
+        def __init__(self, handle: object) -> None:
+            self.handle = handle
 
     lt_stub = ModuleType("libtorrent")
     lt_stub.torrent_flags = NS(paused=1, auto_managed=2, sequential_download=4, upload_mode=8)
@@ -1056,13 +1077,16 @@ def test_r2_minor_zero_byte_mkv_and_save_resume_failed_alert(tmp_path: Path) -> 
     with patch.dict(sys.modules, {"libtorrent": lt_stub, name: mod}):
         spec.loader.exec_module(mod)
         eng = mod.Engine.__new__(mod.Engine)
-        eng._resume_waiters = {}
+        eng.lock = threading.RLock()
         eng.entries = {}
         k = "aa" * 20
 
         class FakeHandle:
             def save_resume_data(self, _flags: int) -> None:
-                eng._alert(FakeFailedAlert(k))
+                eng._alert(FakeFailedAlert(self))
+
+            def info_hash(self) -> str:
+                return k
 
             def pause(self) -> None:
                 pass
@@ -1073,7 +1097,7 @@ def test_r2_minor_zero_byte_mkv_and_save_resume_failed_alert(tmp_path: Path) -> 
         eng.entries[k] = mod.Entry(FakeHandle(), "c", 0, True)
         res = eng.release(k)
         assert res["flushed"] is False, "save_resume_data_failed_alert must report flushed=False"
-        assert k not in eng._resume_waiters
+        assert not eng.entries[k].saves
 
 
 @needs_libtorrent

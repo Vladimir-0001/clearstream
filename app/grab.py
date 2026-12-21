@@ -38,11 +38,11 @@ DOWN_WORDS = ("Downloads aren’t working right now: the download client isn’t
 VPN_OFF = "Downloads are off until a VPN is set up"
 VPN_HOW = "Add yours in Settings → Connectors. Your own files play already."
 # #407 N5: a member can't open Settings → Connectors or Health
-VPN_ASK = "Ask whoever runs Clearstream here; your files still play."
+VPN_ASK = "Ask whoever runs Static here; your files still play."
 VPN_MEMBER = f"{VPN_OFF}. {VPN_ASK}"
-DOWN_MEMBER = "Downloads aren’t working right now. Ask whoever runs Clearstream here; your files still play."
+DOWN_MEMBER = "Downloads aren’t working right now. Ask whoever runs Static here; your files still play."
 NO_SOURCE_WORDS = "No source to grab from yet. Add one in Sources: the public-domain source is one click."
-NO_SOURCE_MEMBER = "No source to grab from yet. Ask whoever runs Clearstream here to add one."
+NO_SOURCE_MEMBER = "No source to grab from yet. Ask whoever runs Static here to add one."
 
 
 def turned_off(db: Any) -> list[str]:
@@ -232,7 +232,7 @@ def hero(state: Any, admin: bool) -> dict[str, Any] | None:
     files = {"label": "Play your files", "href": "#/library"}
     if not sources:
         return {"title": "Add something to grab from",
-                "text": ("Clearstream finds films through sources you choose. Keep the public-domain source, or add "
+                "text": ("Static finds films through sources you choose. Keep the public-domain source, or add "
                          "your own indexer, then search any film." if admin else NO_SOURCE_MEMBER),
                 "actions": [{"label": "Add a source", "href": "#/connections"}, files] if admin else [files]}
     vpn = dl == "vpn"

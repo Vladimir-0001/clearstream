@@ -1,0 +1,5 @@
+{
+  "fallback": { "fill": "rgba(33,29,25,0.95)", "border": "rgba(255,255,255,0.1)", "inactive": "#b5aba0", "active": "#fffaf1" },
+  "reduced":  { "fill": "#211d19", "border": "rgba(255,255,255,0.1)", "inactive": "#b5aba0", "active": "#fffaf1" },
+  "contrast": { "fill": "#211d19", "border": "rgba(255,255,255,0.6)", "inactive": "#efe8e2", "active": "#fffaf1" }
+}

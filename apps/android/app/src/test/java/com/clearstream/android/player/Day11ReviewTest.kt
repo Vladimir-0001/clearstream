@@ -41,7 +41,7 @@ class Day11ReviewTest {
 
     private fun gone(): Position = throw ApiException(404, "Media not found")
     private fun broken(): Position = throw ApiException(500, "HTTP 500")
-    private fun away(): Position = throw ApiException(0, "Can't reach your Clearstream server")
+    private fun away(): Position = throw ApiException(0, "Can't reach your Static server")
 
     @Test fun aDeletedFilesBlindPointNoLongerHoldsBackTheOthers() {
         // Oldest first: a blind point for a file deleted since, then two other files' ordinary unsent points.

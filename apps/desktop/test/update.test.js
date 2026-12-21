@@ -19,7 +19,7 @@ test('versions compare as numbers, and anything else is not a version', () => {
 
 test('only the server\'s own address is ever opened', () => {
   assert.equal(update.downloadUrl('/apps/Clearstream-Setup-0.3.0.exe', ORIGIN), `${ORIGIN}/apps/Clearstream-Setup-0.3.0.exe`);
-  assert.equal(update.downloadUrl('http://192.168.1.4:8000/x.exe', 'http://192.168.1.4:8000'), 'http://192.168.1.4:8000/x.exe');
+  assert.equal(update.downloadUrl('http://192.168.1.12:8000/x.exe', 'http://192.168.1.12:8000'), 'http://192.168.1.12:8000/x.exe');
   assert.equal(update.downloadUrl('http://evil.example/x.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('javascript:alert(1)', ORIGIN), null);
   assert.equal(update.downloadUrl('file:///C:/x.exe', ORIGIN), null);
@@ -29,12 +29,12 @@ test('only the server\'s own address is ever opened', () => {
 test('day-21 review: a download is opened only from the server\'s own address, never another https site', () => {
   // A desktop on the NAS's plain-http home address reads the manifest in clear: whoever changes it on its way could
   // point Download at their own https site. Before, any https link was opened.
-  const LAN = 'http://192.168.1.4:8000';
+  const LAN = 'http://192.168.1.12:8000';
   assert.equal(update.downloadUrl('https://evil.example/Clearstream-Setup-0.3.0.exe', LAN), null);
   assert.equal(update.downloadUrl('https://evil.example/Clearstream-Setup-0.3.0.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('https://nas.example.ts.net.evil.example/x.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('https://nas.example.ts.net:8443/x.exe', ORIGIN), null); // another port, another server
-  assert.equal(update.downloadUrl('https://192.168.1.4:8000/x.exe', LAN), null); // another scheme is another origin
+  assert.equal(update.downloadUrl('https://192.168.1.12:8000/x.exe', LAN), null); // another scheme is another origin
   assert.equal(update.downloadUrl('//evil.example/x.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('/static/apps/x.exe', LAN), `${LAN}/static/apps/x.exe`);
   assert.equal(update.downloadUrl('https://NAS.example.ts.net:443/x.exe', ORIGIN), `${ORIGIN}/x.exe`);
@@ -69,7 +69,7 @@ test('Check for Updates always answers, in true words', () => {
   assert.equal(update.decide({ ...base, manifest: { ...NEWER, url: null } }), 'no-download');
   assert.equal(update.decide({ ...base, manifest: null }), 'unknown');
   const offer = update.words('offer', { current: '0.2.0', manifest: NEWER });
-  assert.equal(offer.message, 'Clearstream 0.3.0 is available');
+  assert.equal(offer.message, 'Static 0.3.0 is available');
   assert.match(offer.detail, /^You have 0\.2\.0\. Faster starts\. Download opens it in your browser/);
   assert.match(update.words('no-download', { current: '0.2.0', manifest: NEWER, platformName: 'Windows' }).detail, /for Windows yet/);
   for (const o of ['current', 'unknown', 'unreachable']) assert.ok(update.words(o, { current: '0.2.0', manifest: NEWER }).message);
@@ -102,7 +102,7 @@ test('an offer never appears over a film, even a paused one, and appears once it
   assert.deepEqual(log, []);
   state.film = false;
   await updater.filmClosed();
-  assert.deepEqual(log, [['ask', 'Clearstream 0.3.0 is available'], ['open', NEWER.url]]);
+  assert.deepEqual(log, [['ask', 'Static 0.3.0 is available'], ['open', NEWER.url]]);
   await updater.filmClosed(); // shown once
   assert.equal(log.length, 2);
 });
@@ -110,7 +110,7 @@ test('an offer never appears over a film, even a paused one, and appears once it
 test('Not now is remembered for that version; the menu still answers', async () => {
   const { updater, log } = fakeUpdater({ answer: false });
   assert.equal(await updater.check(false), 'offer');
-  assert.deepEqual(log, [['ask', 'Clearstream 0.3.0 is available'], ['dismissed', '0.3.0']]);
+  assert.deepEqual(log, [['ask', 'Static 0.3.0 is available'], ['dismissed', '0.3.0']]);
   assert.equal(await updater.check(false), 'quiet');
   assert.equal(log.length, 2);
   assert.equal(await updater.check(true), 'offer'); // the person asked

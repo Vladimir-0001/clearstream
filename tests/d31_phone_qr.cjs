@@ -13,7 +13,7 @@ const modules = Array.from({ length: 21 }, (_, y) => (y === 0 ? '1'.repeat(21) :
 const answers = {
   '/api/auth/devices': [{ id: 'd1', client: 'Chrome on Linux', kind: 'browser', current: true, created_at: 1764720000, last_seen_at: 1764720000 }],
   '/api/app/pair': (req) => ({ address: new URLSearchParams(req.query).get('address'), modules, title: 'Connect your phone',
-    steps: ['Open the Clearstream app on your phone.', 'Tap Scan QR and point the camera at this code.', 'Sign in there with your Clearstream account.'],
+    steps: ['Open the Static app on your phone.', 'Tap Scan QR and point the camera at this code.', 'Sign in there with your Static account.'],
     note: "The code holds only this server's address, never a sign-in." }),
 };
 const button = () => [...document.querySelectorAll('.device-buttons button')].find((b) => /Connect your phone/.test(b.textContent));

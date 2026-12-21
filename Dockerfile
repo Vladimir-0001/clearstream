@@ -17,7 +17,9 @@ FROM ${PYTHON_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="Clearstream NAS" \
       org.opencontainers.image.description="Lawful torrent discovery, qBittorrent management and media streaming" \
       org.opencontainers.image.licenses="MIT"
-ENV PATH=/opt/venv/bin:$PATH \
+# The ffmpeg jail (app/ffjail.py, docs/SECURITY.md "ffmpeg jail") sits first on PATH: every ffmpeg/ffprobe the app
+# starts runs without network, secrets or the app's environment, and writes only to its caches.
+ENV PATH=/usr/local/lib/clearstream/ffjail:/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8000
@@ -25,7 +27,13 @@ ENV PATH=/opt/venv/bin:$PATH \
 # ffmpeg converts MKV/HEVC/AC-3 etc. into browser-playable MP4 on the fly (see app/transcode.py).
 # The base image's own pip (and setuptools/wheel where present) is not needed at run time: removed, so a
 # foothold in the container has no package installer at hand (audit round 2, Low).
+# Security patch cadence (docs/SECURITY.md "Image patch cadence"): Docker's build cache would otherwise keep
+# this apt layer forever (release-9f4312f carried 21 pending Debian security fixes from a 2026-11-20 layer).
+# The remote ADD below is checksummed on every build, so the layer re-runs exactly when Debian publishes a
+# new bookworm-security index, and `apt-get upgrade` then pulls those fixes (the ffmpeg 5.1 ones included).
+ADD https://deb.debian.org/debian-security/dists/bookworm-security/InRelease /usr/local/share/clearstream/debian-security.InRelease
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && /usr/local/bin/python -m pip uninstall --yes pip setuptools wheel
@@ -36,6 +44,14 @@ RUN groupadd --system --gid 10001 clearstream \
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /srv
 COPY app ./app
+# Jail shims, plus bytecode for the few stdlib modules the jail imports (the slim image ships none, and compiling
+# them on every launch would add ~12 ms to each ffmpeg start).
+RUN mkdir -p /usr/local/lib/clearstream/ffjail \
+    && ln -s /srv/app/ffjail.py /usr/local/lib/clearstream/ffjail/ffmpeg \
+    && ln -s /srv/app/ffjail.py /usr/local/lib/clearstream/ffjail/ffprobe \
+    && stdlib="$(/usr/local/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+    && /usr/local/bin/python3 -m compileall -q -o 0 "$stdlib/ctypes" "$stdlib/encodings" "$stdlib/struct.py" \
+    && /usr/local/lib/clearstream/ffjail/ffprobe -version >/dev/null
 # The LG/Samsung TV app (apps/tv-web/README.md), served at /tv/.
 COPY apps/tv-web/www ./apps/tv-web/www
 USER clearstream:clearstream

@@ -362,6 +362,7 @@ function reachApp() {
     h: (_tag, attrs, ...kids) => { const el = new El('', attrs?.class || ''); el.attrs = { ...(attrs || {}) }; el.append(...kids); return el; },
     setTimeout: (fn, ms) => { const id = ++clock.id; clock.timers.push({ id, fn, ms, at: clock.now + ms }); return id; },
     clearTimeout: (id) => { clock.timers = clock.timers.filter((t) => t.id !== id); },
+    identitySeq: 0, setIdentity() {}, heard() {}, owedWipe() {}, // r10 LOW 4: an owed sign-out (d41 r10 tests it); day 32 r3: startApp installs the identity itself, once its ticket holds (r7: heard notes it)
     refreshSession: async () => { calls.asked.push(clock.now); const a = ctx.answer(clock.now); if (a instanceof Error) throw a; return a; },
     settleSnapshot() {}, restoreLastScreen() {}, enterApp: () => { calls.enter++; }, showAuth() {}, authMessage: () => '',
     bootPainted: null,

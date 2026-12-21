@@ -406,7 +406,8 @@ test('R4. sign-out forgets this account\'s kept soundtracks on this device, and 
   assert.ok(at > 0, 'app.js has forgetAudioPicks');
   const fn = SOURCE.slice(at, SOURCE.indexOf('\nasync function signOut(', at));
   const signOut = SOURCE.slice(SOURCE.indexOf('async function signOut('), SOURCE.indexOf('$("#logout-btn")'));
-  assert.match(signOut, /forgetAudioPicks\(state\.username\)/, 'signOut calls it');
+  // Day 41 round 6: for the account it signed out (taken before the await; a 401 meanwhile may have changed state.username).
+  assert.match(signOut, /\buser = state\.username[,;][\s\S]*forgetAudioPicks\(user\)/, 'signOut calls it');
   const keys = new Map([[KEY, '1'], ['clearstream.player.audio:viewer:other', '1'], ['clearstream.player.audio:someone:mrhalfway', '1'], ['clearstream.cache.budgetGb', '2']]);
   const localStorage = { get length() { return keys.size; }, key: (i) => [...keys.keys()][i] ?? null, removeItem: (k) => keys.delete(k) };
   const ctx = vm.createContext({ localStorage });

@@ -357,7 +357,7 @@ test('Bug 6: Settings clears top-nav active highlight and Mobile TOC highlights 
     const toc = await m.evaluate(() => {
       const btns = [...document.querySelectorAll('#system-cards .settings-index button')];
       const active = btns.filter((b) => b.getAttribute('aria-current') === 'true').map((b) => b.textContent.trim());
-      const clearstream = btns.find((b) => b.textContent.trim() === 'Clearstream');
+      const clearstream = btns.find((b) => b.textContent.trim() === 'Static');
       return {
         scrollY: window.scrollY,
         active,
@@ -367,18 +367,18 @@ test('Bug 6: Settings clears top-nav active highlight and Mobile TOC highlights 
     });
     assert.equal(toc.scrollY, 0);
     assert.deepEqual(toc.active, ['Language & subtitles'], `wrong active TOC section at scroll=0: ${JSON.stringify(toc.active)}`);
-    assert.equal(toc.clearstreamCurrent, null, 'ABOUT -> Clearstream must not be active at scroll=0');
+    assert.equal(toc.clearstreamCurrent, null, 'ABOUT -> Static must not be active at scroll=0');
     assert.equal(toc.hoverGuarded, true, '.settings-index button:hover must be inside @media (hover: hover) to prevent sticky mobile tap highlight');
 
     // Clicking the bottom-most section ("Clearstream") must keep it highlighted (no snap-back).
     await m.evaluate(async () => {
-      const btn = [...document.querySelectorAll('#system-cards .settings-index button')].find((b) => b.textContent.trim() === 'Clearstream');
+      const btn = [...document.querySelectorAll('#system-cards .settings-index button')].find((b) => b.textContent.trim() === 'Static');
       btn.click();
       window.dispatchEvent(new Event('scroll'));
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     });
     const afterBottom = await m.evaluate(() => [...document.querySelectorAll('#system-cards .settings-index button[aria-current="true"]')].map((b) => b.textContent.trim()));
-    assert.deepEqual(afterBottom, ['Clearstream'], `clicking Clearstream snapped back: ${JSON.stringify(afterBottom)}`);
+    assert.deepEqual(afterBottom, ['Static'], `clicking Static snapped back: ${JSON.stringify(afterBottom)}`);
 
     // Navigating away from Settings hides #view-settings; scrolling Home must do zero TOC DOM queries on #system-cards.
     await m.evaluate(() => { location.hash = '#/home'; });
@@ -481,7 +481,8 @@ test('Bug 9: player skips trickplay.json when disabled and search does not re-fe
   const b = await launch({
     ...DESKTOP,
     answers: {
-      '/static/nonexistent-poster-404.jpg': () => { posterHits++; return reply(404); },
+      // Day 38: a catalog poster is asked of the NAS's art route (the LAN only); its miss is the route's 404.
+      '/api/entertainment/art': (req) => { if (req.query.includes('nonexistent-poster-404')) posterHits++; return reply(404); },
       [`/api/entertainment/title/movie/${DRIVE.id}`]: DRIVE,
       [`/api/entertainment/availability/movie/${DRIVE.id}`]: DRIVE_AVAIL,
       '/api/media/80282/health': () => {

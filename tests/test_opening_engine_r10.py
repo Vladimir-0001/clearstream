@@ -153,21 +153,6 @@ def test_a_delete_during_a_restart_s_finishing_hand_over_is_never_undone(
 # --- shutdown under a busy tick (the desk's round-9 MAJOR) ---
 
 
-class _Deaf(dict):  # type: ignore[type-arg]
-    """``Engine._resume_waiters`` whose events no resume alert sets: each ``_readd`` waits its whole 5 s, as one
-    whose disk flush is slow does (a gluetun restart's ``_readd_all`` with many copies). ``asked``: a wait began."""
-
-    asked = threading.Event()
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        super().__setitem__(key, value)
-        self.asked.set()
-
-    def pop(self, key: Any, default: Any = None) -> Any:
-        super().pop(key, None)
-        return default
-
-
 def test_shutdown_never_leaves_a_busy_tick_swapping_handles_after_its_pause(tmp_path: Path) -> None:
     """The desk's round-9 MAJOR (greedy on or off): shutdown stops the tick and joins it for 5 s, but a tunnel
     change's ``_readd_all`` waits up to 5 s per copy with no stop check. The join timed out, and the tick went on
@@ -182,9 +167,17 @@ def test_shutdown_never_leaves_a_busy_tick_swapping_handles_after_its_pause(tmp_
         for m in made:  # (no seeder for these: a copy waiting for peers is swapped all the same)
             e.add(torrent=m.torrent, magnet=None, save_path="", category="c", play=True)
         until(lambda: all((run.state / "resume" / f"{k}.resume").exists() for k in e.entries), 15, what="resume data")
-        deaf = _Deaf()
-        deaf.asked = threading.Event()
-        e._resume_waiters = deaf
+        asked = threading.Event()
+        request = e._request_flush
+
+        def slow_flush(k: str, entry: Any) -> threading.Event | None:
+            event = request(k, entry)
+            if threading.current_thread() is e._thread:
+                asked.set()
+                return threading.Event()  # the tick never sees its disk flush complete
+            return event
+
+        e._request_flush = slow_flush  # type: ignore[method-assign]
         real_tick = e._tick
         busy = threading.Event()
 
@@ -196,13 +189,12 @@ def test_shutdown_never_leaves_a_busy_tick_swapping_handles_after_its_pause(tmp_
             real_tick()
 
         e._tick = tick  # type: ignore[method-assign]
-        until(deaf.asked.is_set, 10, what="the tick inside the first copy's re-add")
+        until(asked.is_set, 10, what="the tick inside the first copy's re-add")
         handles = {k: entry.handle for k, entry in e.entries.items()}
         e.shutdown(wait=2.0)
         at_exit = {k: entry.handle for k, entry in e.entries.items()}
         stopped = not e._thread.is_alive()
         e._thread.join(30)
-        e._resume_waiters = {}
         assert stopped, "the tick was still running when shutdown returned"
         assert {k: entry.handle for k, entry in e.entries.items()} == at_exit == handles, "a swap after the pause"
 

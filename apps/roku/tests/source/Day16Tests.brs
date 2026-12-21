@@ -16,6 +16,8 @@ end sub
 sub day16Stage(serverNext as dynamic)
     playerStage()
     m.navigated = []
+    m.unattended = 1
+    m.confirmNext = false
     m.started = false
     m.NEXT_BEFORE_END = 25
     m.NEXT_COUNTDOWN = 10
@@ -90,4 +92,16 @@ sub day16Tests()
     eq("d16 flow: missing, S2 E1 as before", [m.nextTitle.text, m.nextName.text, m.nextTimer.control], ["Next: " + csEpisodeLabel(2, 1), "Episode 1", "start"])
     finished()
     eq("d16 flow: the end plays S2 E1", [m.navigated[0].type, m.navigated[0].params.mediaId], ["replace", 21])
+
+    eq("first full episode counts", m.navigated[0].params.unattended, 1)
+    day16Stage(now)
+    m.unattended = 2
+    checkNext()
+    onNextTick()
+    finished()
+    eq("idle: prompt holds through end", [m.nextTimer.control, m.nextHint.text, m.navigated.Count()], ["stop", "Still watching? OK: next episode", 0])
+    m.takenText = ""
+    m.tracks = { visible: false }
+    onKeyEvent("OK", true)
+    eq("OK continues and resets idle", [m.navigated.Count(), m.navigated[0].params.unattended], [1, 0])
 end sub

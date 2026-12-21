@@ -68,8 +68,8 @@ async function app({ fail = 0, file = FILE } = {}) {
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: ERRORS });
   return { b, asked };
 }
-const button = () => [...document.querySelectorAll('.collection-show button')].find((x) => /Get missing episodes/.test(x.textContent));
-const press = (b) => b.evaluate(() => [...document.querySelectorAll('.collection-show button')].find((x) => /Get missing episodes/.test(x.textContent)).click());
+const button = () => [...document.querySelectorAll('.collection-show button')].find((x) => /Get 2 missing episodes/.test(x.textContent));
+const press = (b) => b.evaluate(() => [...document.querySelectorAll('.collection-show button')].find((x) => /Get 2 missing episodes/.test(x.textContent)).click());
 const planned = () => !!document.querySelector('dialog.completion-dialog[open] .completion-release');
 async function until(check, what) { // a deadline of seconds, never a bet on a short wait
   for (const end = Date.now() + 10_000; Date.now() < end; await wait(50)) if (check()) return;
@@ -98,7 +98,7 @@ test('C1. Home never fetches completion.js; the Library fetches it once before a
       'Start waits for the rights box');
     await b.evaluate(() => [...document.querySelectorAll('dialog.completion-dialog[open] button')].find((x) => x.textContent === 'Close').click());
     await b.waitFor(() => !document.querySelector('dialog.completion-dialog'), { what: 'the dialog gone' });
-    assert.match(await b.evaluate(() => document.activeElement?.textContent ?? ''), /Get missing episodes/, 'focus back on the button');
+    assert.match(await b.evaluate(() => document.activeElement?.textContent ?? ''), /Get 2 missing episodes/, 'focus back on the button');
     await b.waitFor(button, { what: 'the Library drawn again after the close' });
     await press(b);
     await b.waitFor(planned, { what: 'the plan again' });
@@ -116,7 +116,7 @@ test('C2. completion.js failing to load: a plain toast, no dialog; the next pres
     await b.waitFor(button, { what: 'Get missing episodes on the show' });
     await until(() => asked.completion === 1, 'the warm fetch (it fails)');
     await press(b);
-    await b.waitFor(() => /Check the connection to Clearstream, then try again\./.test(document.querySelector('.toast')?.textContent ?? ''),
+    await b.waitFor(() => /Check the connection to Static, then try again\./.test(document.querySelector('.toast')?.textContent ?? ''),
       { what: 'the plain toast' });
     assert.equal(await b.evaluate(() => !!document.querySelector('dialog.completion-dialog')), false, 'no dialog');
     assert.doesNotMatch(await b.evaluate(() => document.querySelector('.toast').textContent), /module|import|static/i);
@@ -153,7 +153,7 @@ test('C3. two presses while completion.js is on its way open one dialog: one his
   }
 });
 
-const staleToast = () => /Clearstream was updated while this page was open\./.test(document.querySelector('.toast')?.textContent ?? '');
+const staleToast = () => /Static was updated while this page was open\./.test(document.querySelector('.toast')?.textContent ?? '');
 async function stale(b, what) {
   await b.waitFor(staleToast, { what: 'the stale toast' });
   // Closed at once (no modal left: the page is not inert); its element goes on the dialog's own "close" event, a task later.
@@ -226,7 +226,7 @@ test('C7. a stalled file: a busy button, one press; then the plain toast, nothin
     await press(b);
     await b.waitFor(() => !!document.querySelector('.collection-show button[aria-busy="true"] .btn-spinner'), { what: 'the busy button' });
     await press(b);
-    await b.waitFor(() => /Check the connection to Clearstream, then try again\./.test(document.querySelector('.toast')?.textContent ?? ''),
+    await b.waitFor(() => /Check the connection to Static, then try again\./.test(document.querySelector('.toast')?.textContent ?? ''),
       { what: 'the plain toast after the wait', timeout: 20_000 });
     assert.ok(Date.now() - started >= 9000, 'it waited COMPLETION_WAIT_MS, not less');
     assert.equal(await b.evaluate(() => document.querySelector('.collection-show button[aria-busy]')), null, 'the button is itself again');

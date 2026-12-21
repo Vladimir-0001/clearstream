@@ -209,7 +209,7 @@ class ApiClientTest {
 
     @Test fun serverAddressesAreNormalised() {
         assertEquals("https://nas.tail.ts.net:8450", ApiClient.normalizeBase(" nas.tail.ts.net:8450/ "))
-        assertEquals("http://100.64.0.2:8000", ApiClient.normalizeBase("http://100.64.0.2:8000"))
+        assertEquals("http://100.64.0.10:8000", ApiClient.normalizeBase("http://100.64.0.10:8000"))
         assertEquals(listOf("https://nas", "http://nas"), ApiClient.candidates("nas"))
         assertEquals(listOf("http://nas:8000"), ApiClient.candidates("http://nas:8000/"))
     }

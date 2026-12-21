@@ -13,7 +13,7 @@ const skip = !chrome() && 'no Chrome or Chromium';
 const now = Math.floor(Date.now() / 1000);
 const answers = {
   '/api/auth/device/lookup': (req) => (req.body?.user_code === 'K7Q-4M2'
-    ? { client: 'Clearstream TV (webOS)', expires_in: 600, requested_at: now - 20, client_ip: null } : { detail: 'No such code' }),
+    ? { client: 'LG TV', expires_in: 600, requested_at: now - 20, client_ip: null } : { detail: 'No such code' }),
   '/api/auth/device/approve': {},
 };
 const confirm = () => !document.querySelector('#link-confirm').hidden && document.querySelector('#link-confirm').innerText;
@@ -37,7 +37,7 @@ test('a TV\'s code link opened cold asks to sign the TV in at once, and signs it
     await b.open('#/link?code=k7q4m2');
     const asked = await b.waitFor(confirm, { what: 'Sign in this device?' });
     const took = Date.now() - started;
-    assert.match(asked, /Sign in this device\?[\s\S]*Clearstream TV \(webOS\)/);
+    assert.match(asked, /Sign in this device\?[\s\S]*LG TV/);
     assert.ok(took < 4000, `asked ${took} ms after the cold start`);
     assert.equal(await b.evaluate(() => document.activeElement.textContent), 'Sign in', 'its Sign in button focused');
     await b.evaluate(() => document.activeElement.click());
@@ -71,7 +71,7 @@ test('link.js fails to load: the page says so, and Try again brings the form bac
   try {
     await b.open('#/link');
     const card = await b.waitFor(confirm, { what: 'the card' });
-    assert.match(card, /Couldn’t load Link a TV[\s\S]*Check the connection to Clearstream[\s\S]*Try again/);
+    assert.match(card, /Couldn’t load Link a TV[\s\S]*Check the connection to Static[\s\S]*Try again/);
     assert.doesNotMatch(card, /dynamically imported|Failed to fetch/, 'plain words (S3)');
     assert.equal(await b.evaluate(() => document.querySelector('#link-form').hidden), true);
     await b.evaluate(() => [...document.querySelectorAll('#link-confirm button')].find((x) => x.textContent.includes('Try again')).click());
@@ -89,7 +89,7 @@ test('a code typed and sent before link.js comes is kept and looked up (the revi
   try {
     await b.open('#/link');
     await b.evaluate(() => { const i = document.querySelector('#link-code'); i.focus(); i.value = 'k7q4m2'; document.querySelector('#link-form').requestSubmit(); });
-    assert.match(await b.waitFor(confirm, { what: 'Sign in this device?' }), /Clearstream TV \(webOS\)/, 'before: swallowed, then the box cleared');
+    assert.match(await b.waitFor(confirm, { what: 'Sign in this device?' }), /LG TV/, 'before: swallowed, then the box cleared');
     assert.ok(b.requests.some((r) => r.path === '/api/auth/device/lookup' && r.body?.user_code === 'K7Q-4M2'));
   } finally {
     await b.close();

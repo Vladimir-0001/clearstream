@@ -187,6 +187,12 @@ export function pickAvatar(app, open = document.querySelector("#avatar-pick").hi
 // The look's two choices, applied at once and kept by the account. Round 11 area 12: the player's Subtitles menu shows
 // them too (`tag` keeps its radio groups apart from this card's), so changing the look no longer leaves the film.
 // `busy`: held with them while one is sent (the language select).
+// Day 32 r4 review (MED E, LOW F; docs/SECURITY.md "Day 32 r5"): an answer belongs to the account that asked. A switch
+// since (it bumps the session generation) or another name voids it: its identity, toast and redraw are dropped.
+export function ours(state) {
+  const gen = state.generation, who = state.username;
+  return () => gen === state.generation && who === state.username;
+}
 export function look({ h, api, toast, state, setIdentity }, busy = [], tag = "sub") {
   const box = h("div", { class: "sub-look" }, LOOKS.map(([name, options], i) => h("fieldset", {},
     h("legend", {}, name), options.map(([value, label]) => h("label", {},
@@ -200,8 +206,9 @@ export function look({ h, api, toast, state, setIdentity }, busy = [], tag = "su
     // arrow key per open; the focus goes back where it was.
     const had = document.activeElement;
     for (const el of inputs()) el.disabled = true;
-    try { setIdentity(await api("/api/auth/language", { method: "PUT", json })); }
-    catch (ex) { undo(); toast(ex.message, "error"); }
+    const mine = ours(state); // the answer is the full session of the cookie that sent it: never another account's
+    try { const s = await api("/api/auth/language", { method: "PUT", json }); if (mine()) setIdentity(s); }
+    catch (ex) { if (mine()) { undo(); toast(ex.message, "error"); } }
     finally {
       for (const el of inputs()) el.disabled = false;
       if (had && box.contains(had) && had.isConnected) had.focus();
@@ -266,13 +273,14 @@ export function ratings({ h, api, panel, toast, state, formDialog }) {
     note();
     pick.addEventListener("change", async () => {
       pick.disabled = true;
+      const mine = ours(state); // a member's level is the administrator's to see, never the next account's
       try {
         await api(`/api/admin/accounts/${encodeURIComponent(a.username)}`, { method: "PATCH", json: { ratings: pick.value } });
         a.ratings = pick.value;
-        toast(`${a.username} now sees ${LEVELS.find(([value]) => value === pick.value)[1].toLowerCase()}.`);
+        if (mine()) toast(`${a.username} now sees ${LEVELS.find(([value]) => value === pick.value)[1].toLowerCase()}.`);
       } catch (ex) {
         pick.value = level();
-        toast(ex.message, "error");
+        if (mine()) toast(ex.message, "error");
       } finally {
         pick.disabled = false;
         note();
@@ -280,20 +288,21 @@ export function ratings({ h, api, panel, toast, state, formDialog }) {
     });
     return h("label", { class: "field", for: pick.id }, name, pick);
   };
+  // replaceChildren() prints a null as the text "null" ("Set PIN null", day 38): the missing Remove button is left out.
   const drawPin = (set) => {
-    pin.replaceChildren(
+    pin.replaceChildren(...[
       h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => formDialog({
         title: set ? "Change the PIN" : "Set a PIN", text: "Six to eight digits. A grown-up uses it to switch to a member's account.",
         fields: [{ name: "pin", label: "PIN", type: "password", autocomplete: "off", inputmode: "numeric", maxlength: 8,
           check: (v) => (/^\d{6,8}$/.test(v) ? "" : "Use 6 to 8 digits.") }],
         action: set ? "Change PIN" : "Set PIN", busy: "Saving…",
-        submit: async ({ pin: value }) => { await api("/api/admin/ratings-pin", { method: "PUT", json: { pin: value } }); drawPin(true); toast("PIN saved."); },
+        submit: async ({ pin: value }) => { const mine = ours(state); await api("/api/admin/ratings-pin", { method: "PUT", json: { pin: value } }); if (mine()) { drawPin(true); toast("PIN saved."); } },
       }) }, set ? "Change PIN" : "Set PIN"),
       set ? h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: () => formDialog({
         title: "Remove the PIN?", text: "Only the administrator's password will open a member's account on a device where someone with a limit is signed in.",
         action: "Remove PIN", busy: "Removing…", danger: true,
-        submit: async () => { await api("/api/admin/ratings-pin", { method: "PUT", json: { pin: null } }); drawPin(false); toast("PIN removed."); },
-      }) }, "Remove PIN") : null);
+        submit: async () => { const mine = ours(state); await api("/api/admin/ratings-pin", { method: "PUT", json: { pin: null } }); if (mine()) { drawPin(false); toast("PIN removed."); } },
+      }) }, "Remove PIN") : null].filter(Boolean));
   };
   api("/api/admin/accounts").then((data) => {
     const members = data.accounts.filter((a) => a.role === "member");
@@ -431,7 +440,9 @@ function devicesPanel() {
       action: "Sign out others",
       busy: "Signing out…",
       submit: async () => {
+        const mine = ours(state);
         const { signed_out: n } = await api("/api/auth/devices/sign-out-others", { method: "POST" });
+        if (!mine()) return;
         toast(n ? `Signed out ${n} other ${n === 1 ? "sign-in" : "sign-ins"}.` : "Nothing else was signed in.");
         show();
       },
@@ -449,7 +460,9 @@ function devicesPanel() {
         // ones); throws the first error when none went.
         const end = async (ends, button) => {
           button.disabled = true;
+          const mine = ours(state);
           const done = await Promise.all(ends.map((r) => api(`/api/auth/devices/${r.id}`, { method: "DELETE" }).then(() => null, (ex) => ex)));
+          if (!mine()) return; // the next account's Settings is another page: this row and its list are gone
           const failed = done.filter(Boolean), k = ends.length, older = k < n;
           if (failed.length === k) { button.disabled = false; throw failed[0]; }
           toast(failed.length ? `${k - failed.length} of ${signIns(k)} of ${d.client} signed out. ${failed[0].message}`
@@ -496,9 +509,9 @@ function devicesPanel() {
 }
 // Round 11 (areas 11-14's byte payment, docs/UI.md "Round 11"): the Devices card moved here from app.js as it was, since
 // only Settings draws it; a start downloads about 1 KB less. The app's own helpers it uses come with the call.
-let h, api, panel, toast, formDialog, signOut, timeEl, icon;
+let h, api, panel, toast, formDialog, signOut, timeEl, icon, state;
 export function devices(app) {
-  ({ h, api, panel, toast, formDialog, signOut, timeEl, icon } = app);
+  ({ h, api, panel, toast, formDialog, signOut, timeEl, icon, state } = app);
   return devicesPanel();
 }
 
@@ -541,4 +554,14 @@ function followRow({ h, toast, icon, posterEl, openTitle, saveFollow, unfollow, 
     posterEl(f.title, f.poster, "series"),
     h("div", { class: "follow-row-text" }, name, h("small", { class: "muted" }, facts)),
     h("div", { class: "follow-row-actions" }, qualityPicker(f, save), sizePicker(f, save), stop));
+}
+
+// Day 39 (docs/OPERATIONS.md "Report a problem"): the administrator's "Report a problem" in About; report.js, loaded on
+// the press, copies the report and opens a new issue with it filled in. The tab opens first: Safari forgets the press
+// after a wait.
+export function report({ h, api, toast }) {
+  return h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => {
+    const tab = window.open("about:blank", "_blank");
+    return import("/static/report.js").then((m) => m.default({ api, toast }, tab), (ex) => { tab?.close(); toast(ex.message, "error"); });
+  } }, "Report a problem");
 }

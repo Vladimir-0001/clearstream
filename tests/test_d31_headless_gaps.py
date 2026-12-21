@@ -42,7 +42,7 @@ def test_a_nearly_full_data_disk_shows_on_the_status_page(authed, client, monkey
     monkeypatch.setattr(system, "usage", lambda name, path: _volume(name, free.get(name, 50 * GB)))
     state._volume_usage = None
     note = authed.get("/api/system/status").json()["storage_note"]
-    assert note and "holds Clearstream's database is nearly full (0.3 GB free)" in note
+    assert note and "holds Static's database is nearly full (0.3 GB free)" in note
     # a dead key joins the same line (before, the page showed one of the two notes only)
     connectors.refused(connectors.of(state), "fanarttv")
     note = authed.get("/api/system/status").json()["storage_note"]

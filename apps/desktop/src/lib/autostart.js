@@ -8,8 +8,8 @@ function desktopEntry(execPath, { hidden = false } = {}) {
   return [
     '[Desktop Entry]',
     'Type=Application',
-    'Name=Clearstream',
-    'Comment=Your Clearstream library',
+    'Name=Static',
+    'Comment=Your Static library',
     `Exec=${quoted}${hidden ? ' --hidden' : ''}`,
     'Icon=clearstream',
     'Terminal=false',

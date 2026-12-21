@@ -28,7 +28,7 @@ def _scaled(monkeypatch) -> None:
     monkeypatch.setattr(transcode, "available", lambda: True)  # the probe decides, as in production
 
 
-def _wait(tmp_path, monkeypatch, held_by: str) -> list[dict]:
+def _wait(tmp_path, monkeypatch, held_by: str, *, full_cache: bool = False) -> list[dict]:
     """Play's wait, one availability poll per piece: the moov (the last piece) first, then the start in order, as a
     sequential download with first and last pieces first. The warm-up probe lands one poll after it starts (2.4 s
     live). Each poll's ``partial.opening`` answer, until ready."""
@@ -57,7 +57,7 @@ def _wait(tmp_path, monkeypatch, held_by: str) -> list[dict]:
             (opening.pieces if held_by == "engine" else qbit.pieces)[digest] = [2 if p in have else 0 for p in range(PIECES)]
             gate.pieces._cache.clear()
             _fresh(state.qbit)
-            found = await partial.opening(state, pf, 3_000_000, focus=True)
+            found = await partial.opening(state, pf, 3_000_000, focus=True, full_cache=full_cache)
             polls.append(found)
             if found["ready"]:
                 break
@@ -67,6 +67,17 @@ def _wait(tmp_path, monkeypatch, held_by: str) -> list[dict]:
 
     asyncio.run(asyncio.wait_for(run(), PATIENT))
     return polls
+
+
+@pytest.mark.parametrize("held_by", ["qbittorrent", "engine"])
+def test_get_and_play_keeps_the_full_target_when_the_probe_answers(held_by, tmp_path, monkeypatch) -> None:
+    _scaled(monkeypatch)
+    polls = _wait(tmp_path, monkeypatch, held_by, full_cache=True)
+    assert all(p["need_bytes"] == 24 * PIECE for p in polls)
+    assert all(not p["ready"] and p["opening"] < 100 for p in polls[:-1])
+    assert polls[-2]["head_bytes"] == 23 * PIECE
+    assert polls[-1]["head_bytes"] == 24 * PIECE
+    assert polls[-1]["ready"] and polls[-1]["opening"] == 100
 
 
 @pytest.mark.parametrize("held_by", ["qbittorrent", "engine"])

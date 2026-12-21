@@ -37,6 +37,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.clearstream.android.BuildConfig
+import com.clearstream.android.StaticIntro
 import com.clearstream.android.tv.WatchNext
 
 /**
@@ -52,7 +53,13 @@ class TvShellActivity : Activity() {
     private val revivals = Revivals()
     private lateinit var root: FrameLayout
     private var web: WebView? = null
-    private var server = ""
+    @Volatile private var server = ""
+
+    /**
+     * PT-89: the main frame's address as the shell last saw it (its own loads, onPageStarted, doUpdateVisitedHistory),
+     * readable off the main thread for planeCaps, which answers on the bridge's own thread.
+     */
+    @Volatile private var pageUrl: String? = null
     private var started = false
 
     private lateinit var prompt: LinearLayout
@@ -75,7 +82,16 @@ class TvShellActivity : Activity() {
     private var pendingPlay: Long? = null
 
     private var custom: View? = null
+
+    /** Day 38: the native video plane, while a film plays through it (NativePlane; README "Day 38"). */
+    private var plane: NativePlane? = null
     private var customDone: WebChromeClient.CustomViewCallback? = null
+
+    /** Day 40: the native Static intro over the loading page, on a cold launch only (ShellIntro; README "Day 40"). */
+    private var intro: StaticIntro? = null
+
+    /** The intro goes at once: any key or touch, a link, the prompt, a failure, a film, or leaving the app. */
+    private fun endIntro() { intro?.dismiss() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,6 +113,14 @@ class TvShellActivity : Activity() {
         pendingPlay = playIdOf(intent)
         val saved = prefs.getString("server", "") ?: ""
         if (saved.isEmpty()) showPrompt(ShellAddress.SUGGESTION, null) else open(saved)
+        // Drawn above the page, after its load has started: the page never waits for it.
+        val scale = android.provider.Settings.Global.getFloat(contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        if (ShellIntro.wanted(savedInstanceState == null, intent?.action, intent?.data != null, saved, scale)) {
+            val curtain = StaticIntro(this) { intro = null }
+            intro = curtain
+            root.addView(curtain, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            curtain.start()
+        }
     }
 
     // ----- the page
@@ -136,7 +160,9 @@ class TvShellActivity : Activity() {
         load.start(SystemClock.elapsedRealtime())
         main.removeCallbacks(watchdog)
         main.postDelayed(watchdog, ShellLoad.TIMEOUT_MS)
-        w.loadUrl(ShellAddress.appUrl(address, pendingPlay))
+        val url = ShellAddress.appUrl(address, pendingPlay)
+        pageUrl = url
+        w.loadUrl(url)
         pendingPlay = null
         w.requestFocus()
     }
@@ -148,6 +174,7 @@ class TvShellActivity : Activity() {
 
     /** A press on the TV's home row while the shell is already open: the open page plays it, or loads with it. */
     override fun onNewIntent(intent: android.content.Intent) {
+        endIntro()
         super.onNewIntent(intent)
         setIntent(intent)
         val id = playIdOf(intent) ?: return
@@ -166,6 +193,8 @@ class TvShellActivity : Activity() {
     private val watchdog = Runnable { if (load.overdue(SystemClock.elapsedRealtime())) fail(ShellAddress.notAnswering(server)) }
 
     private fun fail(line: String) {
+        endIntro()
+        endPlane()
         main.removeCallbacks(watchdog)
         if (!load.failed()) return
         web?.apply { stopLoading(); loadUrl("about:blank"); visibility = View.INVISIBLE }
@@ -183,6 +212,16 @@ class TvShellActivity : Activity() {
         // Only the server's own pages load here: the shell is Clearstream, not a browser.
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
             !ShellAddress.onServer(request.url.toString(), server)
+
+        // Day 38: a new page (a reload, another address) never inherits the last page's picture.
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            pageUrl = url
+            endPlane()
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+            pageUrl = url
+        }
 
         override fun onPageCommitVisible(view: WebView, url: String) {
             if (ShellAddress.onServer(url, server)) shown()
@@ -203,7 +242,9 @@ class TvShellActivity : Activity() {
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
             Log.w("Clearstream", "TV page renderer gone (crash=${detail.didCrash()}, priority=${detail.rendererPriorityAtExit()})")
+            endIntro()
             main.removeCallbacks(watchdog)
+            endPlane() // the page that drove it is gone
             if (web === view) web = null
             root.removeView(view)
             view.destroy()
@@ -225,6 +266,7 @@ class TvShellActivity : Activity() {
         override fun getDefaultVideoPoster(): Bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
 
         override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+            endIntro() // a film is never under the intro
             hideCustom()
             custom = view
             customDone = callback
@@ -244,19 +286,20 @@ class TvShellActivity : Activity() {
         web?.requestFocus()
     }
 
-    /** What the page may ask of the shell (apps/tv-web/www/js/app.js, launcher=android): only from the server's pages. */
+    /**
+     * What the page may ask of the shell (apps/tv-web/www/js/app.js, launcher=android): only while the main frame is the
+     * TV page (PT-89, ShellAddress.onTvPage): every call reaches here from any frame, so the main frame's page decides.
+     */
     private inner class Bridge {
         @JavascriptInterface
-        fun exit() {
-            main.post { if (ShellAddress.onServer(web?.url, server)) finish() }
-        }
+        fun exit() = onPage { finish() }
 
         /** Day 34: this person's Continue list (tv-web core.js watchNextJson) for the TV's home row; ignored unless built in. */
         @JavascriptInterface
         fun publishContinue(json: String?) {
             if (!BuildConfig.HOME_ROW) return
             main.post {
-                if (!ShellAddress.onServer(web?.url, server)) return@post
+                if (!ShellAddress.onTvPage(web?.url, server)) return@post
                 val entries = HomeRow.parse(json) ?: return@post
                 val app = applicationContext
                 write { WatchNext.sync(app, entries) }
@@ -268,19 +311,72 @@ class TvShellActivity : Activity() {
         fun clearContinue() {
             if (!BuildConfig.HOME_ROW) return
             main.post {
-                if (!ShellAddress.onServer(web?.url, server)) return@post
+                if (!ShellAddress.onTvPage(web?.url, server)) return@post
                 val app = applicationContext
                 write { WatchNext.sync(app, emptyList()) }
             }
         }
 
+        /**
+         * Day 38: what the TV's decoders offer ({web, hw}); tv-web core.js planeWanted picks the plane from it. Answered on
+         * the bridge's thread, so the page is the one last seen; "null" elsewhere (the page reads it as an older APK).
+         */
         @JavascriptInterface
-        fun changeServer() {
-            main.post { if (ShellAddress.onServer(web?.url, server)) askAgain() }
+        fun planeCaps(): String = if (ShellAddress.onTvPage(pageUrl, server)) VideoCaps.json() else "null"
+
+        /**
+         * Day 40: the shell draws the launch intro (ShellIntro), so the TV page's /static/intro.js stays off. True on the
+         * TV page only, read with the page last seen as planeCaps is; an older APK has no method and the page's own runs.
+         */
+        @JavascriptInterface
+        fun drawsIntro(): Boolean = ShellAddress.onTvPage(pageUrl, server)
+
+        @JavascriptInterface
+        fun planeLoad(url: String?, startSec: Double, cmd: Int) {
+            main.post {
+                val page = web?.url
+                if (!ShellAddress.onTvPage(page, server)) return@post
+                // The playlist is the server's (a relative address resolves against the page): never another host.
+                val address = runCatching { java.net.URI(page).resolve(url ?: "").toString() }.getOrNull() ?: return@post
+                if (!ShellAddress.onServer(address, server)) return@post
+                val ua = web?.settings?.userAgentString ?: ""
+                endIntro() // a film is never under the intro
+                val p = plane ?: NativePlane(this@TvShellActivity, root, ua) { js -> web?.evaluateJavascript(js, null) }.also { plane = it }
+                web?.setBackgroundColor(Color.TRANSPARENT) // the picture under the page shows through
+                p.load(address, startSec, cmd)
+            }
         }
+
+        @JavascriptInterface
+        fun planePlay(cmd: Int) = onPage { plane?.play(cmd) }
+
+        @JavascriptInterface
+        fun planePause(cmd: Int) = onPage { plane?.pause(cmd) }
+
+        @JavascriptInterface
+        fun planeSeek(sec: Double, cmd: Int) = onPage { plane?.seek(sec, cmd) }
+
+        @JavascriptInterface
+        fun planeStop(cmd: Int) = onPage { endPlane(cmd) }
+
+        private fun onPage(run: () -> Unit) {
+            main.post { if (ShellAddress.onTvPage(web?.url, server)) run() }
+        }
+
+        @JavascriptInterface
+        fun changeServer() = onPage { askAgain() }
+    }
+
+    /** The plane's player is released and the page is opaque again (a film ended, or the page went away). */
+    private fun endPlane(cmd: Int = 0) {
+        val p = plane ?: return
+        p.stop(cmd)
+        plane = null
+        web?.setBackgroundColor(INK)
     }
 
     private fun askAgain() {
+        endPlane()
         main.removeCallbacks(watchdog)
         load.reset()
         web?.apply { loadUrl("about:blank"); visibility = View.INVISIBLE } // stops the film
@@ -290,6 +386,7 @@ class TvShellActivity : Activity() {
     // ----- keys
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        endIntro() // any key, Back too, ends the intro and still does what it does
         val w = web
         if (w == null || prompt.visibility == View.VISIBLE || failure.visibility == View.VISIBLE) return super.dispatchKeyEvent(event)
         if (custom != null && event.keyCode == KeyEvent.KEYCODE_BACK) {
@@ -309,6 +406,12 @@ class TvShellActivity : Activity() {
         return true
     }
 
+    /** A touch (a TV with a touch screen or a mouse) ends the intro too; the touch reaches the page. */
+    override fun onUserInteraction() {
+        endIntro()
+        super.onUserInteraction()
+    }
+
     // ----- lifecycle
 
     override fun onStart() {
@@ -320,19 +423,23 @@ class TvShellActivity : Activity() {
     }
 
     override fun onStop() {
+        endIntro() // a return to the app is warm: the intro never plays again
         super.onStop()
         started = false
         main.removeCallbacks(screenOn)
         root.keepScreenOn = false
         if (!isChangingConfigurations) web?.apply {
             evaluateJavascript(ShellKeys.PAUSE, null)
+            plane?.pause() // as the page asks: the picture stops even if the page is slow to answer
             onPause() // the page becomes hidden: tv-web parks the paused film's session
         }
         CookieManager.getInstance().flush()
     }
 
     override fun onDestroy() {
+        endIntro()
         main.removeCallbacksAndMessages(null)
+        endPlane()
         web?.apply { root.removeView(this); destroy() }
         web = null
         provider.shutdown() // writes already asked for still finish
@@ -359,6 +466,8 @@ class TvShellActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_GO
             sized(30f)
             setTextColor(TEXT)
+            hint = "media.local:8000"
+            setHintTextColor(MUTED)
             background = box(focused = false)
             setPadding(dp(18), dp(12), dp(18), dp(12))
             setOnEditorActionListener { _, action, _ -> if (action == EditorInfo.IME_ACTION_GO) { connectNow(); true } else false }
@@ -366,7 +475,7 @@ class TvShellActivity : Activity() {
         promptError = label("", 22f, ERROR)
         connect = button("Connect") { connectNow() }
         prompt = column(
-            label("Clearstream", 48f, TEXT),
+            label("Static", 48f, TEXT),
             label("Server address", 24f, MUTED).spaced(28),
             field.wide(),
             promptError.spaced(10),
@@ -386,12 +495,13 @@ class TvShellActivity : Activity() {
     }
 
     private fun showPrompt(prefill: String, error: String?) {
+        endIntro()
         failure.visibility = View.GONE
         prompt.visibility = View.VISIBLE
         field.setText(prefill)
         field.setSelection(prefill.length)
         promptError.text = error ?: ""
-        connect.requestFocus() // the suggestion is one OK away; ▲ edits it
+        if (prefill.isBlank()) field.requestFocus() else connect.requestFocus()
     }
 
     private fun buildFailure() {
@@ -408,6 +518,7 @@ class TvShellActivity : Activity() {
     }
 
     private fun showFailure(line: String) {
+        endIntro()
         prompt.visibility = View.GONE
         failure.visibility = View.VISIBLE
         failureLine.text = line

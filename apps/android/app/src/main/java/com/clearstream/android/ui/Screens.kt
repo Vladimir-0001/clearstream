@@ -111,7 +111,7 @@ fun SignInScreen(model: AppModel) {
     }
     val intro: @Composable () -> Unit = {
         Wordmark(height = if (tv) 30.dp else 24.dp)
-        Text("Sign in to your Clearstream", color = Brand.Text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Text("Sign in to Static", color = Brand.Text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
         Text("Use the same address and account as the web app. You only do this once on this device.", color = Brand.Muted)
         phoneUrl?.let { url ->
             Column(Modifier.fillMaxWidth().background(Brand.Surface).padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -286,7 +286,7 @@ private fun HomeRows(model: AppModel, first: FocusRequester, undo: FocusRequeste
         home.error != null && home.recent.isEmpty() ->
             Message("Can't load your library", home.error, "Try again", { model.refreshHome() })
         home.recent.isEmpty() && home.continueWatching.isEmpty() ->
-            Message("Your library is empty", "Films and series you add in Clearstream on the web appear here.",
+            Message("Your library is empty", "Films and series you add in Static on the web appear here.",
                 "Refresh", { model.refreshHome() })
         else -> LazyColumn(state = list, contentPadding = PaddingValues(bottom = 32.dp)) {
             // The first Continue watching card is the likeliest Play: get its playback info ready.
@@ -539,7 +539,7 @@ fun SettingsScreen(model: AppModel) {
             pip = it; settings.pipOnLeave = it
         }
         Section("About")
-        Text("Clearstream for Android ${BuildConfig.VERSION_NAME}", color = Brand.Muted)
+        Text("Static for Android ${BuildConfig.VERSION_NAME}", color = Brand.Muted)
         CsButton("Refresh library", { model.refreshHome() }, icon = Icons.Filled.Refresh)
     }
 }

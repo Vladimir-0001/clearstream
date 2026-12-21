@@ -124,6 +124,21 @@ class Shell:
                                 {"Cache-Control": "no-cache"})
 
 
+# The files ``Assets`` serves versioned, compressed and (JS, CSS) stripped. Dependencies first: CSS/font and app/HLS
+# URLs change with their contents too. Review of #637 (r2, P1-b): apps/tv-web/tests/strip23.test.js reads this list
+# (with Python's ast, no import) to prove every stripped JS file keeps its tokens, so a new module can't be missed.
+STATIC_NAMES = ["fonts/InterVariable.woff2", "fonts/InterLatin.woff2", "fonts/InterSymbols.woff2",
+                "fonts/InterLatinExt.woff2", "vendor/hls.light.min.js", "favicon.svg", "apple-touch-icon.png",
+                # day 30: app.js imports settings.js, so it comes first; day 31 (the review of #395, N2): and its
+                # other pages in their own files, served versioned, compressed and stripped like it, not as written;
+                # settings.js imports phone.js (Connect your phone), so that comes before it
+                "grain.png", "base.css", "styles.css", "boot.js", "intro.js", "phone.js",
+                "library-use.js", "caretaker.js", "settings.js", "accounts.js",
+                # day 37: app.js imports system.js (Settings' page), which imports connectors.js, and completion.js
+                "connectors.js", "sources.js", "link.js", "firstrun.js", "system.js", "completion.js",
+                "player-stats.js", "episodes.js", "app.js"]
+
+
 class LookupFiles(StaticFiles):
     """Day 24 (PT-84, docs/SECURITY.md "Day 24: security"): a path no file can have is not found. A NUL byte
     (``/static/x%00``) made Starlette's lookup raise ValueError: a 500 and three tracebacks (~14.7 KB of log) each."""
@@ -141,15 +156,7 @@ class Assets(LookupFiles):
         self.bodies: dict[str, bytes] = {}
         self.versions: dict[str, str] = {}
         self.variants: dict[str, dict[str, bytes]] = {}
-        # Dependencies first: CSS/font and app/HLS URLs change with their contents too.
-        names = ["fonts/InterVariable.woff2", "fonts/InterLatin.woff2", "fonts/InterSymbols.woff2",
-                 "fonts/InterLatinExt.woff2", "vendor/hls.light.min.js", "favicon.svg", "apple-touch-icon.png",
-                 # day 30: app.js imports settings.js, so it comes first; day 31 (the review of #395, N2): and its
-                 # other pages in their own files, served versioned, compressed and stripped like it, not as written;
-                 # settings.js imports phone.js (Connect your phone), so that comes before it
-                 "grain.png", "base.css", "styles.css", "boot.js", "phone.js", "settings.js", "accounts.js",
-                 # day 37: app.js imports system.js (Settings' page), which imports connectors.js, and completion.js
-                 "connectors.js", "sources.js", "link.js", "firstrun.js", "system.js", "completion.js", "app.js"]
+        names = list(STATIC_NAMES)
         # Day 17: the Home Screen app's manifest and startup images, versioned like every other URL the shell names
         # (tests/test_performance.py: only current URLs are immutable).
         names += ["manifest.webmanifest", *sorted(f"launch/{p.name}" for p in (directory / "launch").glob("*.png"))]

@@ -197,3 +197,116 @@ def test_the_ui_scan_reads_escapes_and_skips_comments(tmp_path: Path, monkeypatc
     found = ui_characters()
     assert set(found) == {"\u2192", "·", "✓", "\u2212", "…"}
     assert found["\u2192"] == "app.js:2" and found["✓"] == "app.js:2"
+
+
+# Inter is the only product face. System UI and code stacks must work offline too.
+FONT_FILES = {f"{stem}.woff2" for stem in FONTS}
+SANS = {
+    "inter", "ui-sans-serif", "system-ui", "-apple-system", "segoe ui", "roboto", "helvetica neue",
+    "arial", "lg smart ui", "samsungone", "sans-serif",
+}
+FAMILIES = SANS | {"ui-monospace", "sfmono-regular", "menlo", "consolas", "monospace"}
+
+
+def check_type(text: str, *, families: set[str] = FAMILIES) -> None:
+    """Check declarations, including inline styles, SVG attributes and both shared stack tokens."""
+    text = html.unescape(re.sub(r"/\*.*?\*/|<!--.*?-->", "", text, flags=re.S))
+    text = re.sub(r"""\bstyle\s*=\s*(["'])(.*?)\1""", r"{\2}", text, flags=re.I | re.S)
+    text = re.sub(r"""\b(?:font-family|face)\s*=\s*(["'])(.*?)\1""", r"{font-family:\2}", text, flags=re.I | re.S)
+    for prop, value in re.findall(r"(?<![\w-])(font(?:-family)?|--font|--display)\s*:\s*([^;}]+)", text, re.I):
+        stack = value.lower().split("!")[0].strip()
+        if stack == "inherit":
+            continue
+        if prop.lower() == "font":
+            # Strip the shorthand up to and including size and optional line height.
+            stack = re.sub(r"^.*?(?:\b[\d.]+(?:px|rem|em|%)|clamp\([^)]+\))(?:\s*/\s*[\d.]+)?\s+", "", stack)
+        # Unknown variables must fail too. Check their declarations before allowing a new token here.
+        stack = stack.replace("var(--font)", "system-ui").replace("var(--display, sans-serif)", "sans-serif")
+        for name in stack.split(","):
+            assert name.strip().strip("\"'") in families, f"Unexpected typeface in {prop}: {value}"
+    for file in re.findall(r"[\w.-]+\.(?:woff2?|ttf|otf)\b", text, re.I):
+        assert file in FONT_FILES, file
+
+
+def check_script_type(text: str) -> None:
+    """Check literal JS writes and the CSS embedded in templates, inline styles and HTML."""
+    # Normalize assignments, object keys and setProperty/setAttribute calls into CSS declarations.
+    # Keep the entire quoted stack, including commas and quotes around individual family names.
+    write = re.compile(r"""
+        (?<![\w-])(?:
+            (?P<key>fontFamily|font|cssText)\s*[:=]
+          | ["'`](?P<quoted>font-?family|font|style)["'`]\s*(?:\]\s*=|[:,])
+          | (?P<call>fonts\??\.load|new\s+FontFace)\s*\(
+        )\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)
+    """, re.I | re.X)
+
+    def declaration(match: re.Match) -> str:
+        key = (match["key"] or match["quoted"] or match["call"]).lower()
+        value = re.sub(r"""\\(["'`])""", r"\1", match["value"])
+        if key in {"style", "csstext"}:
+            return "{" + value + "}"
+        prop = "font" if key == "font" or key.endswith(".load") else "font-family"
+        return f"{{{prop}:{value}}}"
+
+    check_type(write.sub(declaration, text), families=SANS)
+
+
+def test_static_typography_is_inter_with_system_fallbacks() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for folder in ("app/static", "apps/tv-web/www", "apps/tv-web/launcher", "apps/desktop/src/shell", "deployment/demo/site"):
+        for path in (root / folder).rglob("*"):
+            if path.suffix.lower() in {".woff2", ".woff", ".ttf", ".otf"}:
+                assert path.name in FONT_FILES, path
+            script = folder in {"app/static", "apps/tv-web/www"} and path.suffix.lower() == ".js"
+            if not script and path.suffix.lower() not in {".css", ".html"}:
+                continue
+            try:
+                check = check_script_type if script else check_type
+                check(path.read_text(encoding="utf-8"))
+            except AssertionError as exc:
+                pytest.fail(f"{path.relative_to(root)}: {exc}")
+
+
+@pytest.mark.parametrize("source", [
+    '@font-face { font-family: "Unapproved"; }',
+    'h1 { font: 750 2rem/1.08 Georgia, serif }',
+    ':root { --font: Inter, Example, sans-serif; }',
+    '<style>h2 {font-family:var(--other)}</style>',
+    '<b style="font-family: Another">Title</b>',
+    '<text font-family="serif">Title</text>',
+    '<link rel="preload" as="font" href="/static/fonts/Other.woff2">',
+])
+def test_type_guard_rejects_other_faces(source: str) -> None:
+    with pytest.raises(AssertionError):
+        check_type(source)
+
+
+@pytest.mark.parametrize("source", [
+    'node.style.fontFamily = "Georgia";',
+    """node.style['font-family'] = '"Other", sans-serif';""",
+    """Object.assign(node.style, {fontFamily: 'Inter, Other', color: 'red'});""",
+    """const styles = {"font-family": "Other"};""",
+    """node.style.setProperty('font-family', 'Other');""",
+    """node.setAttribute("style", "font-family:Other");""",
+    'sheet.replaceSync(`.hero {font-family: "Inter", Other;}`);',
+    'node.style.fontFamily = `${family}, sans-serif`;',
+    'node.style.font = "700 2rem Other";',
+    'document.fonts?.load("750 48px Other");',
+    'new FontFace("Other", data);',
+    'node.style.fontFamily = "monospace";',
+])
+def test_script_type_rejects_unapproved_families(source: str) -> None:
+    with pytest.raises(AssertionError):
+        check_script_type(source)
+
+
+def test_script_type_accepts_inter_and_system_ui() -> None:
+    check_script_type("""
+        node.style.fontFamily = '"Inter", system-ui';
+        node.style.setProperty("font-family", "Inter, sans-serif");
+        Object.assign(node.style, {fontFamily: "Inter", color: "white"});
+        sheet.replaceSync(`.name {font-family:inherit;}`);
+        node.setAttribute("style", "font-family: Inter, system-ui");
+        node.style.cssText = 'font-family: "Segoe UI", sans-serif';
+        document.fonts.load("700 1em Inter");
+    """)

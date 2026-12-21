@@ -82,7 +82,7 @@ class Day16PlayerTest {
     @Test fun aMissingEpisodeIsNeverAutoplayedPastAndIsSaidAtAnyLength() {
         val word = statusNext(shown("missing"), 19)!!
         assertNull("S2 E1 is on the NAS, but S1 E4 comes first", word.next)
-        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Clearstream on the web.", word.words)
+        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Static on the web.", word.words)
         // Device QA's 20 s episode: no countdown card (the 120 s rule stays), but the end card says it.
         val short = playing(word, duration = 20.0, position = 20.0).copy(ended = true, atEnd = true)
         println("D16-2 20 s episode, S1 E4 missing: end card \"${EndCard.onItsWay(short)}\" buttons ${EndCard.buttons(short)}")
@@ -98,7 +98,7 @@ class Day16PlayerTest {
         assertFalse(EndCard.nextCard(long, 10.0))
         // S2 E3 -> S2 E4 missing, nothing after it (`next` null): the end card says it too, not "End of this episode" alone.
         val last = statusNext(shown("missing", next = null).copy(season = 2, nextStatus = NextStatus(2, 4, "", "missing")), 19)!!
-        assertEquals("S2 E4 isn't in your library yet. Get it with Get & play in Clearstream on the web.", last.words)
+        assertEquals("S2 E4 isn't in your library yet. Get it with Get & play in Static on the web.", last.words)
     }
 
     @Test fun readyNotAiredAndOlderServersKeepTheServersNext() {
@@ -120,7 +120,7 @@ class Day16PlayerTest {
         assertTrue(find, "it.copy(next = word.next, nextWords = word.words)" in find)
         assertTrue("a ready next clears the old words", "it.copy(next = next, nextWords = null)" in find)
         val ended = source.substringAfter("private fun onEnded()").substringBefore("// ----- Stopping")
-        assertTrue(ended, "if (s.next != null && graph.settings.autoplayNext" in ended)
+        assertTrue(ended, "val automatic = s.next != null && graph.settings.autoplayNext" in ended)
         assertTrue(ended, "(request.onItsWay != null || s.nextWords != null)" in ended)
         assertTrue(source, "nextAgainTick(at)" in source.substringAfter("private fun startTicker()").substringBefore("private fun saveSoon("))
         val screen = File("$main/ui/PlayerScreen.kt").readText()

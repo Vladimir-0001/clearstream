@@ -79,7 +79,7 @@ function read(m) {
 }
 
 test("CS.qrCode: a sign-in link reads back exactly, by an independent reader", () => {
-  for (const text of ["https://nas.example.ts.net/#link?code=K7QM42", "http://192.168.1.4:8002/#link?code=ABCDEF", "hi", "Ana é ✓"]) {
+  for (const text of ["https://nas.example.ts.net/#link?code=K7QM42", "http://192.168.1.12:8002/#link?code=ABCDEF", "hi", "Ana é ✓"]) {
     assert.equal(read(CS.qrCode(text)), text);
   }
   assert.equal(CS.qrCode("https://nas.example.ts.net/#link?code=K7QM42").length, 33, "version 4: 33 modules");

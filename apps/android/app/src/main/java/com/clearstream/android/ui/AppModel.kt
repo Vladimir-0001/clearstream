@@ -256,7 +256,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** Tries what the user typed as https, then http; returns an error in plain words, or null. */
     suspend fun signIn(server: String, user: String, password: String): String? {
-        if (server.isBlank()) return "Enter your Clearstream server's address."
+        if (server.isBlank()) return "Enter your Static server's address."
         if (user.isBlank() || password.isEmpty()) return "Enter your username and password."
         var last: String? = null
         for (candidate in ApiClient.candidates(server)) {
@@ -341,7 +341,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 if (gen != personGen) return@launch
                 if (e.status == 401) sessionEnded()
                 home = home.copy(loading = false, error = when (e.status) {
-                    0 -> "Can't reach your Clearstream server. Check that Tailscale is connected."
+                    0 -> "Can't reach your Static server. Check that Tailscale is connected."
                     else -> e.message
                 })
             }

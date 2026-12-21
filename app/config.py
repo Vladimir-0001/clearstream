@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app import ffjail
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -43,6 +45,13 @@ class Settings(BaseSettings):
     # field documents it and keeps the two parsings equal (tests/test_legal_hold.py).
     legal_hold: bool = False
     free_dir: Path | None = None
+    # Day 39 (app/demo.py, docs/APP-STORE-DEMO.md): the public App Store review demo. True turns this server into the
+    # demo: only the free films, every torrent/indexer/engine/connector path forced off below (_demo_locks), the
+    # routes outside the demo's allowlist answer 404, and every outbound request is answered from ``demo_seed_dir``
+    # (Cinemeta's details and artwork for the free films, saved at build time) or refused. Off by default; never on
+    # in production.
+    demo: bool = False
+    demo_seed_dir: Path | None = None
     # Day 28 (app/language.py): the language an account starts in until its member picks one in Settings (a code).
     household_language: str = Field("en", pattern=r"^[a-z]{2}$")
     # Day 28 (app/subfinder.py, docs/PLAY-NOW.md "Day 28: finding subtitles"): an OpenSubtitles.com API key, and an
@@ -232,6 +241,9 @@ class Settings(BaseSettings):
     # session id (docs/SECURITY.md "Day 32: the persisted log"). CLEARSTREAM_LOG_TO_FILE=false turns it off.
     # docs/OPERATIONS.md "Persisted logs".
     log_to_file: bool = True
+    # Day 39 (docs/OPERATIONS.md "Report a problem"): where Settings -> About -> Report a problem opens a new issue,
+    # with the report filled in. A fork points it at its own tracker; blank hides the button.
+    issues_url: str = Field("https://github.com/Vladimir-0001/clearstream/issues/new", pattern=r"^(https://\S+)?$")
     log_dir: Path | None = None  # blank: <data dir>/logs
     log_file_days: int = Field(7, ge=1, le=365)  # how long a day's file is kept: the age cap
     log_file_mb: int = Field(25, ge=1, le=1024)  # the size backstop: a file this big rotates before the day ends
@@ -272,7 +284,9 @@ class Settings(BaseSettings):
         try:
             return [str(ip_network(p, strict=False)) for p in parts if p]
         except ValueError:
-            raise ValueError("CLEARSTREAM_DIRECT_ALLOW lists networks such as 192.168.1.0/24, comma separated") from None
+            raise ValueError(
+                "CLEARSTREAM_DIRECT_ALLOW lists networks such as 192.168.1.0/24, comma separated"
+            ) from None
 
     @field_validator("lan_hosts", mode="before")
     @classmethod
@@ -339,6 +353,26 @@ class Settings(BaseSettings):
                 setattr(self, name, None if name == "admin_password_hash" else SecretStr(""))
         return self
 
+    @model_validator(mode="after")
+    def _demo_locks(self) -> Settings:
+        """Day 39 (docs/APP-STORE-DEMO.md): the demo never reaches a torrent client, an indexer, the opening engine or a
+        keyed service, whatever its environment says; it shows the free films only. Fails closed: no seed, no start."""
+        if not self.demo:
+            return self
+        if self.demo_seed_dir is None:
+            raise ValueError("CLEARSTREAM_DEMO needs CLEARSTREAM_DEMO_SEED_DIR (scripts/demo/seed.py builds it)")
+        self.free_films = True
+        self.deadline_engine = self.race = self.greedy = self.qbit_automation = False
+        self.warmup_enabled = self.trickplay_enabled = False
+        self.providers_enabled = []
+        self.local_index_url = ""
+        self.public_domain_list = None
+        self.qbit_url = "http://demo.invalid:9"  # the demo transport refuses it before any lookup
+        for name in ("opensubtitles_api_key", "opensubtitles_password", "tmdb_api_key", "fanarttv_api_key",
+                     "mediux_api_key", "host_helper_token"):
+            setattr(self, name, None)
+        return self
+
     @field_validator("cookie_samesite")
     @classmethod
     def _samesite(cls, value: str) -> str:
@@ -396,4 +430,6 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    ffjail.export_policy(settings)  # what every ffmpeg/ffprobe may read and write (docs/SECURITY.md "ffmpeg jail")
+    return settings

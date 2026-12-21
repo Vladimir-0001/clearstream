@@ -552,6 +552,38 @@ whole day-28 subtitle work, with beta's survey (25 of 284 files without usable E
   within the day's downloads (20), each file at most every 24 h. It runs from the sweep only, never from a member's
   playing (SECURITY.md "Day 28").
 
+## When a film opens during a scan
+
+Get & play can add a single file while the full scan is still walking other folders. The scan
+takes its database snapshot **before** the walk and releases the connection immediately. A file
+that appears after its directory was listed cannot be mistaken for a deletion. If the scan finds
+a file that Play has just indexed, the first insert wins.
+
+A refresh keeps the media ID and advances its `indexed_at` stamp, even within one clock tick.
+The scan updates or deletes only a matching ID and stamp. A fresher size, resume position, track
+selection and health record therefore survive an old walk. A later complete scan still reconciles
+the file normally. Existing drive holds and administrator confirmations still apply. The daily
+removal count now commits with the deletions, so a failed transaction spends no allowance.
+
+No setup, migration or rescan is needed. The previous image can read the same database. This
+protects future scans and cannot reconstruct points lost to a past deletion.
+
+From `clearstream-nas/`, run `python -m pytest tests/test_scan_continuity.py tests/test_indexer_trigger.py
+tests/test_d31_library_root_guard.py` on Python 3.12. The five new cases failed on `9b59f001`.
+Two lost the opened row, two replaced a 16-byte file size with 7 and one charged for a rolled-back
+deletion. All five pass with the change. The FFmpeg 5.1 sandbox also passed all 53 tests across
+the new suite and both day 38 MPEG-TS suites.
+
+The desktop gate `scripts/sandbox/promises.sh --only 2 --slow-catalog 25 --image IMAGE` passed
+all three cases with greedy and race disabled, then with `--deadline-engine --env CLEARSTREAM_GREEDY=true
+--env CLEARSTREAM_RACE=true`. Press to first frame in seconds excludes the rights question and the
+injected search delay before the press. The enabled run was above load 8. These are single runs.
+
+| Configuration | Standard | Late download in Chrome | Late download in WebKit |
+| --- | ---: | ---: | ---: |
+| Disabled | 5.92 | 13.44 | 18.73 |
+| Enabled | 5.56 | 14.81 | 13.30 |
+
 ## Day 31 P0: a missing drive never empties the library (2026-12-04)
 
 **The failure (headless inventory, day 31).**

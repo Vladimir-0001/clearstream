@@ -1,9 +1,4 @@
-"""An episode out of a season pack needs the same opening as a single file (round 5b, docs/PLAY-NOW.md).
-
-Round 5's streaming threshold (``partial.opening``) lowers the opening from 24 MB to about 15 s of the film once a
-warm-up probe has read the header, and only while the download keeps up. ``watch.file_stream``, which streams one
-episode of a pack, read the plain readiness without the download speed or the probe, so every pack episode still
-waited for 24 MB (at production's median 3.1 MB/s, about 5 s more for a 1080p episode)."""
+"""The selected episode waits for the same full cache as a single file (docs/GET-AND-PLAY.md)."""
 
 from __future__ import annotations
 
@@ -24,13 +19,15 @@ from tests.test_watch_pack_episode import (  # noqa: F401 - the show fixture
 )
 
 
-def test_a_pack_episode_streams_with_the_lowered_opening_and_says_how_much_it_needs(
+def test_a_pack_episode_streams_with_the_full_cache_and_says_how_much_it_needs(
         show, fake_qbit, media_root, monkeypatch) -> None:  # noqa: F811
     asked: list[float | None] = []
 
-    async def opening(state, pf, speed=None, *, focus=False, username=None, peers=None, seeds=None, carried=None):
+    async def opening(state, pf, speed=None, *, focus=False, username=None, peers=None, seeds=None, carried=None,
+                      full_cache=False):
+        assert full_cache
         asked.append(speed)
-        return {"ready": True, "head_fraction": 0.004, "head_bytes": 9 * 2**20, "need_bytes": 9 * 2**20,
+        return {"ready": True, "head_fraction": 0.004, "head_bytes": 24 * 2**20, "need_bytes": 24 * 2**20,
                 "index_ready": True, "probe_ready": True}
 
     monkeypatch.setattr(partial, "opening", opening)
@@ -48,4 +45,4 @@ def test_a_pack_episode_streams_with_the_lowered_opening_and_says_how_much_it_ne
     row = client.get(AVAILABILITY, params={"hashes": digest}).json()["downloads"][0]
     assert row["episodes"] == [3] and row["stream"]["media"]["rel_path"].endswith("S02E03.mkv")
     assert asked and asked[-1] == 3_100_000  # asked with the torrent's speed, like a single file
-    assert row["stream"]["ready"] is True and row["stream"]["need_bytes"] == 9 * 2**20
+    assert row["stream"]["ready"] is True and row["stream"]["need_bytes"] == 24 * 2**20

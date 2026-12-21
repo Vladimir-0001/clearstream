@@ -52,7 +52,7 @@ fun statusNext(shown: com.clearstream.android.api.Display?, mediaId: Long): Next
             NextWord(NextUp(s.season, s.episode, s.title, id, downloading = true),
                 name + (if (s.title.isNotBlank()) " · ${s.title}" else "") + " · still downloading…$soFar")
         } ?: NextWord(null, "$name is still downloading to your library…$soFar. It plays here once finished.")
-        "missing" -> NextWord(null, "$name isn't in your library yet. Get it with Get & play in Clearstream on the web.")
+        "missing" -> NextWord(null, "$name isn't in your library yet. Get it with Get & play in Static on the web.")
         else -> null
     }
 }

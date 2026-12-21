@@ -84,3 +84,13 @@ test('the title page says the same truth under Play, only when the server says s
   assert.equal(ctx.downloadHint(dl({ wait: { stage: 'stalled', connected: false } })), 'Waiting for sources · 73%. Play starts as soon as its opening is in.');
   assert.match(ctx.downloadHint(dl({ dlspeed: 4e5, wait: { stage: 'downloading', connected: true, stuck: true } })), /^Downloading · 73%/);
 });
+
+test('Find another copy carries the exact episode to the chooser, without asking to play', () => {
+  const { ctx, row } = page();
+  const retry = { kind: 'series', id: 'tt0000001', title: 'Sandbox Show', season: 5, episode: 10 };
+  const calls = [];
+  ctx.openTitle = (...args) => calls.push(args);
+  const r = row({ title: 'Sandbox Show · S5 E10', stuck: true, retry });
+  assert.equal(r.another.onclick(), false, 'no navigation back to title search');
+  assert.deepEqual(calls, [[retry, r.another, false, retry]]);
+});

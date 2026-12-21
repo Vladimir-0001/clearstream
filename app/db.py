@@ -94,6 +94,9 @@ CREATE TABLE IF NOT EXISTS user_playback (
     PRIMARY KEY(username, media_id)
 );
 CREATE INDEX IF NOT EXISTS user_playback_recent ON user_playback(username, updated_at);
+-- Manager reads only the library's video ids, irrespective of who watched.
+CREATE INDEX IF NOT EXISTS playback_by_media ON user_playback(media_id, updated_at);
+CREATE INDEX IF NOT EXISTS listed_titles ON user_watchlist(kind, title_id);
 CREATE TABLE IF NOT EXISTS account_activity (
     username TEXT PRIMARY KEY, created_at REAL, last_login_at REAL, last_seen_at REAL,
     login_count INTEGER NOT NULL DEFAULT 0
@@ -209,7 +212,7 @@ CREATE TABLE IF NOT EXISTS audit (
     action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_action_at ON audit(action, created_at);
--- day 31, app/caretaker.py: what the Library caretaker did. kind: dedupe | remux | replace; state: moving | held (the
+-- day 31, app/caretaker.py: Library actions. kind: dedupe | remux | replace | prune; state: moving | held (the
 -- old copy waits in the root's .clearstream-removed folder, Undo until keep_days after ``at``) | restored (put back:
 -- left alone) | cleared | purged | queued | failed | skipped (can't be set aside here). hold_rel: that copy's path
 -- under the root; stamp: JSON, how it moved ({"via": "rename"} or {"via": "qbit", "hash", "save_path"}) and, after a
@@ -220,11 +223,17 @@ CREATE TABLE IF NOT EXISTS caretaker_actions (
     label TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', stamp TEXT, at REAL NOT NULL, done_at REAL
 );
 CREATE INDEX IF NOT EXISTS caretaker_actions_at ON caretaker_actions(at);
+CREATE INDEX IF NOT EXISTS caretaker_pending_prune ON caretaker_actions(state, at)
+    WHERE kind='prune' AND state IN ('moving','failed');
+CREATE INDEX IF NOT EXISTS caretaker_prune_path ON caretaker_actions(rel_path)
+    WHERE kind='prune' AND root_index=0 AND state IN ('moving','failed','held','purging');
 """
 
 # Columns added after the first release; ALTER TABLE keeps existing rows.
 _COLUMNS = {
-    "users": {"disabled": "INTEGER NOT NULL DEFAULT 0"},
+    # generation: day 41 (docs/SECURITY.md "Day 41: a queued save belongs to one account's lifetime"): each
+    # created account gets a number never used before; 0 for every account made before it
+    "users": {"disabled": "INTEGER NOT NULL DEFAULT 0", "generation": "INTEGER NOT NULL DEFAULT 0"},
     "submissions": {"username": "TEXT", "rel_path": "TEXT"},  # rel_path: download location, once known
     # kind: browser | device (device-code sign-in: long sliding lifetime, Bearer allowed); client: a display name
     # moved_at, host_seen_at: day 10 review (docs/SECURITY.md "Day 10 review fixes"), nullable, unread before it
@@ -242,7 +251,11 @@ _COLUMNS = {
                  "ratings_lock": "TEXT",
                  # day 36 round 3: the people seen on that device while this session was there (a JSON list, at most
                  # 32 names), so a level set later locks the devices the person was on (ratings.lock_seen).
-                 "seen": "TEXT"},
+                 "seen": "TEXT",
+                 # day 32 r3 (docs/SECURITY.md "Day 32 r3: one device, one usable session"): the device a page's
+                 # sessions belong to (a random id; NULL before r3 or off a page), when a sign-in or switch last made
+                 # this one usable, and whether its cookie was issued to live until the absolute cap (no renewal).
+                 "device": "TEXT", "settled_at": "REAL", "capped": "INTEGER NOT NULL DEFAULT 0"},
     # day 30: the account's subtitle look (app/language.py LOOK); NULL is the player's own
     "user_language": {"subtitle_look": "TEXT"},
     # A database made by the day-4 build before its review (media_damage is new in day 4; production never had it).
@@ -262,6 +275,9 @@ _COLUMNS = {
     "user_playback": {"provisional": "INTEGER NOT NULL DEFAULT 0", "saved_by": "INTEGER", "saved_from": "TEXT"},
     # day 24 (docs/STREAMING.md "Day 24: adaptive quality, first step"), nullable: production's rows before it have none
     "player_starts": {"media_id": "INTEGER", "start_kbps": "INTEGER"},
+    # day 38 (docs/GET-AND-PLAY.md "Binge-ahead"), nullable: binge-ahead's own opt-in, apart from openings (enabled).
+    # NULL = never asked (its once-only offer may show), 0 = not now / off, 1 = Yes; binge_at: when it was said
+    "user_ready_ahead": {"binge": "INTEGER", "binge_at": "REAL"},
 }
 
 
@@ -435,6 +451,8 @@ class Database:
                     for name, ddl in columns.items():
                         if name not in existing:
                             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+                # media_id is added to older player_starts tables by the migration above.
+                conn.execute("CREATE INDEX IF NOT EXISTS starts_by_media ON player_starts(media_id, at)")
                 if conn.execute("SELECT 1 FROM settings WHERE key='per_account_data'").fetchone() is None:
                     conn.execute("BEGIN")
                     conn.execute(

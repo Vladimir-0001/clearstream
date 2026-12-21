@@ -159,7 +159,7 @@ def test_a_slow_tunnel_with_a_fast_tailnet_is_restarted_after_15_min_while_idle(
     assert runner.changes() == [["systemctl", "--user", "restart", "clearstream-cloudflare.service"]]
     e = host.store.events()[-1]
     assert e["rule"] == "outside-access-slow" and e["why"].startswith("it was slow for 1")
-    assert any(t == "Clearstream: outside access sped up" for t, _ in runner.notes)
+    assert any(t == "Static: outside access sped up" for t, _ in runner.notes)
 
 
 def test_one_fast_probe_in_the_window_resets_the_count(doors: None, host: Any, runner: DoorRunner,

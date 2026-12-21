@@ -132,7 +132,8 @@ function libraryPage() {
     collectionShow: (g) => h('article', { class: 'show' }, g.name), collectionMovie: (g) => h('article', { class: 'film' }, g.name),
     emptyState() {}, clearLibraryFilters() {}, isAbort: () => false, report() {}, icon: () => h('svg'), fmtBytes: (n) => `${n} B`,
   });
-  vm.runInContext(`${between('function libraryFiltersActive(', 'function clearLibraryFilters(')}
+  vm.runInContext(`${between('function plural(', '// A season pack')}
+    ${between('function libraryFiltersActive(', 'function clearLibraryFilters(')}
     ${between('function libraryOverview(', 'function libraryFiltersActive(').includes('librarySummary') ? between('function librarySummary(', 'function libraryFiltersActive(') : between('const LIBRARY_STATS', 'function libraryFiltersActive(')}
     ${between('const LIBRARY_NEXTS_MS', 'async function openCompletionPlan(')}
     ${between('function continueCards(', 'async function loadContinue(')}

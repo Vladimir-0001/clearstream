@@ -88,6 +88,9 @@ sub init()
     m.limitWaits = 0 ' day 12: 429s in a row (onSession)
     m.retrySpot = invalid
     m.started = false
+    m.bif = "" ' day 40: the trickplay bar's thumbnails (askTrickplay), once asked per opening
+    m.bifAsked = false
+    m.credits = invalid ' native credits: this viewing's asks for the credits (askCredits, csCreditsAsks)
     m.closing = false
     m.nextDismissed = false
     m.metrics = {}
@@ -96,6 +99,10 @@ end sub
 sub onParams()
     p = m.top.params
     m.p = p
+    ' A full episode counts unless resumed or interrupted by a remote key.
+    m.unattended = 1
+    if p.unattended <> invalid then m.unattended = m.unattended + p.unattended
+    m.confirmNext = false
     m.mediaId = p.mediaId
     m.audioWant = p.audioWant
     m.clock.Mark()
@@ -114,6 +121,7 @@ sub onParams()
         csRequest("saved", "GET", "/api/playback/" + id, invalid)
     else
         m.position = p.position
+        if m.position > 0 then m.unattended = 0
         startSession(m.position)
     end if
     m.ready = p.ready
@@ -197,6 +205,7 @@ sub onApiResponse(event as object)
         maybeAttach()
     else if r.id = "saved" then
         if r.ok then m.position = csResumePoint(r.data.position, r.data.duration)
+        if m.position > 0 then m.unattended = 0
         startSession(m.position)
     else if r.id = "episodes" then
         if r.ok then m.ready = csReadyEpisodes(r.data.episodes, invalid)
@@ -206,8 +215,10 @@ sub onApiResponse(event as object)
         m.nextSaid = r.ok and csNextSaid(r.data) ' day 9: `next: null` hides the episode list's guess
         return
     else if r.id = "credits" then
-        if r.ok then m.creditsAt = csCreditsStart(r.data) ' day 19 (askCredits)
+        onCredits(r) ' day 19 (askCredits); native credits: asked again until a terminal answer
         return
+    else if r.id = "trickplay" then
+        onTrickplay(r)
     else if r.id = "session" then
         onSession(r)
     else if r.id = "taken" then
@@ -372,6 +383,7 @@ sub attach(session as object)
     content.secondaryTitle = csText(m.p.subtitle)
     content.playStart = m.sessionStart
     content.httpHeaders = [csMediaAuthHeader(m.global.token, m.global.cookie)] ' day 22: the chosen person's token
+    if m.bif <> "" then setBif(content) ' day 40: a new session of this opening keeps its thumbnails
     if m.duration <> invalid then content.length = Int(m.duration)
     tracks = []
     for each s in m.subtitles
@@ -435,6 +447,7 @@ sub onVideoState()
             m.top.metrics = m.metrics
             print "CS_METRIC press_to_picture_ms="; m.metrics.pressToPictureMs
             reportStart()
+            askTrickplay() ' day 40: after the picture, never in front of it
         end if
         m.recoveries = 0
         m.drops = 0
@@ -824,7 +837,7 @@ sub finished()
     m.position = m.duration
     saveProgress(true)
     if m.nextEpisode <> invalid and not m.nextDismissed and not csNextWaits(m.nextEpisode) then
-        playNext()
+        if not askWatching() then playNext()
     else
         csNavigate({ type: "back" })
     end if
@@ -895,6 +908,26 @@ function clock24() as boolean
     return CreateObject("roDeviceInfo").GetClockFormat() <> "12h"
 end function
 
+' Day 40 (clearstream-nas/docs/TRICKPLAY.md): the server's scrub thumbnails in Roku's own trickplay bar. Asked once
+' per opening, after the first picture; the BIF itself is fetched by the Video node with the content's httpHeaders
+' (the same Bearer token or cookie as the subtitles). A 202 (not drawn yet), 404, 401 or no answer: no thumbnails,
+' everything else as before. csRequestOnce: a 401 here never signs this Roku out.
+sub askTrickplay()
+    if m.bifAsked or not csTrickplayWanted(m.info) then return
+    m.bifAsked = true
+    csRequestOnce("trickplay", "GET", "/api/media/" + m.mediaId.ToStr() + "/trickplay.json", invalid)
+end sub
+
+sub onTrickplay(r as object)
+    m.bif = csTrickplayBif(m.global.server, r.status, r.data)
+    if m.bif <> "" and m.video.content <> invalid then setBif(m.video.content)
+end sub
+
+sub setBif(content as object)
+    content.hdBifUrl = m.bif
+    content.fhdBifUrl = m.bif ' one 320x180 BIF (app/trickplay.py): an FHD Roku scales it
+end sub
+
 sub reportStart()
     mode = ""
     if m.info <> invalid then mode = csText(m.info.mode)
@@ -935,24 +968,56 @@ sub checkNext()
         m.nextHint.text = csNextWaitHint()
         return
     end if
+    if askWatching() then return
     updateNextHint()
     m.nextTimer.control = "start"
 end sub
 
 ' Day 19 (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps", item 3): where this episode's closing credits start, asked
-' once in its last CREDITS_ASK_LEFT seconds (the web's ask; the NAS samples the file's end once and keeps it), so Up next
-' and the end's save come there when the server knows them (csUpNextLeft). A film has no Up next: never asked.
+' in its last 660 seconds (the web's ask; the NAS samples the file's end once and keeps it), so Up next and the end's
+' save come there when the server knows them (csUpNextLeft). A film has no Up next: never asked.
+' Native credits (clearstream-nas/docs/NATIVE-CREDITS.md): day 19 asked once and kept any answer, so a first episode
+' still downloading ({"start": null}) or one failed request meant no marker for the whole file. Now csCreditsAskNow asks
+' again (one at a time, a minute apart, at most 10, not in the last 20 s) until a terminal answer (csCreditsTerminal).
 sub askCredits()
-    if m.creditsFor <> invalid or csText(m.p.kind) = "movie" or m.duration - m.position > 660 then return
-    m.creditsFor = m.mediaId
-    csRequest("credits", "GET", "/api/media/" + m.mediaId.ToStr() + "/credits", invalid)
+    if csText(m.p.kind) = "movie" then return
+    if type(m.credits) <> "roAssociativeArray" then m.credits = csCreditsAsks()
+    now = nowSec()
+    if not csCreditsAskNow(m.credits, m.duration - m.position, now) then return
+    m.credits.asks = m.credits.asks + 1
+    m.credits.asking = true
+    m.credits.askedAt = now
+    m.credits.path = "/api/media/" + m.mediaId.ToStr() + "/credits"
+    csRequest("credits", "GET", m.credits.path, invalid)
+end sub
+
+' Native credits: an answer to askCredits. One for another file (or none asked) is dropped; a failed or inconclusive one
+' is asked again by askCredits; a terminal one ends the asks, with its start when the server found the credits.
+sub onCredits(r as object)
+    if type(m.credits) <> "roAssociativeArray" or csText(r.path) <> csText(m.credits.path) then return ' a late answer
+    m.credits.asking = false
+    if not r.ok or not csCreditsTerminal(r.data) then return
+    m.credits.done = true
+    m.creditsAt = csCreditsStart(r.data)
 end sub
 
 sub updateNextHint()
     m.nextHint.text = "Starts in " + m.countdown.ToStr() + " s · OK: play now · Back: keep watching"
 end sub
 
+function askWatching() as boolean
+    if m.unattended = invalid then return false
+    if m.confirmNext <> true and m.unattended < 2 then return false
+    m.confirmNext = true
+    m.nextTimer.control = "stop"
+    m.nextHint.text = "Still watching? OK: next episode"
+    m.nextGroup.visible = true
+    m.nextGroup.setFocus(true)
+    return true
+end function
+
 sub onNextTick()
+    if m.nextDismissed or askWatching() then return
     m.countdown = m.countdown - 1
     if m.countdown <= 0 then
         playNext()
@@ -972,7 +1037,7 @@ sub playNext()
     subtitle = csEpisodeLabel(e.season, e.episode)
     if e.title <> "" then subtitle = subtitle + " · " + e.title
     csNavigate({ type: "replace", screen: "PlayerScreen", params: {
-        mediaId: e.mediaId, title: m.p.title, subtitle: subtitle, position: csNextStartAt(e),
+        mediaId: e.mediaId, title: m.p.title, subtitle: subtitle, position: csNextStartAt(e), unattended: m.unattended,
         kind: "series", titleId: m.p.titleId, season: e.season, episode: e.episode, ready: m.ready,
         audioWant: m.audioWant ' day 9 follow-up: the soundtrack chosen goes on (csPickAudio)
     } })
@@ -1045,6 +1110,7 @@ end sub
 
 function onKeyEvent(key as string, press as boolean) as boolean
     if not press then return false
+    m.unattended = 0
     if m.takenText <> "" then
         if key = "OK" or key = "play" then
             takeBack()

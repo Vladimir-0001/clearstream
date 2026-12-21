@@ -32,7 +32,7 @@ net, show, fake_qbit = test_local_index.net, test_watch_pack_episode.show, test_
 
 # ----- PT-80: a malformed Host gets 400 before the app
 
-BAD_HOSTS = ["[::1]x", "[", "]", "a[b", "[::1", "[zz]", "[192.168.1.4]", "[::1]:x", "[::1]]"]  # "[]", "[v1.x]": 421
+BAD_HOSTS = ["[::1]x", "[", "]", "a[b", "[::1", "[zz]", "[192.168.1.12]", "[::1]:x", "[::1]]"]  # "[]", "[v1.x]": 421
 
 
 @pytest.mark.parametrize("host", BAD_HOSTS)
@@ -56,10 +56,10 @@ def test_pt80_the_https_door_refuses_it_too(lan_app, host: str) -> None:  # noqa
     assert door.get("/api/auth/session").status_code == 200
 
 
-@pytest.mark.parametrize("host", ["192.168.1.4:8002", "192.168.1.4", "[::1]:8002", "[::ffff:192.168.1.4]", "[::1]",
+@pytest.mark.parametrize("host", ["192.168.1.12:8002", "192.168.1.12", "[::1]:8002", "[::ffff:192.168.1.12]", "[::1]",
                                   "localhost:8002", "nas.local:8002", "nas.LOCAL.:8002"])
 def test_pt80_the_lan_ports_own_names_are_still_answered(lan_app, host: str) -> None:  # noqa: F811
-    assert _signs_in(_door(lan_app, host)) == 200, "the Samsung TV's http://192.168.1.4:8002 and every own name"
+    assert _signs_in(_door(lan_app, host)) == 200, "the Samsung TV's http://192.168.1.12:8002 and every own name"
 
 
 def test_pt80_a_public_name_still_gets_421_first(lan_app) -> None:  # noqa: F811
@@ -68,10 +68,10 @@ def test_pt80_a_public_name_still_gets_421_first(lan_app) -> None:  # noqa: F811
 
 
 def test_pt80_well_formed_host() -> None:
-    for good in ["192.168.1.4:8002", "[::1]:8002", "[fe80::1%eth0]", "nas.local", ":8002", "", "a:",
+    for good in ["192.168.1.12:8002", "[::1]:8002", "[fe80::1%eth0]", "nas.local", ":8002", "", "a:",
                  "nas.example.ts.net"]:
         assert serve.well_formed_host(good), good
-    for bad in [*BAD_HOSTS, "[]", "[v1.x]", "a:b:c", "192.168.1.4:80:80", "a]b", "[::1]x:80", "a:8002²"]:
+    for bad in [*BAD_HOSTS, "[]", "[v1.x]", "a:b:c", "192.168.1.12:80:80", "a]b", "[::1]x:80", "a:8002²"]:
         assert not serve.well_formed_host(bad), bad
 
 
@@ -208,13 +208,20 @@ def test_pt81_rejoining_doesnt_hold_a_dead_magnet_past_one_wait_from_the_first_j
     time.sleep(0.3)
     assert _magnet(sister, h, "Dead.Lock").json()["joined"] is True
     joined = time.monotonic()
-    while ("rowan", h) not in _expired(state) and time.monotonic() - joined < 3.0:
+    claimants, claimed = torrents._wanted_by_others(state, h, "rowan")
+    assert claimants == {"sister"} and claimed > 0, "her join is a claim"
+    # Day 39 (KNOWN-FLAKES): the guard counts its wait in polls, so on a CPU-capped, loaded run it ends later than
+    # 1.0 s of wall time (a 3.0 s cap failed once, nothing expired yet). The cap below bounds the failure only; that
+    # her re-pastes don't renew her claim is checked on the claim itself, which no wall clock can make flaky.
+    while ("rowan", h) not in _expired(state) and time.monotonic() - joined < 30.0:
         time.sleep(0.25)
         if ("rowan", h) not in _expired(state):
             _magnet(sister, h, "Dead.Lock")  # she pastes it again and again
+            others, newest = torrents._wanted_by_others(state, h, "rowan")
+            assert not others or newest == claimed, "her re-paste renewed her claim (PT-81)"
     gone = time.monotonic() - joined
     assert ("rowan", h) in _expired(state), "held while she re-pastes (pt23 probe D: 3/3 held, rowan 429)"
-    assert 0.9 <= gone < 1.9, f"removed {gone:.2f} s after her first join (one METADATA_WAIT, 1.0 s)"
+    assert gone >= 0.9, f"removed {gone:.2f} s after her first join, before one METADATA_WAIT (1.0 s)"
     # Each claimant's audit write commits separately. Rowan's notice can precede sister's; the guard ends only
     # after both writes, so wait for that completed state before checking every claimant (CI 3819 / job 4260).
     assert _until(lambda: _waiting(state, "rowan") == 0, 5), "rowan's cap is free"

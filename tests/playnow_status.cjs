@@ -166,11 +166,126 @@ test('Play’s quick asks update the answer without redrawing the covered title 
   assert.equal(drawn, 1);
 });
 
-test('the player keeps the wait’s artwork until its first frame', () => {
-  const open = source.slice(source.indexOf('async function openPlayer('), source.indexOf('const capabilities = document.createElement("video");'));
-  assert.match(open, /art = null(, plan = null)?(, choose = null)?(, fresh = null)? \} = \{\}\)/); // `plan`: day 2, hand-off (tests/d2_handoff.cjs); `choose`: day 3; `fresh`: day 31
-  assert.match(open, /art \? h\("img", \{ class: "prep-art", src: art/);
-  const poster = source.slice(source.indexOf('if (item.kind === "video" && !info.downloading && item.has_poster)'), source.indexOf('const positiveDuration'));
-  assert.match(poster, /else if \(item\.kind === "video" && art\) \{\s*el\.poster = art;/);
-  assert.match(poster, /loadeddata", \(\) => el\.removeAttribute\("poster"\)/);
+test('openPlayer keeps the artwork option and defaults inherited subtitle Off to false', () => {
+  const signature = source.split('async function openPlayer(')[1].split('\n')[0];
+  assert.match(signature, /art = null, .*subsOff = false/);
 });
+
+test('Next passes subtitle Off through Play and advances past the whole file', async () => {
+  const media = { id: 10 };
+  const title = { kind: 'series', title: 'Series' };
+  const sheet = { title, avail: { local: [{ media, episodes: [2, 3] }] } };
+  const opened = [];
+  const { context } = load({
+    $: () => null, localFor: a => a.local[0],
+    openPlayer: (item, opener, series, opts) =>
+      opened.push([item, series.title, series.season, series.episode, opts.subsOff, opts.art]),
+  });
+  context.primeVideo = () => {};
+  for (const off of [true, false]) {
+    await context.pressPlay(sheet, { season: 1, episode: 2 }, null, null, null, null, off);
+  }
+  assert.deepEqual(opened, [[media, title, 1, 3, true, null], [media, title, 1, 3, false, null]]);
+});
+
+test('a library winner keeps the waiting image, while a file already local keeps its own poster', async () => {
+  const media = { id: 9, has_poster: true };
+  const image = { nodeType: 1, dataset: { src: '/film' } };
+  const sheet = { title: { kind: 'movie', title: 'Film', backdrop: '/film' }, tracked: new Set(),
+    avail: { local: [], downloads: [row({ stream: { media, ready: false } })] } };
+  const dialog = {}, slot = { replaceChildren() {} };
+  const nodes = { '#player-dialog': dialog, '#player-note': slot, '#player-title': {}, '#player-sub': {},
+    '.title-art, .prep-art': image };
+  const stages = [];
+  const { context } = load({
+    state: { sheet }, $: sel => nodes[sel], h: () => ({}), stopCardPreview() {}, presentPlayer(d) { d.open = true; },
+    localFor: a => a.local[0], downloadFor: a => a.downloads[0],
+    refreshAvailability: async s => { s.avail = { local: [{ media }], downloads: [] }; },
+    openPlayer: (item, opener, series, opts) => {
+      assert.equal(opts.known.movie, true);
+      stages.push([item, opts.art]);
+    },
+  });
+  context.primeVideo = context.preloadPlayerEngine = () => {};
+  context.showArt = (stage, art) => stages.push(['wait', art]);
+  await context.pressPlay(sheet);
+  await context.pressPlay(sheet);
+  assert.deepEqual(stages, [['wait', image], [media, image], [media, null]]);
+});
+
+test('a NAS fallback picture stays on the video until its first frame', async () => {
+  const t = require('./player_harness.js').player({ info: { mode: 'direct', downloading: true, duration: 3600 } });
+  const art = '/api/entertainment/art?u=fixture&w=1280';
+  await t.open({ art });
+  const video = t.video();
+  assert.equal(video.poster, art);
+  const removals = [];
+  const remove = video.removeAttribute.bind(video);
+  video.removeAttribute = name => { removals.push(name); remove(name); };
+  video.emit('loadeddata');
+  assert.ok(removals.includes('poster'));
+});
+
+for (const nativeMove of [true, false]) {
+  test('sheet artwork stays on connected stages until exit, moveBefore=' + nativeMove, () => {
+    const events = [], moves = [];
+    function parent(name, firstChild = null) {
+      const node = { name, firstChild, isConnected: false, append(child) {
+        child.previousSibling = this.firstChild;
+        this.firstChild ||= child;
+        child.isConnected = true;
+        child.remove = () => { this.firstChild = this.next; child.isConnected = false; };
+        this.next = child;
+      } };
+      node[nativeMove ? 'moveBefore' : 'insertBefore'] = (img, ref) => {
+        assert.ok(node.isConnected && img.parentNode.isConnected);
+        moves.push([img, name, ref]);
+        img.parentNode = node;
+      };
+      return node;
+    }
+    const slot = parent('slot'), hero = parent('sheet', 'scrim');
+    hero.isConnected = true;
+    const image = { nodeType: 1, isConnected: true, parentNode: hero, className: 'title-art is-poster', naturalWidth: 0,
+      onload: () => events.push('sheet glow') };
+    const video = { nextSibling: 'controls' };
+    const context = vm.createContext({ $: sel => sel === '#player-slot' ? slot : image });
+    vm.runInContext(source.slice(source.indexOf('function showArt('), source.indexOf('// Shared with the compact sheet button.')), context);
+    context.showArt(parent('wait', 'body'), image);
+    assert.equal(image.className, 'prep-art');
+    image.naturalWidth = 480;
+    context.showArt(parent('loading', 'spinner'), image);
+    context.showArt(parent('video'), image, video);
+    assert.deepEqual(events, []);
+    image._restore();
+    assert.deepEqual(moves, [[image, 'wait', 'body'], [image, 'loading', 'spinner'], [image, 'video', 'controls'], [image, 'sheet', 'scrim']]);
+    assert.equal(image.className, 'title-art is-poster');
+    assert.deepEqual(events, ['sheet glow']);
+  });
+}
+
+for (const downloading of [true, false]) {
+  test('no file poster before the borrowed image gives way to the first frame, downloading=' + downloading, async () => {
+    const t = require('./player_harness.js').player({
+      item: { id: 1, title: 'Film', kind: 'video', has_poster: true, mtime: 1 },
+      info: { mode: 'direct', downloading, duration: 3600 },
+    });
+    const sheet = new t.Element('header');
+    sheet.isConnected = true;
+    const art = { nodeType: 1, isConnected: true, parentNode: sheet, className: 'title-art is-loaded', naturalWidth: 480, onload() {} };
+    t.Element.prototype.moveBefore = function (node) { node.parentNode = this; };
+    await t.open({ art });
+    const video = t.video();
+    assert.ok(art.parentNode.kids.includes(video));
+    assert.ok(!video.poster);
+    video.paused = true;
+    video.emit('loadedmetadata');
+    assert.ok(!video.poster, 'metadata while paused must not request the file poster');
+    assert.equal(art.hidden, false);
+    video.emit('loadeddata');
+    assert.equal(art.hidden, true);
+    art._restore();
+    assert.equal(art.parentNode, sheet);
+    assert.equal(art.hidden, false);
+  });
+}

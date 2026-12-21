@@ -119,17 +119,29 @@ test("U12-1 guard: a ready position at the element's 0:00 never overwrites the s
   assert.ok(t.saves().slice(before).every((r) => r.body.position >= 1), "no 0:00 written");
 });
 
-// ----- U12-4: minutes left, the web's rounding
+// ----- U12-4: the same saved point should read the same on both screens.
+const vm = require("node:vm");
+const { between, fakePage } = require("../../../tests/player_harness.js");
 
-test("U12-4: Continue watching says \"2 min left\" for 85.9 s left, as the web (rounded up)", async () => {
-  const t = await home();
-  const sub = continueCard(t).querySelector(".sub").textContent;
-  // Was "… · 1 min left" (Math.round): the web's Continue card and episode list say 2.
-  assert.equal(sub, "S2 E2 · Don’t Be a Stranger · 2 min left"); // day 14: "S2 E2", the title page's form
-  const web = fs.readFileSync(path.join(__dirname, "..", "..", "..", "app", "static", "app.js"), "utf8");
-  assert.match(web, /Math\.max\(1, Math\.ceil\(\(resume\.duration - resume\.position\) \/ 60\)\)\} min left/, "the web's Continue card rounds up");
-  assert.match(web, /Math\.max\(1, Math\.ceil\(\(local\.duration - local\.position\) \/ 60\)\)\} min left/, "so does its episodeSeen");
-});
+function webLabels(row) {
+  const { h } = fakePage();
+  const web = vm.createContext({ h, icon: () => null, posterEl: () => h("div"), WIDE_CARD_SIZES: "", attachCardPreview() {} });
+  vm.runInContext(between("function episodeText(", "// The watch point the player saves"), web);
+  vm.runInContext(between("function libraryCard(", "// Hiding keeps the resume point"), web);
+  vm.runInContext(between("function isResumable(", "function playButton("), web);
+  const card = web.libraryCard(row.media, row);
+  return { sub: card.querySelector(".card-meta").textContent, episode: web.episodeSeen(row).label };
+}
+
+for (const [seconds, label] of [[85.9, "2 min left"], [40, "40 sec left"], [60, "1 min left"]]) {
+  test(`U12-4: TV and web show ${label} for ${seconds} seconds remaining`, async () => {
+    const row = { ...ROW, duration: 180, position: 180 - seconds };
+    const t = await home({ "/api/playback": [row] });
+    const sub = "S2 E2 · Don’t Be a Stranger · " + label;
+    assert.deepEqual(webLabels(row), { sub, episode: label });
+    assert.equal(continueCard(t).querySelector(".sub").textContent, sub);
+  });
+}
 
 // ----- U12-5: the meta line's separators, and the episode count
 

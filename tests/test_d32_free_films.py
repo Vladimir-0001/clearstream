@@ -392,7 +392,7 @@ def test_a_member_s_hero_says_whom_to_ask_and_has_no_unexplained_button(
     from app.freefilms import setup_hero
     member = {"title": "x", "text": "t", "actions": [{"label": "Play your files", "href": "#/library"}]}
     shown = setup_hero(member, _home(stranger, monkeypatch)["free"], empty=True)
-    assert "ask whoever runs Clearstream" in shown["text"]
+    assert "ask whoever runs Static" in shown["text"]
     assert [a["label"] for a in shown["actions"]] == ["Play Big Buck Bunny"]
     # without the free films the words stay the server's, but still no button into an empty library
     assert setup_hero(member, None, empty=True)["actions"] == []

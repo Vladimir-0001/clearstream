@@ -78,6 +78,7 @@ def test_a_member_s_press_finds_and_plays_them_unlogged_and_capped(authed: TestC
     assert answer.status_code == 200 and b"A found line." in answer.content, answer.text
     assert served == ["fen"] and answer.headers["x-subtitle-track"] == "fen", "the player swaps the press for it"
     assert answer.headers["cache-control"] == "no-store"
+    assert answer.headers["x-subtitle-warning"] == "Subtitles may appear too early or too late."
     assert [t["id"] for t in kid.get(f"/api/media/{first}/subtitles").json() if not t.get("unavailable")] == ["fen"]
     assert kid.get(f"/api/playback/{first}").json()["tracks"]["subtitle"]["id"] == "fen", "the next open picks it"
     assert _audit(state) == [], "what a member opened is not written to the activity log"
@@ -157,3 +158,73 @@ def test_a_find_ahead_waits_out_the_provider_s_pause_and_never_runs_for_a_film(a
     assert asyncio.run(media._find_ahead(state, ids["Show.S01E01.mkv"])) == [] and fake.searched == []
     monkeypatch.setattr(subfinder, "paused_for", lambda db: 0.0)
     assert asyncio.run(media._find_ahead(state, ids["Film.mkv"])) == [] and fake.searched == []
+
+
+def test_late_find_cannot_undo_a_newer_off(authed, media_root, monkeypatch):
+    from app import health
+
+    _, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
+    _serve_sidecars(monkeypatch)
+    original = health.find_for
+    key = ids["Film.mkv"]
+    playback = f"/api/playback/{key}"
+
+    async def delayed(state, media_id, provider=None, reserve=0):
+        result = await original(state, media_id, provider, reserve)
+        response = await asyncio.to_thread(authed.put, playback + "/tracks", json={"subtitle": "off"})
+        assert response.status_code == 204
+        assert (await asyncio.to_thread(authed.get, playback)).json()["tracks"]["subtitle"] == "off"
+        return result
+
+    monkeypatch.setattr(health, "find_for", delayed)
+    result = authed.get(f"/api/media/{key}/subtitles/find.vtt?at=0", headers=SAME_SITE)
+    assert result.status_code == 200
+    assert authed.get(playback).json()["tracks"]["subtitle"] == "off"
+
+
+def test_busy_warning_lookup_keeps_prepared_find_cues(authed, media_root, monkeypatch):
+    import threading
+
+    _, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
+    served = _serve_sidecars(monkeypatch)
+    key = ids["Film.mkv"]
+    url = f"/api/media/{key}/subtitles"
+    assert PRESS in authed.get(url).json()
+    monkeypatch.setattr(subtitles, "_probe_runs", threading.BoundedSemaphore(0))
+    monkeypatch.setattr(subtitles, "PROBE_QUEUE_WAIT", 0)
+    result = authed.get(url + "/find.vtt?at=0", headers=SAME_SITE)
+    assert served == ["fen"]
+    assert result.status_code == 200, result.text
+    assert b"A found line." in result.content
+    assert result.headers["x-subtitle-track"] == "fen"
+    assert result.headers["x-subtitle-warning"] == "Subtitles may appear too early or too late."
+    assert authed.get(f"/api/playback/{key}").json()["tracks"]["subtitle"]["id"] == "fen"
+
+
+@pytest.mark.parametrize("previous,new_off", [(False, False), (True, False), (True, True)])
+def test_find_ignores_audio_only_saves_but_obeys_a_new_off(authed, media_root, monkeypatch, previous, new_off):
+    from app import health
+
+    _, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
+    _serve_sidecars(monkeypatch)
+    original = health.find_for
+    key = ids["Film.mkv"]
+    playback = f"/api/playback/{key}"
+    tracks = playback + "/tracks"
+    if previous:
+        assert authed.put(tracks, json={"subtitle": "off"}).status_code == 204
+
+    async def delayed(state, media_id, provider=None, reserve=0):
+        result = await original(state, media_id, provider, reserve)
+        if new_off:
+            assert (await asyncio.to_thread(authed.put, tracks, json={"subtitle": "off"})).status_code == 204
+        audio = {"audio": {"language": "es"}}
+        assert (await asyncio.to_thread(authed.put, tracks, json=audio)).status_code == 204
+        return result
+
+    monkeypatch.setattr(health, "find_for", delayed)
+    result = authed.get(f"/api/media/{key}/subtitles/find.vtt?at=0", headers=SAME_SITE)
+    assert result.status_code == 200
+    saved = authed.get(playback).json()["tracks"]
+    assert saved["audio"]["language"] == "es"
+    assert saved["subtitle"] == ("off" if new_off else {"id": "fen", "language": "en", "forced": False})

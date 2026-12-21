@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import threading
 import time
@@ -39,6 +40,7 @@ MAX_DEPTH = 12
 # which most of the app and the tests import, never imports the caretaker (the CI test map counted every test as
 # reaching the caretaker, and every change ran the full tier).
 HOLD_FOLDER = ".clearstream-removed"
+FAILED_RECHECK = 7 * 86400.0  # a lost move acknowledgement can still be reconciled for this long
 WARM_FOLDER = ".cs-warm"  # greedy layer scratch folder (app/greedy.py FOLDER): never indexed into the library
 # Day 31 P0 (docs/LIBRARY-HEALTH.md "A missing drive never empties the library"): a scan never takes a root's rows
 # away because its drive is gone. Deleting a media row cascades to every account's resume point, track choice and
@@ -91,6 +93,27 @@ EXTRAS_FILE = re.compile(
     r"(?i)(?:^sample(?:$|-)|[ ._-]sample$|^outtakes?$|[ ._-]outtakes?$"
     r"|-(?:trailer|featurette|behindthescenes|deleted|deletedscene|interview|outtakes?|extra)$)"
 )
+# Day 40 (beta user team): a release site's promo clip inside a film's folder (``WOLVERDONFILMES.com.mkv``, 1.1 MB
+# beside the 1.7 GB Drive) became a library film called "WOLVERDONFILMES com" on Home and the TV. A video whose whole
+# name is a bare web address (``www.site.org``, ``SITE.com``: one word before the ending, so never a release name
+# that ends in its group's site, ``Drive.2011.1080p.Dual-SITE.COM``) and that is clip-sized is a promo, not a title.
+# The size bound keeps a real film someone named like a domain; an existing row goes at the next scan like any file
+# that went away (the row only: the file stays where it is).
+PROMO_NAME = re.compile(
+    r"(?i)^(?:www\.)?[a-z0-9][a-z0-9-]*\."
+    r"(?:com|net|org|info|biz|io|co|tv|me|cc|to|ws|xyz|club|site|top|online|ru|br|in|mx|lol|vip|pro)(?:\.[a-z]{2})?$"
+)
+PROMO_MAX_BYTES = 200 * 1024 * 1024
+
+
+def is_promo(path: Path) -> bool:
+    """A release site's clip named after its web address (``WOLVERDONFILMES.com.mkv``), at most PROMO_MAX_BYTES."""
+    if not PROMO_NAME.match(path.stem.strip()):
+        return False
+    try:
+        return path.stat().st_size <= PROMO_MAX_BYTES
+    except OSError:
+        return False
 
 
 # Day 38 follow-up to #543 (the desk review's Minor): .ts is TypeScript's extension too, so a .ts/.m2ts file is a video
@@ -184,11 +207,11 @@ def classify(path: Path) -> tuple[str, str] | None:
 
 
 def is_extra(path: Path, root: Path) -> bool:
-    """A sample or bonus video (``movie-sample.mkv``, ``Featurettes/...``), not a film or episode."""
+    """A sample, bonus or promo video (``movie-sample.mkv``, ``Featurettes/...``, ``SITE.com.mkv``), not a title."""
     folders = path.relative_to(root).parts[:-1] if path.is_relative_to(root) else path.parts[:-1]
     if any(re.sub(r"[._-]+", " ", f).strip().casefold() in EXTRAS_DIRS for f in folders):
         return True
-    return bool(EXTRAS_FILE.search(path.stem.strip()))
+    return bool(EXTRAS_FILE.search(path.stem.strip())) or is_promo(path)
 
 
 def pretty_title(path: Path) -> str:
@@ -206,11 +229,14 @@ def find_poster(media: Path, root: Path) -> str | None:
     return None
 
 
-UPSERT = """INSERT INTO media(root_index, rel_path, title, kind, mime, size, mtime, poster_rel_path, indexed_at)
-    VALUES(?,?,?,?,?,?,?,?,?)
+INSERT_MEDIA = """INSERT INTO media(root_index, rel_path, title, kind, mime, size, mtime, poster_rel_path, indexed_at)
+    VALUES(?,?,?,?,?,?,?,?,?)"""
+# A single-file refresh must advance the version seen by a concurrent scan, even within
+# one clock tick or when the host clock moves back. One microsecond is representable at epoch scale.
+UPSERT = INSERT_MEDIA + """
     ON CONFLICT(root_index, rel_path) DO UPDATE SET
       title=excluded.title, kind=excluded.kind, mime=excluded.mime, size=excluded.size, mtime=excluded.mtime,
-      poster_rel_path=excluded.poster_rel_path, indexed_at=excluded.indexed_at"""
+      poster_rel_path=excluded.poster_rel_path, indexed_at=MAX(excluded.indexed_at, media.indexed_at + 0.000001)"""
 
 
 @dataclass
@@ -219,6 +245,20 @@ class IndexStats:
     upserted: int = 0
     removed: int = 0
     duration_ms: int = 0
+
+
+def pending_prunes(conn: Any) -> set[int]:
+    """The caretaker owns these rows until it snapshots progress, including a move with a lost reply."""
+    return {r[0] for r in conn.execute(
+        "SELECT json_extract(stamp, '$.media_id') FROM caretaker_actions WHERE kind='prune' "
+        "AND state IN ('moving','failed') AND json_valid(stamp) "
+        "AND (state='moving' OR (at > ? AND json_extract(stamp, '$.via')='qbit'))",
+        (time.time() - FAILED_RECHECK,))}
+
+
+def set_aside_download(torrent: dict[str, Any]) -> bool:
+    """Undo keeps a finished torrent in qBittorrent. Its holding folder is never playable or joinable."""
+    return any(HOLD_FOLDER in str(torrent.get(key) or "").split("/") for key in ("content_path", "save_path"))
 
 
 class MediaIndexer:
@@ -313,6 +353,15 @@ class MediaIndexer:
         try:
             self._load()
             now = time.time()
+            # Snapshot before listing any directory. Play can add a file just after the walk passes
+            # it. Only rows from this snapshot can go missing, and a refresh changes indexed_at.
+            with self.db.connect() as conn:
+                existing = {
+                    (r["root_index"], r["rel_path"]): (r["id"], r["indexed_at"], r["title"], r["kind"],
+                                                       r["mime"], r["size"], r["mtime"], r["poster_rel_path"])
+                    for r in conn.execute("SELECT id, root_index, rel_path, title, kind, mime, size, mtime, "
+                                          "poster_rel_path, indexed_at FROM media")
+                }
             # Walk and stat outside any transaction: on a slow or stalled share this takes seconds
             # to minutes, and holding the write lock meanwhile failed every other writer (sessions,
             # progress saves) with "database is locked". The write below is one short transaction.
@@ -380,16 +429,6 @@ class MediaIndexer:
                     rows.append((root_index, rel, pretty_title(path), kind[0], kind[1], st.st_size, st.st_mtime,
                                  find_poster(path, root_resolved), now))
             self._ts_verdicts = ts_verdicts  # only this scan's files: a gone file's verdict goes with it
-            # Write only what changed. Rewriting every row on each scan (scans run every minute or so while
-            # downloads are being played) held the write lock long enough on a stalled disk to fail playback
-            # saves and title checks with "database is locked" (seen in multi-viewer continuity tests).
-            with self.db.connect() as conn:
-                existing = {
-                    (r["root_index"], r["rel_path"]): (r["id"], r["title"], r["kind"], r["mime"], r["size"],
-                                                       r["mtime"], r["poster_rel_path"])
-                    for r in conn.execute("SELECT id, root_index, rel_path, title, kind, mime, size, mtime, "
-                                          "poster_rel_path FROM media")
-                }
             seen = {(row[0], row[1]) for row in rows} | unreadable
             # a root with a .ts still arriving is not empty (#548 review, Minor 3); files whose stat fails don't
             # count, so a dying disk still says so (the ts-resync review's m2)
@@ -402,7 +441,14 @@ class MediaIndexer:
                 log.warning("media root empty; keeping its entries", extra={"root": str(self.roots[root_index])})
                 scanned_roots.remove(root_index)
                 unavailable[root_index] = "empty"
-            changed = [row for row in rows if existing.get((row[0], row[1]), (None,))[1:] != tuple(row[2:8])]
+            # Only write changes. Rewriting the entire library can starve progress saves on a slow disk.
+            additions, changes = [], []
+            for row in rows:
+                previous = existing.get((row[0], row[1]))
+                if previous is None:
+                    additions.append(row)
+                elif previous[2:] != row[2:8]:
+                    changes.append((*row[2:], *previous[:2]))
             missing: dict[int, set[str]] = {}
             for key in existing:
                 if key[0] in scanned_roots and key[0] not in walk_failed and key not in seen:
@@ -411,26 +457,46 @@ class MediaIndexer:
             held_now = time.monotonic()
             removable = {(i, rel) for i, rels in missing.items()
                          for rel in self._removable(i, rels, sizes[i], held_now)}
-            gone = [old[0] for key, old in existing.items() if key in removable or key[0] >= len(self.roots)]
+            gone: dict[int, list[tuple[int, float]]] = {}
+            for key, old in existing.items():
+                if key in removable or key[0] >= len(self.roots):
+                    gone.setdefault(key[0], []).append(old[:2])
             for root_index in [i for i in self.held if i not in missing and i not in walk_failed
                                and i not in unavailable]:
                 del self.held[root_index]  # all back: a later loss starts its own count (an unavailable root keeps it)
-            self._note_removed(Counter(i for i, _ in removable))
             self._save_held()
             self.walk_failed = walk_failed
             self.unavailable = unavailable
-            if changed or gone:
+            if additions or changes or gone:
+                # Match the exact version we saw, even if a one-file update lands after the last stat.
+                # A replaced file has a new id. A refreshed one keeps its id but has a new stamp.
+                history = self._removed_log() if gone else {}
                 with self.db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    conn.executemany(UPSERT, changed)
-                    for i in range(0, len(gone), 500):
-                        chunk = gone[i:i + 500]
-                        conn.execute(f"DELETE FROM media WHERE id IN ({','.join('?' * len(chunk))})", chunk)  # noqa: S608
+                    if additions:
+                        stats.upserted = conn.executemany(
+                            INSERT_MEDIA + " ON CONFLICT(root_index, rel_path) DO NOTHING", additions,
+                        ).rowcount
+                    if changes:
+                        stats.upserted += conn.executemany(
+                            "UPDATE media SET title=?, kind=?, mime=?, size=?, mtime=?, poster_rel_path=?, "
+                            "indexed_at=? WHERE id=? AND indexed_at=?", changes,
+                        ).rowcount
+                    if gone:
+                        removed: Counter[int] = Counter()
+                        # A slow set-aside can land before the caretaker sees it. Its transaction owns
+                        # the media deletion and Undo snapshot. Cascading here would lose the points.
+                        moving = pending_prunes(conn)
+                        for root_index, versions in gone.items():
+                            removed[root_index] = conn.executemany(
+                                "DELETE FROM media WHERE id=? AND indexed_at=?",
+                                (version for version in versions if version[0] not in moving),
+                            ).rowcount
+                        stats.removed = sum(removed.values())
+                        self._note_removed(conn, history, removed)
                     conn.execute("COMMIT")
-            if changed:
+            if stats.upserted:
                 self._changed()
-            stats.upserted = len(changed)
-            stats.removed = len(gone)
         except Exception:
             log.exception("media index scan failed")
             raise
@@ -503,7 +569,7 @@ class MediaIndexer:
         offered = self._offer_rows()
         root = offered[0][0] if offered else min(held)
         if not offered and root in set(self.walk_failed):  # #401 re-review N4: no button to point at
-            return (f"{len(held[root][1])} files are missing from a library folder Clearstream couldn't read in full, "
+            return (f"{len(held[root][1])} files are missing from a library folder Static couldn't read in full, "
                     "so they and everyone's places are kept. Check the drive and the folder's permissions.")
         _, kept, base, admin = held[root]
         more = " Another library folder has missing files too." if len(held) > 1 else ""
@@ -586,13 +652,14 @@ class MediaIndexer:
                 except OSError:
                     raise unreadable from None
                 raise ForgetRefused("changed", "Some of those files are back. Look again.")
+            history = self._removed_log()
             with self.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.executemany("DELETE FROM media WHERE root_index=? AND rel_path=?", rows)
+                self._note_removed(conn, history, Counter(i for i, _ in rows))
                 conn.execute("COMMIT")
             for i in {i for i, _ in rows}:
                 self.held.pop(i, None)
-            self._note_removed(Counter(i for i, _ in rows))
             self._save_held()
             log.info("library: forgot missing files at the administrator's word", extra={"rows": len(rows)})
             return len(rows)
@@ -652,15 +719,17 @@ class MediaIndexer:
         entries = self._removed_log().get(str(self.roots[root_index]), [])
         return int(sum(n for at, n in entries if at >= cutoff))
 
-    def _note_removed(self, counts: Counter[int]) -> None:
+    def _note_removed(self, conn: sqlite3.Connection, data: dict[str, list[list[float]]], counts: Counter[int]) -> None:
+        """Charge the daily allowance in the same transaction as the deletions."""
         counts = Counter({i: n for i, n in counts.items() if n and i < len(self.roots)})
         if not counts:
             return
-        now, data = time.time(), self._removed_log()
+        now = time.time()
         for i, n in counts.items():
             path = str(self.roots[i])
             data[path] = [e for e in data.get(path, []) if e[0] >= now - DAY] + [[now, n]]
-        self.db.set_setting(REMOVED_KEY, json.dumps(data))
+        conn.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (REMOVED_KEY, json.dumps(data)))
 
     def _not_a_download(self, root: Path) -> bool:
         """#401 N1 (revised, lead decision): root 0 is qBittorrent's save path, so a marker there counts only once

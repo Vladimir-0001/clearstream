@@ -1,6 +1,7 @@
 package com.clearstream.android.shell
 
 import android.view.KeyEvent
+import com.clearstream.android.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -15,25 +16,26 @@ class TvShellTest {
     // ----- the address prompt
 
     @Test
-    fun theFirstLaunchOffersTheFamilysTvAddressAndAChangeOffersTheOneInUse() {
-        assertEquals("http://192.168.1.4:8002", ShellAddress.suggestion(""))
-        assertEquals("http://192.168.1.4:8002", ShellAddress.SUGGESTION)
+    fun firstLaunchUsesOnlyTheBuildsSuggestionAndAChangeOffersTheOneInUse() {
+        val expected = if (BuildConfig.PUBLIC_TV) "" else "http://192.168.1.12:8002"
+        assertEquals(expected, ShellAddress.suggestion(""))
+        assertEquals(expected, ShellAddress.SUGGESTION)
         assertEquals("https://nas.tail.ts.net", ShellAddress.suggestion("https://nas.tail.ts.net"))
     }
 
     @Test
     fun anAddressIsTypedTheWayTheSamsungLauncherTakesIt() {
-        assertEquals("http://192.168.1.4:8002", ShellAddress.normalize("192.168.1.4:8002"))
-        assertEquals("http://192.168.1.4:8002", ShellAddress.normalize("  http://192.168.1.4:8002/  "))
-        assertEquals("the app's own /tv/ is the shell's to add", "http://192.168.1.4:8002", ShellAddress.normalize("192.168.1.4:8002/tv/"))
-        assertEquals("http://192.168.1.4:8002", ShellAddress.normalize("192.168.1.4:8002/TV"))
+        assertEquals("http://192.168.1.12:8002", ShellAddress.normalize("192.168.1.12:8002"))
+        assertEquals("http://192.168.1.12:8002", ShellAddress.normalize("  http://192.168.1.12:8002/  "))
+        assertEquals("the app's own /tv/ is the shell's to add", "http://192.168.1.12:8002", ShellAddress.normalize("192.168.1.12:8002/tv/"))
+        assertEquals("http://192.168.1.12:8002", ShellAddress.normalize("192.168.1.12:8002/TV"))
         assertEquals("https://nas.tail.ts.net", ShellAddress.normalize("https://nas.tail.ts.net"))
         assertEquals("http://nas.local:8002/clearstream", ShellAddress.normalize("nas.local:8002/clearstream"))
         assertNull(ShellAddress.normalize(""))
         assertNull(ShellAddress.normalize("   "))
-        assertNull("a space is a typo, not an address", ShellAddress.normalize("192.168.1.4 8002"))
+        assertNull("a space is a typo, not an address", ShellAddress.normalize("192.168.1.12 8002"))
         assertNull(ShellAddress.normalize("http://"))
-        assertNull(ShellAddress.normalize("192.168.1.4:8002/?x=1"))
+        assertNull(ShellAddress.normalize("192.168.1.12:8002/?x=1"))
     }
 
     @Test
@@ -41,37 +43,37 @@ class TvShellTest {
         // Review of #146: "Nas.Local:8002" loaded, but the WebView's canonical URL never matched it, and the watchdog
         // blanked a working page as "isn't answering"
         assertEquals("http://nas.local:8002", ShellAddress.normalize("Nas.Local:8002"))
-        assertEquals("http://192.168.1.4:8002", ShellAddress.normalize("HTTP://192.168.1.4:8002"))
+        assertEquals("http://192.168.1.12:8002", ShellAddress.normalize("HTTP://192.168.1.12:8002"))
         assertEquals("http://nas.local", ShellAddress.normalize("http://nas.local:80"))
         assertEquals("https://nas.tail.ts.net/x", ShellAddress.normalize("https://nas.tail.ts.net:443/x"))
         assertEquals("http://nas.local:8080", ShellAddress.normalize("nas.local:8080"))
         assertEquals("the path keeps its case", "http://h:1/Clearstream", ShellAddress.normalize("H:1/Clearstream"))
         assertTrue(ShellAddress.onServer("http://nas.local:8002/tv/?launcher=android", ShellAddress.normalize("Nas.Local:8002")!!))
-        assertNull("userinfo is another origin", ShellAddress.normalize("http://192.168.1.4:8002@evil.test"))
+        assertNull("userinfo is another origin", ShellAddress.normalize("http://192.168.1.12:8002@evil.test"))
     }
 
     @Test
     fun theShellOpensTheServersTvAppAsTheAndroidLauncher() {
-        assertEquals("http://192.168.1.4:8002/tv/?launcher=android", ShellAddress.appUrl("http://192.168.1.4:8002"))
+        assertEquals("http://192.168.1.12:8002/tv/?launcher=android", ShellAddress.appUrl("http://192.168.1.12:8002"))
     }
 
     @Test
     fun onlyTheServersOwnPagesLoadAndMayCallTheBridge() {
-        val s = "http://192.168.1.4:8002"
-        assertTrue(ShellAddress.onServer("http://192.168.1.4:8002/tv/?launcher=android", s))
-        assertTrue(ShellAddress.onServer("http://192.168.1.4:8002", s))
-        assertFalse("another port that starts the same", ShellAddress.onServer("http://192.168.1.4:80021/tv/", s))
-        assertFalse(ShellAddress.onServer("http://192.168.1.4:8002.evil.test/tv/", s))
+        val s = "http://192.168.1.12:8002"
+        assertTrue(ShellAddress.onServer("http://192.168.1.12:8002/tv/?launcher=android", s))
+        assertTrue(ShellAddress.onServer("http://192.168.1.12:8002", s))
+        assertFalse("another port that starts the same", ShellAddress.onServer("http://192.168.1.12:80021/tv/", s))
+        assertFalse(ShellAddress.onServer("http://192.168.1.12:8002.evil.test/tv/", s))
         assertFalse(ShellAddress.onServer("https://example.com/", s))
         assertFalse(ShellAddress.onServer("about:blank", s))
         assertFalse(ShellAddress.onServer(null, s))
-        assertFalse("no address yet: nothing is the server", ShellAddress.onServer("http://192.168.1.4:8002/tv/", ""))
+        assertFalse("no address yet: nothing is the server", ShellAddress.onServer("http://192.168.1.12:8002/tv/", ""))
     }
 
     @Test
     fun aServerThatDoesntAnswerGetsOnePlainLine() {
-        assertEquals("Clearstream isn't answering at 192.168.1.4:8002. Check the address.", ShellAddress.notAnswering("http://192.168.1.4:8002"))
-        assertEquals("Clearstream isn't answering at https://nas.tail.ts.net. Check the address.",
+        assertEquals("Static isn't answering at 192.168.1.12:8002. Check the address.", ShellAddress.notAnswering("http://192.168.1.12:8002"))
+        assertEquals("Static isn't answering at https://nas.tail.ts.net. Check the address.",
             ShellAddress.notAnswering("https://nas.tail.ts.net"))
     }
 

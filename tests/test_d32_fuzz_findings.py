@@ -123,7 +123,7 @@ def test_a_declarative_source_drops_an_unreadable_link_not_the_search() -> None:
     ("http://www.opensubtitles.com/x", False),
     ("https://169.254.169.254/latest/meta-data/", False),
     ("https://127.0.0.1/", False),
-    ("https://192.168.1.114:8002/", False),
+    ("https://192.168.1.22:8002/", False),
     ("https://192.168.1.1/", False),
     ("https://100.64.0.1/", False),
     ("https://[::1]/", False),

@@ -96,7 +96,7 @@ async def describe(state: Any, row: Any, cached: list[Title] | None = None) -> d
     """Display title, subtitle (year, or "S1 E2 · Episode title"; day 15, ``episode_short``) and catalog artwork for a
     media row."""
     from app.routers.library import cached_titles, file_identity, resolve_title
-    from app.watch import _local_match, file_episodes, target_for
+    from app.watch import _local_match, library_episodes, target_for
 
     row = dict(row)
     key = (int(row["id"]), str(row["rel_path"]))
@@ -108,7 +108,7 @@ async def describe(state: Any, row: Any, cached: list[Title] | None = None) -> d
     if kind == "series":
         # A show the catalog doesn't know still names the episode, from the file name (day 2, F2: the player showed
         # "Sandbox Show" and no episode). A catalog match below replaces this with its own label.
-        found, parsed = file_episodes(str(row["rel_path"]))
+        found, parsed = library_episodes(str(row["rel_path"]))
         if found is not None and parsed:
             first, last = min(parsed), max(parsed)
             result.update(subtitle=episode_short(found, first, last), season=found, episode=last)
@@ -183,7 +183,7 @@ async def episodes_after(state: Any, row: Any, named: dict[str, Any],
     watching order. Every file of the library, finished or not: the caller drops the ones still downloading.
     ``groups``: ``series_groups``, when the caller looks up several shows at once (else grouped here, in a thread)."""
     from app.routers.library import cached_titles, file_identity, resolve_title, show_parts
-    from app.watch import _local_match, catalog_episodes, file_episodes, target_for
+    from app.watch import _local_match, catalog_episodes, library_episodes, target_for
 
     row = dict(row)
     season, last = named.get("season"), named.get("episode")
@@ -229,7 +229,7 @@ async def episodes_after(state: Any, row: Any, named: dict[str, Any],
             mine = next((p for m, p in zip(members, parts, strict=True) if m["id"] == row["id"]), None)
             members = [m for m, p in zip(members, parts, strict=True) if p == mine]
         for other in members:
-            other_season, episodes = file_episodes(other["rel_path"])
+            other_season, episodes = library_episodes(other["rel_path"])
             if other_season is not None and episodes:
                 found.append((other, other_season, sorted(episodes)))
     after = [(r, s, e) for r, s, e in found if r["id"] != row["id"] and s > 0
@@ -273,7 +273,7 @@ _STRAY_DASH = re.compile(r"(?:(?<=\s)|^)-+(?=\w)|(?<=\w)-+(?=\s|$)")
 
 def display_title(name: str) -> str:
     """The one name for a release or file on screen, used by Downloads, the activity log and Account details:
-    "Nosferatu (1922)", "Larkspur · S1 E2", "Larkspur · Season 1", "Larkspur · Seasons 1-4" (en dash), not the release name
+    "Nosferatu (1922)", "Larkspur · S1 E2", "Larkspur · Season 1", "Larkspur · Seasons 1-4", not the release name
     ("www.UIndex.org - Nosferatu.1922.1080p.BluRay.x264-GRP"). Uses the library's own name rules (site
     prefixes and group tags dropped, the title cut at the year or the release tags). No catalog lookup: callers
     that know the catalog use download_title, or the catalog title itself."""

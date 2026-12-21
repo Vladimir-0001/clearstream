@@ -2,13 +2,12 @@
 
 PRODUCT.md bans "your NAS"; the web, the TV and Android already say "library" (days 32-33). The server still sent
 "Not on your NAS yet" (Up next), "Your NAS is busy writing to its disk" (sign-in, which every client shows as sent), the
-Switch-VPN confirm, the downloads-off refusals, the full-disk pause (test_d27_slow_catalog_sheet) and the unreadable-file words. Each is asserted
-where the server builds it, so a client that shows the server's words shows these.
+Switch-VPN confirm, the downloads-off refusals, the full-disk pause (test_d27_slow_catalog_sheet) and the
+unreadable-file messages. The tests check the words the server sends to clients.
 """
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -37,14 +36,14 @@ def test_tv_busy_words_say_library() -> None:
     assert "NAS" not in said and "library" in said, said
 
 
-def test_an_encoder_that_stopped_on_the_disk_says_library(tmp_path, monkeypatch) -> None:
-    # The Play P0's 503 (the encoder died reading the file, not on bad data) used to say "Your NAS couldn't read this
-    # file just now", the words media.py's unreadable-file answers already changed. It is the player's retry, so a
-    # client that shows the server's words shows these.
+@pytest.mark.usefixtures("fresh_playback")
+def test_an_encoder_that_stopped_on_the_disk_reports_an_ended_session(authed, tmp_path, monkeypatch) -> None:
+    # A missing segment cannot arrive after an I/O exit. Give the player the same restart signal
+    # as a stopped playlist, without treating a failed read as evidence of a bad copy.
     process = SimpleNamespace(returncode=1, stderr_tail="[matroska] read error: Input/output error\n")
     session = transcode.HlsSession("s1", 1, tmp_path, process, start=0.0)  # type: ignore[arg-type]
-    monkeypatch.setitem(transcode._hls, "s1", session)
-    with pytest.raises(transcode.TranscodePending) as refused:
-        asyncio.run(transcode.hls_file("s1", "seg00000.m4s"))
-    said = str(refused.value)
-    assert "NAS" not in said and said.startswith("Your library couldn’t read this file"), said
+    monkeypatch.setitem(transcode._hls, session.id, session)
+    response = authed.get(session.playlist.replace("index.m3u8", "seg00000.m4s"))
+    assert response.status_code == 404
+    assert response.headers["x-clearstream-ended"] == "encoder"
+    assert response.json()["detail"] == "Playback session has ended"

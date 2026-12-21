@@ -18,6 +18,8 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app import security
@@ -417,7 +419,9 @@ def test_someone_else_parks_the_active_token_so_a_copy_of_it_is_no_session(clien
 
 def test_a_token_in_the_container_that_is_not_parked_is_no_tile_and_no_switch(client: TestClient) -> None:
     """The container cookie is the device's own claim: an account's live, usable token placed there (copied from
-    another device's session cookie) is neither a tile nor a switch target, so it can't be made to look parked."""
+    another device's session cookie) is neither a tile nor a switch target, so it can't be made to look parked.
+    Day 32 r3: a session check makes it the session cookie (the repair after a lost switch answer), which is what
+    the copied token already was; it is still no tile, and nothing about it is parked or ended."""
     other = household(client, "sbx-anna")
     sign_in(other, "sbx-anna")
     live = str(next(c.value for c in other.cookies.jar if c.name == "cs_session"))
@@ -617,6 +621,142 @@ def test_someone_else_after_another_tab_switched_parks_every_account_it_names(
     assert tab2.post("/api/auth/switch", json={"username": "sbx-anna"}).status_code == 200
 
 
+def switch_tabs(client: TestClient) -> tuple[TestClient, TestClient]:
+    device = household(client, "sbx-anna", "sbx-ben", "sbx-cy")
+    for name in ("sbx-cy", "sbx-ben", "sbx-anna"):
+        sign_in(device, name)
+    return device, second_tab(client, device)
+
+
+def assert_whole_device(client: TestClient, device: TestClient) -> None:
+    session = device.get("/api/auth/session").json()
+    assert session["authenticated"]
+    assert active_rows(client) == [session["username"]]
+    names = ["sbx-anna", "sbx-ben", "sbx-cy"]
+    assert sorted([session["username"], *tiles(session)]) == names
+    assert sorted(r for r in rows(client) if r != "admin") == names
+
+
+def test_a_late_session_refresh_cannot_overwrite_the_winning_container(client: TestClient) -> None:
+    old, winner = switch_tabs(client)
+    assert winner.post("/api/auth/switch", json={"username": "sbx-ben"}).status_code == 200
+    # A losing tab asks before the winner's headers arrive. Its refresh reaches the shared jar last.
+    refresh = old.get("/api/auth/session")
+    # Day 32 r3: the old jar is repaired to the switch's own answer (the same tokens), so landing last changes nothing.
+    assert refresh.json()["authenticated"] and refresh.json()["username"] == "sbx-ben"
+    expected = {c.name: c.value for c in winner.cookies.jar}
+    winner.cookies.extract_cookies(refresh)
+    assert {c.name: c.value for c in winner.cookies.jar} == expected
+    assert_whole_device(client, winner)
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_overlapping_switch_replies_work_in_either_order(client: TestClient, signed_in: bool) -> None:
+    first, _ = switch_tabs(client)
+    if not signed_in:
+        assert first.post("/api/auth/add").status_code == 200
+    second = second_tab(client, first)
+    original = second_tab(client, first)
+    # Hold the complete first response in transit. The second request still carries the original cookies.
+    cy = first.post("/api/auth/switch", json={"username": "sbx-cy"})
+    ben = second.post("/api/auth/switch", json={"username": "sbx-ben"})
+    assert cy.status_code == 200
+    for order in ((ben, cy), (cy, ben)):
+        device = second_tab(client, original)
+        for answer in order:
+            device.cookies.extract_cookies(answer)
+        assert_whole_device(client, device)
+    assert ben.status_code == 409 and ben.json()["reason"] == "stale"
+    assert "set-cookie" not in ben.headers
+
+
+@pytest.mark.parametrize("logout_all", [True, False])
+def test_revocation_before_the_switch_lock_beats_a_stale_active_account(
+        client: TestClient, monkeypatch: Any, logout_all: bool) -> None:
+    old, other = switch_tabs(client)
+
+    def revoke() -> None:
+        if logout_all:
+            assert other.post("/api/auth/logout/all").status_code == 204
+        else:
+            assert other.post("/api/auth/switch", json={"username": "sbx-ben"}).status_code == 200
+            client.app.state.cs.auth.set_disabled("sbx-cy", True)  # type: ignore[attr-defined]
+
+    after_this_tabs_reads(monkeypatch, "switch_sessions", revoke)
+    late = old.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert "sbx-cy" not in rows(client)
+    assert active_rows(client) == ([] if logout_all else ["sbx-ben"])
+    assert late.status_code == 404 and "set-cookie" not in late.headers
+
+
+def test_a_stale_switch_with_duplicate_plain_cookies_never_sends_deletions(
+        client: TestClient, monkeypatch: Any) -> None:
+    old, other = switch_tabs(client)
+    old.cookies.set("cs_session", old.cookies["cs_session"], domain="testserver.local", path="/api")
+    auth = client.app.state.cs.auth
+    original = auth.switch_sessions
+
+    def sign_in_before_reply(plan: security.DevicePlanner) -> str | None:
+        token = original(plan)
+        assert active_rows(client) == ["sbx-cy"]
+        sign_in(other, "sbx-ben")
+        return token
+
+    monkeypatch.setattr(auth, "switch_sessions", sign_in_before_reply)
+    late = old.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert late.status_code == 409
+    assert len(late.headers.get_list("set-cookie")) == 0
+    assert_whole_device(client, other)
+
+
+def test_a_switch_cannot_delete_the_session_another_tab_just_parked(
+        client: TestClient, monkeypatch: Any) -> None:
+    """A competing switch now gets 409. A fresh sign-in can still park Cy in the same post-commit gap."""
+    names = ["sbx-anna", "sbx-ben", "sbx-cy"]
+    device = household(client, *names)
+    for name in reversed(names):
+        sign_in(device, name)
+    other = second_tab(client, device)
+    auth = client.app.state.cs.auth
+    original = auth.switch_sessions
+
+    def switch_then_park(plan: security.DevicePlanner) -> str | None:
+        token = original(plan)
+        assert active_rows(client) == ["sbx-cy"]
+        monkeypatch.setattr(auth, "switch_sessions", original)
+        assert sorted(tiles(sign_in(other, "sbx-ben"))) == ["sbx-anna", "sbx-cy"]
+        return token
+
+    monkeypatch.setattr(auth, "switch_sessions", switch_then_park)
+    late = device.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert active_rows(client) == ["sbx-ben"]
+    assert sorted(r for r in rows(client) if r != "admin") == names
+    assert late.status_code == 409 and late.json()["reason"] == "stale"
+    assert "set-cookie" not in late.headers
+    back = other.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert back.status_code == 200 and back.json()["username"] == "sbx-cy"
+
+
+def test_a_switch_cannot_restore_a_session_revoked_before_the_reply(
+        client: TestClient, monkeypatch: Any) -> None:
+    device = household(client, "sbx-anna", "sbx-ben")
+    sign_in(device, "sbx-anna")
+    sign_in(device, "sbx-ben")
+    auth = client.app.state.cs.auth
+    original = auth.switch_sessions
+
+    def switch_then_disable(plan: security.DevicePlanner) -> str | None:
+        token = original(plan)
+        assert active_rows(client) == ["sbx-anna"]
+        auth.set_disabled("sbx-anna", True)
+        return token
+
+    monkeypatch.setattr(auth, "switch_sessions", switch_then_disable)
+    late = device.post("/api/auth/switch", json={"username": "sbx-anna"})
+    assert late.status_code == 404 and "set-cookie" not in late.headers
+    assert "sbx-anna" not in rows(client)
+
+
 def test_two_tabs_switching_at_once_always_leave_one_usable_session_and_lose_none(client: TestClient) -> None:
     import threading
 
@@ -626,11 +766,12 @@ def test_two_tabs_switching_at_once_always_leave_one_usable_session_and_lose_non
     for round_ in range(6):
         tabs = [second_tab(client, device), second_tab(client, device)]
         gate = threading.Barrier(2)
-        answers: list[int] = []
+        answers: list[httpx.Response] = []
 
-        def go(tab: TestClient, name: str, gate: threading.Barrier = gate, answers: list[int] = answers) -> None:
+        def go(tab: TestClient, name: str, gate: threading.Barrier = gate,
+               answers: list[httpx.Response] = answers) -> None:
             gate.wait(timeout=10)
-            answers.append(tab.post("/api/auth/switch", json={"username": name}).status_code)
+            answers.append(tab.post("/api/auth/switch", json={"username": name}))
 
         threads = [threading.Thread(target=go, args=(tabs[0], "sbx-ben" if round_ % 2 else "sbx-anna")),
                    threading.Thread(target=go, args=(tabs[1], "sbx-cy"))]
@@ -638,13 +779,16 @@ def test_two_tabs_switching_at_once_always_leave_one_usable_session_and_lose_non
             thread.start()
         for thread in threads:
             thread.join(timeout=30)
-        assert sorted(answers)[0] == 200 and set(answers) <= {200, 404, 409}, answers
-        assert len(active_rows(client)) == 1, f"round {round_}: {active_rows(client)}"
-        assert sorted(r for r in rows(client) if r != "admin") == ["sbx-anna", "sbx-ben", "sbx-cy"]
-        # the next round's tabs start from whichever tab won: its jar is the device's now
-        device = tabs[0] if tabs[0].get("/api/auth/session").json()["authenticated"] else tabs[1]
-        if not device.get("/api/auth/session").json()["authenticated"]:
-            break
+        codes = sorted(answer.status_code for answer in answers)
+        assert codes in ([200, 404], [200, 409]), (round_, codes)
+        # Both replies reach one browser jar. Never select a working jar or stop the loop early.
+        for answer in answers:
+            device.cookies.extract_cookies(answer)
+            if answer.status_code == 200:
+                device.headers["X-CSRF-Token"] = answer.json()["csrf_token"]
+            else:
+                assert "set-cookie" not in answer.headers
+        assert_whole_device(client, device)
 
 
 def test_someone_else_parks_and_dedupes_in_one_transaction(client: TestClient) -> None:
@@ -692,11 +836,9 @@ def test_someone_else_from_a_session_cookie_the_device_may_not_keep_ends_that_se
     assert sorted(tiles(answer.json())) == ["sbx-anna", "sbx-ben"], "the remembered accounts are still offered"
 
 
-def test_a_switch_from_nobody_active_parks_what_another_tab_just_made_active(
+def test_a_switch_from_nobody_active_respects_a_concurrent_winner(
         client: TestClient, monkeypatch: Any) -> None:
-    """The in-lock re-read of the device (the first reads are only a guess): tab 2 has nobody active and taps anna;
-    before its transaction tab 1 switched to ben, so ben is now a usable session. Read as a parked-only list, ben would
-    stay usable beside anna."""
+    """Even without an active cookie, an in-lock read must detect the winner in the container."""
     device = household(client, "sbx-anna", "sbx-ben", "sbx-cy")
     for name in ("sbx-anna", "sbx-ben", "sbx-cy"):
         sign_in(device, name)
@@ -705,9 +847,13 @@ def test_a_switch_from_nobody_active_parks_what_another_tab_just_made_active(
     after_this_tabs_reads(monkeypatch, "switch_sessions",
                           lambda: tab1.post("/api/auth/switch", json={"username": "sbx-ben"}))
     answer = tab2.post("/api/auth/switch", json={"username": "sbx-anna"})
-    assert answer.status_code == 200, answer.text
-    assert active_rows(client) == ["sbx-anna"], "one usable session: ben, made active by the other tab, is parked"
-    assert sorted(tiles(answer.json())) == ["sbx-ben", "sbx-cy"], "and nobody was lost"
+    assert answer.status_code == 409 and "set-cookie" not in answer.headers
+    assert active_rows(client) == ["sbx-ben"]
+    assert_whole_device(client, tab1)
+    # A retry from the current jar can still switch to Anna and park Ben.
+    retry = tab1.post("/api/auth/switch", json={"username": "sbx-anna"})
+    assert retry.status_code == 200 and active_rows(client) == ["sbx-anna"]
+    assert sorted(tiles(retry.json())) == ["sbx-ben", "sbx-cy"]
 
 
 def test_switch_sessions_refuses_a_session_that_is_not_parked(client: TestClient) -> None:
@@ -721,3 +867,219 @@ def test_switch_sessions_refuses_a_session_that_is_not_parked(client: TestClient
     assert auth.switch_sessions(lambda conn: plan) is None
     assert sorted(active_rows(client)) == ["sbx-anna", "sbx-ben"], "nothing parked, nothing ended"
     assert thief_with(client, other).get("/api/auth/session").json()["username"] == "sbx-ben"
+
+
+def test_switch_reconciliation_never_renews_or_deletes_a_sliding_cookie(client: TestClient) -> None:
+    device = household(client, "sbx-anna")
+    device.headers["Origin"] = "http://testserver"
+    answer = device.post("/api/auth/login", json={"username": "sbx-anna", "password": MEMBER_PASSWORD, "app": True})
+    assert answer.status_code == 200
+    device.cookies.set("cs_session", device.cookies["cs_session"], domain="testserver.local", path="/api")
+    check = device.get("/api/auth/session?reconcile=1")
+    assert check.json()["username"] == "sbx-anna"
+    assert "set-cookie" not in check.headers
+    # Normal launch still clears the extra plain copy (PT-24). Day 32 r3: an app cookie issued since r3 already lives
+    # until the session's cap, so the launch writes no new session cookie (test_..._held_across_a_switch below).
+    ordinary = device.get("/api/auth/session")
+    assert ordinary.json()["username"] == "sbx-anna"
+    lines = ordinary.headers.get_list("set-cookie")
+    assert len(lines) > 1 and all("max-age=0" in line.lower() for line in lines), lines
+
+
+# ----- Day 32 r3 (review of #641 r2; docs/SECURITY.md "Day 32 r3: one device, one usable session") -----
+
+def app_sign_in(device: TestClient, name: str) -> dict[str, Any]:
+    """The installed app's sign-in: an ``app`` session, whose expiry slides with use."""
+    device.headers.setdefault("Origin", "http://testserver")
+    answer = device.post("/api/auth/login", json={"username": name, "password": MEMBER_PASSWORD, "app": True})
+    assert answer.status_code == 200, answer.text
+    device.headers["X-CSRF-Token"] = answer.json()["csrf_token"]
+    return dict(answer.json())
+
+
+def grace_passes(client: TestClient) -> None:
+    """SETTLE_GRACE_SECONDS later: no sign-in's or switch's answer can still be on its way to a jar."""
+    with client.app.state.cs.db.connect() as conn:  # type: ignore[attr-defined]
+        conn.execute("UPDATE sessions SET settled_at = settled_at - ? WHERE settled_at IS NOT NULL",
+                     (security.SETTLE_GRACE_SECONDS + 60,))
+
+
+def session_lines(answer: httpx.Response) -> list[str]:
+    """The answer's Set-Cookie lines that write a session or container value (not a deletion)."""
+    return [line for line in answer.headers.get_list("set-cookie") if "max-age=0" not in line.lower()]
+
+
+@pytest.mark.parametrize("reconcile", [False, True])
+def test_a_switch_whose_answer_was_lost_is_repaired_by_the_next_session_check(
+        client: TestClient, reconcile: bool) -> None:
+    """r2 HIGH 4(a): the switch to Ben committed but its headers never reached the jar. The jar's own session cookie
+    (Anna) is parked and its container holds Ben's usable token, so every offered tile answered 409 forever. Now the
+    next session check makes Ben the session cookie again, and the next tap switches."""
+    device, _ = switch_tabs(client)
+    assert second_tab(client, device).post("/api/auth/switch", json={"username": "sbx-ben"}).status_code == 200
+    check = device.get("/api/auth/session" + ("?reconcile=1" if reconcile else ""))
+    assert check.json()["authenticated"] and check.json()["username"] == "sbx-ben", check.text
+    assert sorted(tiles(check.json())) == ["sbx-anna", "sbx-cy"]
+    device.headers["X-CSRF-Token"] = check.json()["csrf_token"]
+    again = device.get("/api/auth/session")
+    assert again.json()["username"] == "sbx-ben" and session_lines(again) == [], "repaired once, then idempotent"
+    to_cy = device.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert to_cy.status_code == 200, to_cy.text
+    assert_whole_device(client, device)
+
+
+def test_only_a_usable_token_repairs_a_jar_never_a_parked_one(client: TestClient) -> None:
+    """The repair is authorized by the usable session it installs: a jar holding parked tokens only (a copied
+    container, here) gets the sign-in page and nothing else."""
+    device = household(client, "sbx-anna", "sbx-ben")
+    sign_in(device, "sbx-anna")
+    sign_in(device, "sbx-ben")
+    (anna,) = container_tokens(device)
+    thief = screen(client)
+    thief.cookies.set(OTHERS, anna)
+    thief.cookies.set("cs_session", anna)
+    answer = thief.get("/api/auth/session")
+    assert answer.json()["authenticated"] is False and session_lines(answer) == []
+    assert active_rows(client) == ["sbx-ben"]
+
+
+def test_an_ordinary_app_launch_held_across_a_switch_cannot_bring_the_old_account_back(client: TestClient) -> None:
+    """r2 HIGH 4(b), no packet loss: an app tab's ordinary launch check (which renewed Anna's sliding cookie) was
+    answered before another tab's switch to Ben and arrived after it. The jar held parked Anna again, Ben's token
+    was nowhere, and Anna, Cy, Ben, Cy answered 409, 409, 404, 409. Now an app cookie already lives until its cap,
+    so the launch check writes nothing that a switch could be overtaken by."""
+    device = household(client, "sbx-anna", "sbx-ben", "sbx-cy")
+    for name in ("sbx-cy", "sbx-ben", "sbx-anna"):
+        app_sign_in(device, name)
+    held = second_tab(client, device).get("/api/auth/session")
+    assert held.json()["username"] == "sbx-anna"
+    switched = device.post("/api/auth/switch", json={"username": "sbx-ben"})
+    assert switched.status_code == 200
+    device.headers["X-CSRF-Token"] = switched.json()["csrf_token"]
+    device.cookies.extract_cookies(held)  # the launch check's answer lands last
+    assert_whole_device(client, device)
+    assert device.get("/api/auth/session").json()["username"] == "sbx-ben"
+    assert device.post("/api/auth/switch", json={"username": "sbx-cy"}).status_code == 200
+    assert_whole_device(client, device)
+
+
+def test_an_old_renewing_app_cookie_overtaken_by_a_switch_stops_refusing_after_the_grace(
+        client: TestClient) -> None:
+    """An app session from before r3 still renews its cookie once. If that one renewal is overtaken by a switch, the
+    jar names nothing usable; a tap is turned away only while the switch's answer may still be on its way, then it
+    switches and parks the session nobody holds, instead of 409 forever."""
+    device = household(client, "sbx-anna", "sbx-ben", "sbx-cy")
+    for name in ("sbx-cy", "sbx-ben", "sbx-anna"):
+        app_sign_in(device, name)
+    with client.app.state.cs.db.connect() as conn:  # type: ignore[attr-defined]
+        conn.execute("UPDATE sessions SET capped = 0")  # issued before r3
+    held = second_tab(client, device).get("/api/auth/session")
+    assert session_lines(held), "the pre-r3 cookie is renewed once"
+    assert device.post("/api/auth/switch", json={"username": "sbx-ben"}).status_code == 200
+    device.cookies.extract_cookies(held)
+    assert device.get("/api/auth/session").json()["authenticated"] is False
+    early = device.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert early.status_code == 409 and early.json()["reason"] == "stale"
+    grace_passes(client)
+    late = device.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert late.status_code == 200, late.text
+    assert active_rows(client) == ["sbx-cy"], "one usable session: the orphaned Ben is parked"
+    assert device.get("/api/auth/session").json()["username"] == "sbx-cy"
+
+
+def test_a_switch_answer_landing_after_a_password_sign_in_leaves_a_working_picker(client: TestClient) -> None:
+    """r2 HIGH 4(c): Cy's switch answer is held, Ben signs in with a password from the old jar, then Cy's headers land
+    last. The jar names parked Cy and Anna; Ben's new session is nowhere in it. The sole offered tile (Anna) answered
+    409 forever on r2. Now it is turned away only during the grace, then switches and parks Ben's orphan."""
+    device, _ = switch_tabs(client)
+    cy = second_tab(client, device).post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert cy.status_code == 200
+    sign_in(device, "sbx-ben")
+    device.cookies.extract_cookies(cy)
+    device.headers["X-CSRF-Token"] = cy.json()["csrf_token"]
+    picker = device.get("/api/auth/session").json()
+    assert picker["authenticated"] is False and tiles(picker) == ["sbx-anna"]
+    assert device.post("/api/auth/switch", json={"username": "sbx-anna"}).status_code == 409
+    grace_passes(client)
+    anna = device.post("/api/auth/switch", json={"username": "sbx-anna"})
+    assert anna.status_code == 200, anna.text
+    assert active_rows(client) == ["sbx-anna"]
+    assert device.get("/api/auth/session").json()["username"] == "sbx-anna"
+
+
+@pytest.mark.parametrize("leftover", ["distinct", "identical"])
+@pytest.mark.parametrize("winner_last", [False, True])
+def test_a_losing_404_switch_sends_no_deletions_whatever_the_order(
+        client: TestClient, leftover: str, winner_last: bool) -> None:
+    """r2 MED 5: two switches to Ben from one plain-HTTP jar holding Anna's root cookie and a leftover at /api. The
+    loser (Ben is no longer parked) answered 404 with 12 or 14 deletion lines; landing last, the 14 erased the
+    winner's root cookie. An unsuccessful switch now sends none: the jar ends as the winner left it either way."""
+    device, _ = switch_tabs(client)
+    value = "not-a-session-leftover" if leftover == "distinct" else device.cookies["cs_session"]
+    device.cookies.set("cs_session", value, domain="testserver.local", path="/api")
+    first, second = second_tab(client, device), second_tab(client, device)
+    win = first.post("/api/auth/switch", json={"username": "sbx-ben"})
+    lose = second.post("/api/auth/switch", json={"username": "sbx-ben"})
+    assert win.status_code == 200 and lose.status_code == 404, lose.text
+    assert lose.headers.get_list("set-cookie") == []
+    for answer in ((lose, win) if winner_last else (win, lose)):
+        device.cookies.extract_cookies(answer)
+    device.headers["X-CSRF-Token"] = win.json()["csrf_token"]
+    session = device.get("/api/auth/session").json()
+    assert session["username"] == "sbx-ben" and active_rows(client) == ["sbx-ben"]
+    if leftover == "identical":
+        assert_whole_device(client, device)
+    else:  # PT-24: a session cookie sent beside a different value is never kept, so Anna's session ended
+        assert tiles(session) == ["sbx-cy"]
+
+
+def test_a_switch_to_an_account_disabled_meanwhile_sends_no_deletions(client: TestClient, monkeypatch: Any) -> None:
+    """r2 MED 5, the disable variant: identical plain copies, the target disabled between the reads and the lock."""
+    device, _ = switch_tabs(client)
+    device.cookies.set("cs_session", device.cookies["cs_session"], domain="testserver.local", path="/api")
+    after_this_tabs_reads(monkeypatch, "switch_sessions",
+                          lambda: client.app.state.cs.auth.set_disabled("sbx-cy", True))  # type: ignore[attr-defined]
+    late = device.post("/api/auth/switch", json={"username": "sbx-cy"})
+    assert late.status_code == 404 and late.headers.get_list("set-cookie") == []
+    assert device.get("/api/auth/session").json()["username"] == "sbx-anna", "the jar still signs Anna in"
+
+
+def picker_copies(client: TestClient) -> tuple[TestClient, TestClient]:
+    """Three remembered accounts at the sign-in page ("Someone else"), and a second copy of that jar."""
+    device, _ = switch_tabs(client)
+    assert device.post("/api/auth/add").status_code == 200
+    return device, second_tab(client, device)
+
+
+def test_a_sign_in_and_a_switch_from_two_copies_of_one_picker_leave_one_usable_session(client: TestClient) -> None:
+    """r2 MED 6: from the picker, one copy signs Ben in with his password while the other switches to Cy. Both
+    succeeded and both jars were signed in (the switch only knew Ben's replaced token). The switch now sees the
+    device's fresh sign-in: turned away while its answer may still arrive, and afterwards it parks it."""
+    picker, other = picker_copies(client)
+    sign_in(other, "sbx-ben")
+    assert picker.post("/api/auth/switch", json={"username": "sbx-cy"}).status_code == 409
+    assert active_rows(client) == ["sbx-ben"]
+    grace_passes(client)
+    assert picker.post("/api/auth/switch", json={"username": "sbx-cy"}).status_code == 200
+    assert active_rows(client) == ["sbx-cy"], "one usable session on the device"
+    follows = other.get("/api/auth/session").json()
+    assert follows["username"] == "sbx-cy", "the other copy holds that one session too (its repair), not Ben's"
+
+
+def test_sign_out_of_all_reaches_a_sign_in_this_jar_never_received(client: TestClient) -> None:
+    """r2 MED 6, logout-all's reach: Ben signed in from the other copy of the jar, and this copy never got his token.
+    "Sign out of all accounts on this device" from this copy ends Ben's session too: it is the device's."""
+    picker, other = picker_copies(client)
+    sign_in(other, "sbx-ben")
+    assert picker.post("/api/auth/logout/all").status_code == 204
+    assert other.get("/api/auth/session").json()["authenticated"] is False
+    assert [r for r in rows(client) if r != "admin"] == []
+
+
+def test_sign_out_of_all_never_reaches_another_device(client: TestClient) -> None:
+    device = household(client, "sbx-anna", "sbx-ben")
+    sign_in(device, "sbx-anna")
+    elsewhere = screen(client)
+    sign_in(elsewhere, "sbx-ben")
+    assert device.post("/api/auth/logout/all").status_code == 204
+    assert elsewhere.get("/api/auth/session").json()["username"] == "sbx-ben"

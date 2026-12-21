@@ -70,14 +70,14 @@ function words(outcome, { current, manifest, platformName = 'this computer' }) {
     case 'offer':
     case 'wait':
       return {
-        message: `Clearstream ${v} is available`,
+        message: `Static ${v} is available`,
         detail: [`You have ${current}.`, manifest.notes,
           'Download opens it in your browser; run it to update. Your server, sign-in and stored films are kept.']
           .filter(Boolean).join(' '),
       };
-    case 'current': return { message: 'Clearstream is up to date', detail: `You have ${current}, the newest version your server knows.` };
-    case 'no-download': return { message: `Clearstream ${v} exists`, detail: `Your server doesn’t offer it for ${platformName} yet. You have ${current}.` };
-    case 'unknown': return { message: 'Your server doesn’t list desktop updates', detail: `You have ${current}. Ask the person who runs your Clearstream for newer versions.` };
+    case 'current': return { message: 'Static is up to date', detail: `You have ${current}, the newest version your server knows.` };
+    case 'no-download': return { message: `Static ${v} exists`, detail: `Your server doesn’t offer it for ${platformName} yet. You have ${current}.` };
+    case 'unknown': return { message: 'Your server doesn’t list desktop updates', detail: `You have ${current}. Ask the person who runs your Static server for newer versions.` };
     case 'unreachable': return { message: 'Couldn’t check for updates', detail: 'Your server didn’t answer. Try again when it’s reachable.' };
     default: return null;
   }

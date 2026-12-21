@@ -655,6 +655,9 @@ class Member:
 class EntertainmentCatalog:
     def __init__(self, http: httpx.AsyncClient, db: Database) -> None:
         self.http, self.db = http, db
+        # Day 39 (app/demo.py): the demo's popular lists hold the free films alone, so a genre's first page may be
+        # empty there; True keeps that empty page instead of reading it as Cinemeta failing.
+        self.lists_may_be_empty = False
         self._limit = asyncio.Semaphore(6)
         self._refreshes: dict[str, asyncio.Task[dict[str, Any]]] = {}
         # Parsed metadata. Re-parsing the cache cost 0.5 s per Library load and up to 1.4 MB of JSON per
@@ -984,7 +987,7 @@ class EntertainmentCatalog:
                                 # Cinemeta's answer for no such title: cinemeta-live bounces to /movie/<id>.json.
                                 response.status_code in REDIRECTS
                                 and url.join(response.headers.get("location", "")).path == path[len("/meta"):])):
-                            raise TitleNotFound("Clearstream’s catalog has no details for this title yet.")
+                            raise TitleNotFound("Static’s catalog has no details for this title yet.")
                         if response.status_code != 200:
                             raise ProviderError("Movie catalog is temporarily unavailable")
                         async for chunk in response.aiter_bytes():
@@ -995,7 +998,7 @@ class EntertainmentCatalog:
             payload = json.loads(content)
             if not isinstance(payload, dict):
                 raise Unusable("Movie catalog returned an invalid response", "invalid")
-            if browse_first_page(path) and not payload.get("metas"):
+            if browse_first_page(path) and not payload.get("metas") and not self.lists_may_be_empty:
                 # The first page of a popular list is never empty (a 200 with nothing in it is Cinemeta failing):
                 # never kept for BROWSE_TTL as an empty Browse.
                 raise Unusable("Movie catalog returned an empty list", "empty")
@@ -1437,7 +1440,7 @@ class EntertainmentCatalog:
         raw = payload.get("meta") if isinstance(payload, dict) else None
         title = self._normal(raw, kind) if isinstance(raw, dict) else None
         if title is None or title.id != identity:
-            raise TitleNotFound("Clearstream’s catalog has no details for this title yet.")
+            raise TitleNotFound("Static’s catalog has no details for this title yet.")
         return title
 
     async def browse(

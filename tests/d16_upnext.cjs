@@ -48,10 +48,13 @@ const answers = {};
 const shelfRoot = new El('div', { id: 'continue-shelf' });
 shelfRoot.isConnected = true;
 const ctx = vm.createContext({
+  asAccount: () => () => true, // day 32 r5: still this account's (d32_remembered_accounts.cjs tests the switch)
   state: { csrf: 'signed-in' }, // day 18 (PT-59): loadContinue keeps only its own sign-in's answer
+  sessionGeneration: 1, // day 41 r4: a card keeps its session's
   h: (tag, attrs, ...kids) => { const el = new El(tag, attrs || {}); el.append(...kids); return el; },
   icon: (name) => new El('svg', { class: `icon-${name}` }),
   posterEl: (name, url) => { const el = new El('div', { class: 'poster' }); el.url = url; return el; },
+  artAttrs: (src) => ({ src }), // Day 38: the resume card asks for the title's art first
   cardMenu: () => ({ more: new El('button'), close: () => {} }),
   attachCardPreview: () => {},
   openPlayer: (item, card, _x, opts) => calls.player.push({ item, opts }),

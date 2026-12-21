@@ -128,7 +128,9 @@ export function openQuickPlay(app) {
   const posterBox = (url, kind) => {
     const fb = () => icon(kind === "series" ? "tv" : "film");
     const box = h("span", { class: "qp-poster" });
-    const safe = url && /^(?:\/api\/media\/\d+\/poster|https?:\/\/)/i.test(url) ? url : null;
+    // Day 38 (docs/ARTWORK.md): a catalog poster through the NAS, never its own site.
+    const safe = !url ? null : /^\/api\/media\/\d+\/poster/i.test(url) ? url
+      : /^https?:\/\//i.test(url) ? `/api/entertainment/art?${new URLSearchParams({ u: url, w: 185 })}` : null;
     if (safe) {
       const img = h("img", { src: safe, alt: "", loading: "lazy" });
       img.addEventListener("error", () => box.replaceChildren(fb()), { once: true });

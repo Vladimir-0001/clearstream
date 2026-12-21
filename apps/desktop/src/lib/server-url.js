@@ -1,5 +1,5 @@
 'use strict';
-// The server address typed on first run: "nas.tail1234.ts.net", "192.168.1.5:8000" or a full URL.
+// The server address typed on first run: "nas.tail1234.ts.net", "192.168.1.13:8000" or a full URL.
 // Returns the addresses to try, in order. Without a scheme HTTPS comes first (Tailscale Serve),
 // then plain HTTP (a LAN address or a bare port). Paths, queries and hashes are dropped: the web
 // app lives at the server's root.

@@ -1,10 +1,10 @@
 {
   "id": "com.clearstream.tv",
   "version": "0.1.0",
-  "vendor": "Clearstream",
+  "vendor": "Static",
   "type": "web",
   "main": "index.html",
-  "title": "Clearstream",
+  "title": "Static",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
   "splashBackground": "splash.png",

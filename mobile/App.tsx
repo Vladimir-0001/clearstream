@@ -1,3 +1,5 @@
+import { LaunchSignal, WaitingMark, nativeLaunch } from "./src/LaunchSignal";
+import { GlassAction } from "./src/Glass";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -7,8 +9,10 @@ import {
   Keyboard,
   KeyboardAvoidingView,
   Linking,
+  Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -54,7 +58,7 @@ import {
 } from "./src/navigation";
 import { bridgeScript } from "./src/bridge";
 import { ServersPill, TabBar } from "./src/TabBar";
-import { dockVisible, serversLabel, serversPillVisible } from "./src/tabs";
+import { DOCK, dockVisible, serversLabel, serversPillVisible } from "./src/tabs";
 import { AUDIO_MODE, splashDone } from "./src/media";
 import {
   addServer,
@@ -94,6 +98,9 @@ const legacyStore = fileStore("clearstream-server.txt");
 // Day 34: the glass top bar runs under the status bar. Default off: a build sets EXPO_PUBLIC_GLASS_TOPBAR=1 to try it (not
 // yet seen on a phone; docs/IPHONE-APP.md "Glass top bar"). Off (and on iPad or in landscape), the shell pads the top with a native band, as before.
 const GLASS_TOPBAR = process.env.EXPO_PUBLIC_GLASS_TOPBAR === "1";
+// The web draws the glass bar on a portrait phone only (width <= 767, taller than wide); iPad and landscape keep the native band.
+const glassBar = (width: number, height: number) =>
+  GLASS_TOPBAR && width < 768 && height > width;
 const PRESETS = parsePresets(process.env.EXPO_PUBLIC_DEFAULT_SERVERS);
 
 const INITIAL = {
@@ -113,16 +120,21 @@ function Shell({
   badge,
   onSwitch,
   onServers,
+  launching,
+  dismissLaunch,
 }: {
   server: Server;
   other: Server | null;
   badge: string | null;
   onSwitch: (next: Server) => void;
   onServers: () => void;
+  launching: boolean;
+  dismissLaunch: () => void;
 }) {
   const web = useRef<WebView<{}>>(null);
   const [page, setPage] = useState(INITIAL);
   const [loading, setLoading] = useState(true);
+  const [slow, setSlow] = useState(false);
   const [error, setError] = useState(false);
   const [keyboard, setKeyboard] = useState(false);
   const [documentBack, setDocumentBack] = useState(false);
@@ -132,8 +144,7 @@ function Shell({
   const [webKey, setWebKey] = useState(0);
   const { bottom, top } = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  // The web draws the glass bar on a portrait phone only (width <= 767, taller than wide); iPad and landscape keep the native band.
-  const glass = GLASS_TOPBAR && width < 768 && height > width;
+  const glass = glassBar(width, height);
   const glassTop = glass ? top : 0;
   // The page runs to the bottom edge, under the floating dock; the bridge tells it the phone's home-indicator inset.
   const bridge = useMemo(
@@ -347,18 +358,31 @@ function Shell({
     };
   }, []);
   useEffect(() => {
+    setSlow(false);
     if (!loading) return;
+    // Give a slow first page a way out without aborting the load or starting a second one.
+    const reveal = setTimeout(() => setSlow(true), 2000);
     const timer = setTimeout(() => {
+      if (!loadingRef.current) return;
       loadingRef.current = false;
       errorRef.current = true;
       setError(true);
       setLoading(false);
     }, 25000);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(reveal);
+      clearTimeout(timer);
+    };
   }, [loading, webKey]);
   useEffect(() => {
-    if (splashDone(loading, error)) SplashScreen.hideAsync().catch(() => {});
-  }, [loading, error]);
+    // A fast WebView may finish before the local icon has drawn. Leave the
+    // first handoff to the native animation, with the usual slow/error fallback.
+    if ((!launching || error || slow) && splashDone(loading, error, slow))
+      SplashScreen.hideAsync().catch(() => {});
+  }, [loading, error, slow, launching]);
+  useEffect(() => {
+    if (slow || error || immersive || keyboard || page.modal) dismissLaunch();
+  }, [slow, error, immersive, keyboard, page.modal, dismissLaunch]);
   const reloadEnabled = canReload(page.modal, error);
   const retry = () => {
     if (!reloadEnabled) return;
@@ -419,6 +443,8 @@ function Shell({
             return false;
           }}
           onOpenWindow={({ nativeEvent }) => external(nativeEvent.targetUrl)}
+          injectedJavaScriptBeforeContentLoaded={nativeLaunch(origin)}
+          injectedJavaScriptBeforeContentLoadedForMainFrameOnly
           injectedJavaScript={bridge}
           injectedJavaScriptForMainFrameOnly
           onMessage={({ nativeEvent }) => {
@@ -429,6 +455,11 @@ function Shell({
             }
             const next = parseState(nativeEvent.data, nativeEvent.url, origin);
             if (next) {
+              // The trusted document can be interactive before its last resource finishes.
+              if (loadingRef.current && (next.authenticated || next.signIn)) {
+                loadingRef.current = false;
+                setLoading(false);
+              }
               authenticatedRef.current = next.authenticated;
               signInRef.current = next.signIn;
               lastTrustedUrl.current = nextLastTrustedUrl(
@@ -509,13 +540,23 @@ function Shell({
           setSupportMultipleWindows
         />
         {loading && !error && (
-          <View style={s.loading} pointerEvents="none">
-            <ActivityIndicator color="#71e7cf" />
-            <Text style={s.loadingText}>Loading…</Text>
+          <View style={s.loading}>
+            <WaitingMark />
+            {slow && (
+              <>
+                <ActivityIndicator color="#fffaf1" />
+                <Text style={s.loadingText} accessibilityRole="header">
+                  {`Connecting to ${server.name}…`}
+                </Text>
+                <GlassAction accessibilityRole="button" onPress={onServers}>
+                  <Text style={s.secondaryText}>Servers</Text>
+                </GlassAction>
+              </>
+            )}
           </View>
         )}
         {error && (
-          <View style={s.error}>
+          <ScrollView style={s.error} contentContainerStyle={s.errorContent}>
             <Ionicons name="cloud-offline-outline" size={44} color="#71e7cf" />
             <Text style={s.errorTitle}>{down.title}</Text>
             {down.text && <Text style={s.errorText}>{down.text}</Text>}
@@ -526,23 +567,21 @@ function Shell({
             >
               <Text style={s.retryText}>{down.action}</Text>
             </Pressable>
-            <Pressable
+            <GlassAction
               accessibilityRole="button"
               onPress={onServers}
-              style={s.secondary}
-            >
+              >
               <Text style={s.secondaryText}>Servers</Text>
-            </Pressable>
+            </GlassAction>
             {down.switchTo && (
-              <Pressable
+              <GlassAction
                 accessibilityRole="button"
                 onPress={() => down.switchTo && onSwitch(down.switchTo)}
-                style={s.secondary}
               >
                 <Text style={s.secondaryText}>Open {down.switchTo.name}</Text>
-              </Pressable>
+              </GlassAction>
             )}
-          </View>
+          </ScrollView>
         )}
       </KeyboardAvoidingView>
       <TabBar
@@ -559,6 +598,8 @@ function Shell({
           loading,
         })}
         bottomInset={bottom}
+        // Wide pages have no dock space below the site's retry button.
+        topInset={page.reachNote && width >= DOCK.breakpoint ? glassTop : undefined}
         label={serversLabel(badge)}
         onPress={onServers}
       />
@@ -572,52 +613,74 @@ function Root() {
   const [list, setList] = useState<ServerList>(() =>
     loadServers(listStore, PRESETS, legacyStore),
   );
-  const [adding, setAdding] = useState(false);
-  const [sheet, setSheet] = useState(false);
+  const [sheet, setSheet] = useState<"closed" | "list" | "add">("closed");
+  const closeSheet = () => setSheet("closed");
+  const connected = (added: Server) => {
+    closeSheet();
+    change(addServer(list, added));
+  };
   const change = (next: ServerList) => {
     saveServers(listStore, next);
     setList(next);
   };
   const server = currentServer(list);
+  // Shell remounts on a server change. Only Root knows this is a fresh launch.
+  const [launch, setLaunch] = useState(() => !!server && Platform.OS === "ios");
+  const dismissLaunch = React.useCallback(() => setLaunch(false), []);
+  const { top } = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  // Shell's loading view starts below the top band, so its waiting mark sits half the band below centre.
+  const settle = glassBar(width, height) ? 0 : top / 2;
   useEffect(() => {
     if (!server) SplashScreen.hideAsync().catch(() => {});
   }, [server]);
-  if (!server || adding)
-    return (
-      <ConnectScreen
-        onConnected={(added) => {
-          setAdding(false);
-          change(addServer(list, added));
-        }}
-        onCancel={server ? () => setAdding(false) : undefined}
-      />
-    );
+  if (!server) return <ConnectScreen onConnected={connected} />;
   const other = list.servers.find((x) => x.origin !== server.origin) ?? null;
   return (
-    <>
+    <View style={s.root} onTouchStart={launch ? dismissLaunch : undefined}>
       <Shell
+        launching={launch}
+        dismissLaunch={dismissLaunch}
         key={server.origin}
         server={server}
         other={other}
         badge={serverBadge(list)}
         onSwitch={(next) => change({ ...list, current: next.origin })}
-        onServers={() => setSheet(true)}
-      />
-      <ServersSheet
-        visible={sheet}
-        list={list}
-        onSelect={(origin) => {
-          setSheet(false);
-          if (origin !== list.current) change({ ...list, current: origin });
+        onServers={() => {
+          dismissLaunch();
+          setSheet("list");
         }}
-        onRemove={(origin) => change(removeServer(list, origin))}
-        onAdd={() => {
-          setSheet(false);
-          setAdding(true);
-        }}
-        onClose={() => setSheet(false)}
       />
-    </>
+      {launch && sheet === "closed" && (
+        <LaunchSignal done={dismissLaunch} settle={settle} />
+      )}
+      {/* Keep this WebView alive until a different server is actually chosen. */}
+      <Modal
+        visible={sheet !== "closed"}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={closeSheet}
+      >
+        {sheet === "add" ? (
+          <ConnectScreen onConnected={connected} onCancel={closeSheet} />
+        ) : (
+          <ServersSheet
+            list={list}
+            onSelect={(origin) => {
+              closeSheet();
+              if (origin !== list.current) change({ ...list, current: origin });
+            }}
+            onRemove={(origin) => {
+              const next = removeServer(list, origin);
+              if (!next.current) closeSheet();
+              change(next);
+            }}
+            onAdd={() => setSheet("add")}
+            onClose={closeSheet}
+          />
+        )}
+      </Modal>
+    </View>
   );
 }
 export default function App() {
@@ -635,34 +698,30 @@ const s = StyleSheet.create({
   content: { flex: 1 },
   web: { flex: 1, backgroundColor: BG },
   loading: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    padding: 12,
-    flexDirection: "row",
-    gap: 10,
-    justifyContent: "center",
-    backgroundColor: "#151b27",
-  },
-  loadingText: { color: "#c3cbd9", fontSize: 13 },
-  error: {
     ...StyleSheet.absoluteFill,
     backgroundColor: BG,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+    gap: 12,
+  },
+  loadingText: { color: "#fffaf1", fontSize: 16, textAlign: "center" },
+  error: { ...StyleSheet.absoluteFill, backgroundColor: BG },
+  errorContent: {
+    flexGrow: 1,
     alignItems: "center",
     justifyContent: "center",
     padding: 32,
     gap: 18,
   },
-  errorTitle: { color: "#f4f6fa", fontSize: 23, fontWeight: "600" },
-  errorText: { color: "#a9b0c1", textAlign: "center", lineHeight: 24 },
+  errorTitle: { color: "#fffaf1", fontSize: 23, fontWeight: "600" },
+  errorText: { color: "#d3cbc1", textAlign: "center", lineHeight: 24 },
   retry: {
-    backgroundColor: "#71e7cf",
+    backgroundColor: "#fffaf1",
     paddingVertical: 14,
     paddingHorizontal: 26,
     borderRadius: 24,
   },
-  retryText: { color: "#09271f", fontWeight: "700" },
-  secondary: { paddingVertical: 12, paddingHorizontal: 22 },
-  secondaryText: { color: "#a9b0c1", fontWeight: "600" },
+  retryText: { color: "#171411", fontWeight: "700" },
+  secondaryText: { color: "#d3cbc1", fontWeight: "600" },
 });

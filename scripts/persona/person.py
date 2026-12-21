@@ -15,6 +15,7 @@ import random
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import personas
 
@@ -114,10 +115,15 @@ class Person:
         if "user_agent" in prof:
             prof["user_agent"] = prof["user_agent"].format(v=self.browser.version)
         self.ctx = await self.browser.new_context(
+            service_workers="allow" if self.allow_download else "block",
             storage_state=str(state), locale="en-US", timezone_id="America/New_York",
             record_video_dir=str(self.out), record_video_size={"width": 390 if prof.get("is_mobile") else 960,
                                                                   "height": 844 if prof.get("is_mobile") else 600},
-            extra_http_headers={"X-Request-ID": f"persona-{self.persona.name}"}, **prof)
+            **prof)
+        # Context-wide extra headers also reached trailer fonts and broke their CORS preflight.
+        await self.ctx.route(self.base + "/**", self._tag_request)
+        if not self.allow_download:
+            await self.ctx.route(re.compile(r"/api/torrents(?:[/?]|$)"), self._guard_download)
         await self.ctx.add_init_script(INIT_JS)
         self.page = await self.ctx.new_page()
         p = self.page
@@ -132,6 +138,26 @@ class Person:
         self.cdp = await self.ctx.new_cdp_session(p)
         await self.set_network(self.persona.network)
         self.mark(f"start {self.persona.name} ({self.persona.profile}, network {self.persona.network}) on {self.base}")
+
+    async def _tag_request(self, route) -> None:
+        await route.fallback(headers={**route.request.headers, "x-request-id": f"persona-{self.persona.name}"})
+
+    async def _guard_download(self, route) -> None:
+        """Backstop for an unexpected label or a page that changes under a tap."""
+        request = route.request
+        path = urlsplit(request.url).path.rstrip("/")
+        # Opening a title sheet resolves a link, without adding a download.
+        if request.method in {"GET", "HEAD", "OPTIONS"} or (
+            request.method == "POST" and path == "/api/torrents/warm"
+        ):
+            await route.fallback()
+            return
+        if path in {"/api/torrents/from-result", "/api/torrents/magnet", "/api/torrents/file"}:
+            self.finding("P2", "blocked a download action without --allow-download")
+        else:
+            self.mark("skipped a download management action without --allow-download")
+        # A network failure makes Get & play retry. Use its terminal "downloads off" answer.
+        await route.fulfill(status=424, json={"detail": "Downloads are off for this persona run."})
 
     async def whoami(self) -> str | None:
         """Who the state file is signed in as, asked of the server (``/api/auth/session``); None when nobody."""
@@ -185,18 +211,20 @@ class Person:
             self.mark("tap: the control is covered where a finger would land")
             return False
         x, y = spot
-        top = await self.page.evaluate(TOP_LABEL_JS, [x, y])
-        if personas.is_dangerous(top) or (not self.allow_download and personas.is_download(top)):
-            self.mark(f"refused to press {top.strip()[:40]!r}: it is on top at that spot")
-            return False
         phone = self.persona.profile == "phone"
-        for _ in range(2 if self.rng.random() < self.persona.double_tap else 1):
-            if phone:
-                await self.page.touchscreen.tap(x, y)
-            else:
+        for i in range(2 if self.rng.random() < self.persona.double_tap else 1):
+            if not phone:
                 await self.page.mouse.move(x - 40, y - 30)
                 await asyncio.sleep(0.12)
                 await self.page.mouse.move(x, y, steps=6)
+            # Hover or the first tap may reveal a new action under the finger.
+            top = await self.page.evaluate(TOP_LABEL_JS, [x, y])
+            if personas.is_dangerous(top) or (not self.allow_download and personas.is_download(top)):
+                self.mark(f"refused to press {top.strip()[:40]!r}: it is on top at that spot")
+                return i > 0
+            if phone:
+                await self.page.touchscreen.tap(x, y)
+            else:
                 await self.page.mouse.click(x, y)
             await asyncio.sleep(0.09)
         return True

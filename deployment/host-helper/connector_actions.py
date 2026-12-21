@@ -69,8 +69,8 @@ ACTIONS: dict[str, tuple[str, bool, bool]] = {
     # new set-up: not switched"), so a refused switch never alerts "switched" (#386 nit).
     "connect-cloudflare": ("turn on outside access through Cloudflare", True, False),
     "disconnect-cloudflare": ("turn off outside access through Cloudflare", True, True),
-    "connect-tailscale": ("put Clearstream on your tailnet", True, False),
-    "disconnect-tailscale": ("take Clearstream off your tailnet", True, True),
+    "connect-tailscale": ("put Static on your tailnet", True, False),
+    "disconnect-tailscale": ("take Static off your tailnet", True, True),
     "test-vpn": ("test a VPN set-up", False, False),
     "apply-vpn": ("switch the VPN to its new set-up", True, True),
 }

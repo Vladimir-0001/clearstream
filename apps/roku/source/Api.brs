@@ -210,7 +210,7 @@ end function
 function csNextUpNote(e as object) as string
     said = csText(e.status_words).Trim()
     how = ""
-    if csText(e.state) = "missing" then how = "Get it with Get & play in Clearstream on your phone or computer."
+    if csText(e.state) = "missing" then how = "Get it with Get & play in Static on your phone or computer."
     if csText(e.state) = "downloading" then how = "It plays on this TV once it has finished."
     if how = "" then return said
     if said = "" then return how
@@ -717,7 +717,7 @@ function csWaitingWords(w as dynamic, checking as boolean) as string
         return name + " is on its way to your library" + pct + ". It plays on this TV once it has finished."
     end if
     if w.instead <> invalid then return name + " isn't in your library yet, so Play starts " + csEpisodeLabel(w.instead.season, w.instead.episode) + ", the next one you have."
-    return name + " isn't in your library yet. Get it with Get & play in Clearstream on your phone or computer."
+    return name + " isn't in your library yet. Get it with Get & play in Static on your phone or computer."
 end function
 
 ' Day 17, item 2: the title page's main button in one place (TitleScreen.brs showMain). `display`: the /display answer
@@ -1203,6 +1203,32 @@ function csCreditsStart(data as dynamic) as dynamic
     return invalid
 end function
 
+' Native credits (clearstream-nas/docs/NATIVE-CREDITS.md): does this credits answer settle the file? A start, or the
+' server's verdict that it looked and found none: a `guess` key, even "guess": null (app/routers/media.py end_credits,
+' the web player's own rule). {"start": null} (the file still downloading, its probe busy) and {"start": null,
+' "duration": d} (a failed read of the file) are not: asked again.
+function csCreditsTerminal(data as dynamic) as boolean
+    if type(data) <> "roAssociativeArray" then return false
+    if csCreditsStart(data) <> invalid then return true
+    return data.DoesExist("guess")
+end function
+
+' Native credits: a viewing's asks for the credits (PlayerScreen askCredits): none yet.
+function csCreditsAsks() as object
+    return { done: false, asking: false, asks: 0, askedAt: invalid, path: "" }
+end function
+
+' Native credits: ask for the credits now, `left` seconds before the end, at `now` (whole seconds)? Never after a
+' terminal answer (done) or with an ask on its way (asking; one older than 120 s is taken as lost: ApiTask gives up
+' after 30 s); the first one in the last 660 s (day 19); each later one 60 s after the last one started (the web's
+' rule), while more than 20 s are left, and at most 10 in all.
+function csCreditsAskNow(c as object, left as float, now as integer) as boolean
+    if c.done or c.asks >= 10 or left > 660 then return false
+    if c.asks = 0 or c.askedAt = invalid then return true
+    if c.asking and now - c.askedAt < 120 then return false
+    return now - c.askedAt >= 60 and left > 20
+end function
+
 function csSavePoint(position as float, duration as float, at as integer) as object
     return { position: position, duration: duration, at: at }
 end function
@@ -1486,6 +1512,25 @@ end function
 function csMediaAuthHeader(token as dynamic, cookie as dynamic) as string
     if csText(token) <> "" then return "Authorization: Bearer " + token
     return "Cookie: " + csText(cookie)
+end function
+
+' Day 40 (clearstream-nas/docs/TRICKPLAY.md, the owner: "why no keyframes on 10foot"): ask for scrub thumbnails for
+' this playback-info? Not for a file still downloading (its frames aren't drawn) nor with thumbnails off.
+function csTrickplayWanted(info as dynamic) as boolean
+    if type(info) <> "roAssociativeArray" then return false
+    if info.downloading <> invalid then return false
+    t = type(info.trickplay)
+    if (t = "Boolean" or t = "roBoolean") and not info.trickplay then return false
+    return true
+end function
+
+' The BIF URL for the Video node's trickplay bar from a trickplay.json answer: a 200 with its index's `bif` path.
+' "" for a 202 {status} (not drawn yet: no thumbnails this time), a 404 and anything else.
+function csTrickplayBif(server as string, status as integer, data as dynamic) as string
+    if status <> 200 or type(data) <> "roAssociativeArray" then return ""
+    bif = csText(data.bif)
+    if Left(bif, 1) <> "/" then return ""
+    return csJoinUrl(server, bif)
 end function
 
 ' One poll's answer: "ok" (the session, with its token), "denied" (the phone said no), "expired", "busy" (503 "disk":

@@ -108,7 +108,7 @@ class Day15AppsTest {
         val alone = TitleMain.pick(show(*watched), catalog(ep(1, 4, null, status = "missing")), after = display("missing", next = null))!!
         assertEquals("Next: S1 E4 · not downloaded", alone.label)
         assertTrue(alone.waits)
-        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Clearstream on the web.", alone.next)
+        assertEquals("S1 E4 isn't in your library yet. Get it with Get & play in Static on the web.", alone.next)
     }
 
     @Test

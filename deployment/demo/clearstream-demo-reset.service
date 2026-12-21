@@ -1,0 +1,10 @@
+# The demo's nightly reset (scripts/demo/demo.sh reset; docs/APP-STORE-DEMO.md): a new empty database with only the
+# demo account, so nothing a visitor did (their list, resume points, sign-ins) lasts a night.
+[Unit]
+Description=Clearstream demo nightly reset
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=%h/.local/share/clearstream-demo/bin/demo.sh reset
+TimeoutStartSec=420

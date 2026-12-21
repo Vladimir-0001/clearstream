@@ -6,6 +6,7 @@ Password hashes use stdlib scrypt (memory-hard, no native dependency):
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import contextvars
@@ -19,10 +20,13 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
 from app import legalhold
 from app.config import Settings
@@ -35,6 +39,100 @@ log = logging.getLogger(__name__)
 # request by ``deps.session_for``; work the request starts (``to_thread``, tasks) copies it; work started outside a
 # request never has it. One mark instead of ~35 ``is_admin`` call sites: PT-72 had fixed one of them.
 MEMBER_VIEW: ContextVar[str | None] = ContextVar("member_view", default=None)
+# Day 41 round 3 (docs/SECURITY.md "Day 41"): the request's account and its generation (``Session.generation``), set
+# by ``deps.session_for`` as MEMBER_VIEW is. Continue watching's shared read (``playback._watching``) is bound to it,
+# so a request let in before its account was removed and made again neither shares nor gets the new account's read.
+ACCOUNT_GENERATION: ContextVar[tuple[str, int] | None] = ContextVar("account_generation", default=None)
+
+
+class RequestLease:
+    """Day 41 round 6 (docs/SECURITY.md "Day 41 round 6: a name is drained before it is used again"): one request's
+    hold on the member names it was signed in as. Made by ``middleware.AccountGuard`` for each request and held until
+    the request has returned and every worker thread it started (``LeaseExecutor``) has finished. ``AuthService``
+    records the hold when a sign-in is read (``get_session``, ``check_credentials``), ends the request at an account's
+    removal (``cancel``), and makes no account of that name again while any request of the removed one still runs."""
+
+    __slots__ = ("__weakref__", "_busy", "_lock", "_release", "cancel", "names")
+
+    def __init__(self, cancel: Callable[[], None] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._busy = 1  # the request itself, until ``leave``; plus one per worker thread it started
+        self._release: Callable[[RequestLease], None] | None = None
+        self.cancel = cancel
+        self.names: dict[str, int] = {}  # member name -> the account generation it was signed in as
+
+    def enter(self) -> bool:
+        """One more worker thread of this request; False once the request and its threads are all done."""
+        with self._lock:
+            if self._busy == 0:
+                return False
+            self._busy += 1
+            return True
+
+    def leave(self) -> None:
+        with self._lock:
+            self._busy -= 1
+            release = self._release if self._busy == 0 else None
+        if release is not None:
+            release(self)
+
+    def done(self) -> bool:
+        with self._lock:
+            return self._busy == 0
+
+
+REQUEST_LEASE: ContextVar[RequestLease | None] = ContextVar("request_lease", default=None)
+# How long making an account waits for the requests of a removed account of that name to finish (they are ended at
+# the removal, so this is a request's last thread finishing a write): past it the admin is asked to try again.
+NAME_DRAIN_SECONDS = 10.0
+NAME_STILL_IN_USE = "That name's removed account is still finishing a request. Try again in a moment."
+# Everything kept per member name. ``delete_user`` deletes it, ``create_user`` deletes whatever is left again under the
+# write lock just before the new ``users`` row (a write that was under way at the removal).
+_PERSONAL_TABLES = ("sessions", "user_watchlist", "user_playback", "recommendation_feedback", "recommendation_slates",
+                    "account_activity", "user_ready_ahead", "user_language", "user_avatar", "user_ratings",
+                    "user_tracks", "user_follows", "user_smart", "smart_accounts", "smart_grabs", "device_codes",
+                    "player_reports", "player_starts")
+
+
+class LeaseExecutor(ThreadPoolExecutor):
+    """The event loop's default executor (``asyncio.to_thread``; installed by ``track_threads``): a thread started
+    by a request counts toward its ``RequestLease`` until it returns. An ended request (``RequestLease.cancel``) stops
+    awaiting it, but the thread runs on: its write must land before a new account of that name is made, not after.
+    anyio's worker threads (Starlette's ``run_in_threadpool``, sync routes) need none: a cancelled anyio caller waits
+    for its thread."""
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        lease = REQUEST_LEASE.get()
+        if lease is None or not lease.enter():
+            return super().submit(fn, *args, **kwargs)
+
+        def run() -> Any:
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                lease.leave()
+
+        try:
+            future = super().submit(run)
+        except BaseException:
+            lease.leave()
+            raise
+        # An ended request's ``asyncio.to_thread`` cancels this future too: one no thread had started yet never runs
+        # ``run`` (nothing of it is written), so its count is given back here. ``Future.cancel`` succeeds only before
+        # the start, so a thread that ran gives it back in ``run`` and never also here.
+        future.add_done_callback(lambda f: lease.leave() if f.cancelled() else None)
+        return future
+
+
+_TRACKED_LOOPS: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+
+
+def track_threads(loop: asyncio.AbstractEventLoop) -> None:
+    """Make ``LeaseExecutor`` this loop's default executor, once (start-up, and each test client's loop)."""
+    if loop in _TRACKED_LOOPS:
+        return
+    loop.set_default_executor(LeaseExecutor(thread_name_prefix="asyncio"))
+    _TRACKED_LOOPS.add(loop)
 
 # 2^16 (64 MiB, ~0.5 s per check on the server; round 2 measured 2^15/2^16/2^17 under 4 concurrent sign-ins,
 # docs/SECURITY.md). Older hashes are upgraded at their next right password (AuthService._rehash).
@@ -76,6 +174,10 @@ SEEN_ANSWER_WAIT = SEEN_WAIT_MS / 1000 + 0.15  # day 23: a request waits for it 
 # Sessions that last device_session_days and are extended by use: TVs, and the iPhone/Home Screen app,
 # where a 12 h browser session signed people out in the middle of an episode (2026-11-17).
 SLIDING = ("device", "app")
+# Day 32 r3 (docs/SECURITY.md "Day 32 r3: one device, one usable session"): a sign-in or switch whose answer may still
+# be on its way. For this long, a switch from a jar that doesn't name the device's newest usable session asks again
+# (409) instead of parking it; past it, that session is an orphan (its cookie was lost) and the switch parks it.
+SETTLE_GRACE_SECONDS = 15.0
 # Tokens that resolved to a live session lately, remembered in memory for the rate limiter's choice of budget
 # (app/middleware.py): only a token seen valid gets a per-session bucket. Bookkeeping only, never authorization.
 VALID_TOKEN_SECONDS = 60.0
@@ -217,6 +319,9 @@ def _remember(memory: OrderedDict, key: str, value: object) -> None:
         memory.popitem(last=False)
 
 
+_GENERATION_KEY = "account_generation"  # day 41: the last account generation given (create_user)
+
+
 @dataclass(frozen=True)
 class Session:
     username: str
@@ -229,6 +334,13 @@ class Session:
     digest: str = field(default="", repr=False)
     # Day 20, PT-65: signed in over the plain-HTTP LAN port (sessions.lan_http): never an administrator's session.
     lan_http: bool = False
+    # Day 41: the account's generation (users.generation; 0 for the administrator and accounts made before day 41).
+    # A queued save carries it, so it is never read by, nor written for, another account of the same name.
+    generation: int = 0
+    # Day 32 r3: the absolute cap (created_at + session_max_days), the longest its cookie may live; 0 when unknown.
+    # ``capped``: its cookie was already issued to live until the cap, so a sliding renewal needs no Set-Cookie.
+    cap: float = 0.0
+    capped: bool = False
 
 
 @dataclass(frozen=True)
@@ -251,15 +363,38 @@ class DevicePlan:
     """What a write transaction settling a device's accounts decides once it holds the write lock (day 32 follow-up:
     the routes used to read the device's sessions before the lock, so two tabs settled the same stale picture).
     ``park``: tokens that stay, parked; ``end``: tokens whose sessions end; ``end_digests``: sessions ended by digest
-    (the row a request resolved, Session.digest); ``target``: the parked session a switch makes the usable one."""
+    (the row a request resolved, Session.digest); ``target``: the parked session a switch makes the usable one.
+    ``device`` (day 32 r3): the device id the sessions this plan keeps (and a sign-in's new one) carry from now on;
+    every other usable session of that device is parked in the same transaction, so a device has one usable session
+    even when a sign-in's new token never reached the jar that switches next (docs/SECURITY.md "Day 32 r3")."""
 
     park: Sequence[str] = ()
     end: Sequence[str] = ()
     end_digests: Sequence[str] = ()
     target: str | None = None
+    device: str | None = None
 
 
 DevicePlanner = Callable[[sqlite3.Connection], "DevicePlan | None"]
+
+
+# Day 22 (U22-5; docs/BRAND.md "Day 22: polish"): the TV apps name their code sign-in by platform code ("Clearstream TV
+# (webos)"), which the devices list showed as is. It says the TV the family knows. Display only: the stored name stays.
+TV_NAMES = {"webos": "LG TV", "tizen": "Samsung TV", "android tv": "Android TV", "roku": "Roku TV",
+            "android": "Android TV", "browser": "TV"}
+
+
+def tv_name(client: str) -> str:
+    """The TV an app's code sign-in name stands for ("LG TV"); any other name as it is."""
+    code = client[16:-1].lower() if client.startswith("Clearstream TV (") and client.endswith(")") else ""
+    return TV_NAMES.get(code, client)
+
+
+def display_client(client: str) -> str:
+    """Keep stored sign-in and report keys stable across the name change."""
+    if client == "Clearstream app" or client.startswith("Clearstream app on "):
+        return "Static" + client.removeprefix("Clearstream")
+    return tv_name(client)
 
 
 def client_name(user_agent: str | None) -> str:
@@ -333,6 +468,21 @@ class AuthService:
         # Session token digest -> when its person last typed the password (in memory: a restart asks again).
         self._checked: OrderedDict[str, float] = OrderedDict()
         self._valid_lock = threading.Lock()
+        # Day 41 round 5 (docs/SECURITY.md "Day 41"): how many accounts were removed since start-up, counted once each
+        # removal commits. A request notes it before its sign-in is read (``deps.session_for``); the response guard
+        # (``middleware.AccountGuard``) asks the database whether the account is still the same only when it moved.
+        self.removals = 0
+        # Day 41 round 6 (docs/SECURITY.md "Day 41 round 6"): a removed account's name is made again only once every
+        # request signed in as it has finished. ``_held``: name -> the running requests (``RequestLease``) signed in as
+        # it, with the generation each read; ``_removed``: name -> the newest generation removed (no sign-in of it, or
+        # older, is taken again); ``_creating``: names being made right now (no sign-in of the name is taken until
+        # then). ``endings`` counts sign-in endings and parkings (media's HLS cache checks it after filling).
+        self._names = threading.Condition()
+        self._held: dict[str, dict[RequestLease, int]] = {}
+        self._removed: dict[str, int] = {}
+        self._creating: set[str] = set()
+        self._deleting: dict[str, int] = {}  # name -> removals of it under way (made again only after they finish)
+        self.endings = 0
         # Session token digest -> the stale stamps a request is replacing. Opening a title sends ~8 requests at once;
         # each read the same stale stamp and tried the write, so a held lock made all 8 wait 250 ms and log "skipped
         # last-seen update" (production, 2026-11-21 13:07:15). Now one request per session and stamp writes.
@@ -421,6 +571,40 @@ class AuthService:
         with self._valid_lock:
             self._valid.clear()
 
+    def _hold(self, username: str, generation: int) -> bool:
+        """Day 41 round 6: whether a sign-in of ``username`` at ``generation`` may act in this request, recording
+        the request (``REQUEST_LEASE``) as running for that name until it finishes. False while the name is being
+        made, and for a generation already removed (its account went after the row was read). The administrator has
+        no ``users`` row, is never removed, and always may."""
+        if username == self.settings.admin_username:
+            return True
+        lease = REQUEST_LEASE.get()
+        with self._names:
+            if username in self._creating or generation <= self._removed.get(username, -1):
+                return False
+            if lease is None or lease.done():
+                return True
+            self._held.setdefault(username, {})[lease] = generation
+            lease.names[username] = generation
+            lease._release = self._let_go
+        return True
+
+    def _let_go(self, lease: RequestLease) -> None:
+        """A request and its threads finished: it no longer keeps its names from being made again."""
+        with self._names:
+            for name in lease.names:
+                held = self._held.get(name)
+                if held is not None:
+                    held.pop(lease, None)
+                    if not held:
+                        del self._held[name]
+            self._names.notify_all()
+
+    def holding(self, username: str) -> int:
+        """How many running requests are signed in as ``username`` (tests, diagnostics)."""
+        with self._names:
+            return len(self._held.get(username, ()))
+
     # --- credential management ---
     def admin_hash(self) -> str | None:
         if self.settings.admin_password_hash is not None:
@@ -493,23 +677,91 @@ class AuthService:
             self.db.set_setting(_ADMIN_CREDENTIAL_KEY, digest)
         return ended
 
-    def create_user(self, username: str, password: str) -> None:
+    def create_user(self, username: str, password: str, *, forget: Callable[[str], None] | None = None) -> None:
+        """Make a member account. ``forget``: what the server keeps in memory for this name goes, once the removed
+        account of the name has no request running and before the new account exists (day 41 round 7, docs/SECURITY.md
+        "Day 41 round 7"): no sign-in of the name is taken meanwhile, so nothing fills it again, and nothing the new
+        account sets (an administrator's level a moment after it exists) is ever forgotten after it. Round 8: and only
+        once the name is confirmed free while this create holds it (docs/SECURITY.md "Day 41 round 8")."""
         if not username or len(username) > 128 or username != username.strip():
             raise ValueError("Invalid username")
         if username == self.settings.admin_username:
             raise ValueError("The administrator username is reserved")
         _check_password(password)
+        hashed = hash_password(password)  # before the transaction: it takes a moment
         with self.db.connect() as conn:
             if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
                 raise ValueError("That username is already taken")
-            conn.execute("INSERT INTO users(username, password_hash) VALUES(?, ?)",
-                         (username, hash_password(password)))
-            conn.execute(
-                "INSERT INTO account_activity(username, created_at) VALUES(?, ?) "
-                "ON CONFLICT(username) DO UPDATE SET created_at = excluded.created_at, "
-                "last_login_at = NULL, last_seen_at = NULL, login_count = 0",
-                (username, time.time()),
-            )
+        # Day 41 round 6 (docs/SECURITY.md "Day 41 round 6: a name is drained before it is used again"): every request
+        # of a removed account of this name was ended at its removal; wait for the last of them (and the threads they
+        # started) to finish before the name is made again, so nothing of the old account writes into, or reads from,
+        # the new one. Meanwhile no sign-in of the name is taken (``_hold``).
+        with self._names:
+            if username in self._creating:
+                raise ValueError("That account is being made right now")
+            self._creating.add(username)
+        try:
+            with self._names:
+                if not self._names.wait_for(lambda: not self._held.get(username) and username not in self._deleting,
+                                            NAME_DRAIN_SECONDS):
+                    raise ValueError(NAME_STILL_IN_USE)
+            # Day 41 round 8 (docs/SECURITY.md "Day 41 round 8: a name's forget runs only while its state is pinned"):
+            # the check above ran before this create held the name. Another create of it may have committed since,
+            # and an administrator set its level; forgetting now would clear that level from memory while the row
+            # keeps it. Asked again here, the answer holds until the insert below: only a create makes the row, and
+            # none other runs for this name while it is in ``_creating``.
+            with self.db.connect() as conn:
+                if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+                    raise ValueError("That username is already taken")
+            from app.attribution import retire_owner  # lazy: attribution's records are written by name
+
+            retire_owner(self.db, username)  # a removed account's records, written while it finished, stay its own
+            from app import language  # a choice remembered by a request of the removed account
+
+            language.forget(username)
+            if forget is not None:
+                forget(username)
+            self._insert_user(username, hashed)
+        finally:
+            with self._names:
+                self._creating.discard(username)
+                self._names.notify_all()
+
+    def _insert_user(self, username: str, hashed: str) -> None:
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+                    raise ValueError("That username is already taken")
+                # Day 41 round 6: whatever a removed account's last request wrote after its removal goes, under the
+                # same write lock as the new row (the drain above waited for that request).
+                for table in _PERSONAL_TABLES:
+                    conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))  # noqa: S608 - fixed names
+                _forget_resume_points(conn, username)
+                _forget_reports(conn, username)
+                # Day 41: a generation never used before, so a point still queued for a removed account of this
+                # name is never read by, nor written for, this one (docs/SECURITY.md "Day 41: a queued save
+                # belongs to one account's lifetime"). The counter only grows; accounts made before it are 0.
+                # Day 41 review: and never below the clock in milliseconds, so a lost counter row can't hand a
+                # removed account's number (the highest, no longer in ``users``) to the next account made.
+                generation = max(int(time.time() * 1000), 1 + int(conn.execute(
+                    "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?), 0), "
+                    "COALESCE((SELECT MAX(generation) FROM users), 0))", (_GENERATION_KEY,)).fetchone()[0]))
+                conn.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
+                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                             (_GENERATION_KEY, str(generation)))
+                conn.execute("INSERT INTO users(username, password_hash, generation) VALUES(?, ?, ?)",
+                             (username, hashed, generation))
+                conn.execute(
+                    "INSERT INTO account_activity(username, created_at) VALUES(?, ?) "
+                    "ON CONFLICT(username) DO UPDATE SET created_at = excluded.created_at, "
+                    "last_login_at = NULL, last_seen_at = NULL, login_count = 0",
+                    (username, time.time()),
+                )
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
 
     def is_admin(self, username: str) -> bool:
         """Day 22, PT-76: False for the administrator's account while this request acts for it as a member
@@ -562,28 +814,76 @@ class AuthService:
         if disabled:
             self.destroy_user_sessions(username)
 
-    def delete_user(self, username: str) -> None:
-        """Remove a member and their personal data. Download attribution is kept for the record."""
+    def delete_user(self, username: str, *, forget: Callable[[str], None] | None = None) -> None:
+        """Remove a member and their personal data. Download attribution is kept for the record. ``forget``: what the
+        server keeps in memory for the name goes (day 41 round 8, docs/SECURITY.md "Day 41 round 8"), only once this
+        removal committed and while the name is still held as being removed: no account of the name is made again
+        before it has run, so it never clears what a replacement account set (its level)."""
         self._member(username)
-        self.destroy_user_sessions(username)  # first, through _ended: playback tokens end with them
+        # Day 41 round 6: counted before the removal too, so a response starting between its commit and the count
+        # below asks the database (``middleware.AccountGuard``); counted again after, as before.
+        with self._valid_lock:
+            self.removals += 1
+        with self._names:  # until its running requests are told below, the name isn't made again
+            self._deleting[username] = self._deleting.get(username, 0) + 1
+        try:
+            ended = self._remove(username)
+            self._ended(ended)
+            from app import language  # day 28: its remembered choice goes with its row
+
+            # Day 41 round 8: under the hold, after the removal committed (``_remove`` raised if this removal found no
+            # account to remove). Was after the hold: a create waiting for it made the name again, an administrator
+            # set the new account's level, and this late forget cleared it from memory (the row still said kids).
+            language.forget(username)
+            if forget is not None:
+                forget(username)
+        finally:
+            with self._names:
+                left = self._deleting.pop(username) - 1
+                if left:
+                    self._deleting[username] = left
+                self._names.notify_all()
+
+    def _remove(self, username: str) -> set[str]:
+        # Day 41 review (docs/SECURITY.md "PT-111"): the sessions end in the same transaction as the rest, and their
+        # caches and listeners (playback tokens end with them, ``_ended``) only once it commits. Was ended first on
+        # its own: a write lock winning the race then answered 503 with the account still there and signed out.
         with self.db.connect() as conn:
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT generation FROM users WHERE username = ?", (username,)).fetchone()
+            if row is None:
+                # Day 41 round 8: another removal of the name (a second press) got here first. Nothing is removed and
+                # nothing forgotten: a create may make the name again the moment this answers, and a forget after it
+                # would clear the replacement's level. Rolled back on the way out (``Database.connect``).
+                raise LookupError("No such account")
+            gone = int(row[0] or 0)
+            ended = {row[0] for row in conn.execute(
+                "DELETE FROM sessions WHERE username = ? RETURNING token_hash", (username,)).fetchall()}
             # Personal settings too (round-2 review): a re-created name must not inherit ready-ahead (and its
             # rights attestation), followed shows or a pending TV code. Download records are retired, not deleted
             # (attribution.retire_owner, follow_grabs/ready_ahead: see docs/SECURITY.md). Day-8 review: the player
             # reports per account and device (health.player_reports) too. Day 14 follow-up: and the start timings
             # per device (health.record_start's player_starts).
-            for table in ("sessions", "user_watchlist", "user_playback", "recommendation_feedback",
-                          "recommendation_slates", "account_activity", "user_ready_ahead", "user_language",
-                          "user_avatar", "user_ratings", "user_tracks", "user_follows", "user_smart", "smart_accounts",
-                          "smart_grabs", "device_codes", "player_reports", "player_starts", "users"):
+            for table in (*_PERSONAL_TABLES, "users"):
                 conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))  # noqa: S608 - fixed names
             _forget_resume_points(conn, username)  # day 32: the points kept in a set-aside's stamp for Undo go too
             _forget_reports(conn, username)  # and its reports of unplayable spots
             conn.execute("COMMIT")
-        from app import language  # day 28: its remembered choice goes with its row
-
-        language.forget(username)
+        with self._valid_lock:  # day 41 round 5: after the commit, so a request noting it before then asks again
+            self.removals += 1
+        # Day 41 round 6: no sign-in of the removed account is taken again, and its running requests end now (they
+        # answer 401, or a stream that already started stops); ``create_user`` waits for them before the name is
+        # made again.
+        with self._names:
+            self._removed[username] = max(self._removed.get(username, -1), gone)
+            cancels = [lease.cancel for lease, g in self._held.get(username, {}).items()
+                       if g <= gone and lease.cancel is not None]
+        for cancel in cancels:
+            try:
+                cancel()
+            except Exception:  # one request's end never stops a removal
+                log.exception("could not end a removed account's request")
+        return ended
 
     def check_credentials(self, username: str, password: str) -> bool:
         disabled = False
@@ -592,10 +892,13 @@ class AuthService:
         else:
             with self.db.connect() as conn:
                 row = conn.execute(
-                    "SELECT password_hash, disabled FROM users WHERE username = ?", (username,)
+                    "SELECT password_hash, disabled, generation FROM users WHERE username = ?", (username,)
                 ).fetchone()
             encoded = row["password_hash"] if row else None
             disabled = bool(row and row["disabled"])
+            # Day 41 round 6: the sign-in is of this account; one removed meanwhile (or a name being made) isn't.
+            if row is not None and not self._hold(username, int(row["generation"] or 0)):
+                encoded = None
         # An unknown name is checked against a dummy hash at today's cost, and a hash at an older, cheaper cost (the
         # family's accounts, the admin's environment hash) is padded up to it, so no answer's timing says whether
         # the name exists (PT-17). A right password on an old-cost hash then also pays _rehash below.
@@ -666,7 +969,9 @@ class AuthService:
         rolled back whole, so there is no new session and the replaced one still stands."""
         token = secrets.token_urlsafe(32)
         now = time.time()
-        session = Session(username, secrets.token_urlsafe(32), self.expiry(kind, now, now), kind, lan_http=lan_http)
+        cap = now + self.settings.session_max_days * 86400.0
+        session = Session(username, secrets.token_urlsafe(32), self.expiry(kind, now, now), kind, lan_http=lan_http,
+                          cap=cap, capped=kind == "app")
         ended: set[str] = set()
         with self.db.connect() as conn:
             # Signing in must not fail with "database is locked" (seen live while the disk stalled): wait out
@@ -699,6 +1004,9 @@ class AuthService:
             if not legalhold.active():  # legal hold: expired rows stay; every read checks expires_at
                 conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
             parked = self._park(conn, park)
+            device = planned.device if planned is not None else None
+            if device:
+                parked += self._claim_device(conn, device, park, None)
             if not self._host_cookie_since_recorded:
                 # Day 9: the first session this code signs in marks the __Host- switch (kept if already there): every
                 # session from here on was handed out under the name https now uses. Same transaction, no extra wait.
@@ -706,9 +1014,9 @@ class AuthService:
                              (_HOST_COOKIE_SINCE_KEY, repr(now)))
             conn.execute(
                 "INSERT INTO sessions(token_hash, csrf_token, username, created_at, expires_at, kind, client, "
-                "last_seen_at, lan_http) VALUES(?,?,?,?,?,?,?,?,?)",
+                "last_seen_at, lan_http, device, settled_at, capped) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (_token_digest(token), session.csrf_token, username, now, session.expires_at, kind, client, now,
-                 int(lan_http)),
+                 int(lan_http), device, now if device else None, int(session.capped)),
             )
             conn.execute(
                 "INSERT INTO account_activity(username, created_at, last_login_at, last_seen_at, login_count) "
@@ -741,10 +1049,72 @@ class AuthService:
             conn.execute(f"UPDATE sessions SET parked = 1 WHERE token_hash IN ({marks})", digests)  # noqa: S608 - "?" only
         return digests
 
+    def _claim_device(self, conn: sqlite3.Connection, device: str, named: Sequence[str],
+                      target: str | None) -> list[str]:
+        """Day 32 r3: the sessions ``named`` (and ``target``) are this device's from now on, and every other usable
+        session of the device but ``target`` is parked (inside the caller's transaction). The digests it parked."""
+        digests = list(dict.fromkeys(_token_digest(t) for t in [*named, *([target] if target else [])]
+                                     if t and len(t) <= 128))
+        if digests:
+            marks = ",".join("?" * len(digests))
+            conn.execute(f"UPDATE sessions SET device = ? WHERE token_hash IN ({marks})",  # noqa: S608 - "?" only
+                         (device, *digests))
+        keep = _token_digest(target) if target else ""
+        return [r[0] for r in conn.execute(
+            "UPDATE sessions SET parked = 1 WHERE device = ? AND parked = 0 AND token_hash != ? RETURNING token_hash",
+            (device, keep))]
+
+    def device_of(self, conn: sqlite3.Connection, tokens: Sequence[str]) -> str:
+        """Day 32 r3: the device id of the sessions a jar names, in the jar's order (its session cookie first), else
+        a new one. A token copied in from another jar never outranks the jar's own session cookie."""
+        digests = list(dict.fromkeys(_token_digest(t) for t in tokens if t and len(t) <= 128))[:MAX_REPLACED]
+        if digests:
+            marks = ",".join("?" * len(digests))
+            found = {r["token_hash"]: str(r["device"]) for r in conn.execute(
+                f"SELECT token_hash, device FROM sessions WHERE token_hash IN ({marks}) "  # noqa: S608 - "?" only
+                "AND device IS NOT NULL", digests)}
+            for digest in digests:
+                if digest in found:
+                    return found[digest]
+        return secrets.token_urlsafe(12)
+
+    def unsettled(self, conn: sqlite3.Connection, device: str, tokens: Sequence[str]) -> bool:
+        """Day 32 r3: does ``device`` have a usable session that these tokens (a jar) don't name and that a sign-in or
+        switch made usable less than SETTLE_GRACE_SECONDS ago, so its answer may still be on its way to this jar?"""
+        named = list(dict.fromkeys(_token_digest(t) for t in tokens if t and len(t) <= 128))
+        marks = ",".join("?" * len(named)) or "''"
+        now = time.time()
+        return conn.execute(
+            f"SELECT 1 FROM sessions WHERE device = ? AND parked = 0 AND expires_at >= ? "  # noqa: S608 - "?" only
+            f"AND settled_at >= ? AND token_hash NOT IN ({marks}) LIMIT 1",
+            (device, now, now - SETTLE_GRACE_SECONDS, *named)).fetchone() is not None
+
+    def end_device(self, tokens: Sequence[str]) -> int:
+        """Day 32 r3 (review MED 6): sign out every session of the device these tokens belong to, also a sign-in's
+        whose token this jar never received. Only a token of the device names it; ``logout_all`` sends the jar's own."""
+        digests = list(dict.fromkeys(_token_digest(t) for t in tokens if t and len(t) <= 128))[:MAX_REPLACED]
+        if not digests:
+            return 0
+        marks = ",".join("?" * len(digests))
+        where = f"device IN (SELECT device FROM sessions WHERE token_hash IN ({marks}) AND device IS NOT NULL)"  # noqa: S608 - "?" only
+        return len(self._delete_sessions(where, tuple(digests)))
+
+    def mark_capped(self, digest: str) -> None:
+        """Day 32 r3: this session's cookie now lives until its cap, so ordinary renewals stop writing it. Bookkeeping:
+        skipped when the database is busy, and the next start writes the cookie once more."""
+        try:
+            with self.db.connect() as conn:
+                conn.execute(f"PRAGMA busy_timeout={SEEN_WAIT_MS}")
+                conn.execute("UPDATE sessions SET capped = 1 WHERE token_hash = ?", (digest,))
+        except sqlite3.OperationalError as exc:
+            log.warning("cookie cap not recorded", extra={"error": str(exc)})
+
     def _parked(self, digests: Sequence[str]) -> None:
         """These sessions are parked now (the transaction committed): no memory may keep taking them in. The
         recently-valid memory forgets them, and so does what a stream trusts for HLS_AUTH_TTL (park_listeners):
         a just-parked token is no session for any file from this moment, not 30 s on."""
+        with self._valid_lock:
+            self.endings += 1  # day 41 round 6: before the listeners (media's HLS cache compares it after filling)
         if not digests:
             return
         with self._valid_lock:
@@ -771,6 +1141,8 @@ class AuthService:
             if done is None:
                 return
             parked.extend(self._park(conn, done.park))
+            if done.device:  # day 32 r3: "Someone else...": the device keeps no usable session
+                parked.extend(self._claim_device(conn, done.device, done.park, None))
             ended.update(self._end_in(conn, done.end, done.end_digests))
 
         self._write(apply)
@@ -814,8 +1186,11 @@ class AuthService:
                                (digest, time.time())).fetchone()
             if row is None:
                 return
-            conn.execute("UPDATE sessions SET parked = 0 WHERE token_hash = ?", (digest,))
+            conn.execute("UPDATE sessions SET parked = 0, settled_at = ?, capped = 1 WHERE token_hash = ?",
+                         (time.time(), digest))
             parked.extend(self._park(conn, [t for t in planned.park if t != planned.target]))
+            if planned.device:
+                parked.extend(self._claim_device(conn, planned.device, planned.park, planned.target))
             ended.update(self._end_in(conn, [t for t in planned.end if t != planned.target],
                                       [d for d in planned.end_digests if d != digest]))
             switched = planned.target
@@ -861,7 +1236,8 @@ class AuthService:
             def read(key: str) -> list[sqlite3.Row]:
                 return conn.execute(
                     "SELECT s.username, s.csrf_token, s.expires_at, s.kind, s.created_at, "
-                    "s.last_seen_at AS session_seen, s.moved_at, s.host_seen_at, s.lan_http, a.last_seen_at "
+                    "s.last_seen_at AS session_seen, s.moved_at, s.host_seen_at, s.lan_http, s.capped, a.last_seen_at, "
+                    "COALESCE(u.generation, 0) AS generation "
                     "FROM sessions s "
                     "LEFT JOIN users u ON u.username = s.username "
                     "LEFT JOIN account_activity a ON a.username = s.username "
@@ -905,6 +1281,11 @@ class AuthService:
                 if since and not self._legacy_open(conn, float(since[0][0]), now):
                     log.warning("plain session cookie refused: the move to the __Host- cookie has ended")
                     return None
+            # Day 41 round 6 (docs/SECURITY.md "Day 41 round 6"): this request is now one of the account's, so its
+            # name is not made again until the request finishes; a sign-in of an account removed (or of a name being
+            # made) since the row was read is no sign-in. Before the last-seen write, which writes by name.
+            if not self._hold(row["username"], int(row["generation"])):
+                return None
             expires_at = row["expires_at"]
             stale = now - SEEN_INTERVAL
             mark = host and not bearer and row["host_seen_at"] is None  # day 10 review: written once, with last-seen
@@ -923,7 +1304,9 @@ class AuthService:
             with self._valid_lock:
                 _remember(self._followed, _token_digest(token), digest)
         return Session(row["username"], row["csrf_token"], expires_at, row["kind"], bearer, digest,
-                       lan_http=bool(row["lan_http"]))
+                       lan_http=bool(row["lan_http"]), generation=int(row["generation"]),
+                       cap=(row["created_at"] or now) + self.settings.session_max_days * 86400.0,
+                       capped=bool(row["capped"]))
 
     # ----- Day 10, PT-30: the move to __Host- (docs/SECURITY.md "Day 10: PT-28 to PT-32")
     #
@@ -1062,8 +1445,9 @@ class AuthService:
                 "WHERE username = ? AND expires_at >= ? ORDER BY COALESCE(last_seen_at, created_at) DESC",
                 (username, time.time()),
             ).fetchall()
-        fallback = {"device": "TV", "app": "Clearstream app", "browser": "Browser"}
-        found = [{"id": r["id"], "kind": r["kind"], "client": r["client"] or fallback.get(r["kind"], "Browser"),
+        fallback = {"device": "TV", "app": "Static app", "browser": "Browser"}
+        found = [{"id": r["id"], "kind": r["kind"],
+                  "client": display_client(r["client"] or fallback.get(r["kind"], "Browser")),
                   "created_at": r["created_at"], "last_seen_at": r["last_seen_at"] or r["created_at"],
                   "expires_at": r["expires_at"], "current": r["token_hash"] == current_hash} for r in rows]
         return sorted(found, key=lambda r: not r["current"])  # stable: the rest stay newest first
@@ -1074,6 +1458,8 @@ class AuthService:
     revoke_listeners: list[Callable[[set[str] | None], None]]
 
     def _ended(self, digests: set[str] | None) -> None:
+        with self._valid_lock:
+            self.endings += 1  # day 41 round 6: before the listeners (media's HLS cache compares it after filling)
         self._forget_valid()
         with self._valid_lock:
             for digest in digests if digests is not None else list(self._checked):
@@ -1286,7 +1672,7 @@ def announce_setup(token: str) -> None:
     # "http://<this NAS>:8000" wouldn't open from another device (the review of #395, N4). A closed or broken stderr
     # never stops a start: the file has the token (N3).
     with contextlib.suppress(OSError, ValueError):  # ValueError: a closed stream
-        print(f"Clearstream: to set it up, open Clearstream's address followed by /#/setup?token={token} (with the "
+        print(f"Clearstream: to set it up, open Static's address followed by /#/setup?token={token} (with the "
               "compose file's defaults that is http://127.0.0.1:8000, on the NAS itself; from another device, the "
               f"address you gave it, such as Tailscale's), or paste this token on the set-up page: {token}. It works "
               "once.", file=sys.stderr, flush=True)

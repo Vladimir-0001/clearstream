@@ -152,7 +152,7 @@ def test_11_20_22_42_a_new_tunnel_wedges_it_one_restart_a_minute_later(tmp_path:
                                 ["2026-11-20 22:42"])
     assert restarted == ["11-20 22:43"]
     assert runner.restarts() == [["docker", "restart", "--time", "20", "clearstream-qbittorrent"]]
-    assert [t for t, _ in runner.notes] == ["Clearstream: qBittorrent restarted"]
+    assert [t for t, _ in runner.notes] == ["Static: qBittorrent restarted"]
     assert "VPN reconnected" in runner.notes[0][1] and "Gluetun" not in runner.notes[0][1]
     assert [c for c in runner.calls if "clearstream-gluetun" in c and c[:3] != ["docker", "inspect", "--format"]] == []
 
@@ -181,7 +181,7 @@ def test_one_that_stays_wedged_restarts_at_most_six_times_a_day(tmp_path: Path) 
     runner, restarted = _replay(tmp_path, "2026-11-22 00:00", "2026-11-22 23:59", [], ["2026-11-22 00:05"],
                                 setup=lambda r: setattr(r, "heals", False))
     assert len(restarted) == 6 and restarted[0] == "11-22 00:07"
-    assert [t for t, _ in runner.notes].count("Clearstream: qBittorrent keeps losing the network") == 1
+    assert [t for t, _ in runner.notes].count("Static: qBittorrent keeps losing the network") == 1
 
 
 def test_the_orphaned_network_restarts_without_asking_its_egress(tmp_path: Path) -> None:

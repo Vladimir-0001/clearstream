@@ -36,7 +36,7 @@ function pipSettingsHelp() {
   const homeScreen = !globalThis.ReactNativeWebView && (nav.standalone === true || !!globalThis.matchMedia?.("(display-mode: standalone)").matches);
   if (nav.vendor === "Apple Computer, Inc." && ios && homeScreen) {
     const device = /iPhone|iPod/.test(nav.userAgent || "") ? "iPhone" : "iPad";
-    return `Picture in Picture doesn’t work in a Home Screen app on ${device}. Open Clearstream in Safari to use it.`;
+    return `Picture in Picture doesn’t work in a Home Screen app on ${device}. Open Static in Safari to use it.`;
   }
   return "";
 }
@@ -95,15 +95,20 @@ export default function draw(app, s, m, root) {
   const ahead = h("input", { type: "checkbox", role: "switch", id: "ready-ahead-toggle" });
   const aheadNote = h("p", { class: "muted small", role: "status" });
   // Day 27 (F3): the server's one sentence (readyahead.py ``note``), which also says when free space pauses it.
+  // Day 38 (docs/GET-AND-PLAY.md "Binge-ahead"): binge-ahead's own switch, its own consent, apart from openings
+  const binge = h("input", { type: "checkbox", role: "switch", id: "binge-ahead-toggle" });
   const showAhead = (r) => {
     ahead.checked = r.enabled;
+    binge.checked = r.binge;
     aheadNote.textContent = r.enabled ? r.note : "";
   };
   api("/api/ready-ahead").then(showAhead).catch(() => {});
-  ahead.addEventListener("change", async () => {
-    ahead.disabled = true;
-    try { showAhead(await setReadyAhead(ahead.checked)); } catch (ex) { ahead.checked = !ahead.checked; toast(ex.message); } finally { ahead.disabled = false; }
+  const flip = (box, send) => box.addEventListener("change", async () => {
+    box.disabled = true;
+    try { showAhead(await send(box.checked)); } catch (ex) { box.checked = !box.checked; toast(ex.message); } finally { box.disabled = false; }
   });
+  flip(ahead, setReadyAhead);
+  flip(binge, (on) => api("/api/ready-ahead/binge", { method: "PUT", json: { on, attest_rights: on } }));
   const playback = panel(
     "zap",
     "Ready before you press Play",
@@ -111,6 +116,8 @@ export default function draw(app, s, m, root) {
     // Day 20 (U20-7): one sentence for what it does; the rights it confirms stay said, in plain words.
     h("p", { class: "muted small" }, "Keeps the opening of up to six titles ready in your library so Play starts at once. Only for titles you may download; turning it off clears unplayed ones."),
     aheadNote,
+    h("label", { class: "check check-switch" }, h("span", {}, "Have the next episode ready while I watch"), binge),
+    h("p", { class: "muted small" }, "Downloads the whole next episode while you watch: about one episode of space (usually 1–4 GB). Only for shows you may download; turning it off clears it."),
   );
   const pip = h("input", { type: "checkbox", role: "switch", id: "auto-pip-toggle", checked: autoPip() });
   pip.addEventListener("change", () => {
@@ -373,7 +380,7 @@ export default function draw(app, s, m, root) {
   // page's index, from settings.js (day 28's language select moved there).
   root._tocStop?.();
   root.replaceChildren(
-    settingsGroup("Your account", m.language?.({ h, api, panel, toast, state, setIdentity, languageName }), state.admin ? null : rated, player, m.idle?.({ h, panel, toast }), playback, m.devices?.({ h, api, panel, toast, formDialog, signOut, timeEl, icon }),
+    settingsGroup("Your account", m.language?.({ h, api, panel, toast, state, setIdentity, languageName }), state.admin ? null : rated, player, m.idle?.({ h, panel, toast }), playback, m.devices?.({ h, api, panel, toast, formDialog, signOut, timeEl, icon, state }),
       // Round 12: the Auto-get card, moved as it was to settings.js (its followRow too).
       m.follows?.({ h, api, panel, toast, icon, refreshFollows, posterEl, openTitle, saveFollow, unfollow, qualityPicker, sizePicker, followDay })),
     // Day 30: Health (settings.js loads health.js) took the Services card's place: the parts, measured, and Fix it.
@@ -383,13 +390,15 @@ export default function draw(app, s, m, root) {
     settingsGroup("About",
       panel(
         "film",
-        "Clearstream",
+        "Static",
         state.admin ? h("p", { class: "muted small" }, "Descriptions, artwork and trailers come from Cinemeta, Stremio’s public catalog; more artwork from Connectors.") : null,
         // Day 29: TMDB's terms ask for this line wherever its pictures show.
         h("p", { class: "muted small" }, "This product uses the TMDB API but is not endorsed or certified by TMDB."),
         // The server's notice speaks of indexes and seeding; members get the same terms in plain words.
         h("p", { class: "muted small" }, state.admin ? s.legal_notice : MEMBER_NOTICE),
-        state.admin ? h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => firstRun(true) }, "Run setup again") : null,
+        state.admin ? h("div", { class: "device-buttons" },
+          h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => firstRun(true) }, "Run setup again"),
+          m.report?.({ h, api, toast })) : null,
       ),
     ),
   );

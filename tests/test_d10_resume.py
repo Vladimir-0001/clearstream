@@ -89,14 +89,15 @@ def test_a_show_watched_to_the_end_of_its_latest_episode_has_no_card(authed: Tes
     assert _cards(authed) == ["Resume Show S02E01.mkv", "Resume Film (2020).mkv"]
 
 
-def test_hiding_the_shows_card_shows_the_older_unfinished_episode(authed: TestClient, media_root) -> None:
+def test_hiding_the_shows_card_takes_the_show_away(authed: TestClient, media_root) -> None:
     ids = _show(authed, media_root)
     _watch(authed, ids["S01E02"], 600, 30, duration=1500)
     _watch(authed, ids["S02E01"], 600, 10, duration=1500)
     assert _cards(authed) == ["Resume Show S02E01.mkv"], "one card per show (was both)"
     assert authed.delete(f"/api/playback/{ids['S02E01']}").status_code == 204
-    # As the title sheet's Play (primaryTarget): a hidden part-watched episode isn't where the viewer is.
-    assert _cards(authed) == ["Resume Show S01E02.mkv"]
+    # Day 41 (user team P1, docs/EPISODES.md "Day 41: Hide takes the whole show away"): was ["Resume Show
+    # S01E02.mkv"], the show back one episode earlier ("like the show was following me around the house").
+    assert _cards(authed) == []
 
 
 # ----- 2. U10-8: two other screens named alike

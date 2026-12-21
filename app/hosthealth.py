@@ -38,7 +38,7 @@ ANSWER_MAX = 1024 * 1024  # bytes of the helper's one-line answer (a snapshot is
 # The fixes, by the helper's names (clearstream_helper.ACTIONS; the helper refuses any other name itself):
 # name -> (activity log verb, what, interrupts someone watching, for how long)
 FIXES: dict[str, tuple[str, str, bool, str]] = {
-    "restart-app": ("restarted", "Clearstream", True, "about a minute"),
+    "restart-app": ("restarted", "Static", True, "about a minute"),
     "restart-engine": ("restarted", "the engine that starts films fast", True, "about a minute"),
     "restart-downloads": ("restarted", "downloads", True, "about a minute"),
     "restart-vpn": ("restarted", "the VPN and downloads", True, "a minute or two"),
@@ -69,7 +69,7 @@ def _shown(e: dict[str, Any]) -> str | None:
 HEADLINES = {"ok": "Everything’s working", "look": "Something needs a look", "broken": "Something’s broken"}
 # Day 32: said to a stranger, so "host helper" is explained once, in plain words (no "ask the lead").
 NO_HELPER = ("Can’t check from here without the host helper, a small optional service on the server machine that lets "
-             "Clearstream check and restart its parts (docs/OPERATIONS.md).")
+             "Static check and restart its parts (docs/OPERATIONS.md).")
 
 
 class HelperUnavailable(RuntimeError):
@@ -166,7 +166,7 @@ def parts(snap: dict[str, Any] | None, qbit: dict[str, Any] | Exception | None,
     ``no_vpn``: app/grab.py's verdict that no VPN is set up here (so the client behind it can't run)."""
     rows = []
     app = _container(snap, "clearstream-app")
-    rows.append(_part("app", "Clearstream", "The app you’re using", "ok", "Working",
+    rows.append(_part("app", "Static", "The app you’re using", "ok", "Working",
                       app.get("since") if app else None, "restart-app" if snap else None))
 
     vpn, qb = _container(snap, "clearstream-gluetun"), _container(snap, "clearstream-qbittorrent")
@@ -211,11 +211,11 @@ def parts(snap: dict[str, Any] | None, qbit: dict[str, Any] | Exception | None,
         rows.append(_part("outside", "Outside access", "Watching away from home", "unknown", NO_HELPER))
     elif tunnel.get("active") != "active":
         rows.append(_part("outside", "Outside access", "Watching away from home", "broken",
-                          "Stopped: nobody away from home can reach Clearstream.", tunnel.get("since"),
+                          "Stopped: nobody away from home can reach Static.", tunnel.get("since"),
                           "restart-outside-access"))
     elif not tunnel.get("connections"):
         rows.append(_part("outside", "Outside access", "Watching away from home", "broken",
-                          "Not connected: nobody away from home can reach Clearstream.",
+                          "Not connected: nobody away from home can reach Static.",
                           tunnel.get("zero_since") or tunnel.get("since"), "restart-outside-access"))
     else:
         rows.append(_part("outside", "Outside access", "Watching away from home", "ok", "Connected",
@@ -260,8 +260,8 @@ def parts(snap: dict[str, Any] | None, qbit: dict[str, Any] | Exception | None,
 # instead, calmly (#528 review: the Health page is the administrator's, PRODUCT.md "How it talks"). Day 37, the
 # lead's one switch: it also says how to turn the automatic fixes on (install.sh's one question, asked again).
 # #554 review 4: two short sentences, and where to run it (the path is relative to Clearstream's folder)
-FIX_OFF = (" If it stays like this, restart the server computer. To let Clearstream restart it for you, run"
-           " deployment/host-helper/install.sh --vpn-fixes=yes in Clearstream’s folder on the server.")
+FIX_OFF = (" If it stays like this, restart the server computer. To let Static restart it for you, run"
+           " deployment/host-helper/install.sh --vpn-fixes=yes in Static’s folder on the server.")
 
 
 # Day 37: the helper's watchdog counts the VPN's new tunnels (clearstream_helper.Host.vpn_tunnel). More than this
@@ -334,8 +334,8 @@ def _storage(snap: dict[str, Any] | None, volumes: list[Any], min_free: int) -> 
     return row
 
 
-DRIVES = {"downloads": "The downloads drive", "data": "The disk with Clearstream’s database",
-          "config": "The disk with Clearstream’s settings"}
+DRIVES = {"downloads": "The downloads drive", "data": "The disk with Static’s database",
+          "config": "The disk with Static’s settings"}
 
 
 FILMS_DRIVE = "downloads"  # the drive films are saved to; the others hold the app (often Docker's own disk)

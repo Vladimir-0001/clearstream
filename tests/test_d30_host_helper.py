@@ -193,9 +193,9 @@ def test_a_fix_runs_only_its_fixed_command_whatever_else_the_request_carries(hos
     assert [e["action"] for e in host.store.events()] == ["restart-outside-access", "restart-app", "prune-build-cache"]
     assert all(e["by"] == "admin" and e["ok"] for e in host.store.events())
     # Every press reaches the owner's phone (SECURITY.md "Day 30": restarts nobody pressed can't go unnoticed).
-    assert [t for t, _ in runner.notes] == ["Clearstream: restarted outside access (Fix it)",
-                                            "Clearstream: restarted Clearstream (Fix it)",
-                                            "Clearstream: cleared old build files (Fix it)"]
+    assert [t for t, _ in runner.notes] == ["Static: restarted outside access (Fix it)",
+                                            "Static: restarted Static (Fix it)",
+                                            "Static: cleared old build files (Fix it)"]
 
 
 def test_restarting_the_vpn_restarts_gluetun_first_then_what_lives_in_its_network(host: Any, runner: FakeRunner) -> None:
@@ -289,7 +289,7 @@ def connectors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 def test_connector_actions_merge_without_redefining_a_core_action(connectors: list[str]) -> None:
     assert connectors == ["connect-tailscale", "apply-vpn", "access-status"]  # not "status": a core name
-    assert helper.ACTIONS["restart-app"] == ("restarted Clearstream", True, True)
+    assert helper.ACTIONS["restart-app"] == ("restarted Static", True, True)
     assert "rm -rf" not in helper.ACTIONS
     assert helper.rule_errors([{**OUTSIDE, "action": "apply-vpn"}])  # no watchdog rule may name one
 
@@ -506,7 +506,7 @@ def test_three_bad_checks_over_150_s_with_the_internet_up_restart_once_and_say_s
     assert e["by"] == "watchdog" and e["action"] == "restart-outside-access" and e["ok"] and e["rule"] == "outside-access"
     assert e["why"] == "it had no connection for 2 min"
     [(title, _)] = runner.notes
-    assert title == "Clearstream: outside access fixed itself"
+    assert title == "Static: outside access fixed itself"
 
 
 def test_metrics_that_dont_answer_count_as_no_connection(host: Any, runner: FakeRunner, clock: Clock) -> None:
@@ -540,7 +540,7 @@ def test_cooldown_then_hourly_cap_then_one_alert_that_it_gave_up(host: Any, runn
     assert len(restarts) == OUTSIDE["per_hour"]
     assert restarts[1] - restarts[0] >= OUTSIDE["cooldown"] / 60
     assert "cooldown" in seen and "capped" in seen
-    assert [t for t, _ in runner.notes].count("Clearstream: outside access still down") == 1
+    assert [t for t, _ in runner.notes].count("Static: outside access still down") == 1
     assert len(runner.changes()) == OUTSIDE["per_hour"]
 
 
@@ -574,7 +574,7 @@ def test_a_failed_beta_nightly_alerts_once_a_day_and_runs_nothing(host: Any, run
     seen = run_checks(host, clock, 60 * 21, rule="beta-nightly")  # 21 hours
     assert [i for i, s in enumerate(seen) if s == "acted"] == [0, 1200]  # at once, then after the 20 h cool-down
     assert runner.changes() == []
-    assert [t for t, _ in runner.notes] == ["Clearstream: beta nightly failed"] * 2
+    assert [t for t, _ in runner.notes] == ["Static: beta nightly failed"] * 2
     runner.units["clearstream-beta-nightly.service"] = "inactive"
     assert run_checks(host, clock, 1, rule="beta-nightly") == ["ok"]
 
@@ -770,7 +770,7 @@ def test_s_c_presses_never_use_up_the_watchdogs_slots(host: Any, runner: FakeRun
 def test_s_c_a_capped_watchdog_says_so_once_per_cap_window(host: Any, runner: FakeRunner, clock: Clock) -> None:
     runner.metrics = METRICS_DOWN  # restarting doesn't help: down for three hours
     run_checks(host, clock, 180)
-    gave_up = [t for t, _ in runner.notes if t == "Clearstream: outside access still down"]
+    gave_up = [t for t, _ in runner.notes if t == "Static: outside access still down"]
     restarts = len(runner.changes())
     assert restarts >= 4 and len(gave_up) == 3  # one alert in each hour the cap held, not one a minute, not just one
     assert "paused by the hourly limit" in next(text for t, text in runner.notes if t in gave_up)

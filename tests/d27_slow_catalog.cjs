@@ -89,7 +89,7 @@ for (const [status, words] of [[502, null], [404, 'No synopsis is available']]) 
       '/api/entertainment/catalog': (req) => ({ items: /kind=movie/.test(req.query) ? [PREVIEW] : [], has_more: false,
         total: /kind=movie/.test(req.query) ? 1 : 0, total_exact: true, errors: [], corrected: null }),
       '/api/entertainment/suggest': { movie: [], series: [], library: [], ready: true },
-      [`/api/entertainment/title/movie/${ID}`]: reply(status, { detail: 'Clearstream’s catalog has no details for this title yet.' }),
+      [`/api/entertainment/title/movie/${ID}`]: reply(status, { detail: 'Static’s catalog has no details for this title yet.' }),
       [`/api/entertainment/availability/movie/${ID}`]: { local: [], downloads: [], downloads_error: null, indexing: false,
         checked_at: 0 },
     } });

@@ -10,6 +10,6 @@ export const AUDIO_MODE = {
   allowsRecording: false,
 } as const;
 
-// The splash stays up until the first page has answered, failed, or the shell's 25 s timeout said so; never longer.
-export const splashDone = (loading: boolean, error: boolean) =>
-  !loading || error;
+// The slow-load screen keeps the request alive and offers Servers.
+export const splashDone = (loading: boolean, error: boolean, slow = false) =>
+  !loading || error || slow;
