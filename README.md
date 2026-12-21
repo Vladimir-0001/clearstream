@@ -30,6 +30,7 @@ folder names and setup commands still use `clearstream`.
 ```bash
 git clone https://github.com/Vladimir-0001/clearstream.git && cd clearstream
 docker compose up -d --build
+# Wait until docker compose ps shows the app as healthy before reading the token.
 cat volumes/config/clearstream/bootstrap-token   # open http://localhost:8000 and paste this to create your account
 ```
 
