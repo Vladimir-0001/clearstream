@@ -29,8 +29,8 @@ def test_open_after_listing_keeps_the_same_id_and_everyones_place(
     walk = index._walk
     opened = []
 
-    def after_listing(directory: Path) -> tuple[list[Path], list[str]]:
-        listing = walk(directory)
+    def after_listing(*args) -> tuple[list[Path], list[str]]:
+        listing = walk(*args)
         assert path not in listing[0]
         path.write_bytes(b"new opening")
         assert index.index_file(0, path)

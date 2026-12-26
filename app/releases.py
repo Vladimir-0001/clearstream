@@ -20,10 +20,12 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Iterable
+from bisect import bisect_left
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from itertools import pairwise
+from typing import Any, Literal, NamedTuple
 
 ReleaseKind = Literal["movie", "episode", "multi", "season", "series"]
 
@@ -46,7 +48,7 @@ LANGUAGES = {
     "rus": "Russian", "russian": "Russian",
     "japanese": "Japanese", "jpn": "Japanese",
     "korean": "Korean", "kor": "Korean",
-    "polish": "Polish", "pol": "Polish",
+    "polish": "Polish", "pol": "Polish", "pl": "Polish",
     "portuguese": "Portuguese", "ptbr": "Portuguese",
     "turkish": "Turkish", "nordic": "Nordic", "swedish": "Swedish", "danish": "Danish",
     "chinese": "Chinese", "mandarin": "Chinese", "arabic": "Arabic", "dutch": "Dutch",
@@ -70,10 +72,233 @@ TIERS = {
 }
 TIER_ORDER = ["2160", "1080", "720", "sd", "unknown", "cam"]
 _YEAR = re.compile(r"^(19[2-9]\d|20[0-4]\d)$")
+# Release separators include underscores, which Python's word boundaries miss.
+_GAP = r"[\s.·•,;|:/_+-]*"
+# Only fold field punctuation here. NFKC of the whole filename can
+# change the spelling and offsets of a catalog title or group credit.
+_FIELD_PUNCTUATION = str.maketrans("（）［］｛｝＜＞，／：；｜", "()[]{}<>,/:;|")
+_YEAR_DASH = re.compile(r"[^\x00-\x7f](?=(?:19|20)\d{2})|(?<=(?:19|20)\d{2})[^\x00-\x7f]")
+_FOLLOWING_YEAR = re.compile(rf"{_GAP}(?:and{_GAP})?[\[(]?(\d{{4}})(?![^\W_])")
 _SXXEYY = re.compile(r"^s(\d{1,2})e(\d{1,3})((?:e\d{1,3})*)$")
 _EYY = re.compile(r"^e(\d{1,3})$")
 _SXX = re.compile(r"^s(\d{1,2})$")
 _NXNN = re.compile(r"^(\d{1,2})x(\d{2,3})$")
+# Title normalization can collapse Unicode dashes. Accept both joined and
+# separated subtitle words, requiring one for "burnt in" (also a title phrase).
+_HARD_SUBS = re.compile(
+    r"\b(?:(?:hc|hard ?(?:sub(?:title)?s?|subbed|coded)|korsubs?|burned ?in)"
+    r"(?: ?sub(?:title)?s?)?|burnt ?in ?sub(?:title)?s?|(?:burnt ?in|hard) ?captions?)\b"
+)
+_HANDLE = re.compile(r"(?<![^\W_])@(?:(?:team|group)\.)?(?!\d)[^\W_]+(?:[-_](?!\d)[^\W_]+)*")
+_ATTACHED_AUDIO = re.compile(r"(?:@|#[.-])(?:eng|english|dual|multi)(?![^\W_])")
+# Match the innermost label so a credit cannot consume a separate, nested warning.
+_PAIRS = dict(zip("[(【「『<{", "])】」』>}", strict=True))
+_TRACK_PART = re.compile(
+    r"[\[(【「『<{]([^\[\]()【】「」『』<>{}]{1,80})[\])】」』>}]"
+)
+_TRANSLATORS = re.compile(r"(?:字幕|翻[译譯])[组組]")
+_ENGLISH = {"eng", "english"}
+_OTHER_AUDIO = _ENGLISH | {"multi", "dual"}
+_AUDIO_COMPOUND = re.compile(r"(?<![^\W_])(eng|english|multi|dual)[-_]([^\W_]+)", re.I)
+_GROUP_SUFFIX = re.compile(r"-(?:eng|english|multi|dual)(?=[\s._#-]*(?:$|by(?![^\W_])|[\[\]()【】「」『』<>{}]))", re.I)
+_SUB_LABEL = {"sub", "subs", "subtitle", "subtitles", "caption", "captions"}
+_SUBTITLES = _SUB_LABEL | {"subbed", "subtitled", "srt", "cc", "napisy", "hi", "sdh", "softsubs"}
+_AUDIO_CODECS = {"aac", "ac3", "eac3", "dd", "ddp", "dts", "flac", "truehd", "opus", "mp3", "atmos"}
+# Normalization splits AAC2.0 into "aac2" and "0". Use the same vocabulary
+# for the title/year boundary, bracket validation and soundtrack context.
+_AUDIO_CODECS |= {f"{codec}{channels}" for codec in _AUDIO_CODECS for channels in range(1, 9)}
+_AUDIO_MARKERS = _AUDIO_CODECS | {"dub", "dubbed", "audio"}
+_TECHNICAL = (QUALITY_TOKENS | _AUDIO_CODECS) - _OTHER_AUDIO
+_TRACK_LANGUAGES = LANGUAGES.keys() | _OTHER_AUDIO
+_TRACK_WORD = "(?:" + "|".join(map(re.escape, sorted(_TRACK_LANGUAGES))) + ")"
+_QUESTIONED_LANGUAGE = re.compile(rf"(?<![^\W_]){_TRACK_WORD}(?=\s*\?)")
+_AUDIO_CONTEXT = _TECHNICAL | _TRACK_LANGUAGES | _AUDIO_MARKERS | {"kbps", "mbps", "dl"}
+_CAPTION_MODIFIERS = {"soft", "closed", "forced", "only"}
+# A region qualifies its adjacent language. A country elsewhere in
+# the title still belongs to the identity reader. Never consume a second
+# language code (e.g. PL) as an arbitrary two-letter country.
+_LOCALE = r"(?:us|usa|uk|gb|ca|au|nz|ie|de|br|mx|es|fr|it|jp|kr|united\s+states|united\s+kingdom)"
+_TRACK_LOCALE = re.compile(
+    rf"(?<![^\W_])({_TRACK_WORD}[\])】」』>}}]?)"
+    rf"\s*(?:\(\s*{_LOCALE}\s*\)|\[\s*{_LOCALE}\s*\]|【\s*{_LOCALE}\s*】|[-_]{_LOCALE}(?![^\W_]))",
+    re.I,
+)
+
+
+def _without_locales(text: str) -> str:
+    # Keep original offsets for matching a year after a nested field.
+    return _TRACK_LOCALE.sub(lambda m: m[1].ljust(len(m[0])), text)
+
+
+_CAPTION_ITEMS = _TRACK_LANGUAGES | _CAPTION_MODIFIERS | {"|", "and"}
+# Field boundaries, defined once. After the title, year and episode marker
+# a release name is a row of fields: soundtrack descriptions, caption lists,
+# format tags and credits. A bracket already closes a field, and an explicit
+# heading with a colon closes one just as well: ``Audio: ENG, ITA`` and
+# ``Subs: ENG HI``. The field pass finds those headings once and gives each
+# unambiguous field the same closing brackets, so ``_track_field`` reads it
+# as self-contained. A caption list can then never lend a language to the
+# soundtrack, and a codec-only ``Audio:`` field can never claim one.
+#
+# The pass is conservative. One unclear end leaves the whole name to the
+# reader it had before: a heading inside a bracket or after a permanent
+# caption warning (``Hard Subs: ENG``) is skipped, and a list is unclear when
+# it runs into a bracket that names a language (``Subtitles: ENG [GER]``),
+# into a bare heading (``ENG Subs: GER Subs``), past any separator into
+# another caption item (``Subs: GER • ENG``, ``GER (Forced), ENG``), or, for
+# a soundtrack, into a caption word or another language (``Audio: ITA /
+# ENG.SDH``, ``Audio: ENG and ITA``). Each item it accepts is one the bracket
+# reader accepts too (``_CAPTION_ITEMS``, ``_audio_word``), so a closed field
+# never loses a word the old reading kept.
+#
+# Every match runs at a position in the one string; nothing copies a suffix,
+# and each joiner check covers only the gap since the previous word (a run of
+# "and" is never rescanned), so the pass is linear in the name and inserts two
+# characters per field.
+_CLOSERS = frozenset(_PAIRS.values())
+_MAX_FIELD = 80  # the bracket reader isolates brackets of at most 80 characters
+_FIELD_CAPTIONS = (_TRACK_LANGUAGES - {"multi", "dual"}) | _CAPTION_MODIFIERS | {"hi", "sdh", "cc", "srt"}
+_FIELD_CAPTION_WORDS = _SUBTITLES | _CAPTION_MODIFIERS
+_FIELD_SOUNDTRACK = {"audio", "dual", "multi", "dub", "dubbed", "dubbing"}
+_FIELD_WORD = re.compile(r"[^\W_]+")
+_FIELD_COLON = re.compile(r"\s*:")
+# Joiners inside one list. "and" joins captions only: the bracket reader
+# keeps it in a caption field (_CAPTION_ITEMS) but not in a soundtrack.
+_CAPTION_JOINER = re.compile(r"(?:[\s,/+&._\-]|and(?![^\W_]))*")
+_AUDIO_JOINER = re.compile(r"[\s,/+&._\-]*")
+_CONTINUES = re.compile(r"[\s,/+&._\-]*[\[(【「『<{]")  # through joiners into a bracket
+_PUNCTUATED = re.compile(r"[^\w\[(【「『<{]*[\[(【「『<{]")  # through any punctuation into a bracket
+_BRACKETED = re.compile(r"\s*([\[(【「『<{])([^\[\]()【】「」『』<>{}]{1,80})([\])】」』>}])")
+_NEXT_WORD = re.compile(r"[\W_]*([^\W_]+)(\s*:)?")  # past any separator; group 2 marks a heading
+_SPACED_WORD = re.compile(r"\s+([^\W_]+)")
+_PERMANENT = re.compile(r"(?:hard|hardcoded|burn[te]d?[\W_]*in|burntin)(?:[\W_]+[^\W_]+){0,3}[\W_]*$")
+
+
+class _Field(NamedTuple):
+    role: str  # "audio" or "captions"
+    start: int  # heading start
+    end: int  # end of the last list item
+    languages: tuple[str, ...]
+    body: str  # the field as one closed bracket holds it
+
+
+def _depths(text: str) -> list[int]:
+    depth, out = 0, []
+    for char in text:
+        if char in _PAIRS:
+            depth += 1
+        out.append(depth)
+        if char in _CLOSERS and depth:
+            depth -= 1
+    return out
+
+
+def _field_item(word: str, role: str) -> bool:
+    if role == "captions":
+        return word in _FIELD_CAPTIONS
+    return word in _TRACK_LANGUAGES or word in _AUDIO_CODECS or bool(re.fullmatch(r"\d+(?:ch|kbps)?", word))
+
+
+def _explicit_fields(text: str) -> list[_Field]:
+    """The colon-headed fields in ``text`` when every boundary is clear, else none."""
+    words = list(_FIELD_WORD.finditer(text))
+    depth = _depths(text)
+    fields: list[_Field] = []
+    k = 0
+    while k < len(words):
+        head = words[k]
+        role = "audio" if head[0] == "audio" else "captions" if head[0] in _SUB_LABEL else ""
+        colon = _FIELD_COLON.match(text, head.end()) if role else None
+        if not colon or depth[head.start()] or (
+            role == "captions" and _PERMANENT.search(text, max(0, head.start() - 40), head.start())
+        ):
+            k += 1
+            continue
+        joiner = _CAPTION_JOINER if role == "captions" else _AUDIO_JOINER
+        langs: list[str] = []
+        items = 0
+        end = pos = colon.end()
+        gap = pos  # the joiner covers only the stretch since the last word
+        j = k + 1
+        while j < len(words):
+            word = words[j]
+            if depth[word.start()] or joiner.fullmatch(text, gap, word.start()) is None:
+                break
+            gap = word.end()
+            if role == "captions" and word[0] == "and":
+                j += 1
+                continue
+            if not _field_item(word[0], role):
+                break
+            if word.end() - head.start() > _MAX_FIELD:
+                return []
+            if word[0] in _TRACK_LANGUAGES:
+                langs.append(word[0])
+            items += 1
+            end = word.end()
+            j += 1
+        k = j
+        body = text[head.start():end]
+        if not items and role == "captions" and _CONTINUES.match(text, pos):
+            # Subtitles: [GER] holds its list in one bracket of caption items.
+            inner = _BRACKETED.match(text, pos)
+            listed = _FIELD_WORD.findall(inner[2]) if inner and _PAIRS[inner[1]] == inner[3] else []
+            if listed and all(w in _FIELD_CAPTIONS for w in listed):
+                langs = [w for w in listed if w in _TRACK_LANGUAGES]
+                items, end = len(listed), inner.end()
+                body = f"{text[head.start():pos].rstrip()} {inner[2].strip()}"
+                while k < len(words) and words[k].start() < end:
+                    k += 1
+            elif _names_language(text, pos):
+                return []  # Subtitles: [GER] Forced [ENG] is not one closed list
+        if not items or (role == "captions" and not langs):
+            continue
+        if end - head.start() > _MAX_FIELD or _unclear_end(text, end, role):
+            return []
+        fields.append(_Field(role, head.start(), end, tuple(langs), body))
+    return fields
+
+
+def _names_language(text: str, pos: int, gap: re.Pattern[str] = _CONTINUES) -> bool:
+    """Whether the bracket reached through ``gap`` after ``pos`` names a language."""
+    opener = gap.match(text, pos)
+    if not opener:
+        return False
+    start = opener.end() - 1
+    close = text.find(_PAIRS[text[start]], start, start + _MAX_FIELD + 2)
+    inner = text[start + 1:close if close > 0 else start + 1 + _MAX_FIELD]
+    return any(w in _TRACK_LANGUAGES for w in _FIELD_WORD.findall(inner))
+
+
+def _unclear_end(text: str, end: int, role: str) -> bool:
+    """Whether the list that ends at ``end`` could continue past it."""
+    if _names_language(text, end):
+        return True  # Subtitles: ENG [GER] Forced, Subs: GER, [ENG] (US)
+    if role == "captions" and _names_language(text, end, _PUNCTUATED):
+        return True  # Subs: SPA — [ITA] [ENG] may still list captions
+    follow = _NEXT_WORD.match(text, end)
+    word, heading = (follow[1], bool(follow[2])) if follow else ("", False)
+    if word in _SUB_LABEL and not heading:
+        return True  # postfix chain: ENG Subs: GER Subs
+    if role == "audio":
+        # Audio: ITA / ENG.SDH, Audio: ITA ENG (Subs), Audio: ENG and ITA
+        return not heading and (word in _FIELD_CAPTION_WORDS or word in _TRACK_LANGUAGES or word == "and")
+    if word in _FIELD_SOUNDTRACK and not heading:
+        return True  # Subtitles: ENG / ENG ITA Dual Audio
+    if word in _FIELD_CAPTIONS:
+        return True  # Subs: GER • ENG, Subs: GER (Forced), ENG, Subtitles: [GER] SDH, [ENG]
+    spaced = _SPACED_WORD.match(text, end)
+    return bool(spaced) and not heading and spaced[1] in _AUDIO_CODECS  # Subs: ENG ITA AAC; [AAC 2.0] is its own field
+
+
+def _close_fields(text: str) -> str:
+    """Close each explicit field in one bracket when every boundary is clear."""
+    out, last = [], 0
+    for f in _explicit_fields(text):
+        out += [text[last:f.start], "[", f.body, "]"]
+        last = f.end
+    out.append(text[last:])
+    return "".join(out)
 _RES = re.compile(r"^(\d{3,4})[pi]$")
 
 
@@ -87,22 +312,447 @@ def _strip_article(tokens: list[str]) -> list[str]:
     return tokens[1:] if len(tokens) > 1 and tokens[0] == "the" else tokens
 
 
-def _clean_name(name: str) -> tuple[str, str | None]:
+def _fold_tracks(text: str) -> str:
+    """Normalize punctuation before looking for handles or a trailing release group."""
+    if text.isascii():
+        return text
+    return "".join("-" if c == "−" or unicodedata.category(c) == "Pd" else c for c in text)
+
+
+def _credit(text: str) -> bool:
+    """Only a complete, recognizable credit can suppress a warning."""
+    text = text.strip().casefold()
+    if _TRANSLATORS.search(text) and text.isalnum():
+        return True
+    if re.fullmatch(r"hardsubbed\s+" + _TRANSLATORS.pattern, text):
+        return True
+    if re.fullmatch(r"(?:hard[. _-]?subbed|eng|english|multi|dual)[. _-]+(?:team|group)", text):
+        return True
+    match = re.fullmatch(r"(?:team|group)[. _-]+(.+)", text)
+    if not match:
+        return False
+    name = match[1]
+    return name.isalnum() or bool(_HARD_SUBS.fullmatch(re.sub(r"[. _-]+", " ", name)))
+
+
+def _audio_word(word: str) -> bool:
+    return word in _AUDIO_CONTEXT or bool(re.fullmatch(r"\d+(?:kbps|mbps|ch)?", word))
+
+
+def _mask_handle(match: re.Match[str]) -> str:
+    # A hyphenated username ends where technical tags begin. Keep offsets
+    # stable for the literal reading, including Unicode dashes.
+    name = match[0]
+    for part in re.finditer(r"[-_]([^\W_]+)", name):
+        if part[1] in _TECHNICAL:
+            return "#" * part.start() + name[part.start():]
+    return "#" * len(name)
+
+
+def _permanent_field(words: list[str]) -> bool:
+    """A format or language between the warning and its heading belongs to the warning."""
+    if words[:2] == ["burnt", "in"]:
+        start = 2
+    elif words and words[0] in {"hard", "burntin"}:
+        start = 1
+    else:
+        return False
+    for token in words[start:]:
+        if token in _SUB_LABEL:
+            return True
+        if token not in _CAPTION_ITEMS and token not in _SUBTITLES:
+            break
+    return False
+
+
+def _track_field(match: re.Match[str]) -> str:
+    """Isolate self-contained fields before binding free-standing caption headings."""
+    if _PAIRS[match[0][0]] != match[0][-1]:
+        return match[0]
+    words = re.findall(r"[^\W_]+", match[1])
+    if _permanent_field(words):
+        return " hc " + match[0]
+    if not any(w in _TRACK_LANGUAGES for w in words):
+        return match[0]
+    if any(w in _SUBTITLES for w in words) and all(
+        w in _CAPTION_ITEMS or w in _SUBTITLES for w in words
+    ):
+        # A caption field cannot take a language from another bracket.
+        # Keep the heading in a split permanent warning like Hard (Subs ENG).
+        before = _fold_tracks(match.string[max(0, match.start() - 32):match.start()])
+        if re.search(r"(?:hard|burnt[._ -]*in)[\W_]*$", before):
+            return " subs # "
+        # Keep the item in the list for an outer heading, e.g.
+        # Subtitles: [GER SDH], [ENG]. No language from it is audio.
+        # Record English on a closed caption field so it can be
+        # distinguished from a preceding bilingual soundtrack.
+        return " ~| " if _ENGLISH.intersection(words) else " | "
+    if any(w in _AUDIO_MARKERS for w in words) and all(map(_audio_word, words)):
+        return "#" + match[0] + "#"
+    return match[0]
+
+
+def _mask_caption_languages(text: str) -> tuple[str, bool, bool]:
+    """Assign each caption heading to a list before flattening any punctuation."""
+    tokens = list(re.finditer(r"[^\W_]+|[#@|;]", text))
+    masked = list(text)
+    uncertain = permanent = False
+
+    def word(i: int) -> str:
+        return tokens[i][0] if 0 <= i < len(tokens) else ""
+
+    def gap(i: int, j: int) -> str:
+        return text[tokens[i].end():tokens[j].start()]
+
+    def hide(i: int) -> None:
+        token = tokens[i]
+        masked[token.start():token.end()] = "#" * len(token[0])
+
+    # Store each contiguous language run once. A heading can own
+    # the list before or after it. Consecutive headings may share a
+    # boundary, but must never claim each other's lists.
+    boundaries = [-1, *(i for i, t in enumerate(tokens) if t[0] not in _CAPTION_ITEMS), len(tokens)]
+    runs = [[j for j in range(a + 1, b) if word(j) in _TRACK_LANGUAGES]
+            for a, b in pairwise(boundaries)]
+    # A caption list may precede the soundtrack. Look for independent
+    # evidence on either side before splitting a list into multiple roles.
+    # A run between two caption headings cannot displace the initial
+    # soundtrack, no matter how many more caption lists follow.
+    last_foreign = -1
+    for k, names in enumerate(runs):
+        if word(boundaries[k]) in _SUBTITLES and word(boundaries[k + 1]) in _SUBTITLES:
+            continue
+        for j in names:
+            if word(j) in LANGUAGES:
+                last_foreign = j
+    prior_audio = False
+    for k, i in enumerate(boundaries[1:-1]):
+        lo, hi = boundaries[k], boundaries[k + 2]
+        left, right = runs[k], runs[k + 1]
+        if word(i) not in _SUBTITLES:
+            # A language field followed by a technical tag or delimiter
+            # stands on its own. Keep it across source/codec tags, in
+            # either dub order. Already masked captions do not count.
+            prior_audio |= any(word(j) in LANGUAGES and masked[tokens[j].start()] != "#" for j in left)
+            continue
+        next_list = word(hi) in _SUBTITLES
+        if word(lo) in {"hard", "burntin"} or (word(lo) == "in" and word(lo - 1) == "burnt"):
+            permanent |= i > lo + 1 or word(hi) in _SUB_LABEL
+        if not left and not right:
+            continue
+
+        # A codec can introduce a soundtrack (AAC ITA) or finish one
+        # (ITA AAC 2.0). Only the latter rules out a separate leading label.
+        prev = lo
+        while word(prev).isdigit():
+            prev -= 1
+        audio_before = word(prev) == "#" or (
+            word(prev) in _AUDIO_MARKERS and word(prev - 1) in _TRACK_LANGUAGES | _AUDIO_MARKERS
+        )
+        # "Dubbed ITA" starts a soundtrack even after a codec.
+        # "ITA Dubbed" ends one. An explicit Audio: starts another.
+        audio_heading = word(prev) == "audio" and (
+            (word(prev - 1) in {"dual", "multi"} and word(prev - 2) not in _TRACK_LANGUAGES)
+            or ":" in gap(prev, prev + 1)
+        )
+        explicit_audio = audio_heading or (
+            word(prev) in {"audio", "dub", "dubbed"} and word(prev - 1) not in _TRACK_LANGUAGES
+        )
+        if explicit_audio:
+            audio_before = False
+        # A complete SDH or SRT field stands for a caption item. Do
+        # not reach back through it and claim a preceding soundtrack.
+        if (word(i - 1) == "|" and len(left) == 1 and word(left[0]) in LANGUAGES
+                and not prior_audio and not audio_before and last_foreign < i):
+            hide(i)
+            continue
+        # Assign a heading between two runs. A labelled soundtrack
+        # before it stays audio. In "ENG Subs: GER Subs" each heading
+        # belongs to the preceding list, regardless of the colon.
+        closed = any(word(j) == "|" for j in range(i + 1, hi))
+        has_list = bool(right) or closed
+        single_track = (len(left) == 1 and word(left[0]) in LANGUAGES
+                        and not prior_audio and not audio_before and word(lo) not in _SUBTITLES and last_foreign < hi)
+        starts_list = has_list and ":" in gap(i, i + 1) and word(hi) not in _AUDIO_MARKERS
+        # Once a leading heading has claimed its list, the next heading
+        # can only bind to the right. This includes a format in the middle
+        # of a list, as in "Subtitles: [GER] SDH, [ENG]".
+        claimed = bool(left) and has_list and (
+            word(i) not in _SUB_LABEL or ":" in gap(i, i + 1)
+        ) and all(masked[tokens[j].start()] == "#" for j in left)
+        # A second colon makes "Subs: ENG, Subs: GER" two prefix
+        # fields. Neither owns the audio list before the first heading.
+        repeated = (next_list and hi + 1 < len(tokens) and ":" in gap(hi, hi + 1)
+                    and word(boundaries[k + 3]) not in _SUBTITLES) and (
+            explicit_audio or (not prior_audio and left and word(left[0]) in LANGUAGES)
+        )
+        leading = not left or claimed or (single_track and has_list) or (
+            starts_list and (not next_list or repeated or (explicit_audio and len(left) == 1))
+        )
+        if (len(left) == 1 and len(right) == 2 and word(right[0]) in LANGUAGES
+                and word(right[1]) in _ENGLISH and ":" not in gap(i, i + 1) and not next_list
+                and any(c in _PAIRS.values() for c in gap(left[0], i))):
+            # A postfix caption field followed by a separate language pair.
+            leading = False
+        if leading:
+            names = right
+            if right and word(hi) in _AUDIO_MARKERS:
+                # A detached [AAC] after a list is not part of its last
+                # language, nor is a marker that introduces the next name.
+                separate = any(c in _PAIRS or c in _PAIRS.values() for c in gap(right[-1], hi))
+                # A codec after a caption list describes the file. It
+                # cannot turn the last caption into an extra soundtrack.
+                # Keep an independently labelled dub after a subtitle
+                # description, e.g. English.Subs.PL.AC3.
+                new_track = word(right[-1]) in LANGUAGES and (
+                    word(hi) in {"dub", "dubbed"} or (
+                        not prior_audio and (not left or claimed) and last_foreign < hi
+                        and not any(c in ",/-" for c in gap(right[-1], hi))
+                    )
+                )
+                # An unbracketed codec-labelled track may follow a
+                # completed bracketed caption list.
+                if (not prior_audio and not left and len(right) > 1
+                        and word(right[-1]) in _ENGLISH and word(hi) in _AUDIO_CODECS):
+                    new_track = any(c in _PAIRS.values() for c in gap(right[-2], right[-1]))
+                if (word(hi) == "audio" and word(hi - 1) == "dual" and len(right) >= 3
+                        and word(hi - 2) in _TRACK_LANGUAGES and word(hi - 3) in _TRACK_LANGUAGES
+                        and all(gap(j, j + 1).isspace() for j in (hi - 3, hi - 2))):
+                    # A trailing Dual Audio can close a two-language field.
+                    names = right[:-3]
+                elif new_track and not separate and word(hi + 1) not in _TRACK_LANGUAGES:
+                    names = right[:-1]
+            # A bare final bracket after a caption list can be another
+            # caption or a new track. It cannot confirm either language.
+            if names and word(names[-1]) in LANGUAGES:
+                other_caption = len(names) > 1 or closed or word(i - 1) == "|" or word(lo) in _SUBTITLES
+                if other_caption:
+                    start = names[-2] if len(names) > 1 else names[-1] - 1
+                    uncertain |= any(c in _PAIRS for c in gap(start, names[-1]))
+            if left and audio_before:
+                hide(left[-1])
+        else:
+            names = left
+            audio_after = word(hi) == "#" or (word(hi) in _AUDIO_MARKERS and word(hi + 1) in _TRACK_LANGUAGES)
+            # An explicit audio heading owns the first item even between
+            # repeated caption lists. A preceding codec may instead close
+            # a compound audio description like ITA Dubbed AAC 2.0.
+            own_first = word(prev) in _AUDIO_MARKERS or next_list or (not right and not audio_after)
+            own_first &= explicit_audio or (
+                bool(left) and word(left[0]) in LANGUAGES and last_foreign < (hi if next_list else i)
+            )
+            if len(left) > 1 and not audio_before and own_first:
+                # Keep a distinct first field in PL [ENG/GER] Subs or
+                # AAC ITA [ENG] Subs, but not in a single joined list.
+                between = gap(left[0], left[1])
+                # A comma or slash joins languages even across brackets.
+                # Preserve a separately labelled soundtrack or an initial
+                # foreign-language warning if its meaning is ambiguous.
+                separate = (not prior_audio and word(left[0]) in LANGUAGES
+                            and any(c in _PAIRS.values() for c in between))
+                joined = any(c in between for c in "/,;")
+                # A prior dub owns the soundtrack even when quality tags
+                # intervene. Do not split off an English caption just
+                # because a codec happens to precede the bracketed list.
+                if separate or explicit_audio or (not prior_audio and (
+                    not joined or word(prev) in _AUDIO_MARKERS
+                )):
+                    # Preserve both tracks before an independent caption
+                    # list, including a repeated English label for subtitles.
+                    # "Audio: ITA / ENG, [GER] Subs" ends the audio
+                    # field at the first independent bracket. For bare
+                    # brackets require a distinct separator after the pair.
+                    end_pair = gap(left[1], left[2]) if len(left) > 2 else ""
+                    literal_pair = audio_heading and not any(c in _PAIRS for c in between)
+                    pair_boundary = any(c in _PAIRS for c in end_pair) and (
+                        literal_pair or (separate and not joined and any(c in ",/-·" for c in end_pair))
+                    )
+                    # A closed caption field such as [GER SDH] is a bracket
+                    # too, even after it collapses to a placeholder. It ends
+                    # a literal pair like "Audio: ITA / ENG, [GER SDH] Subs"
+                    # exactly as [GER Forced] does.
+                    pair_boundary |= literal_pair and len(left) == 2 and "|" in gap(left[1], i)
+                    english_second = (literal_pair or separate) and word(left[1]) in _ENGLISH and (
+                        pair_boundary or any(word(j) in _ENGLISH for j in left[2:]) or "~|" in gap(left[1], i)
+                    )
+                    english_first = audio_heading and word(left[0]) in _ENGLISH and word(left[1]) in LANGUAGES and (
+                        len(left) > 2 or word(i - 1) == "|"
+                    )
+                    names = left[2:] if english_first or english_second else left[1:]
+            if right and not next_list and word(right[0]) in _OTHER_AUDIO and word(hi) not in _AUDIO_MARKERS:
+                hide(right[0])
+        for j in names:
+            hide(j)
+        # A resolved heading must not be applied again by the flat reader
+        # to the other side. Preserve the words in permanent-caption tags.
+        if word(lo) not in {"hard", "in", "burntin"}:
+            hide(i)
+    return "".join(masked), uncertain, permanent
+
+
+def _track_views(text: str) -> tuple[list[str], list[str]]:
+    """Read the same punctuation twice. Only the second reading interprets bracket context."""
+    original = unicodedata.normalize("NFKC", text).casefold().replace("#", " ").replace("~", " ").replace("|", ";")
+    original = _without_locales(original)
+    original = _close_fields(original)
+    original = _TRACK_PART.sub(_track_field, original)
+    folded = _fold_tracks(original)
+
+    def label(match: re.Match[str]) -> str:
+        words = re.findall(r"[^\W_]+|#+", match[1])
+        if "?" in match[1] or _PAIRS[match[0][0]] != match[0][-1] or not all(
+            w.startswith("#") or _audio_word(w) for w in words
+        ):
+            words = ["#" if w in _OTHER_AUDIO else w for w in words]
+        # Bare caption headings still qualify a language outside the bracket.
+        if words and all(w in _CAPTION_MODIFIERS or w in _SUBTITLES for w in words):
+            return " " + " ".join(words) + " "
+        return " | " + " ".join(words or ["#"]) + " ~ "
+
+    # Ignore only positively identified names. Preserve a label after a
+    # technical word (AAC@KORSUB), even when a handle would look similar.
+    uncertain = False
+
+    def mask(match: re.Match[str]) -> str:
+        nonlocal uncertain
+        if _PAIRS[match[0][0]] != match[0][-1]:
+            return match[0]
+        if _credit(match[1]):
+            return "#" * len(match[0])
+        words = re.findall(r"[^\W_]+", match[1])
+        if "?" in match[1] and any(w in LANGUAGES for w in words):
+            # Retain a caution without offering unconfirmed audio or
+            # suppressing permanent caption labels in this bracket.
+            uncertain = True
+            return re.sub(r"[^\W_]+", lambda m: "#" * len(m[0]) if m[0] in LANGUAGES else m[0], match[0])
+        return match[0]
+
+    masked = folded
+    permanent = False
+    if any(w in _SUBTITLES for w in re.findall(r"[^\W_]+", folded)):
+        masked, uncertain, permanent = _mask_caption_languages(folded)
+    masked = _TRACK_PART.sub(mask, masked.replace("~", "#").replace("|", "#").replace(";", "#"))
+    masked = _HANDLE.sub(_mask_handle, masked)
+    if "?" in masked:
+        def questioned(match: re.Match[str]) -> str:
+            nonlocal uncertain
+            uncertain |= match[0] in LANGUAGES
+            return "#" * len(match[0])
+
+        masked = _QUESTIONED_LANGUAGE.sub(questioned, masked)
+    # Folding dashes preserves offsets. Restore the original spelling outside
+    # credits. A credit breaks a phrase and retains the separator before it.
+    literal = re.sub(r"#+|[^#]+", lambda m: " credit" if m[0][0] == "#" else original[m.start():m.end()], masked)
+
+    def flat_label(match: re.Match[str]) -> str:
+        # Keep explicit bracketed audio such as ENG paired with AAC even
+        # when title normalization would join the two words.
+        words = re.findall(r"[^\W_]+", match[1])
+        if words and words[0] in _OTHER_AUDIO and all(map(_audio_word, words)):
+            return " " + " ".join(words) + " "
+        return match[0]
+
+    def language_pair(match: re.Match[str]) -> str:
+        a, dash, b = match.groups()
+        if _fold_tracks(dash) == "-" and ((a in LANGUAGES and b in _ENGLISH) or (a in _ENGLISH and b in LANGUAGES)):
+            return f"{a} {b}"
+        return match[0]
+
+    plain = _TRACK_PART.sub(flat_label, literal)
+    plain = re.sub(r"\b([a-z]+)([^\x00-\x7f])([a-z]+)\b", language_pair, plain)
+    flat = normalize(plain).split()
+    strict = _ATTACHED_AUDIO.sub(" # ", _GROUP_SUFFIX.sub("", masked))
+    strict = _AUDIO_COMPOUND.sub(lambda m: m[0] if _audio_word(m[2]) else "# " + m[2], strict)
+    structured = _TRACK_PART.sub(label, strict)
+    # A leftover bracket means nested or incomplete metadata. Its outer
+    # description is unknown, so it cannot establish additional audio.
+    tokens = re.findall(r"[^\W_]+|[|#~]", structured)
+    if any(c in structured for c in "[]()【】「」『』<>{}?"):
+        tokens = ["#" if word in _OTHER_AUDIO else word for word in tokens]
+    if permanent:
+        tokens.append("hc")
+    # A trailing caption language can be uncertain even when a separate
+    # English soundtrack has been positively identified.
+    if uncertain:
+        english_track = any(
+            w in _ENGLISH and (
+                (j > 0 and tokens[j - 1] == "audio")
+                or (j + 1 < len(tokens) and tokens[j + 1] in _AUDIO_MARKERS)
+            )
+            for j, w in enumerate(tokens)
+        )
+        if not english_track:
+            tokens.append("?")
+    return flat, tokens
+
+
+def _track_tag(text: str) -> bool:
+    """Recognize compound labels before the year without reading words from film aliases."""
+    folded = _fold_tracks(unicodedata.normalize("NFKC", text).casefold())
+    words = normalize(_HANDLE.sub(_mask_handle, folded))
+    if _HARD_SUBS.search(words):
+        return True
+    tokens = words.split()
+    if not any(w in _TRACK_LANGUAGES for w in tokens):
+        return False
+    # A contributor beside an explicit dub cannot erase that warning.
+    # Keep ordinary alias words such as "The Polish Bride" out of audio.
+    return all(map(_audio_word, tokens)) or (
+        tokens[0] in LANGUAGES and len(tokens) > 1 and tokens[1] in _AUDIO_MARKERS | {"group", "by"}
+    )
+
+
+_LEADING_LABEL = re.compile(
+    r"\s*(?:(\[[^\]]{0,80}\]|【[^】]{0,80}】)\s*[-_.]?|(?:www\.)?[a-z0-9-]+\.(?:com|org|net|to|io|me|cc|ws)\s*[-_.]+)\s*",
+    re.I,
+)
+
+
+def _track_metadata(words: list[str]) -> bool:
+    """Only a complete language, codec or caption field can sit before the year."""
+    if _permanent_field(words):
+        return True
+    # A standalone codec block is also metadata. A year or bitrate
+    # alone does not mark a block as audio.
+    return any(w in _TRACK_LANGUAGES or w in _AUDIO_CODECS for w in words) and all(
+        _audio_word(w) or w in _SUBTITLES or w in _CAPTION_ITEMS for w in words
+    )
+
+
+def _clean_name(name: str, *, labels: list[str] | None = None) -> tuple[str, str | None]:
     """Drop leading [group]/(site) tags and website prefixes; return the name and its file extension."""
+    if not name.isascii():
+        name = name.translate(_FIELD_PUNCTUATION)
     container = None
     if m := re.search(r"\.(mkv|mp4|m4v|avi|webm|mov|ts|wmv)$", name, re.I):
         container = m.group(1).lower()
         name = name[: m.start()]
-    previous = None
-    while previous != name:
-        previous = name
-        name = re.sub(r"^\s*(?:\[[^\]]{0,80}\]|【[^】]{0,80}】)\s*[-_.]?\s*", "", name)
-        name = re.sub(r"^\s*(?:www\.)?[a-z0-9-]+\.(?:com|org|net|to|io|me|cc|ws)\s*[-_.]+\s*", "", name, flags=re.I)
+
+    def remember_label(text: str) -> None:
+        if labels is not None:
+            labels.append(text)
+
+    def remove_alternate(match: re.Match[str]) -> str:
+        if _PAIRS[match[0][0]] == match[0].rstrip()[-1] and _track_metadata(normalize(match[1]).split()):
+            return match[0]
+        if _track_tag(match[1]):
+            # Keep the original pair. Repairing a malformed bracket here
+            # would turn [Team KORSUB) into a trusted contributor credit.
+            remember_label(match[0].strip())
+        return " "
+
+    # Walk the original string instead of slicing the remaining name once per tag.
+    pos = 0
+    while prefix := _LEADING_LABEL.match(name, pos):
+        if prefix[1]:
+            remember_label(prefix[1])
+        pos = prefix.end()
+    name = name[pos:]
     # An original/alternate title between the title and the year ("Lantern [Torou] 1977") is not part
     # of the name. Language tags in that spot ("[RUS]") stay: they say which audio it has.
     name = re.sub(
-        r"\s*[\[(]([A-Za-z][^\[\]()\d]{0,60})[\])]\s*(?=[\[(]?(?:19|20)\d{2}\b)",
-        lambda m: m.group(0) if all(t in LANGUAGES for t in normalize(m.group(1)).split()) else " ",
+        r"[\[(]([A-Za-z][^\[\]()\d]{0,60})[\])]\s*(?=[\[(]?(?:19|20)\d{2}(?![^\W_]))",
+        remove_alternate,
         name,
         count=1,
     )
@@ -123,6 +773,15 @@ class Quality:
     multi_audio: bool = False
     cam: bool = False
     flags: list[str] = field(default_factory=list)
+    uncertain_audio: bool = False
+    hdr10: bool = False  # an HDR/HDR10/HDR10+ word in the name: the picture has a base any screen can show
+
+    @property
+    def dv_only(self) -> bool:
+        """Dolby Vision named without HDR/HDR10/HDR10+ (docs/PICTURE.md "Dolby Vision without HDR10"): most likely
+        profile 5, whose picture only a Dolby Vision decoder shows in the right colours; ours scales it green and
+        purple. Such a copy is only ever picked by hand (``_manual_reason``)."""
+        return self.hdr == "Dolby Vision" and not self.hdr10
 
     @property
     def tier(self) -> str:
@@ -139,7 +798,118 @@ class Quality:
         return "sd"
 
 
-def parse_quality(tokens: list[str], container: str | None, raw: str) -> Quality:
+def _prefix_end(raw: str, prefix: list[str]) -> int:
+    """Locate the matched title in the source before changing punctuation."""
+    return bisect_left(range(len(raw) + 1), len(" ".join(prefix)), key=lambda i: len(normalize(raw[:i])))
+
+
+def _metadata_start(raw: str, prefix: list[str]) -> int:
+    """Skip trailing punctuation on the matched title, country or year only."""
+    end = _prefix_end(raw, prefix)
+    # Normalization ends at the last letter. Walk the punctuation left
+    # behind, stopping before a real metadata field or uploader handle.
+    while prefix and end < len(raw):
+        char = raw[end]
+        if char in _PAIRS:
+            close = end + 1
+            while close < len(raw) and raw[close].isspace():
+                close += 1
+            if close == len(raw) or raw[close] != _PAIRS[char]:
+                break
+            end = close + 1
+        elif char != "@" and (char.isspace() or unicodedata.category(char)[0] in "PS"):
+            end += 1
+        else:
+            break
+    return end
+
+
+def _track_suffix(raw: str, after: list[str], prefix: list[str], labels: list[str]) -> tuple[list[str], list[str]]:
+    """Read only the suffix, using the original title, year and country boundary."""
+    if (
+        not labels and raw.isascii() and not any(c in raw for c in "[(@<{?/,")
+        and not any(w in _SUBTITLES for w in after)
+        and not _GROUP_SUFFIX.search(raw) and not _AUDIO_COMPOUND.search(raw)
+    ):
+        return after, after
+    # The Unicode track reader and title matcher count words differently
+    # (e.g. & becomes "and" only in the title). Find the end before folding.
+    suffix = raw[_metadata_start(raw, prefix):] if after else ""
+    # The title matcher keeps numbered aliases for identity. Ignore their
+    # words only in the soundtrack view, leaving codecs and labels intact.
+    alias = re.match(r"\s*[\[(]([a-zA-Z][^\[\]()]{0,60})[\])]\s*(?=[\[(]?(?:19|20)\d{2}(?![^\W_]))", suffix)
+    if alias and not _track_metadata(normalize(alias[1]).split()) and not _track_tag(alias[1]):
+        suffix = suffix[alias.end():]
+    flat, strict = _track_views(suffix)
+    if labels:
+        # Never join a phrase from opposite ends of the name.
+        front, structured = _track_views(" ".join(labels))
+        return [*front, "#", *flat], [*structured, "#", *strict]
+    return flat, strict
+
+
+def _episode_audio(words: list[str]) -> list[str]:
+    """A prose episode title between an episode marker and quality cannot confirm extra audio."""
+    start = next((i + 1 for i, w in enumerate(words) if _SXXEYY.match(w) or _NXNN.match(w)), None)
+    if start is None:
+        return words
+    end = next((i for i in range(start, len(words)) if words[i] in _TECHNICAL), len(words))
+    if any(not _audio_word(w) and w not in {"|", "~", "#"} for w in words[start:end]):
+        words = words.copy()
+        for i in range(start, end):
+            if words[i] in _OTHER_AUDIO and (i == start or words[i - 1] != "|"):
+                words[i] = "#"
+    return words
+
+
+def _read_tracks(q: Quality, tokens: list[str]) -> bool:
+    # An opening | and closing ~ delimit audio labels ([PL] [Sub ENG]), but they do not break
+    # subtitle phrases (Hard (Subs), [ENG] subtitles). A credit (#) breaks both.
+    context = []
+    for i, tok in enumerate(tokens):
+        if tok in {"|", "~"}:
+            continue
+        if not tok.isascii():
+            # Keep an explicit warning in HC中字. Never infer ENG from a name
+            # with non-Latin letters, or a track from a translator credit.
+            plain = normalize(tok)
+            if not _TRANSLATORS.search(tok) and (plain in LANGUAGES or _HARD_SUBS.fullmatch(plain)):
+                tok = plain
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        prev = tokens[i - 1] if i else ""
+        if tok == "?":
+            q.uncertain_audio = True
+        if tok in LANGUAGES:
+            if nxt in _CAPTION_MODIFIERS and i + 2 < len(tokens):
+                nxt = tokens[i + 2]
+            # In "English Subs PL AC3", the codec starts a new audio description.
+            # An explicit audio heading owns its language even when a
+            # subtitle heading starts immediately after it.
+            audio = prev == "audio" or nxt in _AUDIO_MARKERS or (prev not in _SUBTITLES and nxt not in _SUBTITLES)
+            if audio and LANGUAGES[tok] not in q.languages:
+                q.languages.append(LANGUAGES[tok])
+        context.append(tok)
+
+    other_audio = False
+    for i, tok in enumerate(context):
+        if tok not in _OTHER_AUDIO:
+            continue
+        prev = context[i - 1] if i else ""
+        nxt = context[i + 1] if i + 1 < len(context) else ""
+        if nxt in _CAPTION_MODIFIERS and i + 2 < len(context):
+            nxt = context[i + 2]
+        if prev in _SUBTITLES or nxt in _SUBTITLES or nxt in {"team", "group"}:
+            continue
+        if tok not in _ENGLISH or q.languages:
+            other_audio = True
+    if _HARD_SUBS.search(" ".join(context)) and "Hardcoded subtitles" not in q.flags:
+        q.flags.append("Hardcoded subtitles")
+    return other_audio
+
+
+def parse_quality(
+    tokens: list[str], container: str | None, raw: str, *, tracks: tuple[list[str], list[str]] | None = None
+) -> Quality:
     q = Quality(container=container)
     joined = " " + " ".join(tokens) + " "
     for i, tok in enumerate(tokens):
@@ -176,6 +946,7 @@ def parse_quality(tokens: list[str], container: str | None, raw: str) -> Quality
             q.hdr = "Dolby Vision"
         elif tok.startswith("hdr") and tok in {"hdr", "hdr10", "hdr10plus", "hdr10p"}:
             q.hdr = q.hdr or "HDR"
+            q.hdr10 = True
         if tok in {"10bit", "hi10p"} or (tok == "10" and nxt == "bit"):
             q.bit10 = True
         if tok == "truehd" or tok == "atmos":
@@ -190,16 +961,15 @@ def parse_quality(tokens: list[str], container: str | None, raw: str) -> Quality
             q.audio = q.audio or "aac"
         elif tok in {"opus", "flac", "mp3"}:
             q.audio = q.audio or tok
-        if tok in LANGUAGES and LANGUAGES[tok] not in q.languages:
-            q.languages.append(LANGUAGES[tok])
-        if tok in {"multi", "dual"} and nxt not in {"sub", "subs", "subtitles"}:
-            q.multi_audio = True
         if tok in CAM:
             q.cam = True
         if tok in {"proper", "repack"}:
             q.flags.append(tok.upper())
-        if tok == "hc" or tok == "hardsub" or tok == "hardcoded":
-            q.flags.append("Hardcoded subtitles")
+    # Warnings from either reading survive. Both must support extra audio.
+    flat, strict = tracks or (tokens, tokens)
+    flat_audio = _read_tracks(q, flat)
+    strict_audio = flat_audio if strict is flat else _read_tracks(q, strict)
+    q.multi_audio = flat_audio and strict_audio
     if q.container is None and " mp4 " in joined:
         q.container = "mp4"
     if q.codec == "xvid" and q.container is None:
@@ -411,11 +1181,37 @@ def normalize_imdb(value: str | None) -> str | None:
     return f"tt{int(digits):07d}" if digits and int(digits) > 0 else None
 
 
+def _pre_year_audio_length(name: str, prefix: list[str]) -> int:
+    """Consume a contiguous run of audio labels between the matched title and year."""
+    # Find the title boundary once. Re-normalizing the growing prefix for
+    # every bracket was quadratic for long names with many unrelated tags.
+    end = _metadata_start(name, prefix)
+    folded = _without_locales(_fold_tracks(name))
+    for part in _TRACK_PART.finditer(folded, end):
+        if not re.fullmatch(_GAP, folded[end:part.start()]):
+            break
+        if _PAIRS[part[0][0]] != part[0][-1]:
+            break
+        words = normalize(part[1]).split()
+        if not _track_metadata(words):
+            break
+        end = part.end()
+        year = _FOLLOWING_YEAR.match(folded, end)
+        if year and _YEAR.fullmatch(year[1]):
+            return len(normalize(name[:year.start(1)]).split()) - len(prefix)
+    return 0
+
+
 def match_release(
     name: str, target: Target, *, imdb_id: str | None = None, strict: bool = True
 ) -> Match | Rejection:
     """Decide whether ``name`` is the target title (and episode). ``strict=False`` is for local files."""
-    cleaned, container = _clean_name(name)
+    labels: list[str] = []
+    cleaned, container = _clean_name(name, labels=labels)
+    # Preserve separators on either side of a year before the title
+    # normalizer can join it to a title, source or resolution.
+    if not cleaned.isascii():
+        cleaned = _YEAR_DASH.sub(lambda m: _fold_tracks(m[0]), cleaned)
     tokens = normalize(cleaned).split()
     if not tokens:
         return Rejection("wrong_title", "Empty release name")
@@ -436,8 +1232,17 @@ def match_release(
     year: int | None = None
     year_differs: int | None = None
     country: str | None = None
-    i = 0
-    while i < len(rest) and i < 3:
+    # Start the normal year and country checks after the track tag, without
+    # deleting its language, codec or bitrate from the quality reader.
+    offset = 0
+    if rest and any(c in cleaned for c in _PAIRS):
+        # A country before the metadata belongs to the title boundary.
+        region = int(rest[0] in COUNTRIES)
+        offset = _pre_year_audio_length(cleaned, tokens[:len(tokens) - len(rest) + region])
+        if region and offset:
+            country, rest = rest[0], rest[1:]
+    i = offset
+    while i < len(rest) and i < offset + 3:
         tok = rest[i]
         if _YEAR.match(tok) and year is None:
             year = int(tok)
@@ -449,8 +1254,8 @@ def match_release(
     # A year right after the title ends it: words after it are tags ("1962 (Horror) 1080p"), not more title.
     if rest[i:] and not _boundary(rest[i]) and not id_backed and year is None:
         return Rejection("wrong_title", "Name continues with other title words")
-    after = rest[i:]
-    if any(tok in JUNK for tok in after[:8]):
+    after = rest if offset else rest[i:]
+    if any(tok in JUNK for tok in rest[i:i + 8]):
         return Rejection("junk", "Sample, trailer or extras")
     span = target.years
     if year is not None and span and not id_backed:
@@ -468,7 +1273,10 @@ def match_release(
         expected = target.country.lower()
         if expected and COUNTRIES[country] not in expected:
             return Rejection("wrong_title", f"{country.upper()} version of a different show")
-    quality = parse_quality(after, container, cleaned)
+    tracks = _track_suffix(cleaned, after, tokens[:len(tokens) - len(after)], labels)
+    if target.kind == "series":
+        tracks = tracks[0], _episode_audio(tracks[1])
+    quality = parse_quality(after, container, cleaned, tracks=tracks)
     seasons, episodes, complete, _first = _markers(after)
     # Indexers can tag a remake with the original's IMDb ID (seen live: "D O A 1988" for D.O.A., 1949), so a
     # film year far from the catalog's is flagged even when ID-backed. Play never picks such a copy by itself.
@@ -594,6 +1402,8 @@ def language_label(q: Quality) -> tuple[str, bool]:
         return ("Multiple audio languages" + (f" incl. {', '.join(foreign)}" if foreign else "")), True
     if foreign:
         return f"{', '.join(foreign)} audio", False
+    if q.uncertain_audio:
+        return "Check audio language", False
     return "", True
 
 
@@ -628,7 +1438,7 @@ def build_release(result: Any, match: Match) -> dict[str, Any]:
         "confidence": {"level": match.confidence, "reason": match.reason, "year_differs": match.year_differs},
         "quality": {
             "resolution": q.resolution, "source": q.source, "codec": q.codec, "audio": q.audio, "hdr": q.hdr,
-            "bit10": q.bit10, "container": q.container, "group": q.group, "flags": q.flags,
+            "bit10": q.bit10, "container": q.container, "group": q.group, "flags": q.flags, "dv_only": q.dv_only,
         },
         "score": score(match, seeders, english),
     }
@@ -646,6 +1456,17 @@ def dedupe(releases: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             current["sources"].append(source)
         if (r["seeders"] or 0) > (current["seeders"] or 0):
             merged[r["key"]] = {**r, "sources": current["sources"]}
+        # The same bytes may have different names in two indexes. Keep the best source,
+        # but never let a less informative name erase a warning for the same copy.
+        best = merged[r["key"]]
+        other = r if best is current else current
+        if not best.get("language") and other.get("language"):
+            best.update({k: other[k] for k in ("language", "languages", "english")})
+        if "Hardcoded subtitles" in other.get("quality", {}).get("flags", []):
+            quality = best.get("quality", {})
+            flags = quality.get("flags", [])
+            if "Hardcoded subtitles" not in flags:
+                best["quality"] = {**quality, "flags": [*flags, "Hardcoded subtitles"]}
     return list(merged.values())
 
 
@@ -844,6 +1665,24 @@ def effective_start_size(r: dict[str, Any]) -> int | None:
     return int(size) + _pack_overhead_bytes(r)
 
 
+DV_ONLY_WARNING = "Colours may look wrong (Dolby Vision only)"
+
+
+def _manual_reason(r: dict[str, Any], original: str | None, ours: str | None) -> str:
+    """A manual choice stays available even when automatic playback must pass it over. Dolby Vision without HDR10
+    (``Quality.dv_only``) too: below every copy shown in the right colours, in every pick path, with its warning."""
+    quality = r.get("quality") or {}
+    languages = r.get("languages") or []
+    parts: list[str | None] = []
+    if "Hardcoded subtitles" in quality.get("flags", []):
+        parts = [r.get("language"), "Subtitles can’t be turned off"]
+    elif not r["english"] and original not in languages and ours not in languages:
+        parts = [r.get("language") or "Check audio language"]
+    if quality.get("dv_only"):
+        parts.append(DV_ONLY_WARNING)
+    return " · ".join(filter(None, parts))
+
+
 def _pick_order(r: dict[str, Any], original: str | None, prefer: str = "balanced",
                 ours: str | None = None) -> tuple[bool, bool, bool, int]:
     """Watchable language first, then someone sharing it, then 5+ sharing, then the smallest opening-weighted file.
@@ -852,18 +1691,16 @@ def _pick_order(r: dict[str, Any], original: str | None, prefer: str = "balanced
     watchable too. Slice 2: giant multi-season/16-32 MiB-piece packs are penalized against comparable single-episode
     and compact-pack releases in balanced/smaller modes."""
     seeds = r["seeders"]
-    understood = r["english"] or (original is not None and original in r.get("languages", [])) or (
-        ours is not None and ours in r.get("languages", []))
+    understood = not _manual_reason(r, original, ours)
     size = effective_start_size(r) or 1 << 62
     last = -(seeds or 0) if prefer == "seeders" else -(r["size_bytes"] or 0) if prefer == "quality" else size
     return (not understood, seeds == 0, not (seeds or 0) >= GOOD_SEEDERS, last)
 
 
-# Day 31 (docs/LIBRARY-CARETAKER.md "Get & play preferences"; owner: "maybe even add riptide configuration or quick
-# settings like prefer size prefer seeders prefer x"): the administrator's one choice for the household, kept in the
-# settings table by app/caretaker.py and set here at start and on each change. "balanced" is the rule above, unchanged
-# (tests/test_d31_caretaker.py's guard). ``language``: the household's language, or None (English, or the choice off);
-# English adds nothing, as an untagged copy already counts as English.
+# Day 31 (docs/LIBRARY-CARETAKER.md "Get & play preferences"): the administrator's one choice for the household, kept
+# in the settings table by app/caretaker.py and set here at start and on each change. "balanced" is the rule above,
+# unchanged (tests/test_d31_caretaker.py's guard). ``language``: the household's language, or None (English, or the
+# choice off); English adds nothing, as an untagged copy already counts as English.
 PREFERENCES = ("balanced", "smaller", "seeders", "quality")
 _RESOLUTION_BY = {"smaller": ["720", "1080", "sd", "2160", "unknown"],
                   "quality": ["2160", "1080", "720", "sd", "unknown"]}
@@ -888,11 +1725,11 @@ SAME_SIZE = 1.1  # ... day 29 P0: or of its own tier at most 10 % bigger (smalle
 
 
 def _far_healthier(r: dict[str, Any], lead: dict[str, Any], same_tier: bool) -> bool:
-    """Day 29 (docs/GET-AND-PLAY.md "Day 29: the lighter healthy copy"): the owner saw Riptide pick "bigger files with
-    less seeders". The real-download measures agree: a 2.0 GB 1080p with 6 seeders led over a 0.83 GB 720p with 25,
-    and took 61-162 s. A smaller file needs fewer bytes for the same seconds of film, so it counts as seeders do. Day 29
-    P0: a copy of the lead's tier and about its size is the same bytes at the same quality, so 3 times the seeders do
-    (a 1.85 GB 1080p with 7 led a 1.86 GB one with 26)."""
+    """Day 29 (docs/GET-AND-PLAY.md "Day 29: the lighter healthy copy"): Riptide sometimes picked bigger files with
+    fewer seeders. The real-download measures show it: a 2.0 GB 1080p with 6 seeders led over a 0.83 GB 720p with 25,
+    and took 61-162 s. A smaller file needs fewer bytes for the same seconds of film, so it counts as seeders do. Day
+    29 P0: a copy of the lead's tier and about its size is the same bytes at the same quality, so 3 times the seeders
+    do (a 1.85 GB 1080p with 7 led a 1.86 GB one with 26)."""
     seeds, weak = r["seeders"] or 0, lead["seeders"] or 0
     if seeds < HEALTHY_SEEDERS:
         return False
@@ -1134,4 +1971,9 @@ def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str
 
     for rank, r in enumerate(sorted(listed, key=play)):
         r["play_rank"] = rank
+        # Ranking alone is insufficient. Once the first copy fails clients try every alternate.
+        if reason := _manual_reason(r, original, ours):
+            r["manual_only"] = reason
+        else:
+            r.pop("manual_only", None)
     return choices

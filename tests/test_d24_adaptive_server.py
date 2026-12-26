@@ -1,6 +1,6 @@
 """Day 24: adaptive quality, first step, server half (docs/STREAMING.md "Day 24: adaptive quality, first step").
 
-The owner's slow iPhone starts on 2026-11-25 could be split into the NAS's part and the network's only by guessing:
+Slow iPhone starts on 2026-11-25 could be split into the NAS's part and the network's only by guessing:
 ``player_starts`` had no film and no link speed (docs/IOS-PLAYBACK.md "Day 24: iPhone starts on big films").
 
 1. The ``start`` report's ``start_kbps`` (the link the start measured) is a named field on the diagnostic line, and kept

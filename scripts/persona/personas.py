@@ -1,9 +1,8 @@
 """The persona kit's data and rules: who is using the site, how fast, on what network, and where it may run.
 
-Day 32 (docs/PERSONA-KIT.md). The owner: "the gap in the bugs I find vs you is your not actually using the site as if
-you were a normal person". Short scripted taps on fakes miss what a person finds by watching for real, over time. A
-persona is a person's habits (pace, mistakes, patience, network); a recipe is what that person does in a sitting.
-Pure data and checks, stdlib only, so tests can pin every rule without a browser.
+Day 32 (docs/PERSONA-KIT.md). Short scripted taps on fakes miss what a person finds by watching for real, over time. A
+persona is a person's habits (pace, mistakes, patience, network); a recipe is what that person does in a sitting. Pure
+data and checks, stdlib only, so tests can pin every rule without a browser.
 """
 
 from __future__ import annotations

@@ -1,10 +1,8 @@
-"""Day 33: title logos arrive with the sheet (docs/ARTWORK.md "Day 33: title logos").
-
-The owner: "custom font titles load noticeably slower when inspecting a title card". The logo (the title drawn as its
-artwork) is a PNG the NAS makes into a WebP, but only the sweep's top 300 titles and the backdrops the browse, Home and
-detail hooks name were made ahead; a logo not made yet answered 307 to TMDB's ORIGINAL PNG (median 133 KB, up to 1.7 MB)
-and the sheet's heading stayed an empty box until it landed. Two server halves are tested here: the hooks name the logo
-too, and a cold TMDB logo falls back to the 500 px rendition instead of the original. The client half is
+"""Day 33: title logos arrive with the sheet (docs/ARTWORK.md "Day 33: title logos"). The logo (the title drawn as its
+artwork) is a PNG the NAS makes into a WebP, but only the sweep's top 300 titles and the backdrops the browse, Home
+and detail hooks name were made ahead; a logo not made yet answered 307 to TMDB's ORIGINAL PNG (median 133 KB, up to
+1.7 MB) and the sheet's heading stayed an empty box until it landed. Two server halves are tested here: the hooks name
+the logo too, and a cold TMDB logo falls back to the 500 px rendition instead of the original. The client half is
 tests/d33_title_logos.cjs.
 """
 

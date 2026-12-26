@@ -273,7 +273,7 @@ _STRAY_DASH = re.compile(r"(?:(?<=\s)|^)-+(?=\w)|(?<=\w)-+(?=\s|$)")
 
 def display_title(name: str) -> str:
     """The one name for a release or file on screen, used by Downloads, the activity log and Account details:
-    "Nosferatu (1922)", "Larkspur · S1 E2", "Larkspur · Season 1", "Larkspur · Seasons 1-4", not the release name
+    "Nosferatu (1922)", "Larkspur · S1 E2", "Larkspur · Season 1", "Larkspur · Seasons 1-4" (en dash), not the release name
     ("www.UIndex.org - Nosferatu.1922.1080p.BluRay.x264-GRP"). Uses the library's own name rules (site
     prefixes and group tags dropped, the title cut at the year or the release tags). No catalog lookup: callers
     that know the catalog use download_title, or the catalog title itself."""

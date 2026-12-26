@@ -162,7 +162,7 @@ def _live(s: vod.VodSession, size: int) -> None:
 def test_a_heavy_account_s_starting_run_is_not_another_account_s_loss(tmp_path: Path,
                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     """probe_t1d: mallory's phone's 4K copy is reserved and still starting when her tablet's start needs room. Before,
-    ellis's TV run was stopped; now the tablet waits, and once the phone's run is live it is the one taken."""
+    member M's TV run was stopped; now the tablet waits, and once the phone's run is live it is the one taken."""
     monkeypatch.setattr(vod, "_run_bytes", lambda s: COPY_4K if s.account == "mallory" else CONVERTED)
     ellis, dad = _vod(tmp_path, "ellis", "tv"), _vod(tmp_path, "dad", "tv")
     phone, tablet = _vod(tmp_path, "mallory", "phone"), _vod(tmp_path, "mallory", "tablet")

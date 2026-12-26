@@ -132,6 +132,7 @@ class SystemStatus(BaseModel):
     # Day 32, round 2 (#412 review S2): no VPN is set up (grab's "vpn"), so the header says downloads_stopped's words in
     # place of the download client's; any other downloads_stopped (diskguard's) never hides a client that is down.
     vpn_off: bool = False
+    no_vpn: bool = False  # vpn_off, and there never was one: the page offers no Get & play (grab.never_set_up)
     # Day 32 (the desk's review of #434): the administrator is told when the persisted log file can't be written (an
     # error class such as "PermissionError"); None when it works, was switched off, or the asker isn't the admin.
     log_file_off: str | None = None
@@ -386,6 +387,7 @@ async def system_status(request: Request, state: StateDep, session: SessionDep) 
         # these words in place of the download client's own)
         downloads_stopped=grab.VPN_OFF if vpn_off else diskguard.service(state).stopped(admin=admin),
         vpn_off=vpn_off,
+        no_vpn=vpn_off and await grab.never_set_up(state),
         log_file_off=log_file_note() if admin and s.log_to_file else None,
         index=IndexStatus(running=state.indexer.running, last_run=state.indexer.last_run, items=items,
                           note=note, **offer),

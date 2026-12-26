@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import sqlite3
@@ -164,14 +165,46 @@ def test_the_sound_column_is_added_to_an_older_database(tmp_path: Path) -> None:
 def test_the_subtitle_routes_read_the_cache_on_the_event_loop(household, monkeypatch) -> None:  # noqa: F811
     admin, _who, ids = household
     show = ids["Mr.Halfway"]
+    # The shared day-5 fixture deliberately stores legacy plans. Give their
+    # subtitle summaries the same file identity a current local probe captures.
+    state = admin.app.state.cs
+    path, row = media._resolve(state, show)
+    generation = transcode.subtitle_generation(path)
+    assert generation is not None
+    st = path.stat()
+    stamp = st.st_size, st.st_mtime
+    transcode.keep_subtitle_streams(path, stamp, str(row["mime"]), state.db, HEVC_MKV, generation)
     _info(admin, show)  # its plans in memory, as after any Play
     media._subtitle_tracks.clear()
     cache = _LoopOnly(transcode._probe_cache)
     _LoopOnly.off_loop = []
     monkeypatch.setattr(transcode, "_probe_cache", cache)
-    assert admin.get(f"/api/media/{show}/subtitles").status_code == 200
+    with monkeypatch.context() as hit:
+        hit.setattr(transcode, "_load_plan", lambda *_: pytest.fail("a memory hit must not need SQLite"))
+        assert admin.get(f"/api/media/{show}/subtitles").status_code == 200
     assert admin.get(f"/api/media/{show}/subtitles/0.vtt").status_code in (404, 422)
     assert _LoopOnly.off_loop == [], f"_probe_cache read from {_LoopOnly.off_loop}"
+
+
+def test_legacy_subtitle_summary_is_verified_off_the_loop_once(household, monkeypatch) -> None:  # noqa: F811
+    admin, _who, ids = household
+    show = ids["Mr.Halfway"]
+    _info(admin, show)
+    calls = []
+
+    def headers(path: Path) -> dict[str, Any]:
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        calls.append(path)
+        return HEVC_MKV
+
+    monkeypatch.setattr(transcode, "_run_ffprobe", headers)
+    for cold in (False, False, True):
+        media._subtitle_tracks.clear()
+        if cold:
+            transcode._probe_cache.clear()
+        assert admin.get(f"/api/media/{show}/subtitles").status_code == 200
+        assert len(calls) == 1
 
 
 def test_subtitle_streams_takes_the_cached_streams_or_reads_sqlite_only(tmp_path: Path) -> None:

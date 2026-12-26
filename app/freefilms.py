@@ -38,6 +38,8 @@ from typing import Any
 
 import httpx
 
+from app import grab
+
 log = logging.getLogger(__name__)
 
 MAX_RUNNING = 2  # fetches at once, whoever asks (each is eight connections to the archive)
@@ -243,17 +245,24 @@ async def offer(state: Any, imdb: str, answer: dict[str, Any]) -> dict[str, Any]
     Only while it is the household's best way to this film (round 2 of the desk's review): a copy already here is
     always offered (it plays); otherwise the answer must be the full one (the quick library-only answer, ``partial``,
     can't see downloads), the household must hold no films of its own (the shelf's rule) and nothing for this title may
-    be downloading, or Get & play's usual path, which finds a full-quality copy, wins."""
+    be downloading, or Get & play's usual path, which finds a full-quality copy, wins.
+
+    With no VPN set up yet there is no usual path: Get & play can't fetch anything, so the free copy is the only way to
+    this film, in the quick answer too and whatever else the library holds (docs/NEWCOMER-TEST.md, finding 3)."""
     film = BY_ID.get(imdb)
     if film is None or not enabled(state):
         return None
+    no_vpn = await grab.never_set_up(state)
 
     def now() -> dict[str, Any] | None:
         if path_of(state.settings, film).is_file():
             return status(state, film)
         # A partial (library-only) answer has no downloads to say: it never offers, or Play would fetch the free copy
-        # while the title downloads (round 3). The full answer follows and offers (or not).
-        if answer.get("partial") or answer.get("downloads") or household_has_films(state):
+        # while the title downloads (round 3). The full answer follows and offers (or not). Without a VPN nothing
+        # downloads, so the free copy is the only one there is: offered at once, whatever else the household has.
+        if answer.get("downloads"):
+            return None
+        if not no_vpn and (answer.get("partial") or household_has_films(state)):
             return None
         return status(state, film)
 
@@ -296,8 +305,8 @@ def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool, 
     admin = any(a["href"] in ("#/connections", "#/system") for a in actions)
     more = "" if admin else " For more, ask whoever runs Static here to set up downloads."
     return {"title": "Watch something free, right now",
-            "text": ("Public-domain and openly licensed films from the Internet Archive play straight away, with no "
-                     f"download client and no VPN.{more}"),
+            "text": ("Public-domain and openly licensed films from the Internet Archive, with no download client and "
+                     f"no VPN. Press Play: the film is fetched, then it starts.{more}"),
             "actions": [{"label": f"Play {first['title']}", "href": f"#/title/movie/{first['id']}"}, *actions]}
 
 

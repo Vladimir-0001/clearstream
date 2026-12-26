@@ -1,9 +1,5 @@
 """Day 16, owner P0 (docs/EPISODES.md "Day 16: the next episode in Continue watching").
 
-The owner: "when watching show let's say user finishes season two episode 3 but then the player is closed gracefully at
-the end of episode and tab is exited then next episode at 0:00 is not added to watching or anything you must find the
-show in library then find your season and remember episode extremely frustrating".
-
 ``GET /api/playback`` dropped a show whose episode watched last was finished (day 10, U10-4), and asked for finished
 episodes only when an unfinished one was listed, so nothing said where the viewer was. Now the show's next episode is
 listed: a file this account plays (ready, or downloading and theirs to play) as a 0:00 card with ``up_next``; one that
@@ -22,6 +18,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import grab
 from app.routers import playback
 from tests.test_d7_screens import SAFARI, _screen
 from tests.test_d14_server import _file, _status, named_afresh  # noqa: F401 - shared fixture
@@ -180,6 +177,26 @@ def test_a_missing_next_episode_is_a_next_up_entry_then_a_card_once_it_is_here(n
     assert [(c["media"]["id"], c["position"], c["up_next"]["state"]) for c in cards] == [(e04, 0, "ready")]
     assert cards[0]["up_next"]["words"] == "Next: S1 E4 · The Common Good"
     assert _next_up(client) == []
+
+
+@pytest.mark.parametrize(("verdict", "had_one", "said"), [
+    ("vpn", False, "Downloads are off until a VPN is set up."), ("vpn", True, None), ("ok", False, None),
+    ("down", False, None)])
+def test_a_missing_next_episode_says_when_nothing_can_fetch_it(net, named_afresh, verdict: str, had_one: bool,  # noqa: F811
+                                                               said: str | None) -> None:
+    """docs/NEWCOMER-TEST.md, finding 3: the players and Home's next-up card offer no Get & play where no VPN was ever
+    set up. A VPN that is out for now, or one being recreated, changes nothing, and neither does an episode that is here."""
+    client, ids = _kestrelyn(net)
+    state = client.app.state.cs
+    if had_one:
+        state.db.set_setting(grab.SEEN, "1")
+    state._grab_downloads = (time.monotonic(), verdict)
+    missing = _status(client, ids[CH_FILES[2]])
+    assert missing is not None and missing["state"] == "missing"
+    assert missing.get("no_vpn") == said and ("no_vpn" in missing) is (said is not None)
+    assert "no_vpn" not in (_status(client, ids[CH_FILES[0]]) or {}), "E02 is on the NAS"
+    _watch(client, ids[CH_FILES[2]], EPISODE, 5)
+    assert [(e["state"], e.get("no_vpn")) for e in _next_up(client)] == [("missing", said)]
 
 
 def test_next_episodes_past_the_wait_are_left_out_then_listed(net, media_root, named_afresh,  # noqa: F811

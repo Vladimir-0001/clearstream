@@ -1,6 +1,6 @@
-' Day 40 (clearstream-nas/docs/TRICKPLAY.md; the owner: "why no keyframes on 10foot"): Roku's trickplay bar gets the
-' server's BIF. PlayerScreen asks trickplay.json once per opening, after the first picture, and sets hdBifUrl and
-' fhdBifUrl from a 200; a 202, 404 or anything else leaves the content as it was.
+' Day 40 (clearstream-nas/docs/TRICKPLAY.md): Roku's trickplay bar gets the server's BIF. PlayerScreen asks
+' trickplay.json once per opening, after the first picture, and sets hdBifUrl and fhdBifUrl from a 200; a 202, 404 or
+' anything else leaves the content as it was.
 
 ' Stand-in for source/Screen.brs's csRequestOnce (not packed): recorded as csRequest's asks are.
 sub csRequestOnce(id as string, method as string, path as string, body as dynamic)

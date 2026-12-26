@@ -1,11 +1,9 @@
 // Settings, day 30 (docs/UI.md "Day 30: Settings, one language"): the "Language & subtitles" card and the page's index.
 // app.js imports this file when Settings opens (with the status, and draws the page once both are in), so a start
-// never downloads it, and Settings' own rules live here, not in styles.css (perf-budget.json). The owner, day 28: "i
-// should be able to set an account language that everything attempts to default to"; "more robust subtitles that
-// don't look as gross".
-// The subtitle look is the account's, kept by the NAS beside its language (app/language.py LOOK): app.js puts it on
-// <html data-sub>, and styles.css sizes and backs the player's words from it, so this card's preview is the player's
-// own words, at the size they will be on this screen.
+// never downloads it, and Settings' own rules live here, not in styles.css (perf-budget.json). The subtitle look is
+// the account's, kept by the NAS beside its language (app/language.py LOOK): app.js puts it on <html data-sub>, and
+// styles.css sizes and backs the player's words from it, so this card's preview is the player's own words, at the
+// size they will be on this screen.
 const LOOKS = [
   ["Size", [["s", "Small"], ["m", "Medium"], ["l", "Large"]]],
   ["Background", [["none", "None"], ["shadow", "Shadow"], ["box", "Box"]]],

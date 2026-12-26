@@ -121,9 +121,9 @@ const fn = (head) => {
   return source.slice(start + 1, source.indexOf('\n}\n', start) + 2);
 };
 const line = (re) => source.match(re)[0];
-function releases(answers) {
+function releases(answers, clock = {}) {
   const asked = [];
-  const ctx = vm.createContext({ Date, Promise, setTimeout, Set, Map, Infinity,
+  const ctx = vm.createContext({ Date, Promise, setTimeout, Set, Map, Infinity, ...clock,
     releaseUrl: () => '/api/entertainment/releases/movie/tt1?',
     api: async (path) => { asked.push(path); return answers[Math.min(asked.length, answers.length) - 1]; } });
   vm.runInContext([line(/const responses = new Map\(\);/), line(/const PLAY_LOOK_MS = \d+;/),
@@ -155,4 +155,27 @@ test('review 3: Play waits past a well-shared provisional copy for the answer wi
   const now = releases([found('English', { complete: false, provisional: false })]);
   assert.equal((await now.choose({ eager: true })).choices[0].release.title, 'English', 'a full answer is still taken at once');
   assert.equal(now.asked.length, 1);
+});
+
+test('Play consumes an early answer at once but paces empty, provisional and slow results', async () => {
+  for (const wait of [0.5, 4]) {
+    for (const kind of ['ready', 'empty', 'provisional', 'heavy']) {
+      let now = 0;
+      const clock = { Date: { now: () => now }, setTimeout: (fn, ms) => { now += ms; fn(); } };
+      const first = { choices: [], complete: false };
+      const early = found('Local', { complete: false, settled: true, provisional: kind === 'provisional' });
+      if (kind === 'empty') early.choices = [];
+      if (kind === 'heavy') early.choices[0].release.quality.resolution = 2160;
+      const answers = [first, early, found('Final', {complete: true})];
+      const r = releases(answers, clock);
+      Object.defineProperty(answers, 1, {get() { now += 80; return early; }});
+      const data = await r.choose({ eager: wait === 0.5 });
+      const ready = kind === 'ready';
+      assert.equal(data.choices[0].release.title, ready ? 'Local' : 'Final');
+      assert.equal(r.asked.length, ready ? 2 : 3);
+      assert.ok(r.asked[1].endsWith('&wait=' + wait + '&play=true&early=' + (wait === 0.5)));
+      if (!ready) assert.ok(r.asked[2].endsWith('&early=false'));
+      assert.equal(now, ready ? 80 : wait * 1000, kind);
+    }
+  }
 });

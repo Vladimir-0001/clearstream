@@ -1,8 +1,7 @@
-// Day 31: the first-run guide (docs/SETUP.md "The first-run setup"). The owner: "self sufficient and idiot proof now
-// and more beautiful so open source becomes more viable": from `docker compose up` to watching, no terminal. app.js
-// imports this only when the session says `firstrun` (a new install's administrator) or Settings' "Run setup again"
-// asks, so no start downloads it. The words are the server's (/api/firstrun); this file lays them out. Closed (×, Esc)
-// it opens again at the next start; "Skip setup" and the last page's button end it.
+// Day 31: the first-run guide (docs/SETUP.md "The first-run setup"). From `docker compose up` to watching, no
+// terminal. app.js imports this only when the session says `firstrun` (a new install's administrator) or Settings'
+// "Run setup again" asks, so no start downloads it. The words are the server's (/api/firstrun); this file lays them
+// out. Closed (×, Esc) it opens again at the next start; "Skip setup" and the last page's button end it.
 try {
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(`.firstrun-modal{width:min(560px,calc(100vw - 24px))}.firstrun{display:grid;gap:16px}
@@ -30,6 +29,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
     try { await api("/api/firstrun/done", { method: "POST" }); } catch (ex) { toast(ex.message, "error"); }
     dialog.close();
     if (!search) return;
+    if (data.free) { location.hash = "#/"; return; } // Home, where the free films are: they play with nothing set up
     // On Search with the cursor in its box (the page's on a phone, the bar's wider), after route()'s own focus move
     // (focusWhenSettled, docs/UI.md "Day 31: focus once the page has settled"): app.js's hashchange runs route() first.
     const box = () => focusWhenSettled(["#search-page-q", "#global-q"].map((id) => document.querySelector(id)).find((b) => b?.offsetParent));
@@ -60,6 +60,45 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
   };
   const row = (status, title, words, ...more) => h("li", { class: `firstrun-row is-${status}` },
     h("strong", {}, title), words ? h("p", {}, words) : null, ...more);
+  // Another drive for the films (docs/SETUP.md), while nothing is downloaded yet: the server's list, its words, one
+  // button each. Static starts again with the drive, so the page waits for it.
+  const drives = () => {
+    const list = h("ul", { class: "firstrun-rows" }), said = h("p", { class: "muted small", role: "status" });
+    const again = h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => look() }, "Look again");
+    const box = h("section", { class: "firstrun" }, h("p", { class: "muted" }, "New films go to this computer’s own disk. To keep them on another drive, choose it now, before the first download. Films already on it join your library, and nothing on it is changed."),
+      list, said, h("div", { class: "firstrun-foot" }, again));
+    const busy = (on) => box.querySelectorAll("button").forEach((b) => { b.disabled = on; });
+    const pick = (d) => h("div", { class: "firstrun-foot" }, h("button", { class: "btn btn-primary btn-sm", type: "button", "aria-label": `Use the drive ${d.name}`, onclick: () => use(d) }, "Use this drive"));
+    const look = async () => {
+      busy(true);
+      said.textContent = "Looking for drives…";
+      try {
+        const v = await api("/api/admin/drives"), found = [...(v.connected ? [{ name: v.connected, id: null, words: "Connected, but Static doesn’t keep films on it yet." }] : []), ...(v.drives || [])];
+        list.replaceChildren(...found.map((d) => row("ok", d.name, d.words, pick(d))), ...(v.others || []).map((d) => row("off", d.name, d.words)));
+        said.textContent = v.ended ? v.ended : v.because ? `Static can’t use another drive here: ${v.because}.` : found.length ? "" : "No drive that Static can use is plugged in. Plug one in, then press Look again.";
+      } catch (ex) { said.textContent = ex.message; }
+      busy(false);
+    };
+    const use = async (d) => {
+      busy(true);
+      said.textContent = `Connecting ${d.name}. This can take a minute.`;
+      try { await api("/api/admin/drives", { method: "POST", json: { id: d.id } }); } catch (ex) { said.textContent = ex.message; return busy(false); }
+      said.textContent = `${d.name} is connected. Static is starting again with it…`;
+      for (let i = 0; i < 60 && dialog.open; i++) {
+        await new Promise((done) => setTimeout(done, 2000));
+        try {
+          const now = await api("/api/firstrun");
+          if (now.drives) continue; // the old one, about to stop
+          data = now;
+          if (box.isConnected) { draw(); body.querySelector("h2").focus(); }
+          return toast(`New films go to the drive ${d.name}.`);
+        } catch { /* not back yet */ }
+      }
+      said.textContent = "Static is taking long to start. Reload this page in a minute.";
+    };
+    look();
+    return box;
+  };
   const pages = {
     account: () => {
       const pick = h("select", { "aria-label": "Films, shows and subtitles in" },
@@ -72,7 +111,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
       return [pick];
     },
     library: () => [h("ul", { class: "firstrun-rows" }, ...data.libraries.map((f) => row(FOLDER[f.state] ?? "look", f.name, f.words))),
-      data.library_note ? h("p", { class: "muted small" }, data.library_note) : null],
+      data.library_note ? h("p", { class: "muted small" }, data.library_note) : null, data.drives ? drives() : null],
     sources: () => [h("ul", { class: "firstrun-rows" }, ...data.sources.map((c) => row(c.local ? (c.words ? "off" : "ok") : c.on ? "ok" : "off", c.name, c.words,
         c.public ? h("div", { class: "firstrun-foot" }, h("button", { class: `btn btn-sm ${c.on ? "btn-quiet" : "btn-primary"}`, type: "button",
           onclick: () => redo(() => api(`/api/sources/public/${encodeURIComponent(c.id)}`, { method: "PUT", json: { on: !c.on } }), c.on ? "Turned off." : "Kept: search any film and press Get & play.") },
@@ -111,7 +150,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
         at ? h("button", { class: "btn btn-secondary", type: "button", onclick: () => go(-1) }, "Back") : null,
         last ? null : h("button", { class: "btn btn-quiet", type: "button", onclick: () => end(false) }, "Skip setup"),
         h("button", { class: "btn btn-primary firstrun-next", type: "button", onclick: () => (last ? end(true) : go(1)) },
-          last ? "Find something to watch" : "Next")));
+          last ? (data.free ? "Watch a free film" : "Find something to watch") : "Next")));
   };
   draw();
   document.body.append(dialog);

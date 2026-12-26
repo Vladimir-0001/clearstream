@@ -417,13 +417,16 @@ test('S5. a damaged-sound repair loaded again for the device says "The sound is 
     context: { greedyWanted: () => true, greedyFeed: () => feed } });
   t.ctx.window.ManagedMediaSource = class {};
   await t.open(); await t.answer(); await t.plays(SPOT);
-  await soundError(t); // visible: the sound's damage, the repair's re-encode
-  assert.match(t.requests[1].path, /force=true/);
+  await soundError(t); // visible: #83, the same spot again first
+  assert.doesNotMatch(t.requests[1].path, /force=true/);
+  await t.answer(); await t.plays(SPOT);
+  await soundError(t); // it fails there again: the sound's damage, the repair's re-encode
+  assert.match(t.requests[2].path, /force=true/);
   assert.equal(t.note(), 'The sound is damaged around 9:14. Playing on…');
   await t.answer();
   await hide(t);
   await soundError(t); // the step's own load fails out of sight: the device's
-  assert.equal(t.requests.length, 3);
+  assert.equal(t.requests.length, 4);
   assert.equal(t.note(), 'Loading this part again…');
   await t.answer();
   await show(t);

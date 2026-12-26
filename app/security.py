@@ -630,11 +630,18 @@ class AuthService:
         with os.fdopen(fd, "w") as fh:
             fh.write(token + "\n")
         log.warning("admin password not configured; setup token written", extra={"token_file": str(path)})
-        announce_setup(token)
+        if self.settings.setup_link_in_log:
+            announce_setup(token)
         return token
 
     def _remove_bootstrap_token(self) -> None:
         self.settings.bootstrap_token_path.unlink(missing_ok=True)
+        self.settings.setup_link_path.unlink(missing_ok=True)
+
+    def setup_link_expired(self, key: str) -> bool:
+        """``key`` is from the newest set-up link, and its hour is over."""
+        ends = _setup_link_ends(self.settings, key)
+        return ends is not None and ends <= time.time()
 
     def complete_setup(self, bootstrap_token: str, password: str) -> bool:
         if self.is_configured():
@@ -644,8 +651,13 @@ class AuthService:
             return False
         expected = path.read_text().strip()
         if not hmac.compare_digest(expected.encode(), bootstrap_token.strip().encode()):
+            ends = _setup_link_ends(self.settings, bootstrap_token)
+            if ends is None or ends <= time.time():
+                return False
+        # The write is the claim: two requests with the same link pass everything above together, and one gets the
+        # account. Not the token's file: when the database is busy nothing is saved, and the link still works.
+        if not self.db.add_setting(_ADMIN_HASH_KEY, hash_password(password)):
             return False
-        self.db.set_setting(_ADMIN_HASH_KEY, hash_password(password))
         self._remove_bootstrap_token()
         self.sync_admin_credential()
         return True
@@ -1659,6 +1671,39 @@ class AuthService:
         if ended:
             log.warning("sessions named by a request with several session cookies ended", extra={"count": len(ended)})
             self._ended(ended)
+
+
+SETUP_LINK_SECONDS = 3600
+
+
+def make_setup_link(settings: Settings) -> str | None:
+    """A key for one set-up link (install.sh, ``python -m app.cli setup-link``): it works once, for an hour, and only
+    the newest one works. Only its fingerprint is kept. None once there is an account: the token file is gone then.
+
+    Its own key, not the one in ``bootstrap-token``: a link stays in terminal scrollback and browser history, and that
+    file's token works until the account exists."""
+    if not settings.bootstrap_token_path.exists():
+        return None
+    key = secrets.token_urlsafe(24)
+    path = settings.setup_link_path
+    fresh = path.with_name(f"{path.name}.{os.getpid()}")
+    fresh.unlink(missing_ok=True)
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"sha256": hashlib.sha256(key.encode()).hexdigest(), "ends": time.time() + SETUP_LINK_SECONDS}, fh)
+    fresh.replace(path)
+    return key
+
+
+def _setup_link_ends(settings: Settings, key: str) -> float | None:
+    """When the newest set-up link ends, if ``key`` is its key."""
+    try:
+        kept = json.loads(settings.setup_link_path.read_text())
+        digest, ends = str(kept["sha256"]), float(kept["ends"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    same = hmac.compare_digest(digest.encode(), hashlib.sha256(key.strip().encode()).hexdigest().encode())
+    return ends if same else None
 
 
 def announce_setup(token: str) -> None:

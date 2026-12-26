@@ -1,10 +1,10 @@
 'use strict';
-// Day 32, the owner's P0: "account switcher need to save account cookies or else it's just a glorified sign out
-// button" (docs/SECURITY.md "Day 32: remembered accounts", docs/UI.md "Day 32"). Real Chrome runs the real web app; the
-// NAS is scripted as the server half behaves (tests/test_d32_remembered_accounts.py is that half, for real): a switch
-// is ONE request with no password and no sign-in form; the administrator's account asks; "Someone else…" keeps this
-// account signed in; "Sign out of all accounts" is offered only when there is something to sign out of.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d32_remembered_accounts.cjs
+// Day 32 P0: switching accounts must remember each sign-in, or it is only signing out (docs/SECURITY.md "Day 32:
+// remembered accounts", docs/UI.md "Day 32"). Real Chrome runs the real web app; the NAS is scripted as the server
+// half behaves (tests/test_d32_remembered_accounts.py is that half, for real): a switch is ONE request with no
+// password and no sign-in form; the administrator's account asks; "Someone else…" keeps this account signed in; "Sign
+// out of all accounts" is offered only when there is something to sign out of. Run: LANG=en_US.UTF-8 TZ=UTC node
+// --test tests/d32_remembered_accounts.cjs
 // SHOTS=<dir> also writes a phone-sized and a desktop screenshot of the account sheet and the sign-in page there.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -142,11 +142,10 @@ test('the administrator\'s tile asks for its password: wrong stays put and says 
   }
 });
 
-// Day 32 follow-up (the owner: "if a sign in isn't completed from one to the admin account it keeps the account
-// switcher admin account icon raised persistently"): a tile that asks for a password was lifted ("is-picked") before
-// the prompt and only put back by a re-render after a SUCCESSFUL switch, so Cancel, Esc, a tap outside, a wrong
-// password or a network error left it raised. Now the lift is for the tiles that switch at once; the asking tile
-// stays put while it asks, and whatever way the prompt ends, every picture sits where its neighbours' do.
+// Day 32 follow-up: a tile that asks for a password was lifted ("is-picked") before the prompt and only put back by a
+// re-render after a SUCCESSFUL switch, so Cancel, Esc, a tap outside, a wrong password or a network error left it
+// raised. Now the lift is for the tiles that switch at once; the asking tile stays put while it asks, and whatever
+// way the prompt ends, every picture sits where its neighbours' do.
 const raised = (b) => b.evaluate(() => [...document.querySelectorAll('#menu-switch .av, #login-accounts .av')]
   .filter((av) => av.getBoundingClientRect().height > 0)
   .filter((av) => av.classList.contains('is-picked') || !['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(getComputedStyle(av).transform))

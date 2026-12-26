@@ -34,6 +34,8 @@ object GetPlay {
     private val STUCK_STAGES = setOf("metadata", "stalled")
     const val STUCK_WORDS = "try again later or choose a different version"
     /** Review S3: the NAS didn't answer; the press waits on (Cancel leaves), nothing given up on stale facts. */
+    /** Copies exist, but only ones a viewer picks (`manual_only`: a dub, hard subs; another year's): the button and a press. */
+    const val CHOOSE_IN_WEB = "No copy Get & play would pick right now. Choose a version in the web app to see what your sources list."
     const val NAS_AWAY = "Can’t reach your library right now. Asking again…"
     const val AWAY_PAUSE_MS = 2_000L
 
@@ -44,16 +46,23 @@ object GetPlay {
 
     private fun startCost(r: Release) = (if (r.compat.level == "external") 2 else 0) + (if ((r.quality.resolution ?: 0) > 1080) 1 else 0)
 
-    /** The web's `playCandidates`: recommended first, then whatever starts soonest; never unshared or another year's. */
+    /**
+     * The web's `playCandidates`: recommended first, then the server's `play_rank` order (the web's and the TV's, so a
+     * Polish household's bilingual copies come before plain English). An answer without a rank on every copy (an older
+     * server, or one held from it) keeps the old order: whatever starts soonest, smaller first. No language is guessed.
+     * Never unshared, another year's, or one only the web app's chooser offers (`manual_only`).
+     */
     fun candidates(data: Releases?, tried: Set<String> = emptySet()): List<Release> {
         val choices = data?.choices ?: return emptyList()
         val lead = choices.filter { it.recommended }.map { it.release }
-        val rest = (choices.filter { !it.recommended }.map { it.release } + choices.flatMap { it.alternates })
-            .sortedWith(compareBy<Release> { startCost(it) }.thenBy { it.sizeBytes ?: Long.MAX_VALUE })
+        val others = choices.filter { !it.recommended }.map { it.release } + choices.flatMap { it.alternates }
+        val ranked = (lead + others).all { it.playRank != null }
+        val rest = others.sortedWith(if (ranked) compareBy<Release> { it.playRank }
+            else compareBy<Release> { startCost(it) }.thenBy { it.sizeBytes ?: Long.MAX_VALUE })
         val seen = HashSet<String>()
         return (lead + rest).filter { r ->
             val ok = (r.torrentUrl != null || r.magnetUrl != null) && r.availability.level != "none" &&
-                !r.confidence.yearDiffers && r.title !in tried && r.title !in seen
+                r.manualOnly.isNullOrEmpty() && !r.confidence.yearDiffers && r.title !in tried && r.title !in seen
             seen.add(r.title)
             ok
         }
@@ -150,10 +159,13 @@ object GetPlay {
         val dl = downloadFor(avail, target)
         val coming = dl?.takeIf { !dead(it) }
         if (coming != null) return Offer("Play", downloadingWords(coming))
+        avail?.noVpn?.let { return Offer("Not in your library", it.words.ifBlank { null }, enabled = false) }
         if (dl == null && data != null && data.complete && data.errors.isEmpty() && candidates(data).isEmpty()) {
             val hint = when {
+                // Listed copies are evidence even when the count says 0 (a search answered from the local index before
+                // source discovery finishes), so they come before "no sources".
+                data.choices.isNotEmpty() -> CHOOSE_IN_WEB
                 data.sources == 0 -> "No sources are connected yet."
-                data.choices.isNotEmpty() -> "No copy Get & play would pick right now. Choose a version in the web app to see what your sources list."
                 data.packs.isNotEmpty() -> "This episode only comes as part of a bigger pack. Choose it in the web app."
                 else -> "None of your sources has a copy right now."
             }

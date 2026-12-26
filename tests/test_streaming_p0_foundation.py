@@ -379,7 +379,7 @@ async def test_p0_11_take_own_hold_awaits_old_run_so_hold_is_not_busy(anyio_back
                              0, tmp_path, (0.0, 6.0, 12.0), 0.0, (0.0, 6.0), owner="phone", account="ellis")
         old.run = vod._Run(0, tmp_path / "old-run", SlowExitProc(), copy=False)  # type: ignore[arg-type]
         vod._sessions[old.id] = old
-        # Fill the remaining GPU session so vod._start must take ellis's own hold via _take_own_hold.
+        # Fill the remaining GPU session so vod._start must take member M's own hold via _take_own_hold.
         other_hold = gpu.hold()
         assert other_hold is not None
 

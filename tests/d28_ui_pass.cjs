@@ -1,6 +1,6 @@
 'use strict';
-// Day 28: the UI pass (docs/UI.md "Day 28: the UI pass"). The owner: "I want all the excess text trimmed".
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d28_ui_pass.cjs
+// Day 28: the UI pass (docs/UI.md "Day 28: the UI pass"). Run: LANG=en_US.UTF-8 TZ=UTC node --test
+// tests/d28_ui_pass.cjs
 // D28_APP / D28_HTML: another app.js / index.html to run these against (the code before this change).
 // C  a catalog card: no "Series" badge on the poster; its accessible name is still the title and year
 // H  Home's hero: no "Featured series" line over the title; its two buttons and Not interested are as before

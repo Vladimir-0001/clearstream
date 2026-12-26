@@ -1,8 +1,8 @@
 'use strict';
-// Day 18: player 2 (docs/IOS-PLAYBACK.md "Day 18: player 2"), the owner's standing P0 ("a jump or a skip or a jitter
-// that doesn't feel polished"). The real openPlayer in the shared harness (tests/player_harness.js) on the virtual clock,
-// as the iPhone app plays: WebKit, hls.js on the whole-film timeline, fed by the greedy feed (its downloads told through
-// its onBytes, as day 17's d17_player2.cjs models them).
+// Day 18: player 2 (docs/IOS-PLAYBACK.md "Day 18: player 2"), the standing P0: no jump, skip or jitter. The real
+// openPlayer in the shared harness (tests/player_harness.js) on the virtual clock, as the iPhone app plays: WebKit,
+// hls.js on the whole-film timeline, fed by the greedy feed (its downloads told through its onBytes, as day 17's
+// d17_player2.cjs models them).
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d18_player2.cjs
 // U1  U18-2: resumed at 5:00 on a 350 kbit/s link, WebKit holds its first frame with 6 s buffered until the next part
 //     comes: no damage verdict (before: "This copy is damaged at 5:00. Re-encoding it…" at 6 s), the slow words; and

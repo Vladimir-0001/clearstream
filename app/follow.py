@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app import ratings
-from app.qbit import QbitError
+from app.qbit import QbitError, QbitUnavailable
 from app.readyahead import RESERVE_BYTES, WELL_SHARED
 from app.releases import RESOLUTION_PREFERENCE, original_language
 from app.storage import has_free_space
@@ -96,7 +96,7 @@ def pick_release(
                 continue
             if r.get("availability", {}).get("level") not in WELL_SHARED:
                 continue
-            if r.get("confidence", {}).get("year_differs"):
+            if r.get("manual_only") or r.get("confidence", {}).get("year_differs"):
                 continue
             if not (r.get("english", True) or (original and original in r.get("languages", []))):
                 continue
@@ -112,6 +112,10 @@ def _covers(download: dict[str, Any], season: int, episode: int) -> bool:
     if download["episodes"]:
         return bool(download["season"] == season and episode in download["episodes"])
     return not download["seasons"] or season in download["seasons"]
+
+
+class _ListUnavailable(QbitUnavailable):
+    """The opening snapshot failed before this pass could change any download."""
 
 
 class FollowService:
@@ -279,17 +283,26 @@ class FollowService:
     async def run_forever(self, interval: float = INTERVAL) -> None:
         await asyncio.sleep(45)  # let the app (and ready-ahead) finish starting
         last_fill = -interval
+        retry_fill = False
         while True:
-            fill = self._poke.is_set() or time.monotonic() - last_fill >= interval
+            retrying, retry_fill = retry_fill, False
+            fill = retrying or self._poke.is_set() or time.monotonic() - last_fill >= interval
             self._poke.clear()
             try:
                 await self.run_once(fill=fill)
+            except _ListUnavailable:
+                # Retry a full pass once, outside the lock. A normal tending pass already runs every minute.
+                if fill and not retrying and interval > TEND_INTERVAL:
+                    retry_fill = True
+                    log.warning("follow list unavailable, retrying in %s seconds", TEND_INTERVAL)
+                else:
+                    log.exception("follow pass failed")
             except Exception:  # keep the background loop alive
                 log.exception("follow pass failed")
             if fill:
                 last_fill = time.monotonic()
             active = await asyncio.to_thread(self._active)
-            wait = TEND_INTERVAL if active else interval - (time.monotonic() - last_fill)
+            wait = TEND_INTERVAL if active or retry_fill else interval - (time.monotonic() - last_fill)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._poke.wait(), max(1.0, wait))
 
@@ -301,7 +314,11 @@ class FollowService:
                        if ratings.allowed(self.state, f["username"], f["title_id"])]
             if not follows and not await asyncio.to_thread(self._active):
                 return
-            torrents = {str(t.get("hash", "")).lower(): t for t in await self.state.qbit.torrents()}
+            try:
+                snapshot = await self.state.qbit.torrents()
+            except QbitUnavailable as exc:
+                raise _ListUnavailable("follow download list unavailable") from exc
+            torrents = {str(t.get("hash", "")).lower(): t for t in snapshot}
             await self._tend(torrents)
             if not fill or not follows:
                 return

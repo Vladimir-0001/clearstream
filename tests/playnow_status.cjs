@@ -57,8 +57,8 @@ test('the wait names its step: connecting, downloading the start with a percenta
 });
 
 test('day 28 P0: no number until the server knows the opening, then the server\'s, which never goes back', () => {
-  // The owner: "it shows from 1% to about 25% loading at the start, then it begins playing". Before, the page divided
-  // what was in by `need_bytes`, 24 MB until the file's probe, which lowered it to 8 MB and Play started at once.
+  // The wait went from 1% to about 25%, then the film began. Before, the page divided what was in by `need_bytes`, 24
+  // MB until the file's probe, which lowered it to 8 MB and Play started at once.
   const { context } = load();
   const shown = new Map();
   const say = (s, extra) => JSON.parse(JSON.stringify(context.prepStatus(row({ stream: s, ...extra }), 'Full HD 1080p', { shown })));
@@ -156,7 +156,7 @@ test('Play’s quick asks update the answer without redrawing the covered title 
   let drawn = 0;
   const sheet = { title: { kind: 'movie', id: 'tt1', title: 'Film' }, tracked: new Set(), avail: { local: [], downloads: [] }, listeners: new Set([() => drawn++]) };
   const context = vm.createContext({
-    URLSearchParams, state: { sheet }, schedulePoll() {}, toast() {}, $: () => ({ hidden: false }),
+    URLSearchParams, AbortController, setTimeout, clearTimeout, state: { sheet }, schedulePoll() {}, toast() {}, $: () => ({ hidden: false }),
     api: async () => ({ local: [], downloads: [] }),
   });
   vm.runInContext(fn, context);

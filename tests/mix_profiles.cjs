@@ -2,7 +2,7 @@
 // Only a synthetic signed-out page. Empty fields exercise only local validation.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { chrome, launch, ORIGIN } = require('./sheet_browser.js');
+const { chrome, launch, reply, ORIGIN } = require('./sheet_browser.js');
 
 async function showForm(b, first) {
   await b.send('Page.navigate', { url: ORIGIN + '/#/home' });
@@ -155,3 +155,21 @@ for (const [width, height] of [[320, 568], [390, 844], [1440, 900]]) {
     });
   }
 }
+
+test('The set-up link asks only for a password; an expired one says so and shows the token box', { skip: !chrome() }, async () => {
+  const over = 'This set-up link has expired.';
+  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: {
+    '/api/auth/session': { authenticated: false, setup_required: true, accounts: [] },
+    '/api/auth/setup': reply(403, { detail: over }),
+  } });
+  const shown = () => b.evaluate(() => ['setup-how', 'setup-token', 'setup-user', 'setup-pass'].filter(id => document.getElementById(id).offsetHeight > 0));
+  try {
+    await b.send('Page.navigate', { url: ORIGIN + '/#/setup?token=from-the-link' });
+    await b.waitFor(() => document.activeElement?.id === 'setup-pass');
+    assert.deepEqual(await shown(), ['setup-user', 'setup-pass']);
+    assert.equal(await b.evaluate(() => location.hash), '');
+    await b.evaluate(() => { for (const id of ['setup-pass', 'setup-pass2']) document.getElementById(id).value = 'a long enough password'; document.getElementById('setup-form').requestSubmit(); });
+    await b.waitFor(words => document.getElementById('setup-error').textContent.includes(words), {}, over);
+    assert.deepEqual(await shown(), ['setup-how', 'setup-token', 'setup-user', 'setup-pass']);
+  } finally { await b.close(); }
+});

@@ -77,9 +77,9 @@ function keysPanel({ h, api, panel, toast }) {
     h("p", { class: "muted small" }, "Keys stay on your NAS. This page never shows them, only whether each is set."), box);
 }
 
-// Day 31 (docs/CONNECTORS.md): the ways in (Cloudflare Tunnel, Tailscale) and the VPN downloads use. The owner: "both of
-// thoes should be one click connectors ... not everyone will be using mulvad". A set-up made outside Clearstream is
-// shown as such and left alone. Without the host helper, Connect shows the one command to run instead.
+// Day 31 (docs/CONNECTORS.md): the ways in (Cloudflare Tunnel, Tailscale) and the VPN downloads use. A set-up made
+// outside Clearstream is shown as such and left alone. Without the host helper, Connect shows the one command to run
+// instead.
 const DOT = { connected: "ok", outside: "ok", starting: "look", unconfigured: "look", degraded: "bad" };
 const TESTED = {
   rejected: "The provider refused these details.",

@@ -57,4 +57,4 @@ body:
     id: stats
     attributes:
       label: Playback stats
-      description: Optional. The player's "stats for nerds" panel (docs/PLAYBACK-STATS.md), pasted or as a screenshot.
+      description: Optional. In the player, press I on a keyboard, or tap Options five times quickly on a touch screen, then paste the panel's text or add a screenshot.

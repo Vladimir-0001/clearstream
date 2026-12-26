@@ -43,8 +43,8 @@ def _waits(seconds: float) -> None:
 
 
 def test_pt73_the_adders_own_repaste_keeps_a_magnet_others_joined(pack, fake_qbit, monkeypatch, authed) -> None:  # noqa: F811
-    """Probe A: rowan adds X (dead); the administrator and sister join X; rowan pastes X again. Was: removed at
-    the wait's end, an expire-magnet row for rowan, nobody else told. Now kept."""
+    """Probe A: member B adds X (dead); the administrator and member S join X; member B pastes X again. Was: removed
+    at the wait's end, an expire-magnet row for member B, nobody else told. Now kept."""
     rowan, admin, state = pack["member"], pack["admin"], pack["state"]
     create(authed, "sister")
     sister = member(authed, "sister")
@@ -64,7 +64,7 @@ def test_pt73_the_adders_own_repaste_keeps_a_magnet_others_joined(pack, fake_qbi
 
 
 def test_pt73_a_members_join_alone_keeps_it_too(pack, fake_qbit, monkeypatch, authed) -> None:  # noqa: F811
-    """The same with only sister's join and rowan's re-paste: her claim counts (in rowan's cap, PT-74). Day-22
+    """The same with only member S's join and member B's re-paste: her claim counts (in member B's cap, PT-74). Day-22
     review: it lasts one wait from her join, which here is the wait's end: then removed, and both are told."""
     rowan, state = pack["member"], pack["state"]
     create(authed, "sister")
@@ -97,10 +97,10 @@ def test_pt71_still_removes_the_adders_own_dead_magnet_after_their_own_repaste(p
 
 
 def test_pt74_a_second_accounts_joins_never_free_the_cap(pack, fake_qbit, monkeypatch, authed) -> None:  # noqa: F811
-    """Probe B: cap 3; rowan adds 3 dead magnets and sister joins each. Was: at the wait's end each was kept, its
-    guard ended and left the cap: 12 dead held after 4 rounds. Now the guards watch on, so the cap holds: a 4th add
-    is refused, and at most the cap is held. Day-22 review: sister's claims last one wait from her joins, here at
-    once, so a wait later all three are removed for both and leave the cap."""
+    """Probe B: cap 3; member B adds 3 dead magnets and member S joins each. Was: at the wait's end each was kept, its
+    guard ended and left the cap: 12 dead held after 4 rounds. Now the guards watch on, so the cap holds: a 4th add is
+    refused, and at most the cap is held. Day-22 review: member S's claims last one wait from her joins, here at once,
+    so a wait later all three are removed for both and leave the cap."""
     rowan, state = pack["member"], pack["state"]
     create(authed, "sister")
     sister = member(authed, "sister")
@@ -132,9 +132,9 @@ def test_pt74_a_kept_magnet_whose_details_arrive_ends_its_guard(pack, fake_qbit,
     assert _magnet(rowan, h, "Late.Details").status_code == 201
     _dead(fake_qbit, h, "Late.Details")
     state.qbit._read_cache.clear()
-    _waits(0.7)  # day-22 review: a late join, so her claim outlasts rowan's wait
+    _waits(0.7)  # day-22 review: a late join, so her claim outlasts member B's wait
     assert _magnet(sister, h, "Late.Details").json()["joined"] is True
-    _waits(0.6)  # past rowan's wait (1.0 s), inside hers (to 1.7 s)
+    _waits(0.6)  # past member B's wait (1.0 s), inside hers (to 1.7 s)
     assert _waiting(state, "rowan") == 1 and h in fake_qbit.torrents
     _put(fake_qbit, h, "Late.Details")  # details in: downloading
     fake_qbit.torrents[h]["has_metadata"] = True
@@ -144,8 +144,8 @@ def test_pt74_a_kept_magnet_whose_details_arrive_ends_its_guard(pack, fake_qbit,
 
 
 def test_pt78_the_removed_line_is_named_by_the_adders_own_name(pack, fake_qbit, monkeypatch) -> None:  # noqa: F811
-    """Probe C: another account once named hash X "Sister.Private.Title"; rowan pastes X with no name. Was: his
-    removed line read "Sister Private Title". Now the fallback, as for a hash nobody named."""
+    """Probe C: another account once named hash X a private title; member B pastes X with no name. Was: the removed
+    line showed that title. Now the fallback, as for a hash nobody named."""
     rowan, state = pack["member"], pack["state"]
     _short(monkeypatch)
     h = _digest(0x7501)

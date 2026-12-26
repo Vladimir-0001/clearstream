@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from app import db as db_module
 from app import saves
 from tests.helpers import wait_until
-from tests.test_d22_security import THEIRS, theirs  # noqa: F401 - fixture: rowan's pack, episode 2 still downloading
+from tests.test_d22_security import THEIRS, theirs  # noqa: F401 - a member's pack, episode 2 still coming
 
 SLOW = 3.0  # seconds each of qBittorrent's file-list answers takes (production: 2.2-3.9 s, a host stall)
 
@@ -135,7 +135,7 @@ def test_a_members_save_and_playback_info_hold_their_caps_while_qbittorrents_fil
 
 def test_a_slow_file_list_never_opens_another_accounts_download(slow_files) -> None:
     """PT-13 under the bound: past it the check decides by qBittorrent's last answer (PT-75's stall rule), so the episode
-    still coming stays shut to sister, and the episode complete in the pack (seen finished once) stays open."""
+    still coming stays shut to member S, and the episode complete in the pack (seen finished once) stays open."""
     from tests.test_accounts import create, member
 
     pack, world = slow_files

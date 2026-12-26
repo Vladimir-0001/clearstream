@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -16,15 +17,17 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app import display, ratings, saves, transcode
+from app import display, grab, ratings, saves, transcode
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.qbit import QbitError
 from app.routers.auth import DISK_BUSY, DISK_BUSY_RETRY_SECONDS
 from app.routers.library import cached_titles, file_identity
 from app.routers.media import (
     NEXT_WAIT_SECONDS,
+    CaptionSource,
     MediaItem,
     MemberMedia,
+    _caption_stamp,
     _catalog_title,
     _item,
     _next_episode,
@@ -66,8 +69,8 @@ class TrackSubtitle(BaseModel):
     id: str = Field(max_length=16, pattern=r"^[A-Za-z0-9_-]{1,16}$")
     language: str = Field(default="", max_length=16, pattern=r"^(?:[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*)?$")
     forced: bool = False
-    # Day 30 (owner: "opensub isn't syncing properly"): the viewer's Earlier/Later nudge for this file, seconds the
-    # lines are shown ahead of the film (negative: later), in 0.5 s steps
+    # Day 30: the viewer's Earlier/Later nudge for this file, seconds the lines are shown ahead of the film (negative:
+    # later), in 0.5 s steps
     shift: float = Field(default=0.0, ge=-30.0, le=30.0, multiple_of=0.5)
 
 
@@ -143,21 +146,41 @@ def continuing_at(position: Any, duration: Any) -> bool:
 
 def _kept_point(state: Any, conn: Any, username: str, media_id: int,
                 generation: int) -> tuple[float, float, float] | None:
-    """(position, duration, updated_at) of this account's point in the file as ``GET /api/playback/{id}`` reads it
-    back: one not written yet (``saves``, this account generation's: day 41), else the stored one; None without one.
-
-    Day 41 round 5 (the re-audit): the stored row only while the account is still that generation (StaleAccount, 401,
-    as ``still_account``): one let in before its account was removed and made again never weighs the new account's
-    point. Its write would commit nothing (``_write_point``), and the answer carries no point, but the choice was the
-    new account's."""
-    row = conn.execute("SELECT position, duration, updated_at FROM user_playback WHERE username=? AND media_id=?",
-                       (username, media_id)).fetchone()
+    """Read the same (position, duration, updated_at) for resume and the short-play guard."""
+    writer = _saves(state)
+    key = (username, media_id)
+    # A journaled save can answer 204 before its write. Check both sides of the SELECT, even when
+    # the queue starts empty: a save can arrive, be replaced or commit and leave during the read.
+    # Allow an arrival and a retirement, then one stable read. A stalled writer needs only one read.
+    for _ in range(3):
+        changes = watching_changes(state, username)
+        before = writer.pending(key, generation)
+        row = conn.execute("SELECT position, duration, updated_at FROM user_playback WHERE username=? AND media_id=?",
+                           key).fetchone()
+        waiting = writer.pending(key, generation)
+        # Two empty samples can hide an entire save. The writer calls _forget after commit and
+        # before retirement, so a changed account counter invalidates that empty pair too.
+        stable = waiting is before and (waiting is not None or watching_changes(state, username) == changes)
+        if stable:
+            break
+    # Day 41: check after the last read on this connection, including GET's tracks. A name removed
+    # and made again must never return the replacement's point or weigh it against a short play.
     if not account_is(conn, state, username, generation):
         raise StaleAccount()
-    waiting = _saves(state).pending((username, media_id), generation)
-    if waiting is not None and (row is None or waiting.updated_at >= float(row[2])):  # GET's rule
-        return waiting.position, waiting.duration, waiting.updated_at
-    return (float(row[0]), float(row[1]), float(row[2])) if row else None
+    if not stable:
+        # Neither snapshot is safe to return or to use as permission to overwrite a resume point.
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Your place is changing. Try again in a moment.",
+                            headers={"Retry-After": "1"})
+    # Bugfinder #40: a stamp still later than now has no rank: the row's never outranks the waiting point, and the
+    # waiting point's (on today's clock, ``Point.stamp``) outranks only Hide's 0. The row is read as stamped: this
+    # single-row read stays the statement the resume-handoff races are pinned to (#839 R3), and the write
+    # (``_write_point``) ranks the row's ``clock_offset`` when the point lands
+    now = time.time()
+    kept = None if row is None else float(row[2])
+    stamp = None if waiting is None else waiting.stamp()
+    if waiting is not None and (kept is None or kept > now or (stamp >= kept and (stamp <= now or kept <= 0))):
+        return waiting.position, waiting.duration, stamp
+    return (float(row[0]), float(row[1]), kept) if row else None
 
 
 def _started_over(state: Any, username: str, media_id: int, position: float, at: float,
@@ -228,6 +251,8 @@ class ContinueItem(BaseModel):
     # released, words, status_words}``: ``/display``'s ``next_status`` and what to say ("Next: S2 E4 · Title";
     # "Still downloading: 40% so far"). None on every other card. Additive: an older app shows a playable 0:00 card.
     up_next: dict[str, Any] | None = None
+    subtitle_ready: bool | None = None
+    subtitle_language: str | None = None
     # Day 20 (docs/EPISODES.md "Day 20: Pick up here"): the screen that saved the point, for the asking sign-in:
     # ``{screen, here, ago}``: the screen in the family's words ("iPhone", "Samsung TV"; "" when the sign-in's name
     # says no more than "a browser"), whether it is the asking sign-in itself, and the seconds since the point was
@@ -261,7 +286,8 @@ def _saved(row: Any) -> dict[str, Any] | None:
 
 class NextUp(BaseModel):
     """Day 16: a show's next episode that no library file plays for this account yet (``GET /api/playback/next-up``):
-    ``state`` "missing" (aired, not on the NAS), "upcoming" (``released``), "unknown" (no air date) or "downloading"
+    ``state`` "missing" (aired, not on the NAS; ``no_vpn``: why nothing can fetch it, while no VPN was ever set up),
+    "upcoming" (``released``), "unknown" (no air date) or "downloading"
     (another account's copy, or no file indexed yet). ``title``: the catalog title (the web opens its page, whose Play
     gets it); ``after_media_id``: the episode watched to the end, which Hide hides."""
 
@@ -275,6 +301,7 @@ class NextUp(BaseModel):
     released: str = ""
     words: str
     status_words: str = ""
+    no_vpn: str | None = None
     after_media_id: int
     played_at: float
     display: dict[str, Any] | None = None
@@ -669,14 +696,19 @@ def continue_window(rows: list[Any], edge: list[Any], coming: set[int], gone: se
 
 
 async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem], list[NextUp]]:
-    from app.watch import library_episodes
+    from app.watch import healthier_copies, library_episodes
 
     since = time.time() - NEXT_UP_SECONDS
     account = bound_generation(username)
 
+    swaps: dict[int, tuple[Any, float, float]] = {}
+
     def load() -> tuple[list[Any], list[Any], list[Any], list[Any]]:
         with state.db.connect() as conn:
             rows, edge = continue_candidates(conn, username)
+            # Bugfinder #156 (docs/LIBRARY-HEALTH.md "Healthy copies first"): a card on a copy whose check found it
+            # bad shows a healthy copy of it instead, the place carried; never fails the row.
+            swaps.update(healthier_copies(conn, username, [r["id"] for r in rows]))
             # Episodes watched to the end since the oldest of those (a later finished episode moves a show on), and
             # day 16, within NEXT_UP_SECONDS (the show's next episode is listed). Was asked only when one of those
             # existed, so after the last episode watched was finished nothing said where the viewer was.
@@ -814,7 +846,11 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
                 finished[key] = (row, name)
     shown: set[tuple[str, str]] = set()
     items = []
+    done: set[int] = set()  # bugfinder #156: a copy already listed (its own card or a bad copy's)
+    own = {int(r["id"]): r for r in rows}
     for row, name in zip(rows, names, strict=True):
+        if int(row["id"]) in done:
+            continue
         key = show(name)
         if key is not None:
             if key in shown or (key in finished and point_rank(finished[key][0]["played_at"], finished[key][0]["id"],
@@ -827,6 +863,18 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
                 shown.add(key)
                 continue
             shown.add(key)
+        if (swap := swaps.get(int(row["id"]))) is not None:
+            healthy = int(swap[0]["id"])
+            if healthy in done:
+                continue
+            done.add(healthy)
+            if (mine := own.get(healthy)) is not None:  # the healthy copy's own place wins; listed once
+                row = mine
+            else:
+                items.append(ContinueItem(media=_item(swap[0]), position=swap[1], duration=swap[2] or row["duration"],
+                                          display=name, played_at=row["played_at"] or 0.0, saved_from=_saved(row)))
+                continue
+        done.add(int(row["id"]))
         items.append(ContinueItem(media=_item(row), position=row["position"], duration=row["duration"], display=name,
                                   played_at=row["played_at"] or 0.0, saved_from=_saved(row)))
     # Day 16 (owner P0): a show whose episode watched last was watched to the end (no later point of it is listed) is
@@ -862,8 +910,10 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
     qBittorrent and the catalog are asked once (``torrents_of``; one ``_catalog_title`` per show). Each lookup grouped
     every video row itself, on the event loop: 5,000 rows took ~65 ms a show, ~0.8 s for 12, and no HLS segment went
     to any screen meanwhile. A show whose lookup fails is left out (logged); the list is never a 500 for it."""
+    from app import health
     from app.routers.media import _finished_kept, _keep_finished, _known_finished, _own_download
 
+    sources: dict[int, CaptionSource] = {}
     limit = asyncio.Semaphore(4)
 
     async def coming(row: Any, name: dict[str, Any], groups: display.SeriesGroups,
@@ -872,7 +922,7 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
             try:
                 title = await _catalog_title(state, name)
                 _next, status_ = await _next_episode(state, dict(row), name, username, groups=groups,
-                                                     torrents=torrents, title=title)
+                                                     torrents=torrents, title=title, captions=sources)
             except StaleAccount:
                 raise
             except Exception as exc:  # noqa: BLE001 - one show's lookup never fails the family's whole list
@@ -899,6 +949,7 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
     answered = await torrents_of() is not None
     account = bound_generation(username)
     member = not state.auth.is_admin(username)
+    off = f"{grab.VPN_OFF}." if await grab.cannot_fetch(state) else None
 
     def files() -> tuple[dict[int, dict[str, Any]], set[int]]:
         if not ids:
@@ -928,6 +979,11 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
     if answered:  # day-17 review: a ready next episode is a finished sighting (a stall then keeps its card)
         _keep_finished(state, [r for s, _t in found if s and s.get("state") == "ready" and s.get("media_id")
                                is not None and (r := rows.get(int(s["media_id"]))) and r["root_index"] == 0])
+    verified = {mid: prior for mid, (prior, stamp) in sources.items()
+                if mid in rows and not rows[mid]["hidden"] and (answered or rows[mid]["root_index"] != 0)
+                and _caption_stamp(rows[mid]) == stamp}
+    worker = health.service(state).captions
+    evidence = await worker.status(username, verified) if verified and worker else {}
     cards: list[ContinueItem] = []
     upcoming: list[NextUp] = []
 
@@ -950,11 +1006,17 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
             position = other["position"] if kept else 0.0
             duration = other["duration"] or await _runtime(state, other) or row["duration"]
             words, said = _next_words(status_, episode := _episode_title(status_, shown))
-            cards.append(ContinueItem(media=_item(other), position=position, duration=duration, display=shown,
+            captions = {k: status_[k] for k in ("subtitle_ready", "subtitle_language") if k in status_}
+            mid = int(other["id"])
+            if mid in verified and worker:
+                worker.offer(mid, username, verified[mid], title_id=shown.get("title_id"), verified=sources[mid][1])
+                captions.update(evidence.get(mid, {}))
+            cards.append(ContinueItem(**captions, media=_item(other), position=position, duration=duration,
+                                      display=shown,
                                       played_at=at, up_next={
                                           **{k: status_.get(k) for k in ("season", "episode", "state", "progress",
                                                                          "released")},
-                                          "episode_title": episode, "words": words, "status_words": said}))
+                                          **captions, "episode_title": episode, "words": words, "status_words": said}))
         elif title is not None:
             words, said = _next_words(status_, episode := _episode_title(status_, None))
             upcoming.append(NextUp(
@@ -962,6 +1024,7 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
                 season=int(status_["season"]), episode=int(status_["episode"]), episode_title=episode,
                 state=str(status_["state"]), progress=status_.get("progress"),
                 released=str(status_.get("released") or ""), words=words, status_words=said,
+                no_vpn=off if status_["state"] == "missing" else None,
                 after_media_id=int(row["id"]), played_at=at, display=name))
 
     for (row, name), (status_, title) in zip(later, found, strict=True):
@@ -994,32 +1057,23 @@ async def _runtime(state: Any, row: dict[str, Any]) -> float:
 @router.get("/{media_id}")
 def position(media_id: int, state: StateDep, session: SessionDep) -> dict[str, Any]:
     with state.db.connect() as conn:
-        row = conn.execute(
-            "SELECT position,duration,updated_at FROM user_playback WHERE username=? AND media_id=?",
-            (session.username, media_id),
-        ).fetchone()
         try:
             picked = conn.execute("SELECT audio, subtitle FROM user_tracks WHERE username=? AND media_id=?",
                                   (session.username, media_id)).fetchone()
         except sqlite3.Error:
             picked = None  # day 28 round 2: never fails the resume point; the language rule picks instead
-        # Day 41 round 4 (desk P1, docs/SECURITY.md "Day 41"): the point and tracks read are this session's account
-        # generation's, as the waiting save below is. Was by name alone: an account removed and made again after the
-        # request was let in answered 200 with the new account's 815 s point.
-        if not account_is(conn, state, session.username, session.generation):
-            raise StaleAccount()
-    result = dict(row) if row else {"position": 0, "duration": 0, "updated_at": 0}
-    # Day 22: a save not written yet (a disk stall). Day 41: only this account generation's, never the point a
-    # removed account of the same name left waiting (docs/SECURITY.md "Day 41: a queued save belongs to one account's
-    # lifetime")
-    waiting = _saves(state).pending((session.username, media_id), session.generation)
-    if waiting is not None and waiting.updated_at >= result["updated_at"]:
-        result = {"position": waiting.position, "duration": waiting.duration, "updated_at": waiting.updated_at}
+        point = _kept_point(state, conn, session.username, media_id, session.generation)
+        if point is None:  # bugfinder #156: a healthy copy starts at the place in a bad copy of it, carried
+            from app.watch import carried_point
+
+            point = carried_point(conn, session.username, media_id)
+    position, duration, updated_at = point or (0, 0, 0)
     # Day 28 round 2 (the lead: a hand-off or resume carries that playback's exact audio and subtitles, films too): what
     # this account picked in this file on any screen. The language rule is for a fresh start only.
     tracks = {"audio": json.loads(picked["audio"]) if picked["audio"] else None,
               "subtitle": _subtitle_kept(picked["subtitle"])} if picked else None
-    return {**result, "server_time": time.time(), **({"tracks": tracks} if tracks else {})}
+    return {"position": position, "duration": duration, "updated_at": updated_at, "server_time": time.time(),
+            **({"tracks": tracks} if tracks else {})}
 
 
 @router.put("/{media_id}/tracks", status_code=204, response_class=Response, dependencies=[MemberMedia])
@@ -1049,6 +1103,7 @@ def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtit
     administrator has no ``users`` row and is always written. Day 41 round 5 (desk): ``owner`` is required; a default
     that skipped the check let a new caller write by name alone."""
     admin, generation = owner
+    now = time.time()
     # Only Find consumes this clock. Advance it on every subtitle choice
     # (including Off again), never on an unrelated soundtrack change.
     with db.connect() as conn:
@@ -1058,9 +1113,10 @@ def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtit
             "ON CONFLICT(username, media_id) DO UPDATE SET audio=COALESCE(excluded.audio, user_tracks.audio), "
             "subtitle=COALESCE(excluded.subtitle, user_tracks.subtitle), "
             "updated_at=CASE WHEN excluded.subtitle IS NULL THEN user_tracks.updated_at ELSE excluded.updated_at END "
-            "WHERE ? IS NULL OR user_tracks.updated_at < ?",
-            (username, media_id, audio, subtitle, time.time() if subtitle is not None else 0,
-             1 if admin else 0, username, generation, before, before))
+            # Bugfinder #40: a pick stamped later than now (before a host clock step back) doesn't hold Find's out
+            "WHERE ? IS NULL OR user_tracks.updated_at < ? OR user_tracks.updated_at > ?",
+            (username, media_id, audio, subtitle, now if subtitle is not None else 0,
+             1 if admin else 0, username, generation, before, before, now))
 
 
 def _subtitle_kept(raw: str | None) -> dict[str, Any] | str | None:
@@ -1085,14 +1141,18 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     # Keep slow old-tab/keepalive writes from replacing newer watch points: the point is stamped with when it was
     # seen (``observed_at``, in the server's clock; clients calibrate it from GET's ``server_time``), else now, and a
     # stamp older than the saved one changes nothing. Never accept a future stamp.
-    updated_at = min(body.observed_at or time.time(), time.time())
+    now = time.time()
+    offset = now - time.monotonic()  # bugfinder #40 R2: saves.clock_offset() at the stamp, with the point
+    updated_at = min(body.observed_at or now, now)
     point = _finish_point(state, media_id, body.position, body.duration)  # day 17: at the credits is finished
     with state.db.connect() as conn:
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
         kept = None if point >= _continue_line(body.duration) else _kept_point(state, conn, session.username, media_id,
                                                                             session.generation)
-    if (kept is not None and kept[0] > point and continuing_at(kept[0], kept[1]) and kept[2] < updated_at - SEEK_BACK
+    # Bugfinder #40: a kept point stamped later than now was saved before a host clock step back, so long ago here
+    if (kept is not None and kept[0] > point and continuing_at(kept[0], kept[1])
+            and (kept[2] < updated_at - SEEK_BACK or kept[2] > now)
             and not _started_over(state, session.username, media_id, point, updated_at, session.generation)):
         # Day 30 (docs/STREAMING.md "Day 30: a short play keeps the place"): a play short of the Continue watching
         # line never replaces a point on it further on, saved over SEEK_BACK earlier (a seek back to the opening in the
@@ -1105,7 +1165,7 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     # Day 41: the account generation beside the params (which stay ten, as an earlier image reads them): a write
     # commits only while that generation's account exists, and replay ranks a later generation's point first
     record = {"key": [session.username, media_id], "position": point, "duration": body.duration,
-              "updated_at": updated_at, "params": list(params), "generation": session.generation}
+              "updated_at": updated_at, "params": list(params), "generation": session.generation, "offset": offset}
 
     # Day 22 (docs/STREAMING.md "Day 22: server", item 2): written by the server's save writer (app/saves.py). The save
     # answers once its point is written or after saves.ANSWER_WAIT; a point still waiting (a root-disk stall held the
@@ -1177,13 +1237,18 @@ def _rebuilt(record: dict[str, Any], admin_username: str | None = None) -> saves
     if type(generation) is not int or not 0 <= generation < 2**63:
         raise ValueError("invalid account generation")
     point = (*params, generation)
+    # Bugfinder #40 R2: the clock offset at the stamp (``saves.Point.offset``); a record from before it has none
+    offset = record.get("offset")
+    if offset is not None and (type(offset) not in (int, float) or not math.isfinite(offset)):
+        raise ValueError("invalid clock offset")
 
     def write(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA busy_timeout={SAVE_WAIT_MS}")
-        _write_point(conn, point)
+        _write_point(conn, (*point, made.offset))
 
-    return saves.Point(float(record["position"]), float(record["duration"]), float(record["updated_at"]), write,
-                       generation=generation)
+    made = saves.Point(float(record["position"]), float(record["duration"]), float(record["updated_at"]), write,
+                       generation=generation, offset=None if offset is None else float(offset))
+    return made
 
 
 def replay_saves(state: Any) -> int:
@@ -1217,26 +1282,44 @@ def _saves(state: Any) -> saves.Saves:
 def _write_point(conn: sqlite3.Connection, params: tuple[Any, ...]) -> None:
     """One resume point (``save``'s), as one autocommit statement: a busy error wrote nothing, and the save writer
     tries it again. Its ``updated_at`` rule keeps a late retry (``observed_at``) from replacing a newer point
-    (D10-2)."""
+    (D10-2). Bugfinder #40 (docs/STREAMING.md "December 23: a clock step back"): except a row stamped later than now,
+    taken here at the write: it was stamped before the host clock stepped back, and was refusing every save until the
+    clock passed it (an hour after a 1 h step). Both sides are ranked, as ``saves.Saves._older`` ranks them: a point
+    stamped later than now (queued before the step, written after it) doesn't replace a row stamped by the stepped
+    clock either, except Hide's 0 placeholder. R2: each stamp is ranked on today's clock (``saves.on_today``): the
+    point's, already moved by its own offset (``Point.stamp``), and the row's, by ``clock_offset``, the offset it was
+    stamped with, both taken here, as the statement runs (a step while the disk held the point counts). So a save held
+    by the disk across a small step back still replaces the row saved before it, and a point stamped before the step
+    still doesn't replace a save stamped after it. ``params``: the statement's 11 values, then the point's clock
+    offset (``Point.offset``; left out or None: a journal line from before R2, as stamped)."""
     # Watching again after removing it from Continue watching brings it back.
     # Day 20 (Pick up here): with the sign-in that saved it and that sign-in's name, in the same statement
     # Day-22 review (NIT-8): only for an account that still exists (the administrator has no ``users`` row): a point
     # still waiting for the disk when its account was removed wrote a row the removal had just cleared.
     # Day 41 (docs/SECURITY.md "Day 41: a queued save belongs to one account's lifetime"): and only for the account
     # generation that saved it: a name removed and made again during the stall gets nothing of the old account's.
+    params, offset = params[:11], (params[11] if len(params) > 11 else None)
+    now = time.time()
+    today = saves.clock_offset()
+    # the point's stamp on today's clock (``Point.stamp``), and the offset it is then on: today's once a step back
+    # moved it, else its own
+    stamp = saves.on_today(float(params[4]), offset, today)
+    kept = None if offset is None else (today if saves.step_back(offset, today) else offset)
+    row = saves.sql_on_today("user_playback", "?14")
     conn.execute(
-        "INSERT INTO user_playback(username,media_id,position,duration,updated_at,provisional,saved_by,"
-        "saved_from) SELECT ?,?,?,?,?,?,s.rowid,COALESCE(s.client, s.kind) FROM (SELECT 1) "
+        "INSERT INTO user_playback(username,media_id,position,duration,updated_at,provisional,clock_offset,saved_by,"  # noqa: S608
+        "saved_from) SELECT ?,?,?,?,?,?,?,s.rowid,COALESCE(s.client, s.kind) FROM (SELECT 1) "
         "LEFT JOIN sessions s ON s.token_hash=? AND s.username=? "
         "WHERE ? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?) "
         "ON CONFLICT(username,media_id) DO UPDATE SET position=excluded.position, duration=excluded.duration, "
-        "updated_at=excluded.updated_at, saved_by=excluded.saved_by, saved_from=excluded.saved_from, "
-        "hidden=CASE WHEN abs(excluded.position-user_playback.position) > 30 "
+        "updated_at=excluded.updated_at, clock_offset=excluded.clock_offset, saved_by=excluded.saved_by, "
+        "saved_from=excluded.saved_from, hidden=CASE WHEN abs(excluded.position-user_playback.position) > 30 "
         "THEN 0 ELSE user_playback.hidden END, "
         # Hide's 0:00 placeholder (duration 0) counted for nothing, so a save onto it is a new point (PT-57)
         "provisional=CASE WHEN excluded.provisional=0 OR (user_playback.provisional=0 AND "
-        "user_playback.duration > 0) THEN 0 ELSE 1 END WHERE excluded.updated_at >= user_playback.updated_at",
-        params,
+        f"user_playback.duration > 0) THEN 0 ELSE 1 END WHERE (excluded.updated_at >= {row} OR {row} > ?13) "
+        f"AND (excluded.updated_at <= ?13 OR {row} <= 0 OR {row} > ?13)",
+        (*params[:4], stamp, params[5], kept, *params[6:], now, today),
     )
 
 

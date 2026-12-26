@@ -429,3 +429,55 @@ def test_a_copy_refused_for_a_taken_name_is_skipped_next_time(authed, fs, monkey
     fs.run()
     assert fs.added == ["Breaking.Bad.S01E01.720p.WEB-DL-GRP"], fs.added
 
+
+
+@pytest.mark.parametrize(("failure", "waits", "reads", "tended", "lookups"), [
+    ("timeout", [60, 1800], 2, 1, 1),
+    ("outage", [60, 1800], 2, 0, 0),
+    ("unfollow", [60, 1800], 1, 0, 0),
+    ("restricted", [60, 1800], 1, 0, 0),
+    ("auth", [1800], 1, 0, 0),
+    ("after_list", [1800], 1, 1, 0),
+    ("active", [60, 60], 2, 1, 1),
+    ("tend_only", [60, 60, 60], 3, 2, 1),
+])
+def test_worker_retries_only_an_unavailable_initial_list(monkeypatch, failure, waits, reads, tended, lookups):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from app.qbit import QbitAuthError, QbitUnavailable
+
+    clock = [10000]
+    delays = []
+    unavailable = QbitUnavailable("test outage")
+    outcomes = {
+        "auth": [QbitAuthError("test rejection")], "after_list": [[]],
+        "outage": [unavailable, unavailable], "tend_only": [[], unavailable, []],
+    }.get(failure, [unavailable, []])
+    listing = AsyncMock(side_effect=outcomes)
+    worker = follow.FollowService(SimpleNamespace(qbit=SimpleNamespace(torrents=listing)))
+    worker.follows = lambda: [] if delays and failure == "unfollow" else [{"username": "viewer", "title_id": SHOW}]
+    worker._active = lambda: int(failure in ("active", "tend_only"))
+    worker._tend = AsyncMock(side_effect=unavailable if failure == "after_list" else None)
+    worker._context = AsyncMock(return_value=None)
+    monkeypatch.setattr(follow.ratings, "allowed", lambda *_: not (delays and failure == "restricted"))
+    monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def wait_for(event, timeout):
+        event.close()
+        assert not worker._lock.locked()
+        delays.append(timeout)
+        if len(delays) >= len(waits):
+            raise asyncio.CancelledError
+        clock[0] += timeout
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(follow, "asyncio", SimpleNamespace(
+        sleep=AsyncMock(), wait_for=wait_for, TimeoutError=asyncio.TimeoutError, to_thread=asyncio.to_thread,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker.run_forever())
+    assert delays == waits
+    assert listing.await_count == reads
+    assert worker._tend.await_count == tended
+    assert worker._context.await_count == lookups

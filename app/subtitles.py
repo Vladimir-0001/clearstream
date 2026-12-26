@@ -120,7 +120,10 @@ WHOLE_READS = 2
 # new file is refused with BUSY_RETRY_AFTER (a 503), or, asked with ``at``, gets its windows without the whole read.
 WHOLE_PER_ACCOUNT = 2
 BUSY_RETRY_AFTER = 30
-# ffprobe runs for the track list at once, for everyone; a list that waited PROBE_QUEUE_WAIT for one is refused.
+# ffprobe runs for the track list at once, for everyone; a list that waited PROBE_QUEUE_WAIT for one is refused,
+# asked again after LIST_BUSY_RETRY_AFTER (bugfinder #44: the ask already queued 15 s, and 30 s more without a
+# Subtitles menu is too long; the semaphore, not the wait, keeps the probes bounded).
+LIST_BUSY_RETRY_AFTER = 5
 PROBE_RUNS = 2
 PROBE_QUEUE_WAIT = 15.0
 log = logging.getLogger(__name__)
@@ -201,9 +204,9 @@ def from_title(title: object) -> str:
     return ""
 
 
-# A release or file name, never a track's name (owner, 2026-11-21: a sidecar was listed and announced as
-# "Quiet.Lodger.2026.1080p.WEBRip.x265.10bit"; members never see release names, docs/SECURITY.md). Release words, a
-# web address, or a dotted name without spaces. docs/IOS-PLAYBACK.md, "Phone player start (2026-11-21)".
+# A release or file name, never a track's name (2026-11-21: a sidecar was listed and announced by its release's file
+# name; members never see release names, docs/SECURITY.md). Release words, a web address, or a dotted name without
+# spaces. docs/IOS-PLAYBACK.md, "Phone player start (2026-11-21)".
 _RELEASE_WORDS = re.compile(r"\b(?:\d{3,4}p|[xh]\.?26[45]|hevc|avc|web-?rip|web-?dl|blu-?ray|brrip|bdrip|hdrip|dvdrip|"
                             r"hdtv|10bit|yify|yts|rarbg)\b|www\.|\.(?:com|org|net|mx|to)\b", re.IGNORECASE)
 
@@ -214,7 +217,7 @@ def _release_like(text: str) -> bool:
 
 _FORMAT_TAG = re.compile(r"\s*[\[(]\s*(?:srt|subrip|pgs|sup|ass|ssa|vobsub|vob|idx|webvtt|vtt|utf-?8|text)\s*[\])]\s*",
                          re.IGNORECASE)
-# Mixed-case encoder handles (e.g. "GuiVGA", "SubsPlease", "Reelsmith", "RARBG") that are not a language or variant.
+# Mixed-case ripper/encoder handles (e.g. "GuiVGA", "SubsPlease", "Reelsmith", "RARBG") that are not a language or variant.
 _CAMEL_HANDLE = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
 _KEEP_VARIANT = frozenset({
     "sdh", "cc", "hi", "forced", "full", "signs", "songs", "commentary", "castellano", "latino", "latin",
@@ -447,7 +450,7 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
     elif st is not None:
         # Capped for everyone (round-5 security review): a list asked for file after file ran one ffprobe each.
         if not _probe_runs.acquire(timeout=PROBE_QUEUE_WAIT):
-            raise Busy()
+            raise Busy(retry_after=LIST_BUSY_RETRY_AFTER)
         try:
             raw = transcode._run_ffprobe(path)
         except transcode.TranscodeUnavailable:
@@ -461,6 +464,13 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
                 keep(raw)  # transcode's plan store never raises: a cache must not fail the list
     if probe_ok is not None:
         probe_ok.append(probed)
+    return menu(path, st, streams, stamp, media_root, db, media_id, fetched)
+
+
+def menu(path: Path, st: os.stat_result | None, streams: list[dict[str, Any]] | None,
+         stamp: tuple[int, float] | None, media_root: Path | None, db: Any, media_id: int | None,
+         fetched: list[Path]) -> list[dict[str, Any]]:
+    """Build the player menu from an existing probe. No additional probe or foreground slot."""
     out, pictures = _embedded_tracks(streams or [])
     # Keep partial streams on the menu, never promote them as full dialogue.
     full = {t["id"] for t in out if not t.pop("_partial") and not t["forced"]}

@@ -23,6 +23,7 @@ libx264 otherwise; both place keyframes identically, so segment boundaries do no
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -969,7 +970,19 @@ def _io_failure(stderr: bytes | None) -> bool:
     return any(word in (stderr or b"") for word in IO_FAILURES)
 
 
+def subtitle_generation(path: Path) -> tuple[int, int, int] | None:
+    """Identify the file that supplied a menu, even across a same-size, same-date replacement."""
+    try:
+        st = path.stat()
+        return st.st_dev, st.st_ino, st.st_ctime_ns
+    except OSError:
+        return None
+
+
 def _run_ffprobe(path: Path | str) -> dict[str, Any]:
+    # Capture before a real local probe. A late completion must never be stamped with a replacement's identity.
+    # Playback cache hits and partial URLs do not pass through this read.
+    generation = subtitle_generation(path) if isinstance(path, Path) else None
     exe = shutil.which("ffprobe")
     if exe is None:
         raise TranscodeUnavailable("ffprobe is not installed", transient=True)
@@ -987,6 +1000,8 @@ def _run_ffprobe(path: Path | str) -> dict[str, Any]:
     except (subprocess.SubprocessError, OSError) as exc:
         raise TranscodeUnavailable(UNREADABLE, detail=type(exc).__name__, transient=True) from exc
     data: dict[str, Any] = json.loads(out.stdout or b"{}")
+    if generation is not None:
+        data["_subtitle_generation"] = list(generation)
     return data
 
 
@@ -1089,8 +1104,40 @@ def _deep(pix_fmt: Any) -> bool:
 
 
 def _colour(stream: dict[str, Any]) -> dict[str, Any]:
-    """A video stream's colour for the plan (``COLOUR_KEYS``); None where ffprobe has none."""
-    return {key: stream.get(name) if isinstance(stream.get(name), str) else None for key, name in COLOUR_KEYS.items()}
+    """A video stream's colour for the plan (``COLOUR_KEYS``); None where ffprobe has none. ``dovi``: its Dolby Vision
+    configuration (``_dovi``), or None."""
+    return {key: stream.get(name) if isinstance(stream.get(name), str) else None
+            for key, name in COLOUR_KEYS.items()} | {"dovi": _dovi(stream)}
+
+
+def _dovi(stream: dict[str, Any]) -> dict[str, Any] | None:
+    """The stream's Dolby Vision configuration record (ffprobe's ``side_data_list``): ``profile`` and ``compat``
+    (``dv_bl_signal_compatibility_id``: 0 = no base layer anything but a Dolby Vision decoder shows right), or None."""
+    for side in stream.get("side_data_list") or []:
+        if isinstance(side, dict) and "dv_profile" in side:
+            compat = side.get("dv_bl_signal_compatibility_id")
+            return {"profile": side.get("dv_profile"), "compat": compat if isinstance(compat, int) else None}
+    return None
+
+
+def raw_wrong_colours(raw: dict[str, Any] | None) -> bool:
+    """``wrong_colours`` from ffprobe's raw answer (a downloading file's warm-up probe, ``partial_raw``)."""
+    video = _first_video(raw or {})
+    return video is not None and wrong_colours({"video": {"dovi": _dovi(video)}})
+
+
+WRONG_COLOURS = ("This copy’s colours would look wrong: it’s Dolby Vision only, with no HDR10 picture we can show. "
+                 "Try another copy.")
+
+
+def wrong_colours(info: dict[str, Any] | None) -> bool:
+    """Day 45 (docs/PICTURE.md "Dolby Vision without HDR10"): the plan's picture is Dolby Vision with no base layer
+    (profile 5, compatibility id 0). Its colours are reshaped by the Dolby Vision data only: shown as plain HEVC (every
+    client we have) or converted as SDR (our ffmpeg can't apply it) it comes out green and purple, so it is never
+    played."""
+    dovi = ((info or {}).get("video") or {}).get("dovi")
+    return isinstance(dovi, dict) and (dovi.get("compat") == 0 or (dovi.get("compat") is None
+                                                                    and dovi.get("profile") == 5))
 
 
 def _first_video(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -1169,11 +1216,12 @@ def plan(raw: dict[str, Any], container_mime: str, *, hevc: bool = False) -> dic
         "audio": audio,
         "copy_video": copy_video,
         "subtitle_streams": _subtitle_streams(streams),
+        **({"_subtitle_generation": raw["_subtitle_generation"]} if "_subtitle_generation" in raw else {}),
     }
 
 
 # ----- Apple and copied HEVC from MP4 (day 5, docs/IOS-PLAYBACK.md "Day 5: Apple and MP4 HEVC")
-# Copied HEVC from an MP4/M4V/MOV source never played on the owner's iPhone, through either Apple engine (hls.js on
+# Copied HEVC from an MP4/M4V/MOV source never played on an iPhone, through either Apple engine (hls.js on
 # ManagedMediaSource, Apple's own HLS player), even after day 1 rebuilt its hvcC (``hevc_mp4toannexb``,
 # ``complete_hvcc``), while copied HEVC from MKV plays on the same phone. What else differs (the ``hev1`` source's
 # extra fiel/colr/btrt boxes, its empty sdtp, a 959:960 pixel aspect) cannot be tried on an Apple decoder here, and
@@ -1246,8 +1294,8 @@ def for_client(info: dict[str, Any], path: Path | str, *, apple: bool, account: 
     who reported a refusal (APPLE_REFUSED_BY) is left out for everyone. A new dict when it changes: the cached plan
     is shared by every client."""
     why = apple_copy_refused(info, path, account) if apple else None
-    if APPLE_REFUSED_BY in info:
-        info = {k: v for k, v in info.items() if k != APPLE_REFUSED_BY}
+    if APPLE_REFUSED_BY in info or "_subtitle_generation" in info:
+        info = {k: v for k, v in info.items() if k not in (APPLE_REFUSED_BY, "_subtitle_generation")}
     if why is None:
         return info
     if why == "hevc_mp4" and info.get("mode") == "direct":
@@ -1441,18 +1489,25 @@ def _stored_keys(path: Path, stamp: tuple[int, float], container_mime: str) -> l
     return [(str(path), int(stamp[0]), float(stamp[1]), container_mime, hevc) for hevc in (False, True)]
 
 
-def cached_subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: str) -> list[dict[str, Any]] | None:
+def _same_generation(plan: dict[str, Any], generation: tuple[int, int, int] | None) -> bool:
+    return generation is None or plan.get("_subtitle_generation") == list(generation)
+
+
+def cached_subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: str,
+                            generation: tuple[int, int, int] | None = None) -> list[dict[str, Any]] | None:
     """:func:`subtitle_streams` from memory only, on the event loop (where ``probe`` changes ``_probe_cache``; day 7,
     as day-6 review finding 3): the caller hands the answer to the thread that reads SQLite."""
     for key in _stored_keys(path, stamp, container_mime):
         found = _probe_cache.get(key)
-        if found is not None and isinstance(found.get("subtitle_streams"), list):
+        if (found is not None and _same_generation(found, generation)
+                and isinstance(found.get("subtitle_streams"), list)):
             return list(found["subtitle_streams"])
     return None
 
 
 def subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: str, db: Any,
-                     cached: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
+                     cached: list[dict[str, Any]] | None = None,
+                     generation: tuple[int, int, int] | None = None) -> list[dict[str, Any]] | None:
     """The subtitle streams a playback probe of this file version (``stamp``: its indexed size and mtime) kept, from
     memory (``cached``: :func:`cached_subtitle_streams`, read on the event loop first; never the cache from here) or
     SQLite, either ``hevc`` variant. None when it was not probed yet or its plan was stored before these were kept;
@@ -1461,35 +1516,40 @@ def subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: str, 
         return list(cached)
     for key in _stored_keys(path, stamp, container_mime):
         found = _load_plan(db, key) if db is not None else None
-        if found is not None and isinstance(found.get("subtitle_streams"), list):
+        if (found is not None and _same_generation(found, generation)
+                and isinstance(found.get("subtitle_streams"), list)):
             return list(found["subtitle_streams"])
     return None
 
 
 def keep_subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: str, db: Any,
-                          raw: dict[str, Any]) -> list[dict[str, Any]]:
+                          raw: dict[str, Any], generation: tuple[int, int, int] | None = None) -> list[dict[str, Any]]:
     """The subtitle menu had to run its own ffprobe (``raw``) for a plan stored before subtitle streams were kept:
     add them to this file version's plans in SQLite, so it never has to again. Only plans that exist are changed;
     nothing else in them is. Blocking (SQLite): run in a thread. Returns the kept streams, for
     :func:`remember_subtitle_streams` on the event loop (``_probe_cache`` is only changed there)."""
     kept = _subtitle_streams(raw.get("streams", []))
+    marker = {"_subtitle_generation": list(generation)} if generation is not None else {}
     if db is not None:
         with contextlib.suppress(PlanStoreError):  # a cache: the menu has its streams either way
             # Under the lock (day-6 review), so it never writes back a plan without a refuse_copy mark made meanwhile.
             _rewrite_plans(db, _stored_keys(path, stamp, container_mime),
-                           lambda rows: {key: row | {"subtitle_streams": kept}
+                           lambda rows: {key: row | {"subtitle_streams": kept} | marker
                                          for key, row in rows.items()
-                                         if not current_subtitle_summary(row.get("subtitle_streams"))})
+                                         if not _same_generation(row, generation)
+                                         or not current_subtitle_summary(row.get("subtitle_streams"))})
     return kept
 
 
 def remember_subtitle_streams(path: Path, stamp: tuple[int, float], container_mime: str,
-                              kept: list[dict[str, Any]]) -> None:
+                              kept: list[dict[str, Any]], generation: tuple[int, int, int] | None = None) -> None:
     """The in-memory half of :func:`keep_subtitle_streams`: on the event loop, where probe() changes the cache."""
     for key in _stored_keys(path, stamp, container_mime):
         memo = _probe_cache.get(key)
-        if memo is not None and not current_subtitle_summary(memo.get("subtitle_streams")):
-            _probe_cache[key] = memo | {"subtitle_streams": kept}  # an existing key keeps its place in the LRU
+        if memo is not None and (not _same_generation(memo, generation)
+                                 or not current_subtitle_summary(memo.get("subtitle_streams"))):
+            marker = {"_subtitle_generation": list(generation)} if generation is not None else {}
+            _probe_cache[key] = memo | {"subtitle_streams": kept} | marker
 
 
 async def probe(path: Path, container_mime: str, *, hevc: bool = False, source: str | None = None,
@@ -1521,11 +1581,14 @@ async def probe(path: Path, container_mime: str, *, hevc: bool = False, source: 
         if source is not None:  # a downloading file: one ffprobe answers both codec variants (and the gate's warm-up)
             if db is not None:
                 cached = await asyncio.to_thread(_load_plan_marked, db, cache_key)
+                _probe_step("probe_read")
             if cached is None:
                 raw = await probe_partial(source, key or source)
                 cached = plan(raw, container_mime, hevc=hevc)
+                _probe_step("probe_ffprobe")
                 if db is not None:
-                    cached = await asyncio.to_thread(_store_new_plan, db, cache_key, cached)
+                    cached = await _store_briefly(_store_new_plan, _marked_plan, db, cache_key, cached)
+                    _probe_step("probe_store")
             if cache_key not in _probe_cache:
                 cached = _with_sibling_marks(cached, _probe_cache.get(_sibling_key(cache_key)))
                 _probe_cache[cache_key] = cached
@@ -1537,10 +1600,16 @@ async def probe(path: Path, container_mime: str, *, hevc: bool = False, source: 
     if cached is None:
         raw = await jobs.probe(_run_ffprobe, path)
         cached = plan(raw, container_mime, hevc=hevc)
+        _probe_step("probe_ffprobe")
     if cache_key in _probe_cache:
         _probe_cache.move_to_end(cache_key)
     while len(_probe_cache) > PROBE_CACHE_ENTRIES:
         _probe_cache.popitem(last=False)
+    if wrong_colours(cached):
+        # Day 45: never played with wrong colours. The plan stays stored as it is (a later ffmpeg that applies the
+        # Dolby Vision data only drops this refusal); every Play answers it as a copy that can't play: playback-info's
+        # "unreadable" (a finished copy is listed in Library health and replaced), a conversion's 422.
+        raise TranscodeUnavailable(WRONG_COLOURS, detail="dolby vision without a base layer")
     return for_client(cached, path, apple=apple, account=account)
 
 
@@ -1555,9 +1624,10 @@ def _with_file_rate(info: dict[str, Any], size: int) -> dict[str, Any]:
 
 
 def _needs_colour(info: dict[str, Any] | None) -> bool:
-    """A 10-bit plan stored before day 39: it has no ``transfer``, so ``hdr`` can't tell an HDR film from SDR."""
+    """A 10-bit plan stored before day 39 (no ``transfer``, so ``hdr`` can't tell an HDR film from SDR) or day 45 (no
+    ``dovi``, so ``wrong_colours`` can't see a Dolby Vision-only picture)."""
     video = (info or {}).get("video")
-    return isinstance(video, dict) and _deep(video.get("pix_fmt")) and "transfer" not in video
+    return isinstance(video, dict) and _deep(video.get("pix_fmt")) and ("transfer" not in video or "dovi" not in video)
 
 
 def _with_colour(info: dict[str, Any] | None, colour: dict[str, Any]) -> dict[str, Any] | None:
@@ -1577,16 +1647,26 @@ async def _colour_stored(path: Path, db: Any, keys: tuple[tuple[Any, ...], tuple
     except Exception as exc:  # noqa: BLE001 - an upgrade: Play goes on with the stored plan
         log.warning("Colour probe for a stored plan failed: %s", exc)
         return cached, other
+    finally:
+        _probe_step("probe_ffprobe")
     colour = _colour(_first_video(raw) or {})
     cached, other = _with_colour(cached, colour) or cached, _with_colour(other, colour)
     if db is not None:
         def change(rows: dict[tuple[Any, ...], dict[str, Any]]) -> dict[tuple[Any, ...], dict[str, Any]]:
             return {key: row | {"video": row["video"] | colour} for key, row in rows.items() if _needs_colour(row)}
-        try:
-            await asyncio.to_thread(_rewrite_plans, db, keys, change)
-        except PlanStoreError as exc:
-            log.warning("Storing a plan's colour failed (%s): %s", exc.stage, exc)
+        await _store_briefly(_rewrite_colour, None, db, keys, change)
+        _probe_step("probe_store")
     return cached, other
+
+
+def _rewrite_colour(db: Any, keys: Collection[tuple[Any, ...]],
+                    change: Callable[[dict[tuple[Any, ...], dict[str, Any]]], dict[tuple[Any, ...], dict[str, Any]]],
+                    ) -> None:
+    """:func:`_colour_stored`'s write: a failure is logged (Play has its plan either way)."""
+    try:
+        _rewrite_plans(db, keys, change)
+    except PlanStoreError as exc:
+        log.warning("Storing a plan's colour failed (%s): %s", exc.stage, exc)
 
 
 # ffprobe's raw answer for files still downloading, by the gate's stable key (``partial.PartialFile.key``). The
@@ -1613,12 +1693,16 @@ async def _probe_finished_file(path: Path, stamp: tuple[int, float], container_m
             other: dict[str, Any] | None = None
             if db is not None:
                 cached, other = await asyncio.to_thread(_load_plans_marked, db, cache_key)
+                _probe_step("probe_read")
             if cached is None:
                 raw = await jobs.probe(_run_ffprobe, path)  # its own pool: never queued behind quick DB calls
                 cached = plan(raw, container_mime, hevc=hevc)
                 other = plan(raw, container_mime, hevc=not hevc)
+                _probe_step("probe_ffprobe")
                 if db is not None:
-                    cached, other = await asyncio.to_thread(_store_new_plans, db, cache_key, cached, other_key, other)
+                    cached, other = await _store_briefly(_store_new_plans, _marked_plans, db, cache_key, cached,
+                                                         other_key, other)
+                    _probe_step("probe_store")
                 other = _with_file_rate(other, stamp[0])
             else:
                 if _needs_colour(cached) or _needs_colour(other):
@@ -1779,6 +1863,24 @@ def _load_plans_marked(db: Any, cache_key: tuple[Any, ...]) -> tuple[dict[str, A
     return marked, marked_sibling
 
 
+def _marked_plan(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any]) -> dict[str, Any]:
+    """A plan just made, with the other variant's stored marks, read only (nothing stored, no lock): what
+    :func:`_store_new_plan` answers when it can't store now."""
+    with contextlib.suppress(Exception):
+        result = _with_sibling_marks(result, _fetch_plan(db, _sibling_key(cache_key)))
+    return result
+
+
+def _marked_plans(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any], sibling_key: tuple[Any, ...],
+                  sibling_result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """:func:`_marked_plan` for :func:`_store_new_plans`: both variants, read only."""
+    with contextlib.suppress(Exception):
+        existing = _fetch_plan(db, sibling_key)
+        result = _with_sibling_marks(result, existing)
+        sibling_result = existing if existing is not None else _with_sibling_marks(sibling_result, result)
+    return result, sibling_result
+
+
 def _store_new_plan(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any]) -> dict[str, Any]:
     """Store a plan just made, with the other variant's stored marks, under the plans lock (so a clear can't come
     between the read and the write); returns the plan as stored. A cache: a failure stores nothing, and a held lock
@@ -1787,9 +1889,7 @@ def _store_new_plan(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any])
     review: the wait was up to 5 s (PLAN_STORE_LOCK_SECONDS) of a Play's start; the lock is process-wide, so one
     report stuck in a stall held up every film's first Play for those 5 s."""
     if not _plans_lock.acquire(blocking=False):
-        with contextlib.suppress(Exception):
-            result = _with_sibling_marks(result, _fetch_plan(db, _sibling_key(cache_key)))
-        return result
+        return _marked_plan(db, cache_key, result)
     try:
         with contextlib.suppress(Exception):
             result = _with_sibling_marks(result, _fetch_plan(db, _sibling_key(cache_key)))
@@ -1804,11 +1904,7 @@ def _store_new_plans(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any]
                      sibling_result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Store both ``hevc`` plan variants from a single ``ffprobe`` pass while preserving any existing sibling marks."""
     if not _plans_lock.acquire(blocking=False):
-        with contextlib.suppress(Exception):
-            existing = _fetch_plan(db, sibling_key)
-            result = _with_sibling_marks(result, existing)
-            sibling_result = existing if existing is not None else _with_sibling_marks(sibling_result, result)
-        return result, sibling_result
+        return _marked_plans(db, cache_key, result, sibling_key, sibling_result)
     try:
         existing = None
         with contextlib.suppress(Exception):
@@ -1823,6 +1919,43 @@ def _store_new_plans(db: Any, cache_key: tuple[Any, ...], result: dict[str, Any]
     finally:
         _plans_lock.release()
     return result, sibling_result
+
+
+# #124 (docs/PLAYBACK-LATENCY.md "Plan store off the Play path"): a first Play on 2026-12-25 waited 5.9 s for its plan's
+# row (one 5.85 s write, DELETE FROM probe_cache, in a disk stall) after ffprobe had answered. A plan's store now runs
+# on its own thread (one writer: the stores take _plans_lock anyway) and Play waits for it PLAN_STORE_WAIT_S at most;
+# past that it answers with the same marks read without writing, and the store finishes on its own, still under the
+# lock (so a clear can't come between its read and its write).
+PLAN_STORE_WAIT_S = 0.25
+_plan_store_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="plan-store")
+
+
+async def _store_briefly(store: Callable[..., Any], marked: Callable[..., Any] | None, *args: Any) -> Any:
+    """Run ``store(*args)`` on the plan-store thread and give its answer if it comes within PLAN_STORE_WAIT_S; else
+    leave it running and answer ``marked(*args)`` (a read, no lock), or None without ``marked``."""
+    future = asyncio.get_running_loop().run_in_executor(_plan_store_pool, store, *args)
+    try:
+        return await asyncio.wait_for(asyncio.shield(future), PLAN_STORE_WAIT_S)
+    except asyncio.TimeoutError:
+        log.info("plan store slow: answering before it", extra={"store": store.__name__,
+                                                                "wait_ms": round(PLAN_STORE_WAIT_S * 1000)})
+        future.add_done_callback(_store_finished)
+    return None if marked is None else await asyncio.to_thread(marked, *args)
+
+
+def _store_finished(future: asyncio.Future[Any]) -> None:
+    if not future.cancelled() and (exc := future.exception()) is not None:
+        log.warning("A plan store that Play didn't wait for failed: %s", exc)
+
+
+# #124: playback-info's "slow start step" splits the probe into probe_read (the stored plan), probe_ffprobe,
+# probe_store (the wait for the store above) and probe (the rest). routers/media.py sets this to its ``_step``.
+step_hook: Callable[[str], None] | None = None
+
+
+def _probe_step(name: str) -> None:
+    if step_hook is not None:
+        step_hook(name)
 
 
 # Day-6 review: refuse_copy read both stored plans, merged and wrote them back with no lock, so two accounts reporting
@@ -2241,10 +2374,10 @@ def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio
             if str(path).lower().endswith(MP4_SUFFIXES):
                 # An MP4 source's hvcC is copied byte for byte, and FFmpeg tags HEVC in MP4 hev1 by default (both
                 # HEVC MP4s in the library, YTS and RARBG x265): parameter sets marked incomplete and none in the
-                # samples, which never played on the owner's iPhone (P0 2026-11-21, docs/IOS-PLAYBACK.md "Resume that
-                # never started"). hevc_mp4toannexb makes FFmpeg build the hvcC itself (complete) and repeat
-                # VPS/SPS/PPS before each keyframe: the layout of copied MKV HEVC, which iPhones play. MKV sources
-                # already carry them in band and stay as they were (complete_hvcc still checks their flag).
+                # samples, which never played on an iPhone (P0 2026-11-21, docs/IOS-PLAYBACK.md "Resume that never
+                # started"). hevc_mp4toannexb makes FFmpeg build the hvcC itself (complete) and repeat VPS/SPS/PPS
+                # before each keyframe: the layout of copied MKV HEVC, which iPhones play. MKV sources already carry
+                # them in band and stay as they were (complete_hvcc still checks their flag).
                 args += ["-bsf:v", "hevc_mp4toannexb"]
     else:
         args += _video_args(info, encoder, keyframes, mobile, init_seconds=init_seconds)
@@ -2656,9 +2789,9 @@ def complete_hvcc(init: bytes) -> bytes:
     ISO/IEC 14496-15 requires it for ``hvc1``: every VPS/SPS/PPS is in the sample entry and none in the samples.
     FFmpeg copies an MP4 source's ``hvcC`` byte for byte, so a ``hev1`` file (FFmpeg's own default tag for HEVC
     in MP4) retagged ``hvc1`` kept the source's 0. On 2026-11-21 such a film (YTS x265 10-bit MP4) never started
-    on the owner's iPhone, natively or through ManagedMediaSource, while copied HEVC from MKV (``hvcC`` built by
-    FFmpeg, flag 1) played (docs/IOS-PLAYBACK.md, "Resume that never started"). Only the flag bits change: box
-    sizes, offsets and every other byte stay as they are. Anything unexpected returns the input unchanged."""
+    on an iPhone, natively or through ManagedMediaSource, while copied HEVC from MKV (``hvcC`` built by FFmpeg, flag
+    1) played (docs/IOS-PLAYBACK.md, "Resume that never started"). Only the flag bits change: box sizes, offsets and
+    every other byte stay as they are. Anything unexpected returns the input unchanged."""
     data = bytearray(init)
 
     def walk(start: int, end: int) -> None:
@@ -4544,10 +4677,10 @@ def _complete_init_file(path: Path) -> None:
 def with_start(body: bytes, offset: float) -> bytes:
     """Day 20 (docs/STREAMING.md "Day 20: downloading films"): ``#EXT-X-START:TIME-OFFSET=offset,PRECISE=YES`` after
     the playlist's ``#EXTM3U`` line. An event playlist has no ENDLIST until its copy is done, so a player that reads
-    it as live (Apple's own, ExoPlayer) joins three fragments before its newest one: the owner's iPhone pressed Play
-    on a downloading film at 0:00 and began at 0:54, where the copy had stopped at a piece still downloading. With the
-    line it starts where the session was asked to (hls.js is given its start and ignores the line). One that already
-    says where to start, or isn't a playlist, is left as it is."""
+    it as live (Apple's own, ExoPlayer) joins three fragments before its newest one: an iPhone pressed Play on a
+    downloading film at 0:00 and began at 0:54, where the copy had stopped at a piece still downloading. With the line
+    it starts where the session was asked to (hls.js is given its start and ignores the line). One that already says
+    where to start, or isn't a playlist, is left as it is."""
     if not body.startswith(b"#EXTM3U") or b"#EXT-X-START" in body:
         return body
     end = body.find(b"\n") + 1

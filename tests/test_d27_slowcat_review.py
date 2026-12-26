@@ -127,7 +127,7 @@ def test_deleting_or_signing_out_an_account_drops_its_reads_still_out(net, upstr
         await _read_out(req, net, upstream, rowan, "rowan", answered)
         reads = net.client.app.state.cs._title_reads
         assert (await req.request("DELETE", "/api/admin/accounts/rowan")).status_code == 204
-        # Before: the read stayed under ("rowan", …) until the catalog answered, for a name made again to join.
+        # Before: the read stayed under the account's name until the catalog answered, for a name made again to join.
         assert not any(k[0] == "rowan" for k in reads)
         await _read_out(req, net, upstream, sister, "sister", answered)
         assert (await req.post("/api/auth/logout", as_=sister)).status_code in (200, 204)

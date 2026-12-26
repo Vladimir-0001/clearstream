@@ -1,6 +1,6 @@
 """Day 26, streaming team (docs/STREAMING.md "Day 26: the first fragment and the 503s").
 
-Production, 2026-11-27 (a00a63a), the owner's family on an iPhone (hls.js on ManagedMediaSource, the greedy feed):
+Production, 2026-11-27 (a00a63a), on an iPhone (hls.js on ManagedMediaSource, the greedy feed):
 1. A next-episode start of media 78429 played at 4,745 ms. Its first native fragment took 1,526 ms on the NAS: a
    copied fragment counted as complete only once the source piece AFTER its boundary was written too, one more GOP
    (7.3 s, 3.8 MB) read from the film drive. It is complete once ffmpeg lists the piece that ends at the boundary.

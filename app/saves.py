@@ -42,6 +42,38 @@ JOURNAL_MODE = 0o600  # a line names the account and its session's hash, as the 
 Key = tuple[str, int]  # (account, media id)
 
 
+def clock_offset() -> float:
+    """The host's wall clock minus its monotonic one: it changes only when the wall clock steps (NTP, a VM's resume)
+    or at a reboot (bugfinder #40 R2: a step back since a point was stamped is measured by it)."""
+    return time.time() - time.monotonic()
+
+
+# A change of the offset smaller than this is the two clocks' reads jittering, not a step: ignored, so points
+# stamped together still tie (Day 41's one-stamp episodes, tests/test_d41_save_identity.py)
+STEP = 0.05
+
+
+def step_back(offset: float | None, now: float) -> float:
+    """How far the wall clock stepped back since ``offset`` (today's is ``now``), as a negative number; 0 for none, a
+    step forward, a reboot (a new monotonic clock: the offset jumps up) or no offset (from before bugfinder #40 R2)."""
+    if offset is None or now - offset >= -STEP:
+        return 0.0
+    return now - offset
+
+
+def on_today(stamp: float, offset: float | None, now: float | None = None) -> float:
+    """``stamp``, taken with ``clock_offset()`` == ``offset``, on today's clock (``now`` is today's offset): a step
+    back since is taken off (``step_back``)."""
+    return stamp + step_back(offset, clock_offset() if now is None else now)
+
+
+def sql_on_today(table: str, today: str) -> str:
+    """``on_today`` in SQL for a ``user_playback`` row named ``table`` (``today``: the placeholder holding today's
+    offset; a NULL ``clock_offset`` is as stamped)."""
+    step = f"({today} - {table}.clock_offset)"
+    return f"({table}.updated_at + CASE WHEN {step} < -{STEP!r} THEN {step} ELSE 0 END)"
+
+
 @dataclass
 class Point:
     """One save: the point it stores and the write that stores it (``write(conn)``)."""
@@ -58,9 +90,25 @@ class Point:
     # (users.generation, 0 for the administrator and accounts made before it). A later generation of the name always
     # stands over an earlier one's point, whatever its time; reads and waits see only their own generation's.
     generation: int = 0
+    # Bugfinder #40 R2: the host's wall clock minus its monotonic one when ``updated_at`` was stamped
+    # (``clock_offset``), in the journal too; None for a line from before it
+    offset: float | None = None
 
-    def rank(self) -> tuple[int, float]:
-        return (self.generation, self.updated_at)
+    def stamp(self) -> float:
+        """``updated_at`` on today's clock. Bugfinder #40 R2 (docs/STREAMING.md "December 23: a clock step back"): a
+        step back of the host clock since stamping (the wall clock fell behind the monotonic one) is taken off, so a
+        point held by the disk across a step keeps its place among the points stamped after it. A step forward, or a
+        reboot (a new monotonic clock), changes nothing."""
+        return on_today(self.updated_at, self.offset)
+
+    def rank(self, now: float | None = None) -> tuple[int, float]:
+        """(generation, stamp on today's clock). Bugfinder #40: against ``now``, a stamp still later than now (a line
+        from before the offset, or a step across a reboot) has no rank: any point of its generation stamped since
+        outranks it (else every save for that stretch was dropped as older)."""
+        stamp = self.stamp()
+        if now is not None and stamp > now:
+            return (self.generation, float("-inf"))
+        return (self.generation, stamp)
 
     def wait(self, timeout: float) -> bool:
         """Whether the point was written (or failed for good, ``error``) within ``timeout`` seconds."""
@@ -117,7 +165,8 @@ class Saves:
     def _older(self, key: Key, point: Point) -> bool:
         """(Under ``_cond``.) Whether ``point`` is older than the one waiting for ``key``: then answered at once."""
         newest = self._newest.get(key)
-        if newest is not None and point.rank() < newest.rank():
+        now = time.time()  # bugfinder #40: a waiting point stamped later than now has no rank
+        if newest is not None and point.rank(now) < newest.rank(now):
             point.written.set()
             return True
         return False
@@ -265,6 +314,7 @@ class Saves:
                 with self._cond:
                     self._drop.append(path)
         newest: dict[Key, tuple[dict[str, Any], Point]] = {}
+        now = time.time()  # bugfinder #40: a line stamped later than now (before a clock step back) has no rank
         for line in lines:
             try:
                 record = json.loads(line)
@@ -272,12 +322,12 @@ class Saves:
                 key = (str(record["key"][0]), int(record["key"][1]))
             except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
                 continue
-            if key not in newest or point.rank() >= newest[key][1].rank():
+            if key not in newest or point.rank(now) >= newest[key][1].rank(now):
                 newest[key] = (record, point)
         with self._cond:
             for key, (_record, point) in newest.items():
                 waiting = self._newest.get(key)
-                if waiting is None or point.rank() > waiting.rank():
+                if waiting is None or point.rank(now) > waiting.rank(now):
                     point.journaled = True
                     self._enqueue(key, point)
             self._journal_dirty = self._journal_dirty or bool(lines) or bool(self._drop)

@@ -41,7 +41,7 @@ def probes(monkeypatch):
 
     def probe(path):
         runs.append(str(path))
-        return RAW
+        return RAW | {"_subtitle_generation": list(transcode.subtitle_generation(path))}
 
     monkeypatch.setattr(transcode, "_run_ffprobe", probe)
     for cache in (transcode._probe_cache, media._subtitle_tracks, subtitles._track_memo, media._resolved):
@@ -153,7 +153,8 @@ def test_a_file_changed_since_it_was_indexed_is_probed_afresh_and_nothing_is_kep
     assert len(probes) == 1 and kept == [], "the stored streams describe another version of the file"
     assert [t["id"] for t in found] == ["e0", "e2", "i1"] and found[0]["language"] == "en"
     subtitles.tracks(src, None, (st.st_size, st.st_mtime), kept.append)
-    assert len(probes) == 2 and kept == [RAW], "no stored streams: ffprobe, then handed on to be kept"
+    expected = RAW | {"_subtitle_generation": list(transcode.subtitle_generation(src))}
+    assert len(probes) == 2 and kept == [expected], "no stored streams: ffprobe, then handed on to be kept"
 
 
 def test_a_press_after_the_list_memo_is_gone_takes_the_track_numbers_from_the_stored_probe(tmp_path, probes,

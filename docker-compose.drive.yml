@@ -1,0 +1,46 @@
+# Keep films on another drive. install.sh switches this on by writing these lines in .env:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.drive.yml
+#   STATIC_DRIVE=<the drive's folder in /srv/static-drives>
+#   STATIC_DRIVE_ID=<the drive's own ID, so install.sh never connects another drive with the same name>
+#
+# It also mounts the drive with files in /etc/systemd/system that --uninstall removes again. The containers get:
+#   /srv/static-drives/<drive>  the whole drive, read-only: films already on it show in the library
+#   /srv/static-saves/Static    only its Static folder, where qBittorrent saves
+# A drive that isn't plugged in leaves both empty. Nothing can be written there, so the system disk never fills up.
+#
+# With COMPOSE_FILE set, Docker no longer reads docker-compose.override.yml by itself: add ":docker-compose.override.yml"
+# to that line if you have one.
+
+services:
+  init:
+    environment:
+      CLEARSTREAM_QBIT_SAVE_PATH: /saves/Static  # what a new qBittorrent is told
+
+  app:
+    environment:
+      CLEARSTREAM_DOWNLOADS_DIR: /media-drives/${STATIC_DRIVE:?name the drive in .env, or run install.sh}/Static
+      CLEARSTREAM_MEDIA_DIRS: /media-drives/${STATIC_DRIVE}
+      CLEARSTREAM_QBIT_SAVE_PATH: /saves/Static
+    volumes:
+      - &drives
+        type: bind
+        source: /srv/static-drives
+        target: /media-drives
+        read_only: true
+        bind:
+          create_host_path: false
+          propagation: rslave  # a drive plugged in later shows up without a restart
+
+  qbittorrent:
+    volumes:
+      - type: bind
+        source: /srv/static-saves
+        target: /saves
+        bind:
+          create_host_path: false
+          propagation: rslave
+
+  jellyfin:
+    volumes:
+      - *drives

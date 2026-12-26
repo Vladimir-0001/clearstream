@@ -1,7 +1,7 @@
-// Owner P0 (2026-11-21), a phone start of "Quiet Lodger": a "Reconnecting… Download file" chip, a long
-// "Loading Quiet.Lodger.2026.1080p.WEBRip.x265.10bit subtitles…" line and a big "This copy has a problem: 3 decoding
-// errors…" banner at once, before the film had started. docs/IOS-PLAYBACK.md, "Phone player start (2026-11-21)".
-// Runs the real openPlayer with a native-HLS element (the mobile_player.cjs pattern).
+// P0 (2026-11-21), a film's start on a phone: a "Reconnecting… Download file" chip, a long "Loading <the release's
+// file name> subtitles…" line and a big "This copy has a problem: 3 decoding errors…" banner at once, before the film
+// had started. docs/IOS-PLAYBACK.md, "Phone player start (2026-11-21)". Runs the real openPlayer with a native-HLS
+// element (the mobile_player.cjs pattern).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

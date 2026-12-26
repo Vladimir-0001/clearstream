@@ -796,7 +796,7 @@ async def test_race_reopen_keepalive_refreshes_live_race_and_leaves_orphaned_alo
     race.observe(state, "ellis", "movie", "tt1234", set(), downloads, torrents, {}, play=False)
     assert round(r.asked) == 1029
 
-    # 4. Another account calling pressed/observe(play=True) never refreshes ellis's race.
+    # 4. Another account calling pressed/observe(play=True) never refreshes member M's race.
     race.pressed(state, "dad", "movie", "tt1234", set())
     race.observe(state, "dad", "movie", "tt1234", set(), downloads, torrents, {}, play=True)
     assert round(r.asked) == 1029

@@ -64,9 +64,9 @@ def test_another_members_play_wait_is_not_this_members(authed, family, fake_qbit
     _put(fake_qbit, THEIRS, RELEASE, state="queuedDL")
     create(authed, "sister")
     sister = member(authed, "sister")
-    opaque = family.get(AVAILABILITY, params=PLAY).json()["downloads"][0]["hash"]  # rowan's Play waits on it
+    opaque = family.get(AVAILABILITY, params=PLAY).json()["downloads"][0]["hash"]  # member B's Play waits on it
     before = len(fake_qbit.calls)
-    assert sister.post(f"/api/torrents/{opaque}/front").status_code == 404  # sister only knows the id
+    assert sister.post(f"/api/torrents/{opaque}/front").status_code == 404  # member S only knows the id
     assert _tops(fake_qbit, before) == 0
 
 

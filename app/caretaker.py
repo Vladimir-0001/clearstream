@@ -1,8 +1,4 @@
 """The Library caretaker (day 31): the library keeps itself playable and tidy, with no one asking.
-
-Owner, 2026-12-03: "we don't want files that are gonna skip and jump nobody does so have the server learn normal use
-case and adjust to when normal downtime window is expected and auto dedupe prefers full files at higher quality and
-preferd cs default language … it should be easly customized in settings but not necessary for simple use".
 docs/LIBRARY-CARETAKER.md has the whole design; in short:
 
 - **Quiet hours.** Every hour the app notes whether anyone was active (a presence bit, never who or what), per hour
@@ -56,7 +52,7 @@ from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from app import health, jobs, releases
+from app import health, jobs, releases, saves
 from app.indexer import FAILED_RECHECK, HOLD_FOLDER
 from app.qbit import QbitUnavailable
 
@@ -64,9 +60,9 @@ log = logging.getLogger("clearstream.caretaker")
 
 CONFIG_KEY = "caretaker:config"
 QUIET_KEY = "caretaker:quiet"
-# the default order of what counts as better. Day 31 (the lead, after production's first look; the owner's "full files
-# at higher quality"): at the same resolution and languages, more picture data per minute beats a smaller file (a 3.5 GB
-# and a 1.2 GB 1080p copy aren't the same quality). A stored order without "picture" is invalid, so its default.
+# the default order of what counts as better. Day 31 (the lead, after production's first look): at the same resolution
+# and languages, more picture data per minute beats a smaller file (a 3.5 GB and a 1.2 GB 1080p copy aren't the same
+# quality). A stored order without "picture" is invalid, so its default.
 ORDER = ("complete", "quality", "language", "picture", "smaller")
 KEEP_DAYS = (1, 90)  # the range Settings offers; 14 by default
 DEFAULTS: dict[str, Any] = {"enabled": True, "auto_fix": True, "auto_dedupe": True, "keep_days": 14,
@@ -102,7 +98,7 @@ NOT_DOWNLOADED = "not downloaded yet"  # day 31 (the merge desk): ``health.not_d
 NO_VIEWER = ""  # a viewer no account is named: ``health._played_spots`` then returns only the confirmed spots
 
 LOST = {"empty", "unreadable", "no_duration", "truncated", "too_small", "no_video", "no_audio", "audio_ends",
-        "video_ends", "audio_gap", "video_gap", "decode_errors"}
+        "video_ends", "audio_gap", "video_gap", "decode_errors", "wrong_colours"}  # day 45: Dolby Vision only
 
 
 # ----- settings
@@ -758,14 +754,23 @@ def _skip_once(db: Any, row: dict[str, Any], why: str) -> None:
 
 def _move_progress(db: Any, old: int, new: int) -> int:
     """Each account's resume point on a copy set aside moves to the copy kept; where the account has one on both, the
-    newer wins (the desk's review: ``UPDATE OR IGNORE`` dropped a newer one). Returns how many moved."""
+    newer wins (the desk's review: ``UPDATE OR IGNORE`` dropped a newer one). Returns how many moved. Bugfinder #40
+    (docs/STREAMING.md "December 23: a clock step back"): ranked as a save ranks a point against the row it would
+    replace (``routers.playback._write_point``, NIT 2 of R1): both stamps on today's clock (``clock_offset``), and a
+    stamp still later than now has no rank, so it doesn't replace a row stamped since, but it does replace Hide's 0
+    placeholder, and a kept row later than now is replaced. Ties stay (the copy kept wins)."""
+    now = time.time()
+    moved, kept = saves.sql_on_today("o", "?4"), saves.sql_on_today("user_playback", "?4")  # on today's clock
     with db.connect() as conn:
         conn.execute(
-            "UPDATE user_playback SET position = (SELECT o.position FROM user_playback o WHERE o.media_id = ? "
+            "UPDATE user_playback SET position = (SELECT o.position FROM user_playback o WHERE o.media_id = ?1 "  # noqa: S608
             "AND o.username = user_playback.username), updated_at = (SELECT o.updated_at FROM user_playback o "
-            "WHERE o.media_id = ? AND o.username = user_playback.username) WHERE media_id = ? AND EXISTS (SELECT 1 "
-            "FROM user_playback o WHERE o.media_id = ? AND o.username = user_playback.username "
-            "AND o.updated_at > user_playback.updated_at)", (old, old, new, old))
+            "WHERE o.media_id = ?1 AND o.username = user_playback.username), clock_offset = (SELECT o.clock_offset "
+            "FROM user_playback o WHERE o.media_id = ?1 AND o.username = user_playback.username) "
+            "WHERE media_id = ?2 AND EXISTS (SELECT 1 FROM user_playback o WHERE o.media_id = ?1 "
+            f"AND o.username = user_playback.username AND ({moved} > {kept} OR {kept} > ?3) "
+            f"AND ({moved} <= ?3 OR {kept} <= 0 OR {kept} > ?3))",
+            (old, new, now, saves.clock_offset()))
         return conn.execute("UPDATE OR IGNORE user_playback SET media_id = ? WHERE media_id = ?", (new, old)).rowcount
 
 

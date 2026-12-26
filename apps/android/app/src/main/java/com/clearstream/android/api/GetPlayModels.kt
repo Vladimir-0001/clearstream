@@ -30,6 +30,9 @@ data class Release(
     val availability: Level = Level(),
     val confidence: Confidence = Confidence(),
     val quality: Quality = Quality(),
+    @SerialName("manual_only") val manualOnly: String? = null,
+    /** The server's Get & play order (`releases.group`, day 27b): 0 first, unique across the answer. Null from an older server. */
+    @SerialName("play_rank") val playRank: Int? = null,
 )
 
 @Serializable
@@ -110,7 +113,12 @@ data class Availability(
     val version: String? = null,
     /** `library=true`'s quick answer: the library alone, no downloads. Play never decides on it. */
     val partial: Boolean = false,
+    /** Set only where no VPN was ever set up, so nothing can fetch this title (docs/NEWCOMER-TEST.md, finding 3). */
+    @SerialName("no_vpn") val noVpn: NoVpn? = null,
 )
+
+@Serializable
+data class NoVpn(val words: String = "")
 
 @Serializable
 data class Submitted(@SerialName("info_hash") val infoHash: String = "", val name: String? = null, val joined: Boolean = false)

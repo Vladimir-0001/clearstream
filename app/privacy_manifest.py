@@ -116,6 +116,8 @@ STORES: dict[str, dict[str, object]] = {
         "test": ["tests/test_d24_suggest.py::test_d24_one_accounts_search_is_suggested_to_it_never_to_another",
                  "tests/test_d24_suggest.py::test_d24_one_accounts_opens_and_searches_never_change_another_accounts_order"]},
     "app/titleindex.py:TitleIndex._tasks": {"scope": "server", "reason": "the index's background saves; no keys"},
+    "app/episodeindex.py:EpisodeIndex._tasks": {"scope": "server", "reason": "the episode index's background build; no keys"},
+    "app/episodeindex.py:EpisodeIndex._refused": {"scope": "household", "reason": "library show ids Cinemeta answered but the episode index can't keep, not fetched again until the next full build; no accounts, no search text"},
     # ------------------------------------------------------------------ day 32: what the install can grab (app/grab.py)
     "state._grab_downloads": {"scope": "server", "reason": "the download client's reading (ok, no VPN, down) and when "
                               "it was taken: the server's own state, the same for every account; never a request"},
@@ -124,6 +126,7 @@ STORES: dict[str, dict[str, object]] = {
     "state._grab_refused": {"scope": "server", "reason": "why the download client last refused an add (vpn or down) and "
                             "when: the server's own state, the same for every account (#407 S2)"},
     "state._titles": {"scope": "household", "reason": "the TitleIndex itself (its entries are classified above)"},
+    "state._episodes": {"scope": "household", "reason": "cold search's EpisodeIndex (docs/COLD-SEARCH.md): public Cinemeta episode names of popular shows and the household library's shows (their ids are in its cache file); no search text, no accounts"},
     "state._switch_lock": {"scope": "server", "reason": "a lock: one VPN Switch at a time (admin only, no data)"},
     "app/artwork.py:ArtCache._making": {
         "scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
@@ -417,6 +420,8 @@ STORES: dict[str, dict[str, object]] = {
     "app/smartget.py:SmartGet._capped": {"scope": "member", "reason": "day 32: account -> when its night's cap frees "
                                                                      "a grab again (bookkeeping, skips its pass)",
                                          "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "app/readyahead.py:ReadyAhead._caption_retry": {
+        "scope": "server", "reason": "per-hash deadline for checking late indexing, dropped with the download"},
     "app/readyahead.py:ReadyAhead._missing": {
         "scope": "server", "reason": "hash -> when qBittorrent's list first left it out (the service's own bookkeeping)"},
     "app/readyahead.py:ReadyAhead._trickled": {
@@ -520,6 +525,18 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "household",
         "reason": "per file of a download: timestamp of last Tier-1 fast-engine qualification so playback-info "
                   "(speed=None) agrees with availability; pruned by time alone, no shared cap or account"},
+    "app/partial.py:_heads": {
+        "scope": "household",
+        "reason": "per file of a download: (time, verified head bytes, downloaded bytes) of its last 20 s of "
+                  "readiness looks, the rate every reader of that download is shown; pruned by time alone, no "
+                  "shared cap or account"},
+    "app/partial.py:_granted": {
+        "scope": "household",
+        "reason": "per file of a download: when and on what head the bitrate rule last offered Play, so "
+                  "playback-info agrees with availability; pruned by time alone, no shared cap or account"},
+    "app/partial.py:_rule_failed": {
+        "scope": "server",
+        "reason": "one flag: whether the head rule has already logged its first error trace; no member data"},
     # ------------------------------------------------------------------ playback, streaming and screens
     "app/transcode.py:_hls": {
         "scope": "member", "reason": "event-HLS sessions by unguessable id; every route checks the session's account",
@@ -622,16 +639,23 @@ STORES: dict[str, dict[str, object]] = {
     "app/routers/media.py:_resolved": {
         "scope": "household", "reason": "[library file] media id -> its resolved path on disk, 60 s"},
     "app/routers/media.py:_subtitle_tracks": {
-        "scope": "household", "reason": "[library file] a file's subtitle tracks, by file, size and mtime"},
+        "scope": "household", "reason": "[library file] subtitle tracks by file generation and index stamp"},
     "app/routers/media.py:_background": {"scope": "server", "reason": "background index tasks; no keys"},
     "app/routers/media.py:_member_presses": {
         "scope": "member", "reason": "day 38: account -> its Get subtitles press times today (the cap); no titles, "
                                      "read only for that account's own press",
         "test": "tests/test_d38_get_subtitles.py::test_a_member_s_press_finds_and_plays_them_unlogged_and_capped"},
-    "app/routers/media.py:_ahead_asked": {
-        "scope": "household", "reason": "[library file] day 38: episode ids whose next episode's subtitles were "
-                                        "found ahead; no account"},
-    "app/routers/media.py:_ahead_tasks": {"scope": "server", "reason": "day 38: running find-ahead tasks; no keys"},
+    "app/routers/media.py:_caption_tasks": {
+        "scope": "server", "reason": "running caption jobs for cancellation on shutdown, no keys"},
+    "app/routers/media.py:_ahead_tasks": {
+        "scope": "server", "reason": "bounded running tasks deduplicated by account generation, source episode and language"},
+    "state._caption_find_after": {
+        "scope": "server", "reason": "bounded find-ahead throttle per account generation, source episode and language"},
+    "state._subtitle_warm": {
+        "scope": "household", "reason": "[library file] header inventory, queue, per-file cooldown and one search slot. No viewer verdicts"},
+    "state._caption_edges": {
+        "scope": "member", "reason": "verified previous file ids by account generation and catalog show, separate budget per account",
+        "test": "tests/test_subtitle_warm.py::test_previous_selection_only_on_catalog_edge"},
     "state._finished_media": {"scope": "household", "reason": "[library file] media id -> its finished sighting"},
     "state._finished_written": {"scope": "household", "reason": "[library file] finished sightings written lately"},
     "state._finished_pending": {"scope": "household", "reason": "[library file] finished sightings not written yet"},
@@ -679,7 +703,9 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "household", "reason": "[library file] subtitle path, file identity and retry deadline after a fit storage failure"},
     "app/health.py:_direct_streams": {"scope": "server", "reason": "active /stream direct-play reader counts by media id so health.busy() yields to direct play; no account"},
     "app/health.py:_play_waiters": {"scope": "server", "reason": "per-loop wakeup events notified when playback starts so background renders cancel immediately; no account"},
-    "app/credits.py:_memory": {"scope": "household", "reason": "[library file] where a film's credits start"},
+    "app/jobs.py:_fit_pool": {"scope": "server", "reason": "bug #3: the subtitle fit's own single thread, ended at shutdown; no account"},
+    "app/credits.py:_memory": {
+        "scope": "household", "reason": "[library file] where a film's credits start and whether they run to its end"},
     "app/display.py:_cache": {
         "scope": "household", "reason": "a library row's display title and art (named from _index, see its entry)"},
     "app/routers/media.py:_level_titles": {
@@ -879,6 +905,10 @@ STORES: dict[str, dict[str, object]] = {
     "table:player_reports": {"scope": "household", "reason": "reloads and refused PiP per device, for the administrator"},
     "table:player_starts": {"scope": "household", "reason": "start times per device, for the administrator"},
     "table:media": {"scope": "household", "reason": "the library"},
+    "app/intro.py:Service.pending": {"scope": "server", "reason": "bounded work queue of library IDs only"},
+    "app/intro.py:Service.failed": {"scope": "server", "reason": "bounded retry times of library IDs only"},
+    "app/intro.py:Service.library": {"scope": "server", "reason": "library pass plans of library IDs only, one per season, ordered by watch times derived from every account's user_playback and legacy playback rows"},
+    "table:media_intro": {"scope": "household", "reason": "[library file] bounded opening evidence and markers"},
     "table:media_finished": {"scope": "household", "reason": "[library file] finished sightings of library files"},
     "table:media_health": {"scope": "household", "reason": "[library file] each file's last check"},
     "table:media_damage": {"scope": "household", "reason": "[library file] spots a player couldn't play through"},

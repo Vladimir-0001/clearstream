@@ -1,187 +1,268 @@
-# Set up Clearstream
+# Set up Static
 
-Follow these steps in order on the machine that will run Clearstream (a NAS, a mini PC or any Linux box). Steps 1 to
-5 get you to the app and your own films. Step 6 (downloads) needs a VPN and is optional.
+This guide takes you from an empty computer to a film on screen. You need about ten minutes and a terminal for one
+command. The rest happens in your browser.
 
-Measured on a blank test machine (2026-12-04, an arm64 Jetson): from a fresh clone, the app answered about 10 seconds
-after step 2's command, with no other commands. A first build on a machine that has never built it takes a few
-minutes more (on that machine, about 1–2 minutes to build and 30 seconds of downloads).
+The project’s repository, folders and commands use its earlier name, `clearstream`.
 
 ## What you need
 
-- **Docker Engine with Compose v2.** Check with `docker compose version`; it should print v2 or later. On most Linux
-  systems your user must be in the `docker` group (or put `sudo` before each `docker` command below).
-- **git**, and about 2 GB of free disk for the image.
-- **Port 8000** free on the server.
+- A computer that stays on, with about 4 GB free for Static itself. Films need their own space.
+- **Linux** for all of this guide. Other systems work with [some limits](#mac-windows-and-nas).
 
-## 1. Get Clearstream
+You don’t need a VPN, a graphics card or a subscription.
 
-```sh
-git clone <the repository's URL> clearstream
-cd clearstream/clearstream-nas          # the folder that holds docker-compose.yml
-```
+## 1. Install it
 
-(In the open-source repository, `docker-compose.yml` is at the top: there, skip the second folder.)
-
-## 2. Start it
+In a terminal on that computer, as your normal user and without `sudo`:
 
 ```sh
-docker compose up -d --build
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/Vladimir-0001/clearstream/main/install.sh)"
 ```
 
-That's the only command. It builds the app, makes its folders under `volumes/` with the right owner, and starts it.
-You don't need a `.env` file, `mkdir`, `chown` or a VPN first.
+It looks at your computer, says what it will do, and asks before it changes anything. It installs Docker if that’s
+missing, puts Static in a folder called `clearstream` in your home folder, and starts it. The first start takes a few
+minutes.
 
-To check it worked, run `docker compose ps`:
+It asks two questions:
 
-| Name | What you should see | What it means |
-| --- | --- | --- |
-| `clearstream-app` | `Up … (healthy)` | The app is running. "starting" for the first 20 s is normal. |
-| `clearstream-init-1` | `Exited (0)` | It made the folders, then stopped, as it should. |
-| `clearstream-gluetun` | `Restarting (78)` | **On purpose, until you add a VPN (step 6).** gluetun is the VPN. Without one it refuses to start, so nothing can download outside a VPN. |
+- **Where should films go?** This computer’s own disk, or another drive that is plugged in.
+  [About drives](#keep-films-on-another-drive).
+- **Should your home network be able to open Static?** Say yes for phones and TVs at home. This connection isn’t
+  encrypted, so say no on a rented server or on a network you share with strangers.
 
-If the app isn't healthy, see [If something goes wrong](#if-something-goes-wrong).
+You can run it again at any time. To see every option, run `sh install.sh --help` in the `clearstream` folder. To read
+the script first, [open it here](../install.sh). If you’d rather do each step yourself, see
+[Install it by hand](#install-it-by-hand). [AI-AGENTS.md](../AI-AGENTS.md) has the steps for an AI agent.
+
+## 2. Create your account
+
+The installer ends with a link. Open it and choose a password of at least 12 characters.
+
+The link works once and for one hour, so nobody else can claim your server. If you need another one, run this in the
+`clearstream` folder:
+
+```sh
+sh install.sh --setup-link
+```
+
+The page shows your user name, `admin`. You’ll need it when you sign in on another device.
 
 ## 3. Open it
 
-- **On the server itself:** open <http://localhost:8000>.
-- **From another computer at home:** the app listens only on the server's own address (`127.0.0.1`), for safety.
-  Either:
-  - forward the port over SSH: `ssh -L 8000:localhost:8000 you@your-server`, then open <http://localhost:8000> on
-    your computer; or
-  - open it to your home network: `cp .env.example .env`, set `CLEARSTREAM_BIND=0.0.0.0` in `.env`, run
-    `docker compose up -d`, and open `http://<the server's address>:8000`. It's plain HTTP, so only do this on a home
-    network you trust (docs/SECURITY.md, "TVs and the LAN").
-- **From anywhere, phones and TVs included:** set up Tailscale or a Cloudflare Tunnel later, in Settings → Connectors
-  (docs/CONNECTORS.md).
+On the same computer, open [localhost:8000](http://localhost:8000). If port 8000 was taken, the installer says which one
+it used instead.
 
-## 4. Create your account
+**From your phone and TV at home**, open the address the installer shows for your home network. If you said no to that
+question and want it now, add this line to `.env` in the `clearstream` folder and run `docker compose up -d`:
 
-The first page asks for a **bootstrap token** and a password. The token proves the server is yours, so nobody else
-who reaches the page first can claim it. Print it with:
-
-```sh
-cat volumes/config/clearstream/bootstrap-token
+```
+CLEARSTREAM_BIND=0.0.0.0
 ```
 
-Paste it, choose a password (12 characters or more), and press **Create account**. You're the administrator.
+Then open `http://` followed by the server’s address on your network and `:8000`.
 
-## 5. Follow the setup guide
+**From another computer, without opening your network**, make a private tunnel and then open
+[localhost:8000](http://localhost:8000) there:
 
-A seven-page guide opens by itself. On a new install without a VPN, this is what to expect:
+```sh
+ssh -L 8000:localhost:8000 you@your-server
+```
 
-1. **Welcome:** choose the language films, shows and subtitles start in.
-2. **Your library folders:** "Empty for now" for the downloads folder is fine.
-3. **Where films come from:** the Internet Archive's public-domain films are on. Keep them, or add your own indexer
-   later.
-4. **Downloads and VPN:** "Downloads are off until a VPN is set up". That's expected until step 6. You can still play
-   your own films.
-5. **Watching away from home:** Tailscale and Cloudflare Tunnel. Choose **Only at home** to skip this for now.
-6. **Optional extras:** free keys for nicer pictures and subtitles. Everything works without them.
-7. **Almost ready:** a summary that says downloads are off for now (it reads **Everything's ready** once the VPN is
-   set up), then **Find something to watch**.
+**Away from home**, connect Tailscale or Cloudflare under **Settings → Connectors**. See [Connectors](CONNECTORS.md).
+Don’t forward the port on your router.
 
-Some cards say **"Can't check … without the host helper"**. The **host helper** is a small optional program that runs on
-the server itself, outside Docker. It lets the app's buttons (Connect, Test, Switch, Fix it) start and stop
-containers, because the app is never given control of Docker. Without it, everything still works: those cards just
-can't check or act, and this page tells you the command to run instead. To install it, see
-docs/OPERATIONS.md, "Health page: the host helper".
+## 4. Follow the guide
 
-### Play a film you already have
+A short guide opens after you sign in. You can skip any page. The last button, **Watch a free film**, takes you to Home,
+where a row of free films is waiting. Pick one and press **Play**. Static fetches the whole film first, so a small one such
+as *Big Buck Bunny* (59 MB) starts soonest.
 
-Put a video file in `volumes/downloads/`, which is the downloads folder next to `docker-compose.yml`. Then open
-**Library → Scan library**, and the film appears. Press it, then **Play**.
+[What each page of the guide does](FIRSTRUN.md) · [About the free films](FREE-FILMS.md)
 
-To show a folder you already have (for example a NAS share), set `CLEARSTREAM_MEDIA_DIRS` and mount the folder. Create
-`docker-compose.override.yml` next to `docker-compose.yml`. Compose reads that file by itself.
+## Play a film you already have
+
+- **On the drive you chose during the installation:** nothing to do. Films anywhere on it show up in the library.
+  Static can read them but never change them.
+- **On this computer’s own disk:** copy the file into `volumes/downloads/` in the `clearstream` folder, then choose
+  **Library → Scan library**.
+- **In a folder somewhere else:** connect the folder by hand, as below.
+
+Create `docker-compose.override.yml` beside `docker-compose.yml`:
 
 ```yaml
 services:
   app:
     volumes:
-    - /path/to/your/films:/media/films:ro
+      - /path/to/your/films:/media/films:ro
     environment:
       CLEARSTREAM_MEDIA_DIRS: /media/films
 ```
 
-Then run `docker compose up -d` and **Scan library**.
+Check the path carefully: if it’s mistyped, Docker makes an empty folder there and says nothing. Run
+`docker compose up -d`, then scan the library. `:ro` means Static can read the films but never change them.
 
-## 6. Downloads (optional: needs a VPN)
+If you also keep films on another drive, two things differ. Write the drive’s folder as well, as in
+`CLEARSTREAM_MEDIA_DIRS: /media-drives/NAME,/media/films`, with the name after `STATIC_DRIVE=` in `.env`. Then add
+`:docker-compose.override.yml` to the end of the `COMPOSE_FILE` line in `.env`.
 
-Clearstream only downloads through a VPN. qBittorrent runs inside the VPN container (gluetun), so without a working
-VPN nothing downloads at all. You need an account with a VPN provider: gluetun supports most of them
-(docs/CONNECTORS.md, "Bring your own VPN").
+## Keep films on another drive
 
-1. **Enter your VPN.** Open **Settings → Connectors → VPN for downloads**, choose your provider, fill in what it asks
-   for, and press **Save**.
-2. **Turn it on.**
-   - **With the host helper:** press **Test connection**, then **Switch**. That's all. Switch also adds
-     `COMPOSE_PROFILES=vpn` to `.env` (step 4).
-   - **Without the host helper:** Save keeps your set-up in a waiting folder. Copy it to the live folder, keep
-     downloads on across restarts (step 4), then start the VPN and qBittorrent. If `.env` already has a
-     `COMPOSE_PROFILES=` line, add `,vpn` to that line instead of running the `echo` line:
+This works on Linux. The installer lists the drives you can use, with their names and free space.
 
-     ```sh
-     cp -p volumes/data/secrets/access/vpn-candidate/* volumes/data/secrets/access/vpn/
-     echo COMPOSE_PROFILES=vpn >> .env
-     docker compose up -d --force-recreate gluetun qbittorrent
-     ```
+- Static makes one folder on the drive, called `Static`, and saves its films there. It never formats a drive, and it
+  can only read everything outside that folder.
+- The drive connects by itself every time the computer starts. If it isn’t plugged in, the computer still starts, and
+  Static shows the drive’s films again once it’s back.
+- If your system already connects the drive, Static uses it where it is.
+- If the drive was open on your desktop, it closes in the file manager. Its films stay.
 
-     (If `cp` says "Permission denied", put `sudo` in front of it. The folder belongs to the app's user, `PUID`.)
-3. **Check it.** Run `docker compose ps`. `clearstream-gluetun` and `clearstream-qbittorrent` should both say
-   `(healthy)` within about a minute. If gluetun keeps restarting, `docker compose logs gluetun` says why (usually a
-   wrong key or server).
-4. **Why `COMPOSE_PROFILES=vpn`.** qBittorrent is in Compose's `vpn` profile, so that a plain `docker compose up`
-   works before you have a VPN. With that line in `.env` (Switch writes it; the commands above add it), plain
-   `docker compose up -d` and `docker compose down` include qBittorrent too. Without it, a later `up` that recreates
-   gluetun leaves qBittorrent cut off, and downloads stop. If your `.env` already has a `COMPOSE_PROFILES` line, add
-   `vpn` to it (`COMPOSE_PROFILES=jellyfin,vpn`) instead of a second line.
+| Format | What to know |
+| --- | --- |
+| ext4 | Best for a drive that stays with this computer. |
+| NTFS (Windows) | Works. If it’s pulled out while something is being saved, it may not connect again until Windows has checked it. Installing `ntfs-3g` helps with a drive you unplug often. |
+| exFAT | Works. It can’t store names with characters such as `:` or `?`, so a download with one in its name stops with an error. |
 
-You don't need qBittorrent's password: the first start gives it one and tells the app. (An install from before
-day 32 that already has a qBittorrent keeps its own: put that password in `.env` as `CLEARSTREAM_QBIT_PASSWORD`.
-`docker compose logs init` says so.)
+**A drive isn’t in the list?** Run `sh install.sh --list-drives`. It says why. Drives with a system on them, drives that
+are locked and drives without a name or a format Static knows are left out. If two drives have the same name, or one is
+a copy of the other, unplug one.
 
-Then connect somewhere to find films: see [docs/SOURCES.md](SOURCES.md).
+**To unplug the drive**, run this in the `clearstream` folder, with your drive’s name instead of `NAME`. Then wait a few
+seconds before you pull it out, so nothing is lost:
+
+```sh
+docker compose stop
+sudo umount /srv/static-real/NAME
+```
+
+If that folder doesn’t exist, your system connects the drive itself: eject it there. Plug it in again later, wait a few
+seconds, and `docker compose start` starts Static.
+
+**To use another drive later**, or to move from this computer’s own disk to a drive, isn’t possible yet. Static keeps
+one drive for its films, chosen at the installation.
+
+## Downloads (optional, needs a VPN)
+
+Skip this if you only play your own files and the free films. Downloads run through a VPN and don’t start without one.
+Use them only for things you have the right to download.
+
+1. Open **Settings → Connectors → VPN for downloads**, choose your provider, enter its details and press **Save**.
+2. Copy what you saved into place and start the download programs:
+
+   ```sh
+   cp -p volumes/data/secrets/access/vpn-candidate/* volumes/data/secrets/access/vpn/
+   echo COMPOSE_PROFILES=vpn >> .env
+   docker compose up -d --force-recreate gluetun qbittorrent
+   ```
+
+   If `.env` already has a `COMPOSE_PROFILES` line, add `,vpn` to that line instead. If the copy is denied, put `sudo`
+   in front of `cp`.
+3. After about a minute, `docker compose ps` should show `clearstream-gluetun` and `clearstream-qbittorrent` as
+   healthy. If not, `docker compose logs gluetun` says why.
+4. Choose where films come from under **Settings → Connectors**.
+
+[More about VPN providers](CONNECTORS.md#vpn-for-downloads)
 
 ## If something goes wrong
 
 | What you see | What to do |
 | --- | --- |
-| `clearstream-app` isn't `healthy`, or the page doesn't load | `docker compose logs app` shows why. `docker compose logs init` lists any folder it couldn't fix, with the one `sudo chown …` command that fixes it. |
-| "bind source path does not exist: …/downloads" | Your downloads folder (`DOWNLOADS_ROOT` in `.env`) doesn't exist. Clearstream won't create it, so that a drive that isn't plugged in can't fill your system disk. Create it, or plug the drive in, then run `docker compose up -d` again. |
-| "port is already allocated" | Something else uses port 8000. Set `CLEARSTREAM_PORT=8010` (or any free port) in `.env`, then run `docker compose up -d`. |
-| `clearstream-gluetun` says `Restarting (78)` | Expected until step 6. |
-| I lost the bootstrap token | It's in `volumes/config/clearstream/bootstrap-token` until the first account exists. |
+| The installer stops | It says why and what to do. Run it again afterwards; it goes on where it stopped. |
+| The set-up link doesn’t work | It ends after one hour. Run `sh install.sh --setup-link` in the `clearstream` folder for a new one. |
+| `permission denied` from Docker | Put `sudo` in front of the `docker` command. |
+| `clearstream-app` isn’t healthy | Run `docker compose logs app \| grep -v token`. The last lines usually say why. |
+| `port is already allocated` | Another program uses port 8000 or 8001. To move Static off 8000, add `CLEARSTREAM_PORT=8010` to `.env`; off 8001, add `CLEARSTREAM_LAN_PORT=8011`. Then run `docker compose up -d`. |
+| `bind source path does not exist` | The folder in `DOWNLOADS_ROOT` isn’t there. Create it or correct the path in `.env`. |
+| `clearstream-gluetun` keeps restarting with `(78)` | No VPN is set up. Your films still play. |
+| Another device can’t connect | Static answers only on its own computer until you open it to your home network in [step 3](#3-open-it). |
+| The sign-in page asks for a user name | It’s `admin`, unless you changed it. |
+| The library is empty | Check that the drive is plugged in, or that the files are in the folder you connected. Then choose **Library → Scan library**. |
+
+Still stuck? [Ask a question](https://github.com/Vladimir-0001/clearstream/issues/new?template=question.yml). Leave
+passwords, tokens and VPN keys out of it.
 
 ## Updating
 
-From the same folder: `git pull`, then `docker compose up -d --build`. Your account, library and settings stay in
-`volumes/`. The safer path, which checks the new version and goes back by itself if it fails, is
-`deployment/app-update.sh update` (README, "Updating").
+From the `clearstream` folder:
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+Your account, library and settings stay. Anyone watching is interrupted for a moment while Static restarts.
+
+Updating also turns on the [free films](FREE-FILMS.md). To keep them off, put `CLEARSTREAM_FREE_FILMS=false` in `.env`.
+
+## Backing up
+
+Everything Static knows is in `volumes/`, with your choices in `.env`. Stop Static with `docker compose stop`, copy
+both somewhere private, then run `docker compose up -d`. They hold passwords and keys, so don’t put them in Git or a
+shared folder.
+
+## Uninstalling
+
+In the `clearstream` folder:
+
+```sh
+sh install.sh --uninstall
+```
+
+This stops Static and disconnects its drive. Your account, your settings and every film stay where they are, and Docker
+stays installed. To start Static again, run `sh install.sh`.
 
 ## Starting over
 
-`docker compose --profile vpn down`, then delete the `volumes/` folder except `volumes/downloads/` (your films). The
-next `docker compose up -d --build` starts as new, with a new bootstrap token.
+**This deletes your account, settings and watch history.** Films stay: leave `volumes/downloads/` alone, and nothing on
+another drive is touched.
 
-## How this was checked (day 32)
+1. Run `sh install.sh --uninstall`.
+2. Delete everything in `volumes/` except `volumes/downloads/`. Delete `.env` too if you want to choose a drive again.
+3. Run `sh install.sh`.
 
-- **On a blank test machine** (the Jetson, arm64, 2026-12-04), from a fresh clone of the commit in an empty folder,
-  with memory caps only: `docker compose up -d --build` exited 0 in 7 s (image layers already cached). The app was
-  healthy at the first check, and every folder belonged to 1000:1000, with no other command. Without a VPN, the guide
-  ran to its end, and a file put in `volumes/downloads` played after **Scan library**.
-  - A rerun on what a failed first run leaves (root-owned empty folders) with `PUID=1001` came up healthy, with those
-    folders handed to 1001.
-  - The VPN command in step 6 starts qBittorrent through its profile. With no VPN it stays `Created` behind gluetun's
-    health check, and the app keeps running.
-  - A real qBittorrent 5.1 accepted the password the init step gave it, and printed no temporary password.
-- **Tests:** `tests/test_d32_stranger_compose.py` checks that the default compose names no tailnet host, no owner
-  path and no relay. It also checks that a plain `up` needs no VPN, that qBittorrent stays behind gluetun, and the init
-  step's ownership and password rules. The same patterns all match the day-31 compose.
-- **Not checked:** a real VPN and a real download (no VPN account on the test machine), and Docker Desktop on macOS or
-  Windows.
+## Mac, Windows and NAS
 
-## The first-run setup (for developers)
+| System | What works today |
+| --- | --- |
+| **Linux with systemd**, such as Ubuntu or Debian | Everything in this guide. |
+| **Mac** | Install [Docker Desktop](https://docs.docker.com/get-started/get-docker/) and open it once, then use the same command. There is no choice of drives: films go on the Mac’s own disk, or you [connect a folder by hand](#play-a-film-you-already-have). |
+| **Windows** | Use the same command inside [WSL](https://learn.microsoft.com/windows/wsl/install). There is no choice of drives there either. |
+| **NAS** | Use your NAS’s own Docker app with `docker-compose.yml`, or [install it by hand](#install-it-by-hand). Connect a shared folder with an override file, as [above](#play-a-film-you-already-have). |
 
-How the guide works (its routes, its pages, the review of #394 and its tests) is in [FIRSTRUN.md](FIRSTRUN.md). It
-was this page until day 32.
+We test the installer on Ubuntu. We haven’t tested it on a Mac or in WSL yet.
+
+## Install it by hand
+
+You need **Git**, **Docker Engine 28 or newer** with **Compose 2.24 or newer**, and ports 8000 and 8001 free. Ubuntu’s
+`docker.io` package alone doesn’t include Compose. If Docker answers “permission denied”, put `sudo` in front of the
+commands, or follow [Docker’s steps for running without it](https://docs.docker.com/engine/install/linux-postinstall/).
+
+1. Get Static:
+
+   ```sh
+   git clone https://github.com/Vladimir-0001/clearstream.git
+   cd clearstream
+   ```
+
+2. **On Linux**, run `id -u` and `id -g` as the non-root user who will own the files. If either isn’t 1000, create a
+   file called `.env` in this folder with your own numbers. If a `.env` already exists, add the two lines to it.
+
+   ```
+   PUID=1001
+   PGID=1001
+   ```
+
+3. Start it:
+
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+   Run `docker compose ps` again until `clearstream-app` says **healthy**. You can ignore `clearstream-gluetun` and its
+   `Restarting (78)`: it’s the VPN helper, and it waits until you set up a VPN.
+
+4. Open [localhost:8000](http://localhost:8000). Static asks for a one-time token, so nobody else can claim your server
+   first. As the owner of the files, open `volumes/config/clearstream/bootstrap-token` in a private local editor and
+   paste the token into the page. Keep the token and the first-start logs to yourself. The token stops working once the
+   account exists.

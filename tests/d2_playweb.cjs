@@ -100,7 +100,7 @@ function words() {
   const ctx = vm.createContext({});
   vm.runInContext(`${between('function startCost(', 'async function releaseChoices(')}\n${between('const GET_WAIT', '// A release in a member')}
     ${between('const SOURCE_WORDS', 'function fileQuality(')}
-    Object.assign(this, { getUnavailable: typeof getUnavailable === 'function' ? getUnavailable : () => null, getWait, memberLabel });`, ctx);
+    Object.assign(this, { playCandidates, getUnavailable: typeof getUnavailable === 'function' ? getUnavailable : () => null, getWait, memberLabel });`, ctx);
   return ctx;
 }
 
@@ -150,7 +150,7 @@ function refresher(playerOpen) {
   const sheet = { title: { kind: 'movie', id: 'tt0133093', title: 'The Matrix' }, tracked: new Set(['a'.repeat(40)]), listeners: new Set(),
     avail: { local: [], downloads: [{ hash: 'a'.repeat(40), phase: 'downloading' }] } };
   const ctx = vm.createContext({
-    URLSearchParams, state: { sheet }, toast: (text) => toasts.push(text), refreshStatus() {}, loadFollowStatus() {},
+    URLSearchParams, AbortController, state: { sheet }, toast: (text) => toasts.push(text), refreshStatus() {}, loadFollowStatus() {},
     $: (sel) => (sel === '#player-dialog' ? { open: playerOpen } : { hidden: true }), hevcParam: () => '',
     setTimeout: () => 0, clearTimeout() {}, document: { hidden: false },
     api: async () => ({ local: [library], downloads: [{ hash: 'a'.repeat(40), phase: 'ready' }] }),
@@ -352,4 +352,19 @@ test('F5. the rights question fits its box on a 390 px phone: nothing past its r
   assert.ok(m.dialog <= 358, `the dialog is ${m.dialog} px wide`);
   assert.deepEqual(m.past, [], `past the dialog's right edge: ${JSON.stringify(m.past)}`);
   assert.ok(m.formScroll <= m.formClient && m.dialogScroll <= m.dialogClient, JSON.stringify(m));
+});
+
+
+test('automatic play never takes a manual-only copy, even as a fallback', () => {
+  const { playCandidates, getUnavailable } = words();
+  const data = choices('A');
+  const c = data.choices[0];
+  c.release.manual_only = 'Polish audio';
+  c.alternates = [{ ...release('B'), manual_only: 'Subtitles can’t be turned off' }];
+  assert.equal(playCandidates(data).length, 0);
+  assert.equal(getUnavailable(data).listed, true);
+  const plain = release('C');
+  c.alternates.push(plain);
+  assert.equal(playCandidates(data)[0], plain);
+  assert.equal(playCandidates(data, new Set([plain.title])).length, 0);
 });

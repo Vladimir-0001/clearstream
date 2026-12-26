@@ -318,3 +318,82 @@ test('Shift+Tab from Subtitles skips both Up next actions until the menu closes'
     assert.deepEqual(await b.errors(), []);
   } finally { await b.close(); }
 });
+
+// 12-23 (docs/EPISODES.md "12-23: no Up next over the story"): with no credits found the card covered the last 20 s
+// (or from the server's guess) of a cartoon whose credits roll over colour. #103: since then nothing said what came
+// next, so the card now shows for the last 10 s only (never at the guess, never earlier), and the real end plays the
+// next episode.
+test('#103 no credits found: Up next only in the last 10 s, and the real end plays the next episode', { skip }, async () => {
+  const b = await phone({ width: 1440, height: 900 }, { touch: false, webm: EPISODE,
+    answers: { ...episodes, '/api/media/42/credits': { start: null, duration: 180, guess: 102 } } });
+  try {
+    await b.click('.player-big');
+    await b.waitFor(() => document.querySelector('.player-stage video').currentTime > 0, { what: 'playing' });
+    await b.evaluate(() => {
+      const card = document.querySelector('.player-upnext');
+      window.cardShown = [];
+      window.cardSaid = [];
+      new MutationObserver(() => {
+        if (card.hidden) return;
+        window.cardShown.push(document.querySelector('.player-stage video').currentTime);
+        window.cardSaid.push(document.querySelector('.player-upnext-said')?.textContent);
+      })
+        .observe(card, { attributes: true, attributeFilter: ['hidden'] });
+      document.querySelector('.player-stage video').currentTime = 162; // the last 18 s
+    });
+    await b.waitFor(() => document.querySelector('#player-sub').textContent.includes('E2'), { what: 'the next episode at the real end', timeout: 40000 });
+    const shown = await b.evaluate(() => window.cardShown);
+    assert.ok(shown.length > 0, 'before (c2112332): no card at all before the next episode started');
+    assert.ok(shown.every(t => t >= 170), 'the card came over the story before the last 10 s: ' + JSON.stringify(shown));
+    // The desk's #103 review: a screen reader hears the card once it shows (a status line outside the hidden card).
+    assert.match(String((await b.evaluate(() => window.cardSaid))[0]), /^Up next/, 'before: nothing said the card came');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// #103: the last 10 s card sits where the words do on a phone (it spans the width there). The words step up above it,
+// with the controls shown and hidden, on small iPhones both ways round. (Skip Intro only shows inside the intro.)
+const wordsClear = () => {
+  const card = document.querySelector('.player-upnext'), words = [...document.querySelectorAll('.player-subs span')];
+  const c = card.getBoundingClientRect(), stage = document.querySelector('.player-stage').getBoundingClientRect();
+  const rects = words.map(w => w.getBoundingClientRect()).filter(r => r.height > 0);
+  return { card: !card.hidden && c.height > 0, words: words.map(w => w.textContent).join('|'),
+    clear: rects.length > 0 && rects.every(r => r.bottom <= c.top || r.top >= c.bottom || r.right <= c.left || r.left >= c.right),
+    inside: rects.every(r => r.top >= stage.top && r.bottom <= stage.bottom),
+    rects: rects.map(r => [r.top, r.bottom, r.left, r.right].map(Math.round)), at: [c.top, c.bottom, c.left, c.right].map(Math.round) };
+};
+for (const [width, height] of [[375, 667], [667, 375], [320, 568]]) {
+  test('#103 the last 10 s card leaves the subtitles readable at ' + width + '×' + height, { skip }, async () => {
+    const b = await phone({ width, height }, { webm: EPISODE,
+      answers: { ...episodes, '/api/media/42/credits': { start: null, duration: 180, guess: 102 } } });
+    try {
+      await b.waitFor(playReady, { what: 'stable Play above measured controls' });
+      await tapCentre(b, '.player-big');
+      await b.waitFor(() => !!document.querySelector('button[aria-label="Subtitles: Off"]:not([hidden])')
+        && document.querySelector('.player-stage video').currentTime > 0, { what: 'playing with two tracks' });
+      await b.evaluate(() => { const v = document.querySelector('.player-stage video'); v.pause(); v.currentTime = 171; });
+      await b.waitFor(cardVisible);
+      await tapCentre(b, 'button[aria-label="Subtitles: Off"]');
+      await tapCentre(b, '[aria-label="Subtitles"] [role="menuitemradio"]', 1);
+      await b.waitFor(() => document.querySelector('.player-subs span')?.textContent === 'English' && !document.querySelector('.player-menu:not([hidden])'),
+        { what: 'English words on screen' });
+      await wait(400);
+      const shownControls = await b.evaluate(wordsClear);
+      assert.ok(shownControls.card && shownControls.clear && shownControls.inside, 'controls shown: ' + JSON.stringify(shownControls));
+      // A tap on the picture puts the controls away; the card drops to the bottom, the words must still clear it.
+      const spot = await b.evaluate(() => { const r = document.querySelector('.player-stage video').getBoundingClientRect();
+        return { x: r.x + r.width * 0.2, y: r.y + r.height * 0.3 }; });
+      await tap(b, spot);
+      await b.waitFor(() => document.querySelector('.player-stage').matches('.is-dismissed'), { what: 'controls put away' });
+      await wait(400);
+      const hidden = await b.evaluate(wordsClear);
+      assert.ok(hidden.card && hidden.clear && hidden.inside, 'controls hidden: ' + JSON.stringify(hidden));
+      // And back: a second tap shows them again, the card rises, the words follow.
+      await tap(b, spot);
+      await wait(400);
+      const back = await b.evaluate(wordsClear);
+      assert.ok(back.card && back.clear && back.inside, 'controls back: ' + JSON.stringify(back));
+      assert.deepEqual(await b.errors(), []);
+    } finally { await b.close(); }
+  });
+}

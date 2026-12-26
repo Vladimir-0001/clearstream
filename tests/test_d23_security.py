@@ -222,7 +222,7 @@ def test_pt81_rejoining_doesnt_hold_a_dead_magnet_past_one_wait_from_the_first_j
     gone = time.monotonic() - joined
     assert ("rowan", h) in _expired(state), "held while she re-pastes (pt23 probe D: 3/3 held, rowan 429)"
     assert gone >= 0.9, f"removed {gone:.2f} s after her first join, before one METADATA_WAIT (1.0 s)"
-    # Each claimant's audit write commits separately. Rowan's notice can precede sister's; the guard ends only
+    # Each claimant's audit write commits separately. Member B's notice can precede member S's; the guard ends only
     # after both writes, so wait for that completed state before checking every claimant (CI 3819 / job 4260).
     assert _until(lambda: _waiting(state, "rowan") == 0, 5), "rowan's cap is free"
     assert ("sister", h) in _expired(state), "each claimant told NEVER_FOUND (the day-22 review fix)"
@@ -230,7 +230,7 @@ def test_pt81_rejoining_doesnt_hold_a_dead_magnet_past_one_wait_from_the_first_j
 
 
 def test_pt81_rejoining_waits_for_completed_notifications(pack, fake_qbit, monkeypatch, authed) -> None:  # noqa: F811
-    """Hold sister's audit write after rowan's commits: the rejoining check must await the guard's completion."""
+    """Hold member S's audit write after member B's commits: the rejoining check must await the guard's completion."""
     held, release = Event(), Event()
     record, waiting = torrents.record, _waiting
     observed: list[bool] = []

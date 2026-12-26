@@ -58,7 +58,7 @@ QBIT_WATCHDOG_STATE = HOME / ".local/state/clearstream/qbit-watchdog"  # deploym
 # its first run, 90 s in). Rule boot-heal-failed. CLEARSTREAM_HELPER_BOOT_HEAL, read at each check, moves it (tests:
 # tests/conftest.py points it away from the host's real one).
 BOOT_HEAL_STATE = Path("/run/clearstream-boot-heal/state.json")
-BOOT_HEAL_STATES = ("fine", "healed", "skipped", "failed")
+BOOT_HEAL_STATES = ("fine", "healed", "failed")  # "skipped" says nothing about recovery
 
 # The parts, by the names production uses (docs/OPERATIONS.md). Fixed here: a request can't name a container.
 APP, ENGINE, QBIT, GLUETUN = "clearstream-app", "clearstream-engine", "clearstream-qbittorrent", "clearstream-gluetun"
@@ -82,6 +82,9 @@ PROBE_MIN_BYTES = 256 * 1024  # the static files together under a MB but at leas
 # presence count is 0 (read-only from its database; unset in doors.env: the rule never acts)
 QUIET_SPAN = 900.0  # seconds, the rule's span
 QUIET_KEEP = 2400.0  # seconds of request-count samples kept
+# One-minute timer with 10 s accuracy. Allow jitter, but never bridge a missed minute with two distant failures.
+MIN_CHECK_GAP = 30.0
+MAX_CHECK_GAP = 110.0
 APP_DB = os.environ.get("CLEARSTREAM_HELPER_APP_DB", "")
 # Disk tier 2 (day 31; docs/SELF-HEALING.md "Disk, tier 2"): what "Clean up" may remove, by fixed rules only. The plan
 # is measured afresh at the press: the app's word is never trusted, and nothing outside these rules is ever touched.
@@ -638,11 +641,33 @@ class Store:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def budget(self, name: str) -> dict[str, Any]:
+        """An absent file starts empty. Never overwrite unreadable limits as if no action had run."""
+        try:
+            data = json.loads((self.root / name).read_text())
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid {name}")
+        if name == "limits.json":
+            day = data.get("watchdog_day", {})
+            if not isinstance(day, dict) or any(not isinstance(times, list) for times in day.values()):
+                raise ValueError("invalid watchdog_day")
+        return data
+
+    def _replace(self, name: str, text: str) -> None:
+        # Only unlink the file we created. Repeated ENOSPC failures must not consume the remaining inodes.
+        fd, tmp = tempfile.mkstemp(dir=self.root, prefix=f".{name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(text)
+            os.replace(tmp, self.root / name)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
     def write(self, name: str, data: dict[str, Any]) -> None:
-        # A temp name of this writer's own (re-review nit): the socket and the watchdog are two processes
-        tmp = self.root / f".{name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, self.root / name)
+        self._replace(name, json.dumps(data))
 
     def events(self) -> list[dict[str, Any]]:
         try:
@@ -659,9 +684,7 @@ class Store:
 
     def add_event(self, event: dict[str, Any]) -> None:
         kept = self.events()[-(EVENTS_KEPT - 1):] + [event]
-        tmp = self.root / f".events.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-        tmp.write_text("".join(json.dumps(e) + "\n" for e in kept))
-        os.replace(tmp, self.root / "events.jsonl")
+        self._replace("events.jsonl", "".join(json.dumps(e) + "\n" for e in kept))
 
 
 class Busy(Exception):
@@ -691,7 +714,7 @@ class Limits:
     def refusal(self, action: str, now: float) -> str | None:
         if action in MEASURING or action in WATCH_ONLY:
             return None
-        data = self.store.read("limits.json")
+        data = self.store.budget("limits.json")
         last = float(data.get("last", {}).get(action, 0))
         if now - last < ACTION_COOLDOWN:
             return f"done {int(now - last)} s ago; try again in {int(ACTION_COOLDOWN - (now - last)) + 1} s"
@@ -701,7 +724,7 @@ class Limits:
         return None
 
     def note(self, action: str, now: float, counted: bool = True) -> None:
-        data = self.store.read("limits.json")
+        data = self.store.budget("limits.json")
         data.setdefault("last", {})[action] = now
         if counted and action not in MEASURING and action not in WATCH_ONLY:
             data["restarts"] = [t for t in data.get("restarts", []) if now - float(t) < 3600] + [now]
@@ -890,8 +913,7 @@ class Host:
         return {name: found.get(name, {"status": "unknown", "health": None, "since": None}) for name in CONTAINERS}
 
     def boot_heal(self) -> str | None:
-        """The cold-boot self-heal's last verdict: "fine" | "healed" | "skipped" | "failed"; None while there's none
-        (not installed, not run yet since boot, still running, or unreadable)."""
+        """The cold-boot self-heal's verdict. Skipped, pending and unreadable checks cannot prove recovery."""
         try:
             path = Path(os.environ.get("CLEARSTREAM_HELPER_BOOT_HEAL") or BOOT_HEAL_STATE)
             found = json.loads(_read_small(path, 65536))
@@ -1463,11 +1485,17 @@ class Host:
         """#382 review S3: the tunnel's total request count each minute (``requests.json``, kept QUIET_KEEP s), with
         the probe's own requests counted apart, so ``tunnel_quiet`` can tell that nobody else used it all span."""
         data = self.store.read("requests.json")
-        samples = [s for s in data.get("samples", []) if self.clock() - s[0] <= QUIET_KEEP]
-        probes = int(data.get("probe_requests", 0)) + (len(PROBE_PATHS) if probed else 0)
         total = tunnel_total_requests(self.runner.get(TUNNEL_METRICS))
+        now = self.clock()
+        samples = data.get("samples", [])
+        # A missing counter, gap or counter reset leaves no proof of a quiet interval across it.
+        if total is None or (samples and (not 0 <= now - samples[-1][0] <= MAX_CHECK_GAP or total < samples[-1][1])):
+            samples = []
+        samples = [s for s in samples if 0 <= now - s[0] <= QUIET_KEEP]
+        probes = (int(data.get("probe_requests", 0)) if samples else 0) + (len(PROBE_PATHS) if probed else 0)
         if total is not None:
-            samples.append([self.clock(), total, probes])
+            samples.append([now, total, probes])
+            samples = samples[-(1 + int(QUIET_KEEP / MIN_CHECK_GAP)):]  # bounded even if the timer replays
         self.store.write("requests.json", {"samples": samples, "probe_requests": probes})
 
     def tunnel_quiet(self) -> bool:
@@ -1658,6 +1686,10 @@ class Host:
 
     # ----- day 37 (b): qBittorrent's watchdog in the helper (QBIT_ACTION)
     def qbit_network(self) -> dict[str, Any] | None:
+        sample = self.qbit_sample()
+        return None if sample is None else {"dht": sample["dht"], "conn": sample["conn"]}
+
+    def qbit_sample(self) -> dict[str, Any] | None:
         """qBittorrent's DHT node count and connection status as the app last read them (``qbit-network.json`` beside
         its database, 0600). None: no database named, no file, unreadable, or older than QBIT_NETWORK_FRESH."""
         if not APP_DB:
@@ -1672,7 +1704,7 @@ class Host:
                 or not 0 <= self.clock() - data["at"] <= QBIT_NETWORK_FRESH:
             return None
         dht, conn = data.get("dht"), data.get("conn")
-        return {"dht": dht if isinstance(dht, int) and not isinstance(dht, bool) else None,
+        return {"at": data["at"], "dht": dht if isinstance(dht, int) and not isinstance(dht, bool) else None,
                 "conn": conn if isinstance(conn, str) else None}
 
     def qbit_egress(self) -> bool:
@@ -1903,6 +1935,9 @@ class Helper:
         except Busy:
             self._busy.release()
             return {"ok": False, "error": "busy", "words": "Another fix is still running. Try again in a minute."}
+        except (OSError, ValueError):
+            self._busy.release()
+            return {"ok": False, "error": "cant_tell", "words": "Couldn't check or save the repair limits."}
         except BaseException:
             self._busy.release()
             raise
@@ -2101,14 +2136,11 @@ def _vpn_tunnel_new_s(r: Reading) -> float | None:
 
 
 def _bitmagnet(r: Reading) -> str | None:
-    """Day 39: "running" (both containers) | "down" (either isn't) | "absent" (neither exists: not set up here, or
-    removed on purpose). None while Docker didn't answer for either."""
+    """Both containers running confirms recovery. An uninstalled pair or unanswered inspect cannot."""
     found = r.get("containers")
     db, app = found[BITMAGNET_DB]["status"], found[BITMAGNET]["status"]
-    if "unknown" in (db, app):
+    if "unknown" in (db, app) or db == app == "missing":
         return None
-    if db == app == "missing":
-        return "absent"
     return "running" if db == app == "running" else "down"
 
 
@@ -2136,7 +2168,7 @@ SIGNALS: dict[str, Callable[[Reading, dict[str, Any]], Any]] = {
     # Day 37: new VPN tunnels in the last hour (Host.vpn_tunnel; None while it can't tell)
     "vpn_tunnel_changes_1h": lambda r, c: r.get("vpn_tunnel")["changes_1h"],
     # Day 37 (b): qBittorrent's watchdog (QBIT_ACTION)
-    "qbit_no_network": lambda r, c: _qbit_no_network(r.get("qbit_network")),
+    "qbit_no_network": lambda r, c: _qbit_no_network(r.get("qbit_sample")),
     "qbit_up_s": lambda r, c: None if _running_since(r, QBIT) is None else r.host.clock() - _running_since(r, QBIT),
     "vpn_tunnel_new_s": lambda r, c: _vpn_tunnel_new_s(r),
     "qbit_orphaned": lambda r, c: _qbit_orphaned(r),
@@ -2344,7 +2376,7 @@ def run_rule(host: Host, reading: Reading, rule: dict[str, Any], st: dict[str, A
     if not holds:
         if missing:  # unreadable/stale signal: don't claim recovery, keep alerting state until a real reading clears it
             if st.get("bad"):
-                log(f"{name}: fine again")
+                log(f"{name}: no reading")
             st.update(bad=0, first_bad=None)
             return "ok"
         recovered = bool(st.get("alerting") and rule.get("recovered_alert"))
@@ -2355,8 +2387,28 @@ def run_rule(host: Host, reading: Reading, rule: dict[str, Any], st: dict[str, A
             save()
             host.runner.notify(rule["recovered_title"], rule["recovered_alert"])
         return "ok"
+    if rule["checks"] > 1:
+        # Only an announced, still open alert may retain evidence across missed ticks. Before last_bad
+        # existed, first_bad was the only observation time persisted for that streak. Never infer an open
+        # incident from a previous action: a healthy reading clears alerting but preserves the cooldown.
+        reminder = rule["action"] in WATCH_ONLY and st.get("alerting")
+        previous = st.get("last_bad", st.get("first_bad") if reminder else None)
+        gap = now - previous if previous is not None else None
+        if not st.get("bad") or gap is None or gap < 0 or (gap > MAX_CHECK_GAP and not reminder):
+            # Expire evidence only. Cooldowns, action histories and outstanding alerts survive a clock jump.
+            st.update(bad=0, first_bad=None)
+        elif gap < MIN_CHECK_GAP:
+            return "counting"
+        if any(c["signal"] == "qbit_no_network" for c in rule["when"]):
+            # One app report stays readable for 150 s, long enough to fool three successive checks.
+            sample = reading.get("qbit_sample")
+            if not sample or (st["bad"] and sample["at"] <= st.get("report_at", 0)):
+                return "counting"
+            st["report_at"] = sample["at"]
+        st["last_bad"] = now
+    if not st.get("bad"):
+        st["first_bad"] = now
     st["bad"] = int(st.get("bad") or 0) + 1
-    st["first_bad"] = st.get("first_bad") or now
     log(f"{name}: bad ({st['bad']}/{rule['checks']})")
     if st["bad"] < rule["checks"] or now - st["first_bad"] < rule["span"]:
         return "counting"
@@ -2405,7 +2457,7 @@ def run_rule(host: Host, reading: Reading, rule: dict[str, Any], st: dict[str, A
     # gave_up cleared: a later cap window (still bad) alerts once more (re-review S-C: one alert per cap window)
     st.update(bad=0, first_bad=None, acted=[*acted, now], last=now, gave_up=None,
               **({"acted_day": [*day, now]} if "per_day" in rule else {}),
-              **({"alerting": True} if rule.get("recovered_alert") else {}))
+              **({"alerting": True} if action in WATCH_ONLY else {}))
     if day_log is not None and action in ACTION_PER_DAY:
         day_log[action] = [*(t for t in day_log.get(action, []) if now - float(t) < 86400), now]
     save()
@@ -2515,8 +2567,8 @@ def watchdog(host: Host, rules: list[dict[str, Any]] | None = None, dry: bool = 
             runner = host.runner if isinstance(host.runner, _DryRunner) else _DryRunner(host.runner)
             runner.probe = copy.read("probe.json")
             dry_host = _DryHost(runner, copy, clock=host.clock, monotonic=host.monotonic)
-            state = copy.read("watchdog.json")
-            day_log = copy.read("limits.json").get("watchdog_day") or {}
+            state = copy.budget("watchdog.json")
+            day_log = copy.budget("limits.json").get("watchdog_day") or {}
             now, reading, out = host.clock(), Reading(dry_host), {}
             for rule in rules:
                 try:
@@ -2525,18 +2577,19 @@ def watchdog(host: Host, rules: list[dict[str, Any]] | None = None, dry: bool = 
                 except Exception as exc:  # noqa: BLE001
                     out[rule["name"]] = f"error {type(exc).__name__}"
         return out
-    store, now, reading = host.store, host.clock(), Reading(host)
+    store = host.store
     out = {}
-    if any(rule.get("action") == QBIT_ACTION for rule in rules) and host.helper_can_watch_qbit():
-        host.mark_helper_owns()  # day 37 (b): the one-runner handshake (deployment/qbit-watchdog stands aside)
     with store.lock():
-        state = store.read("watchdog.json")
-        limits = store.read("limits.json")
-        day_log = {k: list(v) for k, v in (limits.get("watchdog_day") or {}).items() if isinstance(v, list)}
+        now, reading = host.clock(), Reading(host)
+        state = store.budget("watchdog.json")
+        limits = store.budget("limits.json")
+        day_log = limits.get("watchdog_day", {})
+        if any(rule.get("action") == QBIT_ACTION for rule in rules) and host.helper_can_watch_qbit():
+            host.mark_helper_owns()  # the one-runner handshake (deployment/qbit-watchdog stands aside)
 
         def save_all() -> None:
             store.write("watchdog.json", state)
-            data = store.read("limits.json")
+            data = store.budget("limits.json")
             data["watchdog_day"] = day_log
             store.write("limits.json", data)
 

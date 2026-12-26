@@ -180,7 +180,7 @@ def test_a_save_both_drives_hold_still_waits_for_its_write(authed: TestClient, h
 def test_a_finished_episode_in_another_accounts_pack_opens_on_the_first_press_with_a_late_file_list(
         slow_files) -> None:  # noqa: F811
     """Before: the file list past QBIT_WAIT_SECONDS sent the check to the stall rule, which shut the folder: 404 on
-    the first press for an episode complete in rowan's pack (promises 2 and 4). It now gets the rest of
+    the first press for an episode complete in member B's pack (promises 2 and 4). It now gets the rest of
     PLAYBACK_QBIT_WAIT when the stall rule would shut it; episode 2, still coming, stays shut."""
     from tests.test_accounts import create, member
 

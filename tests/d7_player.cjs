@@ -201,7 +201,7 @@ test('N1. "Your library stopped preparing the film…" offers no "Download file"
 
 // ---------- D1: diagnostics
 
-// The owner's iPhone (tests/d6_hidden_damage.cjs): Apple's HLS, greedy hls.js on ManagedMediaSource, a remuxed film.
+// An iPhone (tests/d6_hidden_damage.cjs): Apple's HLS, greedy hls.js on ManagedMediaSource, a remuxed film.
 function iphone(options = {}) {
   const feed = { name: 'clearstream-frag:1', stored: 666, position() {}, start() {}, destroy() {}, ranges: () => [] };
   const t = harness.player({ apple: true, position: SPOT, session: vodSession, info: { mode: 'remux', audio: [{ codec: 'aac', channels: 6, default: true }] },
@@ -295,14 +295,25 @@ test('D1. damaged sound skipped past: the report says trigger "sound"; the pictu
   for (const [message, trigger] of [[AUDIO_ERROR, 'sound'], ['PIPELINE_ERROR_DECODE: video decode error', 'decode']]) {
     const t = reporting(harness.player({ info: { mode: 'transcode' }, position: 50, context: { responses: new Map(), HEALTH_URL: '/api/health' } }));
     await t.open(); await t.answer(); await t.plays(8.86);
-    const v = t.video();
-    v.error = { code: 3, message };
-    v.paused = true;
-    v.emit('error');
-    await t.flush();
-    assert.equal(t.start(t.requests[1]), 73.86, 'it was converted already: skip 15 s');
+    const fail = async () => {
+      const v = t.video();
+      v.error = { code: 3, message };
+      v.paused = true;
+      v.emit('error');
+      await t.flush();
+    };
+    await fail();
+    assert.equal(t.start(t.requests[1]), 58.86, 'the same spot again first (#83)');
+    for (const [i, force] of [[2, true], [3, false]]) { // then a fresh re-encode, then the 6 s skip
+      await t.answer();
+      await t.plays(0);
+      await fail();
+      assert.equal(/force=true/.test(t.requests[i].path), force);
+    }
+    assert.equal(t.start(t.requests[3]), 64.86, 'the smallest skip: 6 s');
     await t.answer();
     await t.plays(0);
+    const v = t.video();
     v.currentTime = 5;
     v.emit('timeupdate');
     await t.flush();
@@ -350,24 +361,27 @@ test('S1. /stats with no `audio` (a copy, or older servers) says nothing (guard)
 test('R1. a repair\'s re-encode fails while hidden: the same step loads again, paused; no skip, no report', async () => {
   const t = iphone();
   await t.open(); await t.answer(); await t.plays(SPOT);
-  await t.decodeError(); // visible, no recent leave: real damage, the repair's re-encode (day 4)
-  assert.match(t.requests[1].path, /force=true/);
+  await t.decodeError(); // visible, no recent leave: the same spot again (#83)
+  assert.doesNotMatch(t.requests[1].path, /force=true/);
+  await t.answer();
+  await t.decodeError(); // again at the spot: the repair's re-encode (day 4)
+  assert.match(t.requests[2].path, /force=true/);
   await t.answer();
   await hide(t);
   await t.decodeError(); // the step's own load fails out of sight
-  assert.equal(t.requests.length, 3);
-  assert.match(t.requests[2].path, /force=true/, 'the same step: the re-encode');
-  assert.equal(t.start(t.requests[2]), SPOT, 'from the step\'s own start, not 15 s on');
+  assert.equal(t.requests.length, 4);
+  assert.match(t.requests[3].path, /force=true/, 'the same step: the re-encode');
+  assert.equal(t.start(t.requests[3]), SPOT, 'from the step\'s own start, not 6 s on');
   assert.equal(t.note(), 'Loading this part again…');
   assert.equal(t.events('left_reload')[0]?.reason, 'step decode paused');
   assert.equal(t.events('left_reload')[0].trigger, 'hidden');
   await t.answer();
   assert.equal(t.video().paused, true, 'an iPhone: it waits paused');
   await t.advance(120000);
-  assert.equal(t.requests.length, 3, 'the step timer waits while hidden and while it waits paused');
+  assert.equal(t.requests.length, 4, 'the step timer waits while hidden and while it waits paused');
   await show(t);
   await t.advance(60000);
-  assert.equal(t.requests.length, 3, 'back, still paused: the viewer\'s to play, no next step');
+  assert.equal(t.requests.length, 4, 'back, still paused: the viewer\'s to play, no next step');
   await t.plays(SPOT);
   t.video().currentTime = SPOT + 5;
   t.video().emit('timeupdate');
@@ -379,20 +393,24 @@ test('R1. a repair\'s re-encode fails while hidden: the same step loads again, p
 test('R1. guards: a step failing while visible moves on; a 422 for the step\'s conversion while hidden moves on', async () => {
   const v = iphone();
   await v.open(); await v.answer(); await v.plays(SPOT);
-  await v.decodeError();
+  await v.decodeError(); // the same spot again (#83)
+  await v.answer();
+  await v.decodeError(); // the re-encode
   await v.answer();
   await v.decodeError(); // visible, no turn: that step failing (day 4)
-  assert.equal(v.requests.length, 3);
+  assert.equal(v.requests.length, 4);
   assert.match(v.note(), /Skipping past it…$/);
   // The server refused the step's conversion (422): the NAS's answer, not the device's.
-  const refused = iphone({ session: (r, i) => (i === 2 ? Object.assign(new Error('Couldn’t convert'), { status: 422 }) : vodSession(r, i)) });
+  const refused = iphone({ session: (r, i) => (i === 3 ? Object.assign(new Error('Couldn’t convert'), { status: 422 }) : vodSession(r, i)) });
   await refused.open(); await refused.answer(); await refused.plays(SPOT);
-  await refused.decodeError(); // the re-encode, asked as requests[1]
+  await refused.decodeError(); // the same spot again, requests[1]
+  await refused.answer();
+  await refused.decodeError(); // the re-encode, asked as requests[2]
   await refused.answer();
   await hide(refused);
-  await refused.decodeError(); // hidden: the device's, the same step again (requests[2], refused with 422)
-  assert.equal(refused.requests.length, 3);
+  await refused.decodeError(); // hidden: the device's, the same step again (requests[3], refused with 422)
+  assert.equal(refused.requests.length, 4);
   await refused.answer();
-  assert.equal(refused.requests.length, 4, 'the 422 moves to the next step at once');
+  assert.equal(refused.requests.length, 5, 'the 422 moves to the next step at once');
   assert.match(refused.note(), /Skipping past it…$/);
 });

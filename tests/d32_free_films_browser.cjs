@@ -20,7 +20,7 @@ const FILMS = [
 ];
 const FREE = { title: 'Free to watch now', text: 'Public-domain and openly licensed films from the Internet Archive. Each card says what its licence is.',
   source_url: 'https://archive.org/details/feature_films', films: FILMS };
-const SETUP = { title: 'Watch something free, right now', text: 'Public-domain and openly licensed films from the Internet Archive play straight away, with no download client and no VPN.',
+const SETUP = { title: 'Watch something free, right now', text: 'Public-domain and openly licensed films from the Internet Archive, with no download client and no VPN. Press Play: the film is fetched, then it starts.',
   actions: [{ label: 'Play Big Buck Bunny', href: `#/title/movie/${BBB}` }] };
 const TITLE = { id: BBB, kind: 'movie', title: 'Big Buck Bunny', year: '2008', description: 'A rabbit and three bullies.', poster: null, backdrop: null,
   genres: ['Animation'], cast: [], directors: [], runtime: '10 min' };

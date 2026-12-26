@@ -204,10 +204,10 @@ def _start(net, fake_qbit, speeds: dict[str, tuple[float, int]]) -> tuple[str, d
 
 def test_three_copies_race_from_the_press_and_a_one_peer_burst_loses_to_a_steady_copy(
         net, fake_qbit, monkeypatch) -> None:  # noqa: F811
-    """The owner's concern: "a good burst from one peer, then he drops". The press's own copy (1080p) bursts at
-    8 MB/s from one peer and has its opening first; the 720p copy, from 3 peers at 3 MB/s, has it a moment later and
-    wins. The 1080p copy is kept paused as the reserve with its opening; the 2160p copy, still far from its opening,
-    is removed with its data at once."""
+    """One peer sends a good burst, then drops. The press's own copy (1080p) bursts at 8 MB/s from one peer and has
+    its opening first; the 720p copy, from 3 peers at 3 MB/s, has it a moment later and wins. The 1080p copy is kept
+    paused as the reserve with its opening; the 2160p copy, still far from its opening, is removed with its data at
+    once."""
     clock = install_race_clock(monkeypatch, fake_qbit)
     own, tier = _start(net, fake_qbit, {"1080": (8 * MB, 1), "720": (3 * MB, 3), "2160": (0.2 * MB, 3)})
     assert _until(lambda: len(fake_qbit.added_links) == 3, step=0.02, then=lambda: _ask(net.client, own)), \
@@ -586,3 +586,82 @@ def test_b_never_sees_drives_or_loses_to_a_s_race(net, fake_qbit, monkeypatch) -
     assert fake_qbit.torrents[by_tier["720"]]["state"] == "downloading", "the copy B joined is B's too: left alone"
     assert all(set(d) >= {"hash"} and d["hash"] != own for d in _ask(b, by_tier["720"])["downloads"]), \
         "B never sees A's stand-in row"
+
+
+@pytest.mark.parametrize("case", [
+    "steady", "burst", "tail_slow", "no_bytes", "one_peer", "reset", "missing", "paused", "unknown",
+    "no_opening", "unknown_bitrate", "gap", "stale", "already_steady", "grace",
+])
+def test_ready_partner_after_connect_wait(monkeypatch, case):
+    # Restore the real windows scaled by _quick. The press's own copy is still waiting.
+    monkeypatch.setattr(race, "RATE_WINDOW", 10.0)
+    monkeypatch.setattr(race, "RATE_SPAN", 5.0)
+    monkeypatch.setattr(race, "READY_GRACE", 10.0)
+    r = race.Race("a", "movie", "tt1", "own", woke=100.0, filled=True)
+    r.copies["own"] = race.Copy("own", partner=False)
+    p = r.copies["p"] = race.Copy("p", partner=True, peers=3, bitrate=6e6, ready_at=107.0)
+    p.row = {"stream": {"ready": True}}
+    values = [0] * 5 + [8, 16, 24, 32, 40, 48]
+    if case == "burst":
+        values[5:] = [32, 48, 48, 48, 48, 48]
+    elif case == "tail_slow":
+        values[5:] = [8, 24, 40, 41, 42, 43]
+    elif case == "no_bytes":
+        values = [0] * 11
+    elif case == "one_peer":
+        p.peers = 1
+    elif case == "reset":
+        values[6] = 0
+    elif case == "missing":
+        p.unlisted_since = 109.0
+    elif case == "paused":
+        p.paused = True
+    elif case == "unknown":
+        p.unknown = True
+    elif case == "no_opening":
+        p.row["stream"]["ready"] = False
+    elif case == "unknown_bitrate":
+        p.bitrate = None
+        values = [0] * 5 + [0.6 * i for i in range(1, 7)]
+    elif case == "already_steady":
+        other = r.copies["other"] = race.Copy("other", partner=True, ready_at=109.0, peers=3, bitrate=1e6)
+        other.samples.extend([(100.0, 0), (110.0, 20e6)])
+    elif case == "grace":
+        p.ready_at = 100.0
+        other = r.copies["other"] = race.Copy("other", partner=True, ready_at=109.0, peers=1, bitrate=6e6)
+        other.samples.extend([(100.0, 0), (110.0, 55e6)])
+    p.samples.extend((100.0 + i, n * 1e6) for i, n in enumerate(values) if case != "gap" or i != 8)
+    assert race.judge(r, 110.0, current=set()) != "p"  # an old row is never enough
+    if case == "steady":
+        last = p.samples.pop()
+        assert race.judge(r, 109.0, current={"p"}) is None  # only four seconds since the first positive observation
+        p.samples.append(last)
+        assert race._rate(p, 110.0) == 4.8e6  # unchanged for the lazy wake and post-win monitor
+        assert race.judge(r, 110.0, current={"p"}) == "p"
+    elif case in {"already_steady", "grace"}:
+        assert race.judge(r, 110.0, current={"p"}) == "other"
+    else:
+        assert race.judge(r, 110.5 if case == "stale" else 110.0, current={"p"}) is None
+
+
+def test_observe_checks_current_opening_and_current_transfer_together(monkeypatch):
+    monkeypatch.setattr(race, "RATE_WINDOW", 10.0)
+    monkeypatch.setattr(race, "RATE_SPAN", 5.0)
+    monkeypatch.setattr(race, "READY_GRACE", 10.0)
+    r = race.Race("a", "movie", "tt1", "own", woke=100.0, filled=True)
+    r.copies["own"] = race.Copy("own", partner=False)
+    p = r.copies["p"] = race.Copy("p", partner=True)
+    chosen = []
+    clock = VirtualClock()
+    monkeypatch.setattr(race, "time", clock)
+    monkeypatch.setattr(race, "mine", lambda *args: [r])
+    monkeypatch.setattr(race, "rewrite", lambda *args: None)
+    monkeypatch.setattr(race, "_decide", lambda state, r, winner, now: chosen.append(winner))
+    for i in range(11):
+        clock.monotonic = lambda i=i: 100.0 + i
+        row = {"hash": "p", "phase": "downloading", "stream": {"ready": i >= 8}}
+        raw = {"hash": "p", "num_seeds": 3, "downloaded": 8e6 * max(0, i - 4)}
+        race.observe(None, "a", "movie", "tt1", {"own"}, [row] if i < 10 else [], [raw], {"p": 6e6})
+    assert p.ready_at == 108.0 and not chosen  # a fresh rate alone cannot validate the last opening
+    race.observe(None, "a", "movie", "tt1", {"own"}, [row], [raw], {"p": 6e6})
+    assert chosen == ["p"]

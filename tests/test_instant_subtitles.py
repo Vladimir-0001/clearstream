@@ -1,7 +1,7 @@
 """Instant subtitles (docs/IOS-PLAYBACK.md, "Instant subtitles (2026-11-20)").
 
-The owner's iPhone waited 15-27 s for an English track after pressing Subtitles while the server read the whole
-3.3 GB episode. A request that names the playhead (``at``) now gets the cues around it from a windowed read.
+An iPhone waited 15-27 s for an English track after pressing Subtitles while the server read the whole 3.3 GB episode.
+A request that names the playhead (``at``) now gets the cues around it from a windowed read.
 """
 
 import asyncio
@@ -116,7 +116,7 @@ def test_at_answers_at_once_with_the_cues_around_the_playhead_then_the_whole_tra
 
 
 def test_concurrent_and_nearby_requests_share_one_window_and_one_whole_read(tmp_path, monkeypatch):
-    """The owner's iPhone sent three identical requests; nearby positions are in the same window too."""
+    """An iPhone sent three identical requests; nearby positions are in the same window too."""
     src = tmp_path / "film.mkv"
     src.write_bytes(b"\0" * 1024)
     monkeypatch.setattr(subtitles, "tracks", lambda path: [{"id": "e0"}])

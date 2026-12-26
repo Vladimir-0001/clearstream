@@ -39,9 +39,9 @@ def lock_of(client: TestClient, username: str) -> str | None:
 
 # --- 1. the lock is the device's ------------------------------------------------------------------------------
 def test_a_grown_up_signing_in_after_the_child_signed_out_is_locked_too(authed: TestClient) -> None:
-    """The review's repro: mum remembered, the kid active; the kid signs out (mum asks); dad signs in with his
-    password, and a grown-up opens mum with the PIN. Dad's tile must still ask, and once mum signs out, the child on
-    the sign-in page can't tap into dad."""
+    """The review's repro: member M remembered, the kid active; the kid signs out (member M asks); member D signs in
+    with his password, and a grown-up opens member M with the PIN. Member D's tile must still ask, and once member M
+    signs out, the child on the sign-in page can't tap into member D."""
     device = locked_household(authed)
     login(authed)
     create(authed, "dad")
@@ -53,15 +53,16 @@ def test_a_grown_up_signing_in_after_the_child_signed_out_is_locked_too(authed: 
     device.headers["X-CSRF-Token"] = answer.json()["csrf_token"]
     assert tile(device, "dad")["asks"] is True, "r2: dad's session never learned of the child: asks false"
     assert device.post("/api/auth/switch", json={"username": "dad"}).status_code == 403
-    assert device.post("/api/auth/logout").status_code == 204  # mum signs out; dad stays remembered
+    assert device.post("/api/auth/logout").status_code == 204  # member M signs out; member D stays remembered
     assert tile(device, "dad")["asks"] is True
     assert device.post("/api/auth/switch", json={"username": "dad"}).status_code == 403
     assert device.post("/api/auth/switch", json={"username": "dad", "password": PIN}).status_code == 200
 
 
 def test_the_pin_opens_one_switch_not_the_grown_up_for_good(authed: TestClient) -> None:
-    """Round 4, the review's repro: the kid active and mum remembered; the kid signs out (mum asks); a grown-up opens
-    mum with the PIN, then taps "Someone else…" to hand the tablet back. Mum's tile must ask again."""
+    """Round 4, the review's repro: the kid active and member M remembered; the kid signs out (member M asks); a
+    grown-up opens member M with the PIN, then taps "Someone else…" to hand the tablet back. Member M's tile must ask
+    again."""
     device = locked_household(authed)
     assert device.post("/api/auth/logout").status_code == 204
     assert tile(device, "mum")["asks"] is True
@@ -78,7 +79,7 @@ def test_a_sign_in_beside_a_child_is_marked_at_once(authed: TestClient) -> None:
     device = household(authed, "kid", "mum")
     authed.patch("/api/admin/accounts/kid", json={"ratings": "kids"})
     sign_in(device, "kid")
-    sign_in(device, "mum")  # "Someone else…": mum's new session, beside the kid's
+    sign_in(device, "mum")  # "Someone else…": member M's new session, beside the kid's
     assert lock_of(authed, "mum") == "kid", "r2: the new session was marked only at a later listing"
 
 

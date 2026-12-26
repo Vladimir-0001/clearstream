@@ -162,8 +162,8 @@ class ShellLoad(private val timeoutMs: Long = TIMEOUT_MS) {
 
 /**
  * Android ends a WebView's renderer when memory runs out (the Hisense has 1.8 GB). An app that doesn't handle it is
- * killed with it, the "exits randomly" the owner saw. The shell starts a fresh page instead (it resumes from the
- * server), up to [max] times within [windowMs]; more than that says so rather than looping.
+ * killed with it, which looks like a random exit. The shell starts a fresh page instead (it resumes from the server),
+ * up to [max] times within [windowMs]; more than that says so rather than looping.
  */
 class Revivals(private val max: Int = 3, private val windowMs: Long = 120_000L) {
     private val times = ArrayDeque<Long>()

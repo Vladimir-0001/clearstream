@@ -34,7 +34,7 @@ CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)
 
 @pytest.fixture
 def screens(mkv_client, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F811
-    """The admin's client (its app loop runs every request), the film, and three sign-ins of ``rowan``."""
+    """The admin's client (its app loop runs every request), the film, and three sign-ins of a member."""
     authed, mid = mkv_client
     monkeypatch.setattr(transcode, "WARM_KEEP_SECONDS", 60.0)  # the pairs stay pairs for the whole test
     create(authed)

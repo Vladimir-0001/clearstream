@@ -1,5 +1,5 @@
-// Day 28, the UI pass (clearstream-nas/docs/UI.md "Day 28: the UI pass"; the owner: "I want all the excess text
-// trimmed"). A row on Home is its name and its cards: no card count beside the name ("New in your library 4").
+// Day 28, the UI pass (clearstream-nas/docs/UI.md "Day 28: the UI pass"). A row on Home is its name and its cards: no
+// card count beside the name ("New in your library 4").
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");

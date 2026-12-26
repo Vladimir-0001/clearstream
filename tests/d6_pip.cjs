@@ -71,7 +71,7 @@ function mediaSession(actions = ['play', 'pause', 'seekto', 'seekbackward', 'see
   };
 }
 
-// The owner's iPhone: Apple's HLS available (nativeHls), greedy playback on ManagedMediaSource.
+// An iPhone: Apple's HLS available (nativeHls), greedy playback on ManagedMediaSource.
 function iphoneGreedy(options = {}) {
   const feed = { name: 'clearstream-frag:1', stored: 666, position() {}, start() {}, destroy() { this.destroyed = true; }, ranges: () => [] };
   const t = harness.player({ apple: true, position: SPOT, session: vodSession, info: { mode: 'remux', audio: [{ codec: 'aac', channels: 6, default: true }] },

@@ -404,7 +404,7 @@ object TitleMain {
      * missing one ("S1 E4 isn't in your library yet, so Play starts S2 E1, the next one you have.").
      */
     fun waitingWords(ep: InventoryEpisode, state: String, progress: Double? = null, instead: InventoryEpisode? = null,
-                     playable: Boolean = false): String {
+                     playable: Boolean = false, noVpn: String? = null): String {
         val name = "S${ep.season} E${ep.episode}"
         val pct = progress?.takeIf { it > 0 && it < 1 }?.let { " (${(it * 100).toInt()} %)" }.orEmpty()
         return when (state) {
@@ -414,7 +414,7 @@ object TitleMain {
             "upcoming" -> "$name hasn't aired yet" + (ep.released.takeIf { it.isNotBlank() }?.let { " (${it.take(10)})" } ?: "") + "."
             else -> if (instead != null) "$name isn't in your library yet, so Play starts S${instead.season} E${instead.episode}, the next one you have."
                 // D15-7 (day 16): how to get it, as the TV page says (this app can be the phone, so: the web app's Get & play).
-                else "$name isn't in your library yet. Get it with Get & play in Static on the web."
+                else "$name isn't in your library yet. " + (noVpn ?: "Get it with Get & play in Static on the web.")
         }
     }
 
@@ -523,7 +523,7 @@ object TitleMain {
             val pct = said?.progress?.takeIf { it > 0 && it < 1 }?.let { " · ${(it * 100).toInt()} %" }.orEmpty()
             val how = if (state == "downloading") "downloading$pct" else "not downloaded"
             return Main("Next: S${waiting.season} E${waiting.episode} · $how", null, waiting, false,
-                next = waitingWords(waiting, state, said?.progress, null), waits = true)
+                next = waitingWords(waiting, state, said?.progress, null, noVpn = said?.noVpn), waits = true)
         }
         // Day 18 (docs/PLAY-NOW.md "Day 18: apps", item 2; the web's U17-10): the episode after the one watched to the end
         // hasn't aired. The big button said "Start over S1 E1" (day 14), so one stray OK restarted the show. It now says
@@ -563,7 +563,7 @@ object TitleMain {
         // Day 17 apps 2: a resume drops the list's words (they speak of what the button doesn't play), but the 0:00 next
         // episode still downloading keeps its own: "S2 E4 is still downloading … You can watch what has downloaded so far."
         return Main(label, file, episode, resumes,
-            next = (waiting ?: streams)?.takeIf { resume == null }?.let { waitingWords(it, state, said?.progress, instead, playable = streams != null) }
+            next = (waiting ?: streams)?.takeIf { resume == null }?.let { waitingWords(it, state, said?.progress, instead, playable = streams != null, noVpn = said?.noVpn) }
                 ?: upNextWords(upNext.takeIf { resume != null && !resumes }, episode, said))
     }
 

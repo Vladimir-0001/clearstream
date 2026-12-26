@@ -202,6 +202,14 @@ def downloads_known(state: Any) -> str:
     return str(kept[1]) if kept else "ok"
 
 
+async def never_set_up(state: Any) -> bool:
+    """No VPN now and none before, so nothing here can be fetched and Get & play isn't offered (docs/NEWCOMER-TEST.md,
+    finding 3). The reading alone isn't enough: the helper's card says "unconfigured" (so "vpn") while gluetun is being
+    recreated, and an install that has a VPN must not lose its buttons for that moment. The database is asked only then,
+    in a worker thread."""
+    return downloads_known(state) == "vpn" and not await asyncio.to_thread(ever_seen, state)
+
+
 def downloads_soon(state: Any) -> str:
     """The last reading without waiting ("ok" until one is in); a stale one is read again in the background."""
     kept = getattr(state, "_grab_downloads", None)
@@ -210,6 +218,12 @@ def downloads_soon(state: Any) -> str:
         state._grab_reading = asyncio.ensure_future(downloads(state))
         state._grab_reading.add_done_callback(lambda t: t.cancelled() or t.exception())
     return str(kept[1]) if kept else "ok"
+
+
+async def cannot_fetch(state: Any) -> bool:
+    """Whether answers say so (``no_vpn``): a VPN was never set up here. Asked again in the background each time, so
+    the buttons come back soon after a VPN does. The demo fetches nothing and has its own words."""
+    return not state.settings.demo and await never_set_up(state) and downloads_soon(state) == "vpn"
 
 
 async def refused(state: Any) -> str:

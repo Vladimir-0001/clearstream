@@ -1,9 +1,9 @@
 'use strict';
-// Day 17: player 2 (docs/IOS-PLAYBACK.md "Day 17: player 2"), the owner's standing P0 ("a jump or a skip or a jitter
-// that doesn't feel polished"). The real openPlayer in the shared harness (tests/player_harness.js) on the virtual clock.
-// The iPhone app's greedy feed is modelled here (`greedyLink`): the feed downloads each fragment over the link (its
-// onBytes: headers, bytes as they come, the end), and hls.js gets it from the feed at once (FRAG_LOADING and FRAG_LOADED
-// with no time on the wire), as the sandbox showed.
+// Day 17: player 2 (docs/IOS-PLAYBACK.md "Day 17: player 2"), the standing P0: no jump, skip or jitter. The real
+// openPlayer in the shared harness (tests/player_harness.js) on the virtual clock. The iPhone app's greedy feed is
+// modelled here (`greedyLink`): the feed downloads each fragment over the link (its onBytes: headers, bytes as they
+// come, the end), and hls.js gets it from the feed at once (FRAG_LOADING and FRAG_LOADED with no time on the wire),
+// as the sandbox showed.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d17_player2.cjs
 // G1  U17-2: the iPhone app on a 350 kbit/s link (greedy feed, native VOD): the slow words, the hold ("Building up…"),
 //     the spinner (is-loading, never is-paused) and fewer stops; before: a silent 6 s stop every 6 s

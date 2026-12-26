@@ -53,7 +53,8 @@ class Day23GetPlayApiTest {
         api.availability("movie", "tt2")
         assertEquals("/api/entertainment/availability/movie/tt2?", server.takeRequest().path)
         assertEquals("v2", api.availability("movie", "tt2", linkedSetOf("a".repeat(40)), 1.1, "v1").version)
-        assertEquals("/api/entertainment/availability/movie/tt2?hashes=${"a".repeat(40)}&wait=1.1&since=v1", server.takeRequest().path)
+        // Owner bug, 25 December: a press's wait without `plan=true` armed no race, so a dead copy was never replaced.
+        assertEquals("/api/entertainment/availability/movie/tt2?hashes=${"a".repeat(40)}&wait=1.1&since=v1&plan=true", server.takeRequest().path)
     }
 
     @Test fun readyAheadAttestsTooWhenTurnedOn() = runBlocking {
@@ -62,5 +63,15 @@ class Day23GetPlayApiTest {
         val put = server.takeRequest()
         assertEquals("PUT", put.method)
         assertEquals("""{"enabled":true,"attest_rights":true}""", put.body.readUtf8())
+    }
+
+    @Test fun theLookupReadsTheServersOrderAndWhatOnlyTheChooserOffers() = runBlocking {
+        // The client's own decoder: play_rank as a number, null, or (an older server) absent; manual_only alike (#760).
+        server.enqueue(json("""{"choices":[{"tier":"1080p","recommended":true,"release":{"title":"a","torrent_url":"x","play_rank":0,
+            "manual_only":null},"alternates":[{"title":"b","torrent_url":"x","play_rank":null,"manual_only":"Polish audio"},
+            {"title":"c","torrent_url":"x"}]}],"sources":1,"complete":true}"""))
+        val c = api.releases("movie", "tt1", null, null, 0.0).choices.single()
+        assertEquals(listOf(0, null, null), (listOf(c.release) + c.alternates).map { it.playRank })
+        assertEquals(listOf(null, "Polish audio", null), (listOf(c.release) + c.alternates).map { it.manualOnly })
     }
 }

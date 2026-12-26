@@ -63,7 +63,8 @@ async def test_pt37_one_account_can_t_keep_every_slot_by_mixing_kinds(anyio_back
                                                                       nvenc) -> None:  # noqa: F811
     phone, tablet = _pentest(tmp_path)
     assert transcode._encodes_by_account()["mallory"] == 4, "before: 2 (only her event re-encodes)"
-    # Ellis's TV needs a re-encode (HEVC it can't play): one of mallory's lows goes, not a film of hers that needs it.
+    # Member M's TV needs a re-encode (HEVC it can't play): one of mallory's lows goes, not a film of hers that needs
+    # it.
     gone = transcode._room_check("ellis", "tv", encode=True)  # before: TranscodeBusy (503 "NAS is busy")
     assert gone in ({phone.id}, {tablet.id})
     await transcode._make_room(encode=True, account="ellis", signin="tv")
@@ -77,7 +78,7 @@ async def test_pt37_one_account_can_t_keep_every_slot_by_mixing_kinds(anyio_back
     refused = transcode.low_refused(COPY, account="mallory", signin=lost.owner, event=False)
     assert refused == transcode.LOW_BUSY
     assert transcode.screen_reason(refused, lost.owner, 7) == transcode.LOW_PARKED
-    # Dad's TV takes her other low the same way; then she is at her share and keeps both re-encodes.
+    # Member D's TV takes her other low the same way; then she is at her share and keeps both re-encodes.
     await transcode._make_room(encode=True, account="dad", signin="tv")
     assert not ({phone.id, tablet.id} & set(vod._sessions))
     _held("dad", "tv")
@@ -131,8 +132,8 @@ def test_one_account_alone_still_gets_every_slot(tmp_path: Path, nvenc) -> None:
 def test_a_low_of_an_account_within_its_share_is_kept(tmp_path: Path, nvenc) -> None:  # noqa: F811
     phone = _low(tmp_path, "mallory", "phone")
     _held("mallory", "tv"), _held("dad", "tv"), _held("dad", "laptop")
-    # mallory 2 and dad 2: nobody over the share, everyone watching. Not stopped for the share; day 19 (PT-64,
-    # tests/test_d19_server2.py): still stepped down to the copy for ellis's required re-encode, never for a low.
+    # mallory 2 and member D 2: nobody over the share, everyone watching. Not stopped for the share; day 19 (PT-64,
+    # tests/test_d19_server2.py): still stepped down to the copy for member M's required re-encode, never for a low.
     assert transcode._room_victim(encode=True, account="ellis", signin="tv") == (phone, transcode.LOW_STEP)
     with pytest.raises(transcode.TranscodeBusy):
         transcode._room_check("ellis", "tv", encode=True, optional=True)

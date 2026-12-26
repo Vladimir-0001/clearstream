@@ -86,7 +86,7 @@ async def test_a_phone_and_a_tv_of_one_account_both_convert_and_another_member_s
     assert set(transcode._hls) == {tv.id, other.id}, "the idle one of rowan's two went, not the one playing"
     assert transcode.stopped_headers(phone.id) == {"X-Clearstream-Stopped": "share"}
     assert other.replaced == [], "marlo's screen stopped nothing of its own account"
-    # rowan's phone asks again: the true reason, not "busy" (and not a war: marlo is within its share)
+    # member B's phone asks again: the true reason, not "busy" (and not a war: marlo is within its share)
     with pytest.raises(transcode.AccountLimit) as refused:
         await _convert(tmp_path, "rowan", "phone")
     assert str(refused.value) == ("Your library converts 2 films at once, and another account needed one, so the film "
@@ -113,7 +113,7 @@ async def test_a_member_within_its_share_keeps_it_and_the_other_waits(tmp_path, 
     marlo = await _convert(tmp_path, "marlo", "tv")
     with pytest.raises(transcode.TranscodeBusy, match="busy converting other films"):  # 503, as before: not 409
         await _convert(tmp_path, "admin", "phone")
-    with pytest.raises(transcode.TranscodeBusy):  # nor may marlo take rowan's one for a second screen
+    with pytest.raises(transcode.TranscodeBusy):  # nor may marlo take member B's one for a second screen
         await _convert(tmp_path, "marlo", "phone")
     assert set(transcode._hls) == {rowan.id, marlo.id} and not transcode._stopped
 

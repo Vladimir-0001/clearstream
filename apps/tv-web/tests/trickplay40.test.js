@@ -1,7 +1,7 @@
-// Day 40 (the owner: "why no keyframes on 10foot"): the seek bubble shows the frame it aims at, from the server's scrub
-// thumbnails (clearstream-nas/docs/TRICKPLAY.md). The whole app runs through tests/tv_harness.js: the player is opened,
-// plays, ▶ is pressed, and the bubble the viewer sees is read back (its picture's sheet, size and offset), with
-// every console.error / console.warn the app writes caught and required to be none.
+// Day 40: the seek bubble shows the frame it aims at, from the server's scrub thumbnails
+// (clearstream-nas/docs/TRICKPLAY.md). The whole app runs through tests/tv_harness.js: the player is opened, plays, ▶
+// is pressed, and the bubble the viewer sees is read back (its picture's sheet, size and offset), with every
+// console.error / console.warn the app writes caught and required to be none.
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");

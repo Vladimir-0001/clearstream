@@ -215,6 +215,12 @@ def test_egress_check_fails_so_no_restart(tmp_path: Path) -> None:
     runner.egress = (1, "")
     clock = Clock(_at("2026-11-21 00:00"))
     runner.clock = clock
+    # The previous replay stopped at 23:30. Rebuild the streak after the timer gap before testing failed egress.
+    for _ in range(2):
+        runner.write_network()
+        out = helper.watchdog(_host(tmp_path, runner, clock), QBIT_RULES)
+        assert out["downloads-no-network"] == "counting" and runner.restarts() == []
+        clock.tick(60)
     runner.write_network()
     out = helper.watchdog(_host(tmp_path, runner, clock), QBIT_RULES)
     assert out["downloads-no-network"] == "waiting:qbit_egress" and runner.restarts() == []

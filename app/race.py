@@ -1,4 +1,4 @@
-"""Day 27, the race team (docs/GET-AND-PLAY.md "Day 27: racing copies from the press"; the owner's design).
+"""Day 27, the race team (docs/GET-AND-PLAY.md "Day 27: racing copies from the press").
 
 A Get & play press used to fetch one copy and start another only after 45 s (the page's swap rule). Production's
 real presses (getplay-d27/REPORT.md) lost 19-97 s on every swap. Now the SERVER races copies from the press:
@@ -43,16 +43,17 @@ import re
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from app import diskguard, engine, legalhold
+from app import diskguard, engine, legalhold, saves
 from app.qbit import QbitError
 from app.releases import GIANT_PIECE_BYTES, TIER_ORDER, estimated_piece_bytes, learned_piece_bytes
 
 log = logging.getLogger(__name__)
 
-RACE_COPIES = 3  # copies one press races, its own add included (the owner's "top 3")
+RACE_COPIES = 3  # copies one press races, its own add included
 RACE_MIN_SEEDERS = 5  # partners with this many sharing come first; fewer only when the lookup has no more
 TIER_GAP = 1  # a partner at most this many tiers (TIER_ORDER) from the press's own copy
 RACE_TIERS = TIER_ORDER[:4]  # 2160, 1080, 720, sd: cams never race; "unknown" only as below
@@ -647,6 +648,28 @@ def sustainable(c: Copy, now: float) -> bool:
     return c.peers >= SUSTAIN_PEERS and rate is not None and rate >= (c.bitrate or FALLBACK_RATE)
 
 
+def _steady_after_connect(c: Copy, now: float) -> bool:
+    """A second chance only while judge would wait. Ignore the initial burst too."""
+    if (not c.partner or c.peers < SUSTAIN_PEERS or not c.bitrate or c.bitrate <= 0
+            or c.unlisted_since is not None or c.paused or not ((c.row or {}).get("stream") or {}).get("ready")):
+        return False
+    recent = [s for s in c.samples if now - s[0] <= RATE_WINDOW]
+    if not recent or recent[0][1] != 0 or now - recent[-1][0] > 0.2:
+        return False
+    first = next((i for i, (_, total) in enumerate(recent) if total > 0), None)
+    if first is None:
+        return False
+    active = recent[first:]  # exclude connection time and all bytes at the first positive observation
+    end, total = active[-1]
+    if end - active[0][0] < RATE_SPAN or total <= active[-2][1]:
+        return False
+    if any(b < a or t2 - t1 > RATE_SPAN / 4 for (t1, a), (t2, b) in pairwise(active)):
+        return False
+    # A burst and a trickle can clear the average. Demand the bitrate over the closing half as well.
+    middle = next(s for s in reversed(active) if s[0] <= end - RATE_SPAN / 2)
+    return all(total - got >= c.bitrate * (end - at) for at, got in (active[0], middle))
+
+
 def _good_enough(race: Race, c: Copy) -> bool:
     """A known tier always; an unknown one once probed at the press's copy's tier or better."""
     if not c.unknown:
@@ -655,13 +678,14 @@ def _good_enough(race: Race, c: Copy) -> bool:
     return c.probed in RACE_TIERS and RACE_TIERS.index(c.probed) <= RACE_TIERS.index(tier)
 
 
-def judge(race: Race, now: float) -> str | None:
+def judge(race: Race, now: float, *, current: set[str] | None = None) -> str | None:
     """The winner, once there is one:
     - the press's own copy at once when its opening is ready before any partner's and it has SUSTAIN_PEERS peers
       (round 2, the lead: a fast press pays nothing for the race; the post-win watch still guards it);
     - else the first ready copy that looks sustainable;
     - else, READY_GRACE after the first ready one (or as soon as every copy is ready and its rate is known: no other
       can still come), the fastest one.
+    Only while otherwise waiting, check for a currently listed partner with sustained post-connect data.
     A copy of unknown quality counts only once its probe shows at least the press's copy's tier.
 
     Round 3: before any partner (the lazy race not woken), the press's own copy wins the moment its opening is in."""
@@ -688,6 +712,10 @@ def judge(race: Race, now: float) -> str | None:
     judged = all(_rate(c, now) is not None for c in ready)
     if now - first >= READY_GRACE or (race.filled and len(ready) == len(live) and judged):
         return max(ready, key=lambda c: _rate(c, now) or 0).digest
+    if current:
+        for c in ready:
+            if c.digest in current and _steady_after_connect(c, now):
+                return c.digest
     return None
 
 
@@ -705,7 +733,8 @@ def _decide(state: Any, race: Race, winner: str, now: float) -> None:
     log.info("race decided", extra={"hash": race.handle, "winner_is_own": winner == race.handle,
                                     "copies": len(race.copies), "reserve": race.reserve is not None,
                                     "after_s": round(now - race.started, 1),
-                                    "steady": sustainable(race.copies[winner], now)})
+                                    "steady": sustainable(race.copies[winner], now),
+                                    "post_connect_steady": _steady_after_connect(race.copies[winner], now)})
     if winner != race.handle:
         from app import watch
 
@@ -773,7 +802,7 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
                                               "after_s": round(now - race.pressed_at, 1)})
                 _spawn(_start(state, race, race.chosen))
         if race.winner is None and race.orphaned is None and race.copies:
-            winner = judge(race, now)
+            winner = judge(race, now, current=raws.keys() & rows.keys())
             if winner is not None:
                 _decide(state, race, winner, now)
         rewrite(race, asked, downloads)
@@ -929,10 +958,12 @@ def _carry(state: Any, account: str, old: Any, new: Any) -> bool:
                            (account, old)).fetchone()
         if not row or not row[0]:
             return False
-        conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) VALUES(?,?,?,?,?) "
-                     "ON CONFLICT(username, media_id) DO UPDATE SET position=excluded.position, "
-                     "duration=excluded.duration, updated_at=excluded.updated_at, hidden=0",
-                     (account, new, row[0], row[1], time.time()))
+        # bugfinder #40 R2: with the clock offset of its stamp (``saves.clock_offset``), as a save writes it
+        conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at, clock_offset) "
+                     "VALUES(?,?,?,?,?,?) ON CONFLICT(username, media_id) DO UPDATE SET position=excluded.position, "
+                     "duration=excluded.duration, updated_at=excluded.updated_at, "
+                     "clock_offset=excluded.clock_offset, hidden=0",
+                     (account, new, row[0], row[1], time.time(), saves.clock_offset()))
     return True
 
 

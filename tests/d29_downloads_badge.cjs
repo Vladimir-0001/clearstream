@@ -1,11 +1,10 @@
 'use strict';
 // Day 29 P0: the header's Downloads badge on every page (docs/DOWNLOADS.md "Day 29: the badge on every page"). Run:
 //   LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_downloads_badge.cjs
-// The owner: "download counters on the downloads page button thing only populate when that page is active and then
-// persists after page is left and only updates when the page is reopened". The badge was written by the Downloads
-// list's 3 s poll alone. The status every page already asks (refreshStatus) now carries `downloading`, the viewer's own
-// count: the badge shows it from the first load, goes down when downloads finish, and is asked again 30 s apart (not
-// 2 min) only while something is under way, never while the tab is hidden.
+// The number on the Downloads button changed only while that page was open. The badge was written by the Downloads
+// list's 3 s poll alone. The status every page already asks (refreshStatus) now carries `downloading`, the viewer's
+// own count: the badge shows it from the first load, goes down when downloads finish, and is asked again 30 s apart
+// (not 2 min) only while something is under way, never while the tab is hidden.
 // D29B_APP: another app.js to run these against (the code before this change, to see them fail there).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -31,7 +30,7 @@ function page(answer) {
     '#account-menu': { addEventListener() {} } };
   const document = { hidden: false, body: { dataset: { auth: 'in' } } };
   const ctx = vm.createContext({
-    Date, document, $: (sel) => els[sel], api: async () => { asks++; return answer(); },
+    Date, document, state: {}, $: (sel) => els[sel], api: async () => { asks++; return answer(); },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
   });

@@ -247,21 +247,33 @@ test('H4. a picture frozen over data it has while the clock runs: damage at the 
 // ---------- H5: the spot is the fragment that failed (U5-3)
 
 test('H5. hls.js buffered ahead to the damage at 0:58 while the film plays at 0:30: the note, the skip and the report say 0:58', async () => {
-  // Two resolved append errors for seg 29 (58–60 s): repaired at once; the re-encode starts where the film is.
+  // Two resolved append errors for seg 29 (58–60 s): repaired at once, first by the same stretch again (#83), then a
+  // re-encode; both start where the film is. hls.js names a fragment on its load's own timeline (0:58 is 28 on the
+  // reload from 0:30).
   let t = both();
   await t.open();
   await t.answer();
   await t.plays(0);
   await t.run(30);
-  const appendError = () => t.client().raise({ fatal: false, type: 'mediaError', details: 'bufferAppendError',
-    errorAction: { resolved: true }, frag: { start: 58, duration: 2 } });
+  const appendError = (start = 58) => t.client().raise({ fatal: false, type: 'mediaError', details: 'bufferAppendError',
+    errorAction: { resolved: true }, frag: { start, duration: 2 } });
   appendError();
   await t.flush();
   appendError();
   await t.flush();
   assert.equal(t.requests.length, 2);
-  assert.match(t.requests[1].path, /force=true/);
-  assert.equal(t.start(t.requests[1]), 30, 'the re-encode starts at the playhead: nothing healthy is left out');
+  assert.doesNotMatch(t.requests[1].path, /force=true/);
+  assert.equal(t.start(t.requests[1]), 30, 'loaded again at the playhead: nothing healthy is left out');
+  assert.equal(t.note(), 'Loading this part again…');
+  await t.answer();
+  await t.plays(0);
+  appendError(28);
+  await t.flush();
+  appendError(28);
+  await t.flush();
+  assert.equal(t.requests.length, 3);
+  assert.match(t.requests[2].path, /force=true/, '0:58 failed again: the re-encode');
+  assert.equal(t.start(t.requests[2]), 30, 'the re-encode starts at the playhead');
   assert.equal(t.note(), 'This copy is damaged at 0:58. Re-encoding it to play past the damage…');
 
   // One re-attach left paused (dmg2: the note came 3 s after it): the same spot.
@@ -275,19 +287,34 @@ test('H5. hls.js buffered ahead to the damage at 0:58 while the film plays at 0:
   t.video().paused = true; // hls.js re-attached the element, which sits paused
   await t.advance(4000);
   assert.equal(t.requests.length, 2);
-  assert.equal(t.note(), 'This copy is damaged at 0:58. Re-encoding it to play past the damage…');
+  assert.equal(t.start(t.requests[1]), 30);
+  assert.equal(t.note(), 'Loading this part again…');
 
-  // A converted film skips at once: from the failed fragment, and the report names it.
+  // A converted film: again, a fresh re-encode, then the skip from the failed fragment, and the report names it.
   t = both({ info: { mode: 'transcode' } });
   await t.open();
   await t.answer();
   await t.plays(0);
   await t.run(30);
-  t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start: 58, duration: 2 } });
-  t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start: 58, duration: 2 } });
+  const fatal = (start) => {
+    t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start, duration: 2 } });
+    t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start, duration: 2 } });
+  };
+  fatal(58);
   await t.flush();
   assert.equal(t.requests.length, 2);
-  assert.equal(t.start(t.requests[1]), 73, '15 s past 0:58 (fb5f97f: 0:45, still before the damage)');
+  assert.equal(t.start(t.requests[1]), 30, 'again from the playhead');
+  await t.answer();
+  await t.plays(0);
+  fatal(28);
+  await t.flush();
+  assert.match(t.requests[2].path, /force=true/);
+  await t.answer();
+  await t.plays(0);
+  fatal(28);
+  await t.flush();
+  assert.equal(t.requests.length, 4);
+  assert.equal(t.start(t.requests[3]), 64, '6 s past 0:58 (fb5f97f: 0:45, still before the damage)');
   assert.equal(t.note(), 'This copy is damaged at 0:58. Skipping past it…');
   await t.answer();
   await t.plays(0);
@@ -303,7 +330,13 @@ test('H5. with no fragment known (the element\'s decode error), the spot is the 
   await t.plays(0);
   await t.run(30);
   await t.decodeError();
-  assert.equal(t.start(t.requests[1]), 45);
+  assert.equal(t.start(t.requests[1]), 30, 'again at the playhead (#83)');
+  await t.answer();
+  await t.decodeError();
+  assert.equal(t.start(t.requests[2]), 30, 'the re-encode at the playhead');
+  await t.answer();
+  await t.decodeError();
+  assert.equal(t.start(t.requests[3]), 36);
   assert.equal(t.note(), 'This copy is damaged at 0:30. Skipping past it…');
 });
 
@@ -336,9 +369,12 @@ test('H6. no damage report within 5 s of where the viewer asked the film to star
   await t.answer();
   await t.plays(0);
   await t.run(30);
-  t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start: 900, duration: 2 } });
-  t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start: 900, duration: 2 } });
-  await t.flush();
+  for (let step = 0; step < 3; step++) { // again, the re-encode, then the skip (#83)
+    if (step) { await t.answer(); await t.plays(0); }
+    t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start: 900, duration: 2 } });
+    t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError', frag: { start: 900, duration: 2 } });
+    await t.flush();
+  }
   assert.equal(t.note(), 'This copy is damaged at 0:30. Skipping past it…');
   await t.answer();
   await t.plays(0);

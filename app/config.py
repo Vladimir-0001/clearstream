@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
@@ -35,11 +36,20 @@ class Settings(BaseSettings):
     saves_journal_dir: Path | None = None
     # Additional read-only media roots to index (comma separated in env).
     media_dirs: Annotated[list[Path], NoDecode] = Field(default_factory=list)
+    # Choosing the drive for films on the set-up page (app/routers/drives.py, docs/SECURITY.md "The drive helper"):
+    # the folder chosen drives appear under and the helper's socket, both from docker-compose.picker.yml.
+    # ``films_drive`` is the drive that was chosen (``with_films_drive`` below), a library root of its own.
+    drives_dir: Path | None = None
+    drive_helper: Path | None = None
+    films_drive: Path | None = None
     # Day 32 (docs/FREE-FILMS.md): public-domain and open-licence films that play straight from the Internet Archive
     # over HTTPS, so a fresh install with no library and no VPN has something to watch. Off by default (production
     # runs with the public-domain source off); Compose turns it on. They are fetched into ``free_dir`` (default
     # DATA_DIR/free-films), a library root of their own: the downloads folder is mounted read-only in the app.
     free_films: bool = False
+    # A new install prints its set-up link to the container's log, for NAS app screens (docs/SECURITY.md "Day 31: the
+    # set-up link in the log"). install.sh turns it off: its own link is shown in the terminal and ends after an hour.
+    setup_link_in_log: bool = True
     # Legal hold (docs/SECURITY.md "Legal hold mode", app/legalhold.py): on, the app deletes no log or record on a
     # timer. app/legalhold.active() reads the same variable on each call (code without the settings at hand); this
     # field documents it and keeps the two parsings equal (tests/test_legal_hold.py).
@@ -172,6 +182,16 @@ class Settings(BaseSettings):
     # The library probe-ahead (app/warmup.py: probes, keyframe indexes, credits). Beta: false, it would read the NAS
     # drive while the family streams, for a copy that is replaced every night.
     warmup_enabled: bool = True
+    skip_intro: bool = False  # opt-in cache and read API only (docs/INTRO-MATCH.md)
+    # Day 41 (docs/PLAY-NOW.md): found subtitles checked against the episode's speech onsets, wrong ones withheld.
+    # Off: day 30's fit only, exactly as before.
+    subtitle_onset_fit: bool = True
+    # With skip_intro on: the slow pass over the library's seasons (docs/INTRO-MATCH.md); false = opened shows only
+    skip_intro_library: bool = True
+    # Cold search (docs/COLD-SEARCH.md): an episode's name in a caption finds its show. A background index of the
+    # popular and library shows' episode names (sends Cinemeta show ids only, never search text); false = no index,
+    # no build and no Episodes group.
+    episode_search: bool = True
 
     # --- Search sources ---
     # Administrator allowlist: ONLY these source ids are loaded, whatever the source files contain. Day 32
@@ -284,9 +304,7 @@ class Settings(BaseSettings):
         try:
             return [str(ip_network(p, strict=False)) for p in parts if p]
         except ValueError:
-            raise ValueError(
-                "CLEARSTREAM_DIRECT_ALLOW lists networks such as 192.168.1.0/24, comma separated"
-            ) from None
+            raise ValueError("CLEARSTREAM_DIRECT_ALLOW lists networks such as 192.168.1.0/24, comma separated") from None
 
     @field_validator("lan_hosts", mode="before")
     @classmethod
@@ -415,12 +433,18 @@ class Settings(BaseSettings):
         return self.config_dir / "bootstrap-token"
 
     @property
+    def setup_link_path(self) -> Path:
+        """The installer's set-up link (security.make_setup_link): its fingerprint and when it ends, never its key."""
+        return self.config_dir / "setup-link"
+
+    @property
     def free_root(self) -> Path:
         return self.free_dir or self.data_dir / "free-films"
 
     @property
     def media_roots(self) -> list[Path]:
-        roots = [self.downloads_dir, *self.media_dirs, *([self.free_root] if self.free_films else [])]
+        roots = [self.downloads_dir, *self.media_dirs, *([self.free_root] if self.free_films else []),
+                 *([self.films_drive] if self.films_drive else [])]  # last: it comes later, and no index may move
         seen: list[Path] = []
         for root in roots:
             if root not in seen:
@@ -428,8 +452,38 @@ class Settings(BaseSettings):
         return seen
 
 
+PLAIN_FOLDERS = (Path("/downloads"), "/downloads")
+DRIVE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")  # what install.sh's clean_name makes
+
+
+def drive_choice_file(settings: Settings) -> Path:
+    return settings.config_dir / "films-drive"
+
+
+def with_films_drive(settings: Settings) -> Settings:
+    """The settings with the drive chosen on the set-up page, if there is one: downloads go to its Static folder and
+    the rest of it is a library folder, as docker-compose.drive.yml does for a drive chosen in the terminal. A downloads
+    folder somebody set by hand wins over it."""
+    if settings.drives_dir is None or not plain_folders(settings):
+        return settings
+    try:
+        name = drive_choice_file(settings).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return settings
+    if not DRIVE_NAME.fullmatch(name):
+        return settings
+    drive = settings.drives_dir / name
+    return settings.model_copy(update={"downloads_dir": drive / "Static", "qbit_save_path": "/saves/Static",
+                                       "films_drive": drive})
+
+
+def plain_folders(settings: Settings) -> bool:
+    """No drive chosen and no downloads folder set by hand: new films go where a new install keeps them."""
+    return settings.films_drive is None and (settings.downloads_dir, settings.qbit_save_path) == PLAIN_FOLDERS
+
+
 @lru_cache
 def get_settings() -> Settings:
-    settings = Settings()
+    settings = with_films_drive(Settings())
     ffjail.export_policy(settings)  # what every ffmpeg/ffprobe may read and write (docs/SECURITY.md "ffmpeg jail")
     return settings

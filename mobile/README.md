@@ -14,8 +14,8 @@ start Picture in Picture).
 ### What a person sees
 
 - **A build with no preset server** opens on **Connect to your Clearstream**: type the address you open Clearstream
-  at, or tap **Scan QR** and point the camera at the code in Clearstream's **Settings → Devices → Connect your phone**
-  (the server's side: [docs/IPHONE-APP.md](../docs/IPHONE-APP.md)). The code holds only the address, never a sign-in;
+  at, or tap **Scan QR** and point the camera at the code in Clearstream's **Settings → Devices → Connect your phone**.
+  The code holds only the address, never a sign-in;
   you sign in afterwards in the app, as in a browser.
 - **Before saving, the app checks it's a Clearstream** (`src/servers.ts` `checkServer`): the server's
   `/api/app/hello`, or for a server from before it (a 404) the page's `<title>`. The answers, word for word:

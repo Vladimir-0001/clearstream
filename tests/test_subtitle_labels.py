@@ -1,8 +1,8 @@
-"""Subtitle menu labels never show a release or file name (owner P0, 2026-11-21).
+"""Subtitle menu labels never show a release or file name (P0, 2026-11-21).
 
-The owner's iPhone announced "Loading Quiet.Lodger.2026.1080p.WEBRip.x265.10bit subtitles…" and listed that name in the
-Subtitles menu: a sidecar with no language in its name fell back to its file name. docs/IOS-PLAYBACK.md, "Phone player
-start (2026-11-21)". These run on the stored-probe path, so no ffprobe is needed.
+An iPhone announced "Loading <the release's file name> subtitles…" and listed that name in the Subtitles menu: a
+sidecar with no language in its name fell back to its file name. docs/IOS-PLAYBACK.md, "Phone player start
+(2026-11-21)". These run on the stored-probe path, so no ffprobe is needed.
 """
 
 from app import subtitles

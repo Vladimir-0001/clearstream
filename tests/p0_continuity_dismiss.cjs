@@ -1,6 +1,6 @@
 'use strict';
-// P0 Owner UX Fix: "Pick up where you left off" × dismiss is ephemeral, never destructive.
-// Verifies both fast Node VM behavior and real headless Chrome (desktop 1440x900 + phone 390x844):
+// P0: "Pick up where you left off" × dismiss is ephemeral, never destructive. Verifies both fast Node VM behavior and
+// real headless Chrome (desktop 1440x900 + phone 390x844):
 //   1. Clicking or activating × hides the prompt immediately, fires ZERO DELETE /api/playback/* requests,
 //      shows ZERO removal toasts, reveals the title in the Continue watching shelf below (un-deduplicated),
 //      and moves focus cleanly instead of stranding it on <body>.

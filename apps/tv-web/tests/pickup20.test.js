@@ -1,8 +1,8 @@
-// Day 20, Pick up here (clearstream-nas/docs/EPISODES.md "Day 20: Pick up here"; the owner's pick for TVs, option B:
-// "a looks better on laptop and b looks better on tv"): no banner. When another screen of this account saved the newest
-// point in Continue watching less than 30 minutes ago and the film isn't finished, that first card says "From your
-// iPhone · 4 min ago", has the focus, and OK continues it at the server's point. Never for this TV's own point, a
-// finished film or a next episode. The server's `saved_from`: clearstream-nas/tests/test_d20_pickup.py.
+// Day 20, Pick up here (clearstream-nas/docs/EPISODES.md "Day 20: Pick up here"; option B, for TVs): no banner. When
+// another screen of this account saved the newest point in Continue watching less than 30 minutes ago and the film
+// isn't finished, that first card says "From your iPhone · 4 min ago", has the focus, and OK continues it at the
+// server's point. Never for this TV's own point, a finished film or a next episode. The server's `saved_from`:
+// clearstream-nas/tests/test_d20_pickup.py.
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");

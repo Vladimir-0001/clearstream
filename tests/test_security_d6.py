@@ -37,8 +37,8 @@ CURL_IPHONE = "curl/8.5.0 (iPhone)"  # anything naming an iPhone passes transcod
 
 @pytest.fixture
 def household(films: tuple[TestClient, dict[str, int]]) -> tuple[TestClient, dict[str, TestClient], dict[str, int]]:  # noqa: F811
-    """The administrator, two members (``mallory`` the attacker, ``sister``) and three films: the HEVC MP4, the HEVC
-    MKV and a plain H.264 MP4, with their plans stored as production has them."""
+    """The administrator, two members (one of them the attacker) and three films: the HEVC MP4, the HEVC MKV and a
+    plain H.264 MP4, with their plans stored as production has them."""
     admin, ids = films
     state = admin.app.state.cs  # type: ignore[attr-defined]
     root = Path(state.settings.downloads_dir)

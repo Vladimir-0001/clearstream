@@ -1,9 +1,9 @@
 'use strict';
-// Day 38 P0 (docs/ARTWORK.md "Day 38: title logos read on their art" and "Day 38: no black resume pictures"). The owner, on
-// the iPhone app's Home: "it's a black screen thumbnail in the continue watching and that gladiator custom title font is
-// unreadable against the creative". Gladiator's logo is drawn in black (0.0 relative luminance on its opaque pixels) and sat
-// on its dark brown backdrop; the resume card showed the file's frame at 30 s, which is black in Ferris Bueller's Day Off.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d38_logo_tone_resume_art.cjs
+// Day 38 P0 (docs/ARTWORK.md "Day 38: title logos read on their art" and "Day 38: no black resume pictures"). On the
+// iPhone app's Home one resume card was a black picture, and one title logo could not be read on its art. That logo
+// is drawn in black (0.0 relative luminance on its opaque pixels) and sat on its dark brown backdrop; the resume card
+// showed the file's frame at 30 s, which is black in that film. Run: LANG=en_US.UTF-8 TZ=UTC node --test
+// tests/d38_logo_tone_resume_art.cjs
 // The real web app in headless Chrome at phone width (tests/sheet_browser.js), every API answered here.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

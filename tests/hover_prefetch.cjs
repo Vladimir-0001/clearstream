@@ -12,7 +12,7 @@ function setup(extra = {}) {
     setTimeout: fn => { timers.set(++next, fn); return next; }, clearTimeout: id => timers.delete(id),
     api: async path => { calls.push(path); return path.includes('/title/') ? movie : {}; },
     // Day 24: clearResponses empties accountStores(), app.js's other per-account Maps and Sets.
-    state: { follows: new Map(), tracked: new Map() }, savingTitles: new Set(), startedReleases: new Map(), warmedLinks: new Set(),
+    state: { follows: new Map(), tracked: new Map(), resumeAcked: new Map() }, savingTitles: new Set(), startedReleases: new Map(), warmedLinks: new Set(),
     removedDismissed: new Set(), warmedPlayback: new Map(), warmStarts: new Map(), playerNames: new Map(), ...extra });
   vm.runInContext(source.slice(source.indexOf('const responses ='), source.indexOf('\nasync function api(')), context);
   vm.runInContext(source.slice(source.indexOf('const titleUrl ='), source.indexOf('const GENRES =')), context);

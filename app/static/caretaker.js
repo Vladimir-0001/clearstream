@@ -1,7 +1,7 @@
 // Settings → Library caretaker (day 31; docs/LIBRARY-CARETAKER.md), the administrator's alone: settings.js imports this
-// file only when it draws the Server group, so a start and a member's page never load it (its API answers members 403).
-// The owner: "it should be easly customized in settings but not necessary for simple use". One switch, the quiet hours
-// in a line and what it did lately with Undo; everything else behind two closed disclosures.
+// file only when it draws the Server group, so a start and a member's page never load it (its API answers members
+// 403). One switch, the quiet hours in a line and what it did lately with Undo; everything else behind two closed
+// disclosures.
 const ORDER_WORDS = { complete: "Complete file", quality: "Higher quality", language: "Your language", picture: "More picture", smaller: "Smaller file" };
 const PREFER_WORDS = { balanced: "Balanced", smaller: "Prefer smaller files", seeders: "Prefer more sources", quality: "Prefer best quality" };
 const offset = () => Math.round(-new Date().getTimezoneOffset() / 60);

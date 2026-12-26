@@ -4,6 +4,7 @@
     python -m app.cli healthcheck              # exit 0 if /healthz answers (used by Docker)
     python -m app.cli validate-sources [FILE]  # validate source configs; exit 1 if any are rejected
     python -m app.cli qbit-exclude-junk        # make qBittorrent skip *.exe/*.scr/*.bat/*.lnk/*.msi (keeps its list)
+    python -m app.cli setup-link               # print the key of a new set-up link (install.sh uses it); 1 = no need
 """
 
 from __future__ import annotations
@@ -103,10 +104,23 @@ def _qbit_exclude_junk() -> int:
     return 0
 
 
+def _setup_link() -> int:
+    from app.config import Settings
+    from app.security import make_setup_link
+
+    key = make_setup_link(Settings())
+    if key is None:
+        print("Static is already set up.", file=sys.stderr)
+        return 1
+    print(key)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["validate-sources"]:
         return _validate_sources(argv[1:])
-    commands = {"hash-password": _hash_password, "healthcheck": _healthcheck, "qbit-exclude-junk": _qbit_exclude_junk}
+    commands = {"hash-password": _hash_password, "healthcheck": _healthcheck, "qbit-exclude-junk": _qbit_exclude_junk,
+                "setup-link": _setup_link}
     if len(argv) != 1 or argv[0] not in commands:
         print(__doc__, file=sys.stderr)
         return 2

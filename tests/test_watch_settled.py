@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from app import watch
 from tests.test_local_index import net  # noqa: F401 - the local-index fixture
 from tests.test_watch_pack_episode import RELEASES, _pack_choice, show  # noqa: F401 - fixtures
@@ -63,3 +65,61 @@ def test_more_versions_after_a_cut_off_answer_asks_the_public_sources_again_and_
     assert len(show.asked("pub")) > asked and more["more"] is None
     assert not any(q["error"] and "Not waited for" in q["error"] for q in more["queries"])
     assert _pack_choice(more)  # the local pack is still offered
+
+
+def test_early_play_can_use_local_hd_while_the_public_answer_is_pending(net):  # noqa: F811
+    from tests.test_local_index import THIN, URL
+
+    net.local = THIN
+    net.public_delay = 0.75
+    data = net.client.get(URL, params={"play": True, "early": True, "wait": 5}).json()
+    assert data["settled"] and not data["complete"], (data["complete"], data["choices"])
+    top = data["choices"][0]["release"]
+    assert top["quality"]["resolution"] == 1080 and top["availability"]["level"] in {"fast", "good"}
+    # The public top-up still finishes for the chooser. A long Play poll without
+    # early must keep waiting even if the local answer is already settled.
+    later = net.client.get(URL, params={"play": True, "wait": 5}).json()
+    assert later["complete"] and not later["errors"]
+
+
+@pytest.mark.parametrize("variant", ["720p", "2160p", "weak", "size", "language", "quality", "seeders",
+                                     "more", "no_wait_bound", "ordinary", "tv"])
+def test_early_play_preserves_full_search_when_the_fast_path_does_not_apply(net, monkeypatch, variant):  # noqa: F811
+    from app.releases import preferences
+    from tests.test_local_index import THIN, URL
+
+    net.local = THIN
+    net.public_delay = 0.2
+    params = {"play": True, "early": True, "wait": 5}
+    if variant in {"720p", "2160p", "weak"}:
+        title, seeds, cat = THIN[0]
+        net.local = [(title.replace("1080p", variant), seeds, cat)] if variant != "weak" else [(title, 1, cat)]
+    elif variant == "language":
+        monkeypatch.setitem(preferences, "language", "French")
+    elif variant in {"quality", "size", "seeders"}:
+        monkeypatch.setitem(preferences, "prefer", "smaller" if variant == "size" else variant)
+    elif variant == "more":
+        params["more"] = True
+    elif variant == "tv":
+        params["order"] = True
+    elif variant == "no_wait_bound":
+        del params["wait"]
+    elif variant == "ordinary":
+        del params["play"]
+    result = net.client.get(URL, params=params).json()
+    assert result["complete"] and not result["errors"]
+    assert net.asked("pub")
+
+
+def test_early_play_never_substitutes_an_alternate_or_uses_provisional_metadata():
+    from app.routers.entertainment import _early_play
+
+    copy = {"title": "HD", "play_rank": 1, "torrent_url": "local", "quality": {"resolution": 1080},
+            "availability": {"level": "good"}}
+    found = {"choices": [{"release": copy}]}
+    assert _early_play(found)
+    assert not _early_play({**found, "provisional": True})
+    assert not _early_play({**found, "stale_sources": ["pending"]})
+    for resolution in (None, 720, 2160):
+        other = {**copy, "title": "First", "play_rank": 0, "quality": {"resolution": resolution}}
+        assert not _early_play({"choices": [{"release": other, "alternates": [copy]}]})

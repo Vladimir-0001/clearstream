@@ -1,14 +1,15 @@
-// Day 6, damage team (docs/IOS-PLAYBACK.md "Day 6: leaving the app is not damage"). The owner's iPhone (2026-11-22
-// 03:42:24 UTC, the Home Screen web app, hls.js on ManagedMediaSource, greedy), media 78529 at 9:14: the app left the
-// screen, a decode error came, and the player's repair called it damage. It dropped the healthy remux session,
-// re-encoded, churned five sessions in a minute, skipped 15 s, and at 03:48:54 reported the film damaged at 554 s to
-// library health, though the film plays through there. iOS takes a hidden page's decoders away. The real openPlayer in
-// the shared harness (tests/player_harness.js).
+// Day 6, damage team (docs/IOS-PLAYBACK.md "Day 6: leaving the app is not damage"). An iPhone (2026-11-22 03:42:24
+// UTC, the Home Screen web app, hls.js on ManagedMediaSource, greedy), media 78529 at 9:14: the app left the screen,
+// a decode error came, and the player's repair called it damage. It dropped the healthy remux session, re-encoded,
+// churned five sessions in a minute, skipped 15 s, and at 03:48:54 reported the film damaged at 554 s to library
+// health, though the film plays through there. iOS takes a hidden page's decoders away. The real openPlayer in the
+// shared harness (tests/player_harness.js).
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d6_hidden_damage.cjs
 // L1  a decode error while the page is hidden: one load at the same spot, same mode, paused; no re-encode, no skip,
 //     no report, no word of damage; the film plays on from there when the owner is back
 // L2  a decode error 1 s after the page is visible again: the same, and it plays
-// L3  a decode error while visible with no recent leave (or 6 s after coming back): the damage path as before
+// L3  a decode error while visible with no recent leave (or 6 s after coming back): the damage path as before, whose
+//     first step since #83 is a load at the same spot in calm words (tests/d83_decode_same_spot.cjs), then the re-encode
 // L4  the load made while hidden fails again at the same spot while visible: the damage path; within the first
 //     seconds back it gets one load of its own first (a load made out of sight proves nothing)
 // L5  that load fails again while still hidden: nothing more out of sight; one paused load when the page is back
@@ -23,7 +24,7 @@ const harness = require('./player_harness.js');
 const SPOT = 554.8; // 9:14, where the owner's film was
 const vodSession = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`, start: 0, timeline: 'vod' });
 
-// The owner's iPhone: Apple's HLS available, greedy playback through hls.js on ManagedMediaSource, a remuxed HEVC film.
+// An iPhone: Apple's HLS available, greedy playback through hls.js on ManagedMediaSource, a remuxed HEVC film.
 // `winListeners`: the page's window listeners (pagehide, pageshow), which the harness otherwise drops.
 function iphone(options = {}) {
   const feed = { name: 'clearstream-frag:1', stored: 666, position() {}, start() {}, destroy() {}, ranges: () => [] };
@@ -106,12 +107,17 @@ test('L2. a decode error 1 s after the page is visible again: the same load, and
 
 // ---------- L3: no leave, the damage path as before
 
-test('L3. a decode error while visible with no recent leave: re-encoded from the spot, as before', async () => {
+test('L3. a decode error while visible with no recent leave: the spot again (#83), then re-encoded from the spot, as before', async () => {
   const t = iphone();
   await playing(t);
   await decodeError(t);
   assert.equal(t.requests.length, 2);
-  assert.match(t.requests[1].path, /force=true/, 'the repair\'s first step: a re-encode');
+  assert.doesNotMatch(t.requests[1].path, /force=true/, '#83: the same spot, fresh, first');
+  assert.equal(t.note(), 'Loading this part again…');
+  await t.answer();
+  await decodeError(t);
+  assert.equal(t.requests.length, 3);
+  assert.match(t.requests[2].path, /force=true/, 'the repair\'s next step: a re-encode');
   assert.equal(t.note(), 'This copy is damaged at 9:14. Re-encoding it to play past the damage…');
 });
 
@@ -123,11 +129,14 @@ test('L3. 6 s after coming back the grace is over: the damage path', async () =>
   await show(t);
   await t.advance(6000);
   await decodeError(t);
+  assert.doesNotMatch(t.requests.at(-1).path, /force=true/, '#83: the damage path\'s first step, the spot again');
+  await t.answer();
+  await decodeError(t);
   assert.match(t.requests.at(-1).path, /force=true/);
   assert.match(t.note(), /^This copy is damaged at 9:14\./);
 });
 
-test('L3. a converted film (Chrome, hls.js, no leave): skipped 15 s and reported, as before', async () => {
+test('L3. a converted film (Chrome, hls.js, no leave): again, re-encoded, then skipped 6 s and reported (#83; it skipped 15 s at once)', async () => {
   const t = harness.player({ info: { mode: 'transcode' }, position: 600 });
   const reports = [];
   await t.open();
@@ -139,7 +148,15 @@ test('L3. a converted film (Chrome, hls.js, no leave): skipped 15 s and reported
   v.currentTime = 30;
   v.emit('timeupdate');
   await decodeError(t);
-  assert.equal(t.start(t.requests[1]), 645);
+  assert.equal(t.start(t.requests[1]), 630, '#83: the same spot again');
+  assert.equal(t.note(), 'Loading this part again…');
+  await t.answer();
+  await decodeError(t);
+  assert.equal(t.start(t.requests[2]), 630);
+  assert.match(t.requests[2].path, /force=true/, 'a fresh re-encode there');
+  await t.answer();
+  await decodeError(t);
+  assert.equal(t.start(t.requests[3]), 636, 'then the smallest skip');
   assert.equal(t.note(), 'This copy is damaged at 10:30. Skipping past it…');
   await t.answer();
   await t.plays(0);
@@ -238,6 +255,9 @@ test('L6. Picture in Picture: hidden but in PiP is no leave; the first seconds a
   await hide(t);
   await t.advance(10000);
   await decodeError(t);
+  assert.equal(t.requests.length, 2, 'in PiP: the damage path (no re-attach), its first step the spot again (#83)');
+  await t.answer();
+  await decodeError(t);
   assert.match(t.requests.at(-1).path, /force=true/, 'in PiP: the damage path');
   // 1 s after PiP opened: the layer moved, a turn.
   t = iphone();
@@ -285,17 +305,19 @@ test('L7. the page cache: pagehide (kept) and pageshow are a leave and a return'
 test('L8. a repair already under way keeps its steps; its step timer waits while the page is hidden', async () => {
   const t = iphone();
   await playing(t);
-  await decodeError(t); // a real damage, visible: the repair's re-encode
+  await decodeError(t); // a real damage, visible: the spot again (#83)
+  await t.answer();
+  await decodeError(t); // then the repair's re-encode
   assert.equal(reencodes(t), 1);
   await t.answer();
   await hide(t);
   await t.advance(120000);
-  assert.equal(t.requests.length, 2, 'nothing plays out of sight: no next step from the step timer');
+  assert.equal(t.requests.length, 3, 'nothing plays out of sight: no next step from the step timer');
   // Day 7 (docs/IOS-PLAYBACK.md "Day 7: player"): the step itself failing while hidden is the device's too: the same
   // step loads again (the re-encode at the spot), not the next one (it was "Skipping past it…" until day 6).
   await decodeError(t);
-  assert.equal(t.requests.length, 3);
+  assert.equal(t.requests.length, 4);
   assert.equal(reencodes(t), 2, 'the same step: the re-encode again');
-  assert.equal(t.start(t.requests[2]), SPOT);
+  assert.equal(t.start(t.requests[3]), SPOT);
   assert.equal(t.note(), 'Loading this part again…');
 });

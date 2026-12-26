@@ -21,7 +21,7 @@ An update, in order; every stage has a timeout (``TIMEOUTS``), and a stage that 
    app (the README's install), else ``docker compose pull app``. A failed build or pull puts the checkout and the
    image tag back and never touches the running app.
 4. **Snapshot the database** (SQLite's online backup, a 0600 file beside it: ``clearstream.sqlite3.before-update-*``;
-   the newest ``KEEP`` are kept).
+   verify the closed file before publishing it or pruning older copies).
 5. **Recreate only the app:** ``docker compose up -d --no-deps --no-build app``. No argv here ever names gluetun,
    qBittorrent or Bitmagnet (``FORBIDDEN``; the tests pin it).
 6. **Check it:** healthy within ``HEALTH_WAIT``; then for ``SMOKE_WINDOW`` (the first minute) the app answers
@@ -77,10 +77,11 @@ POLL = 3.0
 FLOOR = 5 * 1024**3  # the disk guard's default min_free_bytes (app/config.py), when the install doesn't set one
 DATA_MARGIN = 256 * 1024**2  # the data disk keeps this much besides a snapshot of the database
 TIMEOUTS = {"git": 60, "fetch": 120, "build": 1800, "pull": 900, "up": 300, "init": 120, "stop": 90, "exec": 60,
-            "restore": 300, "docker": 30, "logs": 30, "prune": 300}
+            "snapshot": 60, "restore": 300, "docker": 30, "logs": 30, "prune": 300}
 ROLLBACK = "rollback-"
 SNAPSHOT = "clearstream.sqlite3.before-update-"
 STAMP = "%Y%m%dT%H%M%SZ"
+_NO_DIGEST = object()  # Only an absent field denotes a pre-checksum update.
 FORBIDDEN = ("gluetun", "qbittorrent", "bitmagnet")  # never in an argv this script runs
 TAG_RE = re.compile(r"rollback-\d{8}T\d{6}Z-[0-9a-f]{7,12}")
 SNAPSHOT_RE = re.compile(r"clearstream\.sqlite3\.before-update-\d{8}T\d{6}Z")
@@ -88,13 +89,18 @@ SNAPSHOT_RE = re.compile(r"clearstream\.sqlite3\.before-update-\d{8}T\d{6}Z")
 # The schema's fingerprint: the same text in every script below, so "changed" means the same thing everywhere.
 _SCHEMA = r"""
 import hashlib, json, os, sqlite3, sys, time
+from pathlib import Path
 DATA = os.environ.get("CLEARSTREAM_DATA_DIR", "/data")
 DB = os.path.join(DATA, "clearstream.sqlite3")
+def fingerprint(db):
+    rows = db.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name")
+    return hashlib.sha256(json.dumps(rows.fetchall()).encode()).hexdigest()[:16]
+def readonly(path):
+    return sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
 def schema(path):
-    db = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=10)
+    db = readonly(path)
     try:
-        rows = db.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name")
-        return hashlib.sha256(json.dumps(rows.fetchall()).encode()).hexdigest()[:16]
+        return fingerprint(db)
     finally:
         db.close()
 """
@@ -115,7 +121,7 @@ status, body = get("/")
 out["signin"] = status == 200 and 'id="login-form"' in body
 out["session"] = get("/api/auth/session")[0]
 try:
-    db = sqlite3.connect("file:" + DB + "?mode=ro", uri=True, timeout=10)
+    db = readonly(DB)
     db.execute("PRAGMA query_only = 1")
     out["library"] = db.execute("SELECT COUNT(*) FROM media").fetchone()[0]
     # how many accounts' players saved a place in the last minute: a count, never who or what (the helper's own)
@@ -128,48 +134,160 @@ except Exception as exc:
     out["db_error"] = type(exc).__name__
 print(json.dumps(out))
 """  # noqa: S608 - a fixed script: no value from outside reaches its SQL
-# In the running app container: an online backup to a 0600 file beside the database; keeps the newest N.
-SNAPSHOT_SCRIPT = _SCHEMA + r"""
-import re
-name, keep, needed = sys.argv[1], int(sys.argv[2]), set(sys.argv[3:])  # needed: the copy an undo still needs
-dest = os.path.join(DATA, name)
-part = dest + ".part"
-os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
-src, dst = sqlite3.connect(DB, timeout=30), sqlite3.connect(part)
-try:
-    src.backup(dst)
-    # one self-contained file: the copy carries the database's WAL mode, which leaves -wal/-shm files beside it
-    dst.execute("PRAGMA journal_mode=DELETE")
-finally:
-    dst.close()
-    src.close()
-os.chmod(part, 0o600)
-os.replace(part, dest)
+# Bound the work in the container too. Killing a timed-out Docker client need not stop its Python.
+_COPY_CHECKS = r"""
+from contextlib import closing, contextmanager
+import re, stat, tempfile
+name = sys.argv[1]
+if not re.fullmatch(r"clearstream\.sqlite3\.before-update-\d{8}T\d{6}Z", name):
+    sys.exit("Invalid rollback name")
+snap = os.path.join(DATA, name)
+def check_time(*args):
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+def connect(path, mode):
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError
+    db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=" + mode, uri=True, timeout=5)
+    db.set_progress_handler(lambda: time.monotonic() >= deadline, 10000)
+    return db
+def evidence(db):
+    # Common to older installs too. An empty library is fine, an empty SQLite schema isn't.
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"media", "user_playback"} <= tables:
+        raise ValueError
+    db.execute("SELECT id FROM media LIMIT 1").fetchone()
+    db.execute("SELECT username, media_id, updated_at FROM user_playback LIMIT 1").fetchone()
+    users = db.execute("SELECT count(*) FROM users").fetchone()[0] if "users" in tables else None
+    size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+    return (fingerprint(db), size, db.execute("SELECT count(*) FROM media").fetchone()[0],
+            db.execute("SELECT count(*) FROM user_playback").fetchone()[0], users)
+def standalone(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or any(os.path.lexists(path + suffix) for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError
+    return st
+def read_copy(path, output=None):
+    # A bare WAL-format main file can pass integrity_check with committed frames missing.
+    # Only the live online backup may consume WAL. Standalone files must use rollback journals.
+    start = standalone(path)
+    if output is not None:
+        space = os.statvfs(DATA)
+        if space.f_bavail * space.f_frsize < start.st_size + DATA_MARGIN:
+            raise OSError("insufficient space for the private restore copy")
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        if f.read(20)[18:20] != b"\x01\x01":
+            raise ValueError
+        f.seek(0)
+        while block := f.read(1024 * 1024):
+            check_time()
+            if f.tell() > start.st_size:
+                raise ValueError
+            digest.update(block)
+            if output is not None:
+                output.write(block)
+    end = standalone(path)
+    if not os.path.samestat(start, end) or start.st_ctime_ns != end.st_ctime_ns:
+        raise ValueError
+    check_time()
+    return digest.hexdigest()
+@contextmanager
+def verified(path):
+    start = standalone(path)
+    with closing(connect(path, "ro&immutable=1")) as db:
+        info = evidence(db)
+        if not info[1] or start.st_size != info[1]:
+            raise ValueError
+        if db.execute("PRAGMA integrity_check(1)").fetchall() != [("ok",)]:
+            raise ValueError
+        digest = read_copy(path)
+        end = standalone(path)
+        if not os.path.samestat(start, end) or start.st_ctime_ns != end.st_ctime_ns:
+            raise ValueError
+        yield db, info, digest
+"""
+_COPY = _SCHEMA + _COPY_CHECKS + f"DATA_MARGIN = {DATA_MARGIN}\n"
+# Pin one read transaction including committed WAL frames. Close the writer before checking the file alone.
+SNAPSHOT_SCRIPT = _COPY + r"""
+deadline = time.monotonic() + 50
+if sys.argv[2] != "rotate":
+    with tempfile.TemporaryDirectory(dir=DATA, suffix=".part") as scratch:
+        part = os.path.join(scratch, "copy.part")
+        os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        with closing(connect(DB, "ro")) as src, closing(connect(part, "rw")) as dst:
+            src.execute("BEGIN")
+            expected = evidence(src)
+            if sys.argv[2] == "publish" and len(sys.argv) > 3 and expected[0] != sys.argv[3]:
+                raise ValueError
+            # The host's earlier size check missed pages that are still only in the WAL.
+            space = os.statvfs(DATA)
+            if space.f_bavail * space.f_frsize < expected[1] + DATA_MARGIN:
+                raise OSError("insufficient space for the rollback copy")
+            src.backup(dst, pages=256, progress=check_time)
+            if dst.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise ValueError
+        with open(part, "rb") as f:
+            os.fsync(f.fileno())
+        with verified(part) as (_, info, digest):
+            if info != expected:
+                raise ValueError
+        check_time()
+        os.link(part, snap)  # atomic, no replacement even on a clock collision or under legal hold
+        directory = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    # Check the final name after syncing the directory and dropping the staging link.
+    if read_copy(snap) != digest:
+        raise ValueError
+    print(json.dumps({"snapshot": name, "schema": info[0], "bytes": info[1], "sha256": digest}))
+    sys.exit(0)
+# Only the host can authorize rotation, after accepting the published receipt. A lost reply leaves extra copies.
+digest, keep, needed = sys.argv[3], int(sys.argv[4]), set(sys.argv[5:])
+if read_copy(snap) != digest:
+    raise ValueError
+# Keep our own generation even after a clock correction. Hold (keep 0) bypasses all deletion.
+if keep > 1:
+    needed.add(name)
+    keep -= 1
 shape = re.compile(r"clearstream\.sqlite3\.before-update-\d{8}T\d{6}Z")
 olds = sorted(f for f in os.listdir(DATA) if shape.fullmatch(f) and f not in needed)
-for old in olds[:-keep] if keep > 0 else []:  # keep 0: the legal hold (every snapshot stays)
+for old in olds[:-keep] if keep > 0 else []:
     for f in (old, old + "-wal", old + "-shm", old + "-journal"):
         if os.path.exists(os.path.join(DATA, f)):
             os.remove(os.path.join(DATA, f))
-print(json.dumps({"snapshot": name, "schema": schema(dest), "bytes": os.path.getsize(dest)}))
+print(json.dumps({"rotated": True}))
 """
-# In a one-off container of the version going back in (docker compose run), the app stopped: the snapshot comes back
-# only when the live database's schema differs from it.
-RESTORE_SCRIPT = _SCHEMA + r"""
-snap = os.path.join(DATA, sys.argv[1])
-now, then = schema(DB), schema(snap)
-if now == then:
-    print(json.dumps({"restored": False, "schema": now}))
-    sys.exit(0)
-src, dst = sqlite3.connect("file:" + snap + "?mode=ro", uri=True), sqlite3.connect(DB, timeout=30)
-try:
-    src.backup(dst)
-    dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-finally:
-    dst.close()
-    src.close()
-print(json.dumps({"restored": True, "schema": schema(DB)}))
+# App stopped. Never back up directly from a mutable public name, even via SQLite immutable=1.
+RESTORE_SCRIPT = _COPY + r"""
+deadline = time.monotonic() + 280
+with tempfile.TemporaryDirectory(dir=DATA, suffix=".part") as scratch:
+    private = os.path.join(scratch, "restore.part")
+    with os.fdopen(os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        copied = read_copy(snap, f)
+    with verified(private) as (src, info, digest):
+        if copied != digest or (len(sys.argv) > 2 and sys.argv[2] != digest):
+            raise ValueError
+        # The open immutable handle owns these bytes through backup, including uncached pages.
+        os.unlink(private)
+        now = schema(DB)
+        if now == info[0]:
+            print(json.dumps({"restored": False, "schema": now}))
+            sys.exit(0)
+        check_time()
+        with closing(connect(DB, "rw")) as dst:
+            src.backup(dst, pages=256, progress=check_time)
+            dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if evidence(dst) != info:
+                raise ValueError
+print(json.dumps({"restored": True, "schema": info[0]}))
 """
+
+
+def valid_digest(value: object) -> bool:
+    return value is _NO_DIGEST or (isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None)
 
 
 class Refused(Exception):
@@ -278,6 +396,16 @@ class Install:
         rc, out = self.runner.run(argv, TIMEOUTS.get(stage, 60))
         self.stages.append({"stage": stage, "ok": rc == 0, "seconds": round(self.runner.clock() - started, 1)})
         if check and rc != 0:
+            if stage in {"snapshot", "restore"}:
+                # Docker and SQLite errors can include paths, SQL and row values.
+                reason = "timed out" if rc == 124 else f"failed (exit {rc})"
+                raise Failed(f"database {stage} {reason}. Keep the existing copies and check disk space, "
+                             "permissions and database integrity before retrying")
+            if argv[0] == "docker" and "permission denied" in out and "docker.sock" in out.replace("Docker", "docker"):
+                raise Failed("this user may not use Docker. Either allow it once: "
+                             "sudo usermod -aG docker \"$USER\", then sign out and in again "
+                             "(members of that group are as powerful as root). "
+                             "Or run the same command again with sudo in front of it")
             raise Failed(f"{stage} {out.strip().splitlines()[-1][:200] if out.strip() else f'failed (exit {rc})'}"
                          if rc == 124 else f"{stage} failed (exit {rc}): {out.strip()[-200:]}")
         return out
@@ -493,32 +621,55 @@ class Install:
         self.run(["docker", "tag", image_id, tag], "docker")
         return tag
 
+    def database_result(self, argv: list[str], stage: str) -> dict[str, Any]:
+        out = self.run(argv, stage)
+        try:
+            result = json.loads(out.strip().splitlines()[-1])
+            if (isinstance(result, dict) and isinstance(result.get("schema"), str)
+                    and re.fullmatch("[0-9a-f]{16}", result["schema"])):
+                return result
+        except (ValueError, IndexError):
+            pass
+        raise Failed(f"could not confirm the database {stage}. Keep existing copies and check the data disk")
+
     def snapshot(self, cid: str, now: float, before: dict[str, Any] | None,
                  keep: dict[str, str] | None = None) -> dict[str, Any]:
         """The database copied beside it; the newest KEEP stay, and (S7) the copy an undo still needs."""
         name = f"{SNAPSHOT}{time.strftime(STAMP, time.gmtime(now))}"
         needed = [s for s in [(keep or {}).get("snapshot", "")] if SNAPSHOT_RE.fullmatch(s)]
-        keep = 0 if legal_hold() else KEEP  # the legal hold keeps every snapshot
-        out = self.run(["docker", "exec", cid, "python", "-c", SNAPSHOT_SCRIPT, name, str(keep), *needed], "exec")
-        try:
-            return {**json.loads(out.strip().splitlines()[-1]), "at": now}  # type: ignore[no-any-return]
-        except (ValueError, IndexError):
-            raise Failed("the database snapshot gave no answer") from None
+        expected = (before or {}).get("schema")
+        if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{16}", expected):
+            raise Failed("could not read the database schema. Check the data mount before retrying")
+        held = legal_hold()
+        command = ["docker", "exec", cid, "python", "-c", SNAPSHOT_SCRIPT, name]
+        result = self.database_result([*command, "publish", expected], "snapshot")
+        size, digest = result.get("bytes"), result.get("sha256")
+        if (result.get("snapshot") != name or type(size) is not int or size < 512 or size % 512
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or result["schema"] != expected):
+            raise Failed("the rollback copy could not be verified. Keep existing copies and check the data disk")
+        if not held and not legal_hold():
+            self.run([*command, "rotate", digest, str(KEEP), *needed], "snapshot")
+        return {**result, "at": now}
 
-    def restore(self, snapshot: str | None) -> bool:
+    def restore(self, snapshot: str | None, digest: object = _NO_DIGEST) -> bool:
         """With the app stopped and the old image tagged in: the snapshot back, only if the schema changed."""
-        if not snapshot or not SNAPSHOT_RE.fullmatch(snapshot):
-            return False
+        if not isinstance(snapshot, str) or not SNAPSHOT_RE.fullmatch(snapshot):
+            raise Failed("missing or invalid rollback copy name. Check the last update record before retrying")
+        if not valid_digest(digest):
+            raise Failed("invalid rollback checksum. Check the last update record before retrying")
         # #404 review S2: confirmed stopped, not assumed: a database restored under a running app would be torn
         cid = self.container()
         if cid and ((self.inspect(cid) or {}).get("State") or {"Running": True}).get("Running"):
             raise Failed("the app was still running, so its database wasn't touched")
-        out = self.run(self.dc("run", "--rm", "--no-deps", "-T", "--entrypoint", "python", "app", "-c",
-                               RESTORE_SCRIPT, snapshot), "restore")
-        try:
-            return bool(json.loads(out.strip().splitlines()[-1]).get("restored"))
-        except (ValueError, IndexError):
-            raise Failed("the database restore gave no answer") from None
+        argv = self.dc("run", "--rm", "--no-deps", "-T", "--entrypoint", "python", "app", "-c",
+                       RESTORE_SCRIPT, snapshot)
+        if isinstance(digest, str):
+            argv.append(digest)
+        restored = self.database_result(argv, "restore").get("restored")
+        if not isinstance(restored, bool):
+            raise Failed("could not confirm the restore. Check the database before restarting")
+        return restored
 
     def up(self) -> None:
         self._app = None  # read the Compose file again: the update's fast-forward may have brought init (re-check S1)
@@ -530,7 +681,7 @@ class Install:
         self.run(self.dc("up", "-d", "--no-deps", "--no-build", *extra, "app"), "up")
 
     def back(self, image_id: str, rev: str | None, snapshot: str | None, before: dict[str, Any] | None,
-             why: str) -> dict[str, Any]:
+             why: str, digest: str) -> dict[str, Any]:
         """Roll back to ``image_id`` (and ``rev``): stop, re-tag, restore if the schema changed, start, check."""
         restored = False
         notes = []
@@ -539,7 +690,7 @@ class Install:
             self.run(["docker", "tag", image_id, self.image], "docker")
             if rev and self.builds:
                 self.run(self.git("reset", "--keep", rev), "git", check=False)
-            restored = self.restore(snapshot)
+            restored = self.restore(snapshot, digest)
             self.up()
             self.verify(before)
         except (Failed, Refused) as exc:
@@ -560,7 +711,7 @@ class Install:
         info = self.inspect(cid) if cid else None
         running = str(info.get("Image")) if info else None
         if info:
-            # #404 re-check item 2: on the owner's host a check says so plainly, never "An update is ready", and
+            # #404 re-check item 2: on a host set up by hand a check says so plainly, never "An update is ready", and
             # fetches nothing (the card reads this record)
             try:
                 self.not_the_owners_host(info)
@@ -632,8 +783,10 @@ class Install:
         if not self.needed(last) or not tag or not TAG_RE.fullmatch(tag.rpartition(":")[2]):
             return None
         image = self.image_id(tag)
+        if not image:
+            return None
         return {"tag": tag, "image": image, "rev": last.get("from_rev"), "snapshot": last.get("snapshot"),
-                "snapshot_at": last.get("snapshot_at")} if image else None
+                "snapshot_at": last.get("snapshot_at"), "sha256": last.get("snapshot_sha256", _NO_DIGEST)}
 
     def switch(self, verb: str, yes: bool,
                prepare: Callable[[dict[str, Any]], dict[str, Any] | None]) -> dict[str, Any]:
@@ -685,12 +838,11 @@ class Install:
         try:
             rec["rollback_tag"] = ctx["rollback_tag"]
             snap = self.snapshot(cid, now, before, keep=self.needed(prev))
-            rec.update(snapshot=snap["snapshot"], snapshot_at=now)
+            rec.update(snapshot=snap["snapshot"], snapshot_at=now, snapshot_sha256=snap["sha256"])
         except Failed as exc:
             self.cancel(ctx)
             self.unprogress(prev)
-            raise Refused(f"The database snapshot failed ({exc}), so the {verb} stopped before touching the app. "
-                          "Nothing was changed.") from None
+            raise Refused(f"The {verb} stopped before restarting the app. {exc}.") from None
         # The errors the running version already logs (a dependency away, say): only new ones fail the check.
         before = {**(before or {}), "known": sorted(self.errors(cid) or ())}
         # #404 review S1: said before the app is touched, so a run killed part-way never leaves status and undo acting
@@ -708,7 +860,8 @@ class Install:
             after = self.verify(before)
         except Failed as exc:
             say(f"The new version failed: {exc}. Going back…")
-            back = self.back(old_image, ctx.get("old_rev"), rec["snapshot"], before, str(exc))
+            back = self.back(old_image, ctx.get("old_rev"), rec["snapshot"], before, str(exc),
+                             rec["snapshot_sha256"])
             rec.update(outcome="rolled_back" if back["ok"] else "rollback_failed", ok=False, why=str(exc),
                        restored=back["restored"], to_image=None)
             lost = (f" The new version had changed the database, so the copy taken at "
@@ -740,8 +893,7 @@ class Install:
         """#404 review S5 (lead decision): never on the owner's production, which releases through promote.sh and the
         two-argument app-update.sh. Its markers, from a read of production (2026-12-04): the running app was created
         from another Compose file (~/.config/clearstream/docker-compose.yml, while a checkout's file is its own), and
-        promote.sh's ``before-*`` rollback tags (15 there). Not ``rackett-tailnet``: the repo's own Compose file, every
-        stranger's, has that service, the Rackett mapping and the ``rackett-compat`` tag too. Otherwise
+        promote.sh's ``before-*`` rollback tags (15 there). Otherwise
         ``app-update.sh update`` from a checkout would build over production's live tag (the Nov 4 regression)."""
         labels = (info.get("Config") or {}).get("Labels") or {}
         made_from = {str(Path(f).resolve()) for f in str(labels.get("com.docker.compose.project.config_files") or
@@ -761,9 +913,11 @@ class Install:
                           "changed.")
 
     def preflight(self) -> None:
-        """#404 review S5: the two-argument path's own config pre-flight (``app-update.sh --check``: the Rackett mapping
-        and forwarder, GPU devices, the NVIDIA libraries) on the install's first Compose file; its refusal is ours."""
-        rc, out = self.runner.run(["bash", str(HERE / "app-update.sh"), "--check", str(self.compose_file),
+        """#404 review S5: the two-argument path's own config pre-flight (GPU devices, the NVIDIA libraries) on the
+        install's first Compose file; its refusal is ours. ``--check-install``, not ``--check``: the Rackett mapping and
+        forwarder are the owner's server's, which ``not_the_owners_host`` has already turned away. The repo's Compose
+        file has neither, so ``--check`` refused every other install (docs/NEWCOMER-TEST.md, finding 5)."""
+        rc, out = self.runner.run(["bash", str(HERE / "app-update.sh"), "--check-install", str(self.compose_file),
                                    str(self.project_dir)], TIMEOUTS["docker"] * 4)
         if rc != 0:
             last = out.strip().splitlines()[-1] if out.strip() else f"exit {rc}"
@@ -848,6 +1002,8 @@ class Install:
             if target is None:
                 raise Refused("There's no update to undo (no rollback image from the last update). Nothing was "
                               "changed.")
+            if not valid_digest(target["sha256"]):
+                raise Refused("Invalid rollback checksum. Check the last update record before retrying.")
             if target["image"] == ctx["old_image"]:
                 # An update killed mid-build left the app running but the live tag and the checkout moved on: put them
                 # back on what runs, so a plain `docker compose up -d` can't start the unchecked build
@@ -892,7 +1048,7 @@ class Install:
 
             def restore_first() -> None:
                 self.run(self.dc("stop", "app"), "stop", check=False)
-                ctx["restored"] = self.restore(target.get("snapshot"))
+                ctx["restored"] = self.restore(target.get("snapshot"), target["sha256"])
             ctx["pre_up"] = restore_first
             ctx["done"] = lambda rec: ("Went back to the version before the last update. Health and the smoke check "
                                        f"passed (library {rec.get('library')})." +

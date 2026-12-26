@@ -95,3 +95,72 @@ test('3. Tab and Shift+Tab inside the open sheet never reach the page behind it'
     await b.close();
   }
 });
+
+test('Choose a version distinguishes unshared copies, an outage and rejected matches for a member', { skip }, async () => {
+  const a = answers();
+  const first = found(1);
+  const choice = first.choices[0];
+  choice.recommended = false;
+  choice.label = '1080p';
+  Object.assign(choice.release, { availability: { level: 'none', label: 'Not shared' }, compat: { level: 'browser' } });
+  a.releases[1] = { ...first, excluded: {}, seen: 1, queries: [] };
+  const b = await launch({ answers: a });
+  try {
+    await b.open(`#/title/series/${TITLE.id}`);
+    await b.click('[data-ep="1:1"] [data-row=choose]');
+    const text = () => b.evaluate(() => document.querySelector('.chooser').textContent);
+    await b.waitFor(() => document.querySelector('.chooser .choice.is-unavailable'), { what: 'an unshared copy' });
+    assert.match(await text(), /No one is sharing/);
+
+    a.releases[1] = { ...none(1), excluded: {}, seen: 0, queries: [{ error: 'timeout' }],
+      errors: [{ provider: 'AdminOnly', message: 'SourceDetail' }] };
+    await b.click('.chooser .diag-actions button');
+    await b.waitFor(() => document.querySelector('.chooser .empty button'), { what: 'an outage with a retry' });
+    assert.match(await text(), /We couldn’t check for Sandbox Show S1 E1/);
+    assert.doesNotMatch(await text(), /AdminOnly|SourceDetail|No match/);
+
+    a.releases[1] = { ...none(1), excluded: { ambiguous: 1, wrong_episode: 2 }, seen: 3, queries: [] };
+    await b.click('.chooser .empty button');
+    await b.waitFor(() => document.querySelector('.chooser .empty h2')?.textContent === 'No exact match found',
+      { what: 'a completed search with no match' });
+    assert.match(await text(), /No match for Sandbox Show S1 E1 in 3 results\. 2 other episodes or seasons, 1 unclear title/);
+    assert.doesNotMatch(await text(), /Try again in a minute|AdminOnly|SourceDetail/);
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+test('a healthy film can be replaced by choice, with a warning before any download', { skip }, async () => {
+  const film = { ...TITLE, kind: 'movie', title: 'Sandbox Film', episodes: [] };
+  const media = { id: 62, title: 'Sandbox.Film.2024.1080p.mkv', rel_path: 'films/sandbox.mkv', kind: 'video',
+    size: 2e9, browser_playable: true, mime: 'video/mp4' };
+  const local = { media, season: null, episodes: [], position: 245, duration: 6000, added_by: null };
+  const reason = 'Subtitles can’t be turned off';
+  const r = { ...found(1).choices[0].release, title: 'Sandbox.Film.2024.HC', tier_label: 'Full HD',
+    member_label: 'Full HD', compat: { level: 'browser' }, manual_only: reason };
+  const lookup = { ...none(1), title: film, target: {}, excluded: {}, seen: 1, queries: [], packs: [],
+    choices: [{ label: 'Full HD', tier: '1080', release: r, alternates: [] }] };
+  const b = await launch({ mobile: true, viewport: { width: 390, height: 844 }, answers: {
+    [`/api/entertainment/title/movie/${film.id}`]: film,
+    [`/api/entertainment/availability/movie/${film.id}`]: { ...AVAIL, local: [local], episodes: [] },
+    [`/api/entertainment/releases/movie/${film.id}`]: lookup,
+    '/api/media/62/playback-info': { direct: true, audio: [{ language: 'pol', channels: 6 }] },
+    '/api/media/62/subtitles': [],
+  } });
+  try {
+    await b.open(`#/title/movie/${film.id}`);
+    const button = '#title-dialog[open] [data-row=replace]';
+    await b.waitFor(() => document.querySelector('#title-dialog[open] .local-match'), { what: 'existing film' });
+    assert.match(await b.evaluate((sel) => document.querySelector(sel)?.textContent || '', button), /Find another copy/);
+    await b.click(button);
+    await b.waitFor(() => document.querySelector('.chooser .choice'), { what: 'manual choice' });
+    assert.match(await b.evaluate(() => document.querySelector('.chooser .choice').textContent), /Subtitles can’t be turned off/);
+    assert.equal(await b.evaluate(() => document.querySelectorAll('.chooser .is-recommended').length), 0);
+    await b.click('.chooser .choice-row button');
+    await b.waitFor(() => document.querySelector('#release-dialog[open]'), { what: 'confirmation' });
+    assert.ok(await b.evaluate((text) => document.querySelector('#release-note').textContent.includes(text), reason));
+    assert.equal(b.requests.some((req) => req.path.includes('/from-result') || req.path.includes('/cancel')), false);
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});

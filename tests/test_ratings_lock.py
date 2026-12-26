@@ -28,7 +28,7 @@ PIN = "432165"
 
 
 def locked_household(admin: TestClient) -> TestClient:
-    """tests/test_ratings.py's device (a limited kid active, mum remembered), with this file's own PIN set."""
+    """tests/test_ratings.py's device (a limited kid active, member M remembered), with this file's own PIN set."""
     device = _locked_household(admin)
     assert admin.put("/api/admin/ratings-pin", json={"pin": PIN}).status_code == 204
     return device
@@ -40,7 +40,7 @@ def tile(device: TestClient, name: str) -> dict:
 
 
 def still_locked(device: TestClient) -> None:
-    """Mum's tile asks, a switch without the key is refused, and the PIN opens it."""
+    """Member M's tile asks, a switch without the key is refused, and the PIN opens it."""
     assert tile(device, "mum")["asks"] is True
     assert device.post("/api/auth/switch", json={"username": "mum"}).status_code == 403
     answer = device.post("/api/auth/switch", json={"username": "mum", "password": PIN})
@@ -75,7 +75,7 @@ def test_the_key_passes_one_switch_and_the_mark_stays(authed: TestClient) -> Non
     """Round 4 (the lead's option a): the key opens one switch; it never clears the device's mark."""
     device = locked_household(authed)
     assert device.post("/api/auth/logout").status_code == 204
-    still_locked(device)  # mum now, with the PIN
+    still_locked(device)  # member M now, with the PIN
     with state_of(authed).db.connect() as conn:
         assert conn.execute("SELECT ratings_lock FROM sessions WHERE username = 'mum'").fetchone()[0] == "kid"
 

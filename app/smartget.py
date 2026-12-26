@@ -338,19 +338,29 @@ class SmartGet:
 
         grabs = await asyncio.to_thread(follow_service(self.state).grabs, title.id)
         avail = await availability(self.state, title, {g["info_hash"] for g in grabs if g["info_hash"]}, username)
-        status = {(e["season"], e["episode"]): e["status"]
-                  for e in episode_inventory(title, avail["local"], avail["downloads"])}
+        episodes = episode_inventory(title, avail["local"], avail["downloads"])
+        status = {(e["season"], e["episode"]): e["status"] for e in episodes}
+        uncertain = {(e["season"], e["episode"]) for e in episodes if e["subtitle_ready"] is False}
         season = [st for (s, _), st in status.items() if s == row["line_season"] and st in AIRED]
         mine = bool(row["line_season"]) and await asyncio.to_thread(self.credited, username, title.id,
                                                                     row["line_season"])
         if mine and season and all(st == "ready" for st in season):
             out["line"] = f"Season {row['line_season']} is ready, since you’re watching"
+            if any(s == row["line_season"] and status[s, e] == "ready" for s, e in uncertain):
+                out["line"] = f"Season {row['line_season']} is in your library"
         elif mine and "downloading" in season:
             out["line"] = f"Getting season {row['line_season']}, since you’re watching"
         elif row["next_s"] and await asyncio.to_thread(self.credited, username, title.id, row["next_s"], row["next_e"]):
             nxt = status.get((row["next_s"], row["next_e"]))
             if nxt == "ready":
                 out["line"] = "The next episode is ready, since you’re watching"
+                if (row["next_s"], row["next_e"]) in uncertain:
+                    out["line"] = "The next episode is in your library"
+                from app import health
+
+                target = next(e for e in episodes if (e["season"], e["episode"]) == (row["next_s"], row["next_e"]))
+                if target["media_ids"] and (worker := health.service(self.state).captions):
+                    worker.offer(target["media_ids"][0], username, title_id=title.id)
             elif nxt == "downloading":
                 out["line"] = "Getting the next episode, since you’re watching"
         return out

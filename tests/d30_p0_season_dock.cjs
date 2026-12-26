@@ -1,8 +1,7 @@
 'use strict';
-// Day 30 P0 (docs/UI.md "Day 30 P0: the season block and the dock's motion"). The owner, on production e82a451:
-// "this is really gross, there's also no switching animations on the dock it's just fucking windows 95 instant
-// switching". The rows' own behaviour (the count once, in the picker) is tests/d3_sheet.cjs P0.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d30_p0_season_dock.cjs
+// Day 30 P0 (docs/UI.md "Day 30 P0: the season block and the dock's motion"). The rows' own behaviour (the count
+// once, in the picker) is tests/d3_sheet.cjs P0. Run: LANG=en_US.UTF-8 TZ=UTC node --test
+// tests/d30_p0_season_dock.cjs
 // D30_CSS: another styles.css (the code before this change).
 // B  the season block is no opaque box on the spill, and the half-width divider is gone
 // G  the dock's pill is one element that glides to the tapped tab

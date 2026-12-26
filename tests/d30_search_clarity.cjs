@@ -220,7 +220,9 @@ async function results(q, { items = [], corrected = '', library = [], movie = { 
     routeSignal: () => new AbortController().signal, isAbort: () => false, report() {}, warmReleases: async () => {},
     titleCard: (t) => dom.h('div', { class: 'card' }, t.title), librarySearchCard: (g) => dom.h('div', { class: 'card' }, g.name),
     $: (sel, root) => (root ? root.querySelector(sel) : ids[sel]),
-    cachedApi: (path) => Promise.resolve(path.startsWith('/api/library') ? { items: library } : path.includes('kind=series') ? { items, corrected } : movie),
+    // Cold search's Episodes (docs/COLD-SEARCH.md) finds none of these.
+    cachedApi: (path) => Promise.resolve(path.startsWith('/api/library') ? { items: library } : path.startsWith('/api/entertainment/episodes') ? { items: [] }
+      : path.includes('kind=series') ? { items, corrected } : movie),
   });
   vm.runInContext(`${between('function emptyState(', 'function report(')}
     ${between('const SEARCH_GROUPS =', 'function openSearchHit(')}

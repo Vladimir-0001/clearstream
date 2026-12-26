@@ -1,7 +1,6 @@
 'use strict';
-// Day 29, UI round 10 (docs/UI.md "Day 29: round 10, the whole site"). The owner, on rounds 8 and 9: "can we expand
-// that revision to the entire site i like it". Area 1: every page shares Home's look, by shared CSS only.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_ui_r10.cjs
+// Day 29, UI round 10 (docs/UI.md "Day 29: round 10, the whole site"). Area 1: every page shares Home's look, by
+// shared CSS only. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_ui_r10.cjs
 // D29_CSS: another styles.css (the code before this change).
 // G  every page wears Home's colour spill at its top, behind its content, never taking a press
 // T  a page's title is the title sheet's size, not the old small heading

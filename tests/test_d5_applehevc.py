@@ -1,7 +1,7 @@
 """Day 5, apple-hevc team (docs/IOS-PLAYBACK.md "Day 5: Apple and MP4 HEVC"): copied HEVC from an MP4 never played on
-the owner's iPhone, through either Apple engine, even with day 1's rebuilt hvcC, while copied HEVC from MKV did.
-An Apple client now gets such a file re-encoded from the first session; MKV HEVC and every other client keep the copy.
-A file the player reports Apple refused is re-encoded for Apple from then on (``copy_refused``)."""
+an iPhone, through either Apple engine, even with day 1's rebuilt hvcC, while copied HEVC from MKV did. An Apple
+client now gets such a file re-encoded from the first session; MKV HEVC and every other client keep the copy. A file
+the player reports Apple refused is re-encoded for Apple from then on (``copy_refused``)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from app.routers import media
 from tests.test_p0_hvcc import _hev1_mp4
 from tests.test_transcode import MKV, MP4
 
-# The owner's iPhone app (production diagnostic, 2026-11-21): a WKWebView, no "Safari" in it.
+# An iPhone app (production diagnostic, 2026-11-21): a WKWebView, no "Safari" in it.
 IPHONE_APP = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
               "Mobile/15E148")
 APPLE = {

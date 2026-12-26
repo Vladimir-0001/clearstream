@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import httpx
+import pytest
 
 from app import cli, volumes_init
 from app.qbit import QbitClient
@@ -83,3 +84,13 @@ def test_the_command_only_switches_on_a_complete_list() -> None:
     fake = FakeQbit("\n".join(JUNK), enabled=False)
     assert _run(fake)["changed"] == ["excluded_file_names_enabled"]
     assert fake.posts == [{"excluded_file_names_enabled": True}]
+
+
+@pytest.mark.parametrize(("asked", "used"), [("/saves/Static", "/saves/Static"), ("/saves/Static/", "/saves/Static"),
+                                             ("", "/downloads"), ("saves", "/downloads"), ("/a\nWebUI=x", "/downloads")])
+def test_a_new_qbittorrent_saves_where_the_app_looks(tmp_path: Path, asked: str, used: str) -> None:
+    for name in ("clearstream", "qbittorrent"):
+        (tmp_path / "config" / name).mkdir(parents=True)
+    assert volumes_init.qbit_password(tmp_path, os.getuid(), os.getgid(), "", "admin", asked) is None
+    conf = (tmp_path / volumes_init.QBIT_CONF).read_text()
+    assert f"Session\\DefaultSavePath={used}\n" in conf and f"Session\\TempPath={used}/temp\n" in conf

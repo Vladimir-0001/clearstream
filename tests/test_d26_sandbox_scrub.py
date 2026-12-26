@@ -27,7 +27,7 @@ def lived_in(path: Path) -> None:
     rows = [
         (f"/catalog/movie/top/search={SEARCHED.replace(' ', '%20')}.json", '{"metas":[]}'),
         (f"/catalog/series/top/search={SEARCHED.replace(' ', '%20')}.json", '{"metas":[]}'),
-        (f"/meta/movie/{OPENED}.json", '{"meta":{"id":"%s","name":"Opened"}}' % OPENED),
+        (f"/meta/movie/{OPENED}.json", '{"meta":{"id":"%s","name":"Opened"}}' % OPENED),  # noqa: UP031
         (f"/meta/series/{OPENED}.json", '{"meta":{}}'),
         ("/catalog/movie/top.json", '{"metas":[{"id":"tt1","name":"Popular"}]}'),
         (BROWSE, '{"metas":[]}'),
@@ -86,7 +86,7 @@ def test_the_copy_keeps_no_search_title_sheet_or_activity_the_family_left(tmp_pa
 def test_adopt_gives_the_adopted_accounts_downloads_to_the_member_and_clears_the_rest(tmp_path: Path) -> None:
     conn, _, _ = scrubbed(tmp_path, adopt="rowan")
     owners = sorted((r[0] or "") for r in conn.execute("SELECT username FROM submissions"))
-    assert owners == ["", kit.MEMBER], owners  # rowan's "Film" is the member's now; a retired name is cleared
+    assert owners == ["", kit.MEMBER], owners  # the adopted "Film" is the member's now; a retired name is cleared
     assert conn.execute("SELECT username FROM follow_grabs").fetchall() == [(None,)]
     conn.close()
 

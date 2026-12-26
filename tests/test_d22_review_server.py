@@ -35,8 +35,8 @@ FILM_FILE = f"{FILM}/{FILM}.mp4"
 @pytest.fixture
 def film(theirs, media_root, fake_qbit) -> dict[str, Any]:  # noqa: F811
     """The family's shape: a film the administrator got through Get & play (a recorded submission with the folder
-    qBittorrent said it landed in), finished and seeding, never watched by a member; and rowan's pack still coming.
-    sister is the member opening the film."""
+    qBittorrent said it landed in), finished and seeding, never watched by a member; and member B's pack still coming.
+    member S is the member opening the film."""
     state = theirs["state"]
     with state.db.connect() as conn:
         conn.execute("INSERT INTO submissions(created_at, kind, source, info_hash, name, username, rel_path) "
@@ -66,7 +66,7 @@ def _restart(state: Any) -> None:
 def test_a_finished_get_and_play_film_stays_open_in_a_stall_after_a_restart(film) -> None:
     """Before: only a member's request path recorded qBittorrent's answer, so after a restart the administrator's
     Downloads page (and every background service) asked and answered, the stall came, and the film was 404 for
-    sister on item, playback-info and stream, and missing from her list."""
+    member S on item, playback-info and stream, and missing from her list."""
     from tests.test_d17_pt57 import _stalled
 
     state, sister, ids, fid = film["state"], film["sister"], film["ids"], film["film"]["id"]

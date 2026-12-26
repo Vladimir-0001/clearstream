@@ -1,11 +1,11 @@
 'use strict';
-// Day 40 P0 (README "Day 40: every episode has its picture and its synopsis"; the owner: "10foot ui no thumbnails on
-// episodes you don't have downloaded and or no synopsis"). A show's episode rail drew a picture only for an episode on
-// the NAS and put "Not downloaded" where the synopsis goes, though the show's list carries each episode's `still` and
-// `overview`. Here the real app (www/) runs in headless Chrome at 1920x1080 against a fake server
-// (../../../tests/sheet_browser.js), is driven with the remote's keys only, and every episode card is read as drawn.
-// Run: node --test tests/epmeta40.test.js. Skipped without Chrome or Chromium (CHROME=path to choose one).
-// TV_WWW: another tree's www/ (the code before this change, to see it fail there). TV_SHOTS: a folder for screenshots.
+// Day 40 P0 (README "Day 40: every episode has its picture and its synopsis"). A show's episode rail drew a picture
+// only for an episode on the NAS and put "Not downloaded" where the synopsis goes, though the show's list carries
+// each episode's `still` and `overview`. Here the real app (www/) runs in headless Chrome at 1920x1080 against a fake
+// server (../../../tests/sheet_browser.js), is driven with the remote's keys only, and every episode card is read as
+// drawn. Run: node --test tests/epmeta40.test.js. Skipped without Chrome or Chromium (CHROME=path to choose one).
+// TV_WWW: another tree's www/ (the code before this change, to see it fail there). TV_SHOTS: a folder for
+// screenshots.
 // M1  A season partly here: the episodes not here show the catalog's still (asked of this server) and their synopsis;
 //     the ones here keep their own frame and show theirs too; one with no still gets the placeholder, not a bare box
 // M2  A season with nothing here: every episode its still and synopsis, one not aired says when, with its synopsis

@@ -293,9 +293,9 @@ def text(value: Any, limit: int) -> str:
 
 
 # Upstream posters known to show a different title, at every size (metahub). The card then shows its own title
-# placeholder instead of another film's art. The BBC's Planet Earth (2006) is served the cannabis documentary
-# "Growing Exposed" (owner report 2026-11-20; docs/CATALOG.md "Wrong upstream artwork"). Since round 4 these are the
-# seed entries of the admin "Wrong artwork" overrides (EntertainmentCatalog.set_art), which an admin may also clear.
+# placeholder instead of another film's art. The BBC's nature series is served an unrelated documentary (reported
+# 2026-11-20; docs/CATALOG.md "Wrong upstream artwork"). Since round 4 these are the seed entries of the admin "Wrong
+# artwork" overrides (EntertainmentCatalog.set_art), which an admin may also clear.
 WRONG_UPSTREAM_POSTERS = frozenset({"tt0795176"})
 SEED_HIDDEN: dict[str, frozenset[str]] = {identity: frozenset({"poster"}) for identity in WRONG_UPSTREAM_POSTERS}
 
@@ -1445,7 +1445,7 @@ class EntertainmentCatalog:
 
     async def browse(
         self, kind: TitleKind, query: str, genre: str, skip: int, sort: str = "default", disambiguate: bool = False,
-        respell: bool = True, account: str | None = None,
+        respell: bool = True, account: str | None = None, preferred: str | None = None,
     ) -> dict[str, Any]:
         """One page of Browse or catalog search. ``disambiguate`` (the API's callers) looks up the full metadata of
         same-name results, sends those with no description, genres or rating (stubs) after the real ones, and gives
@@ -1478,7 +1478,7 @@ class EntertainmentCatalog:
             # (NAMESAKE_SECONDS), asked only when a respell may follow.
             if respell and not any(match(t, query) for t in titles if not t.adult) and not named_like(
                     await self._namesakes(other, twin), query) and (
-                    retry := await self._respell(kind, query, titles, account)) is not None:
+                    retry := await self._respell(kind, query, titles, account, preferred)) is not None:
                 query, titles = retry
                 corrected = query
                 if disambiguate:
@@ -1550,7 +1550,7 @@ class EntertainmentCatalog:
         }
 
     async def _respell(self, kind: TitleKind, query: str, titles: list[Title],
-                       account: str | None = None) -> tuple[str, list[Title]] | None:
+                       account: str | None = None, preferred: str | None = None) -> tuple[str, list[Title]] | None:
         """The results of ``query`` respelled (respelled()), when none of ``titles`` is named like what was typed
         and the respelled search finds a title named like the fix (or anything, where the typed one found nothing).
         One more Cinemeta search at most, cached like any other; a failed one keeps the typed results."""
@@ -1569,7 +1569,11 @@ class EntertainmentCatalog:
         # swapped Ted Lasso for The Last of Us).
         last = "".join(words(query.split()[-1])) if query.split() else ""
         keep_last = bool(last) and any(w.startswith(last) for t in found for w in words(t.title))
-        fixed = respelled(query, known, keep_last=keep_last)
+        # A whole title this member saw outweighs the most common isolated word. This
+        # uses the same single retry and the same literal, namesake and prefix guards.
+        if keep_last:
+            preferred = None
+        fixed = preferred or respelled(query, known, keep_last=keep_last)
         if fixed is None:
             return None
         try:
@@ -1578,6 +1582,8 @@ class EntertainmentCatalog:
             return None
         again = [t for raw in payload.get("metas", [])[:500]
                  if isinstance(raw, dict) and (t := self._normal(raw, kind)) is not None]
+        if preferred:
+            return (fixed, again) if any(match(t, fixed) == "exact" for t in again if not t.adult) else None
         if any(match(t, fixed) for t in again if not t.adult) or (again and not found):
             return fixed, again
         return None

@@ -20,7 +20,7 @@ function sheetWithHeldAnswers() {
   const asks = [];
   const sheet = { title: { kind: 'movie', id: 'tt1' }, tracked: new Set([DL.hash]), avail: answer(10, 'v1'), failed: false, listeners: new Set() };
   const ctx = vm.createContext({
-    URLSearchParams, state: { sheet }, $: () => ({ hidden: true }), toast() {}, refreshStatus() {}, loadFollowStatus() {},
+    URLSearchParams, AbortController, state: { sheet }, $: () => ({ hidden: true }), toast() {}, refreshStatus() {}, loadFollowStatus() {},
     hevcParam: () => '', setTimeout: () => 0, clearTimeout() {}, document: { hidden: false },
     api: (path) => new Promise((resolve) => asks.push({ path, resolve })),
   });

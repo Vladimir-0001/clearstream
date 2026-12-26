@@ -1,6 +1,6 @@
-// Day 39 (clearstream-nas/docs/TV-FINDING-AND-PLAYER.md): the owner on the Nebula, 12-11: "it's also way too hard to find
-// the stuff and shows you've been watching on the tv and when subtitles, next episode, quality, etc the bottom gets very
-// crowded". Rendered through the whole app (tv_harness), with no console error on the way:
+// Day 39 (clearstream-nas/docs/TV-FINDING-AND-PLAYER.md): on a projector the shows being watched were hard to find,
+//   and the bottom row of the player was crowded. Rendered through the whole app (tv_harness), with no console error
+//   on the way:
 //   1. the player's row: transport left; Audio, Subtitles and Quality as round icons right, their name under the one
 //      with the focus; Next episode keeps its words, last; the download's words beside the clock, not in the row;
 //   2. Up next: the card stands above the controls, the row's own Next episode steps aside while it shows;

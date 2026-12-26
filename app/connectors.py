@@ -1,8 +1,8 @@
 """Settings → Connectors: the administrator's keys for outside services, in one place (day 29).
 
-The owner (2026-12-02): "these need to be setup as connectors controllable in settings". Each connector is an outside
-service the server calls with a key: TMDB, Fanart.tv and MediUX for artwork (app/artsource.py), OpenSubtitles for
-subtitles (app/subfinder.py). Each has an on/off switch, write-only secret fields and a Test.
+All of them are set up in Settings (2026-12-02). Each connector is an outside service the server calls with a key:
+TMDB, Fanart.tv and MediUX for artwork (app/artsource.py), OpenSubtitles for subtitles (app/subfinder.py). Each has an
+on/off switch, write-only secret fields and a Test.
 
 The keys live in one JSON file, mode 0600 in a 0700 folder under the data volume (``DATA_DIR/secrets/connectors.json``),
 written atomically. They never go to a client (``view`` says only whether a field is set, and a key's last four

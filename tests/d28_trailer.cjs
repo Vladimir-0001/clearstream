@@ -1,9 +1,9 @@
-// Day 28 (owner: "we have good native YouTube trailers, just make them play in app"; docs/SECURITY.md "Day 28: trailers
-// in the app"). Before, Trailer was a link that left the app for YouTube in a new tab. Now it opens YouTube's
-// privacy-enhanced player over the sheet, and every way out removes the frame, which stops it.
-// The whole real web app in headless Chrome (tests/sheet_browser.js). The harness refuses every request that isn't the
-// app's own, so the player's frame never reaches YouTube here: these tests check the overlay, not YouTube.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d28_trailer.cjs. The browser tests skip without Chrome or Chromium.
+// Day 28 (docs/SECURITY.md "Day 28: trailers in the app"). Before, Trailer was a link that left the app for YouTube
+// in a new tab. Now it opens YouTube's privacy-enhanced player over the sheet, and every way out removes the frame,
+// which stops it. The whole real web app in headless Chrome (tests/sheet_browser.js). The harness refuses every
+// request that isn't the app's own, so the player's frame never reaches YouTube here: these tests check the overlay,
+// not YouTube. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d28_trailer.cjs. The browser tests skip without Chrome
+// or Chromium.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

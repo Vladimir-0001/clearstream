@@ -54,7 +54,12 @@ class Store {
 // document/window listeners by type, with capture ones first (as a real dispatch from the document runs them).
 function events() {
   const list = [];
-  const add = (type, fn, opts) => list.push({ type, fn, capture: opts === true || !!opts?.capture });
+  // Day 47 (docs/HOME-PRESS.md): a listener added with a `signal` goes when it aborts, as a browser's does.
+  const add = (type, fn, opts) => {
+    if (opts?.signal?.aborted) return;
+    list.push({ type, fn, capture: opts === true || !!opts?.capture });
+    opts?.signal?.addEventListener('abort', () => remove(type, fn, opts), { once: true });
+  };
   const remove = (type, fn, opts) => {
     const capture = opts === true || !!opts?.capture;
     const i = list.findIndex((l) => l.type === type && l.fn === fn && l.capture === capture);
@@ -213,6 +218,7 @@ function home({ snap }) {
     HOME_TTL: 60000, answers: {}, hintContinue: () => {}, forgetNewEpisodes: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
     // Day 18 review: the finger wait's cap (FINGER_WAIT_MS); `run(ms)` fires the timers due within ms.
     timers: [], setTimeout: (fn, ms) => ctx.timers.push({ fn, ms }), clearTimeout: (i) => { if (ctx.timers[i - 1]) ctx.timers[i - 1].fn = null; },
+    AbortController, // day 47: the touch watch's listeners last one AbortController's lifetime
   });
   vm.runInContext(slice('const ROUTES = {', '// Opening the sheet or player pushes'), ctx);
   vm.runInContext(slice('const SNAPSHOT_KEY', '// The app-shell service worker, in the app only'), ctx);

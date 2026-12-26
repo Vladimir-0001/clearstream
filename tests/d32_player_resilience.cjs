@@ -128,7 +128,7 @@ test('R4. a session ask that goes unanswered before the first frame says "Still 
   assert.ok(!/pick up where you were/.test(all), all);
 });
 
-// R5: the player never says "your NAS" (the owner's word is "library"); the TV app and Android are separate follow-ups.
+// R5: the player never says "your NAS" (the word is "library"); the TV app and Android are separate follow-ups.
 test('R5. no player string says "your NAS" (status cards, fail cards, reach words)', () => {
   const fs = require('node:fs');
   const lines = fs.readFileSync(require('node:path').join(__dirname, '../app/static/app.js'), 'utf8').split('\n');

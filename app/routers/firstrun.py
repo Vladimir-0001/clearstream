@@ -1,6 +1,5 @@
-"""Day 31: the first-run setup (docs/SETUP.md "The first-run setup"). The owner: "self sufficient and idiot proof now
-and more beautiful so open source becomes more viable": a stranger goes from ``docker compose up`` to watching
-without a terminal or an administrator.
+"""Day 31: the first-run setup (docs/SETUP.md "The first-run setup"). A stranger goes from ``docker compose up`` to
+watching without a terminal or an administrator.
 
 The bootstrap setup (``/api/auth/setup``) makes the first administrator and turns ``firstrun_pending`` on; every
 identity answer then says ``firstrun`` to that administrator (``auth._choices_of``), and the web app opens the guide
@@ -12,7 +11,8 @@ client, the VPN and outside access (app/access.py's cards, as the Health page ha
 (app/connectors.py) with what goes without each. It changes nothing but its own setting (no library folder: the
 review of #394); the VPN, outside access and keys are set on their own cards in Settings → Connectors, which it links
 to. Day 32 (docs/SOURCES.md): "Where films come from" lists the sources as Connections does; keeping the
-public-domain source, adding an indexer or a magnet list go through Connections' own routes, never through here.
+public-domain source, adding an indexer or a magnet list go through Connections' own routes, never through here. So
+does choosing the drive for films, which the library page offers while nothing is downloaded (app/routers/drives.py).
 """
 
 from __future__ import annotations
@@ -22,8 +22,9 @@ from typing import Any
 
 from fastapi import APIRouter
 
-from app import access, connectors, grab
+from app import access, connectors, freefilms, grab
 from app.deps import AdminCsrfDep, AdminDep, StateDep
+from app.routers.drives import offered
 
 router = APIRouter(prefix="/api/firstrun", tags=["firstrun"])
 PENDING = "firstrun_pending"
@@ -73,12 +74,14 @@ def folders(state: Any) -> list[dict[str, Any]]:
     disconnected or empty with titles kept, files held after a big loss, ready with its count, or nothing yet. The
     guide never changes a folder (the review of #394: a marker it placed would switch the guard off for good)."""
     indexer, roots = state.indexer, state.settings.media_roots
+    free = freefilms.root_index(state.settings)
     unavailable, held = dict(indexer.unavailable), dict(indexer.held)  # a scan thread may change them meanwhile
     with state.db.connect() as conn:
         counts = dict(conn.execute("SELECT root_index, COUNT(*) FROM media GROUP BY root_index").fetchall())
     out = []
     for i, root in enumerate(roots):
-        name = "Downloads folder" if i == 0 else (root.name[:1].upper() + root.name[1:]) or f"Library {i}"
+        name = ("Downloads folder" if i == 0 else "Free films" if i == free
+                else (root.name[:1].upper() + root.name[1:]) or f"Library {i}")
         n = counts.get(i, 0)
         # Only a folder that had files says they're kept (the review of #394's merge-up, N2).
         places = (f" Its {n} {'file' if n == 1 else 'files'} and everyone's places are kept until it's back."
@@ -99,9 +102,11 @@ def folders(state: Any) -> list[dict[str, Any]]:
             state_, words = "ready", f"Ready: {n} {'file' if n == 1 else 'files'} in your library."
         elif i == 0:
             state_, words = "ready", "Empty for now: Get & play saves what it downloads here."
+        elif i == free:  # Static's own folder, not a drive anybody could plug in
+            state_, words = "ready", "Empty for now: a free film is saved here when you press Play."
         else:
-            state_, words = "empty", ("Nothing found here yet. If a drive belongs here, check it is plugged in and "
-                                      "mounted; a new, empty library is fine too.")
+            state_, words = "empty", ("Nothing found here yet, which is fine for a new library. If your films should "
+                                      "be here, check that the drive is plugged in and the folder's name is right.")
         out.append({"name": name, "state": state_, "words": words})
     return out
 
@@ -150,23 +155,30 @@ async def firstrun_view(state: StateDep, _: AdminDep) -> dict[str, Any]:
     keys = [{"name": c["name"], "label": c["label"], "use": c["use"], "ready": c["ready"],
              "without": WITHOUT.get(c["name"], "")} for c in await asyncio.to_thread(store.view)
             if c["fields"]]  # a connection with no key to add (the chart) is not a missing key
-    rows, downloads, libraries, sources = await asyncio.gather(
-        _access_rows(state), _downloads(state), asyncio.to_thread(folders, state), asyncio.to_thread(_sources, state))
+    rows, downloads, libraries, sources, drives = await asyncio.gather(
+        _access_rows(state), _downloads(state), asyncio.to_thread(folders, state), asyncio.to_thread(_sources, state),
+        offered(state))
     by = {r["id"]: r for r in rows}
     working = grab.working(state)
     steps = [dict(s) for s in STEPS]
+    name = state.settings.admin_username
+    steps[0]["text"] = steps[0]["text"].replace(
+        "You're the administrator:", f"You're the administrator, and your user name is {name}:")
+    free = freefilms.enabled(state)
     if downloads["state"] != "ok" or not working:
         # Day 32: never "Everything's ready" beside a download client that is down, or with nothing to grab from.
         off = grab.VPN_OFF if downloads.get("vpn") else "Downloads are off for now"
         steps[-1] = {**steps[-1], "title": "Almost ready",
                      "text": (f"{off}, so Get & play can't fetch films yet. " if downloads["state"] != "ok"
                               else "Add a source so Get & play has something to grab. ")
-                     + "Your own files play already."}
+                     + ("The free films on Home and your own files play already." if free
+                        else "Your own files play already.")}
     vpn = by.get("connector-vpn")
     if downloads.get("vpn") and (vpn or {}).get("state") == "unknown":
         vpn = None  # the client's card already says no VPN is set up; "can't check without the helper" only muddles it
     return {
         "steps": steps,
+        "free": free,  # the last page's button goes to Home's free films instead of an empty Search
         "sources": sources,
         "working": len(working),
         "grab": {"state": "ok" if working else "look",
@@ -174,6 +186,7 @@ async def firstrun_view(state: StateDep, _: AdminDep) -> dict[str, Any]:
         "pending": await asyncio.to_thread(pending, state.db),
         "libraries": libraries,
         "library_note": state.indexer.note(),  # the library's problem in plain words (the scan's), or None
+        "drives": drives,  # may films go to another drive? The list is a question of its own, as a drive may sleep
         "downloads": downloads,
         "vpn": vpn,
         "outside": [r for r in rows if r["id"] in ("connector-tailscale", "connector-cloudflare")],

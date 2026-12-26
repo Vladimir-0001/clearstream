@@ -167,7 +167,7 @@ function statusPage(answer) {
   const els = { '#server-dot': classy(), '#server-label': classy(), '#health-badge': classy(), '#account-menu': { addEventListener() {} } };
   const ctx = vm.createContext({
     Date: c.Date, setTimeout: c.setTimeout, clearTimeout: c.clearTimeout, document: { hidden: false, body: { dataset: { auth: 'in' } } },
-    $: (sel) => els[sel], api: async () => answer(),
+    state: {}, $: (sel) => els[sel], api: async () => answer(),
   });
   vm.runInContext(`${between('function serviceIssues(', '// ---------- watchlist')}; this.refreshStatus = refreshStatus;`, ctx);
   return { c, ctx, els, next: () => Math.min(...c.timers.map((t) => t.due)) - c.now(), dom };

@@ -288,7 +288,7 @@ test('R8. guard: two seasons with one episode here keep the Season picker, the f
   assert.equal(out.counts, '1 ready · 1 not downloaded', 'the season\'s own count, adding up to its 2 episodes (day 37)');
 });
 
-// Day 30 P0 (the owner's screenshot: "24 episodes · 3 seasons", then "8 episodes" again under the Season picker).
+// Day 30 P0 ("24 episodes · 3 seasons", then "8 episodes" again under the Season picker).
 test('P0. several seasons, nothing here: the season\'s count is said once, in its picker ("Season 1 · 2 episodes")', { skip }, () => {
   const out = runRows(`${shown}
     out.options = [...main.querySelectorAll('.collection-episodes select[aria-label=Season] option')].map((o) => o.textContent);`, `
@@ -299,4 +299,48 @@ test('P0. several seasons, nothing here: the season\'s count is said once, in it
   assert.equal(out.counts, '', 'before: "2 episodes" under the picker, repeating the show\'s line');
   assert.deepEqual(out.options, ['Season 1 · 2 episodes', 'Season 2 · 1 episode'], 'the count is in the picker');
   assert.equal(out.summary, '3 episodes · 2 seasons', 'the show\'s own line, as before');
+});
+
+// Cold search follow-up (docs/COLD-SEARCH.md "The picked episode", the lead 12-24): a search card opened the show at
+// episode 1 with the show's blurb, and only Play said which episode was meant. The pick comes first on the page, its
+// row is marked, and "Show in the list" brings it back after the viewer looked at another season.
+const picked = `
+    const ep2 = (s, n, extra = {}) => ({ ...ep(n), season: s, title: \`Episode \${s}.\${n}\`, ...extra });
+    const title = { kind: 'series', id: 'tt1', title: 'Sandbox Show',
+      episodes: [ep2(1, 1), ep2(1, 2), ep2(1, 3), ep2(2, 1), ep2(2, 2, { overview: 'The one they searched for.' })] };
+    sheet.avail.summary = { ready: 0, downloading: 0, missing: 5, total: 5, seasons: 2 };
+    sheet.avail.episodes = title.episodes.map((e) => ({ season: e.season, episode: e.episode, status: 'missing' }));
+    const sheetTarget = (s) => s.at ?? { season: 1, episode: 1 };
+    const $ = (sel, root) => (root ? root.querySelector(sel) : sel === '#player-dialog' ? { open: false } : null);`;
+const lookPicked = `
+    const top = main.firstElementChild;
+    const marked = () => [...main.querySelectorAll('.episode.is-picked')].map((li) => \`\${li.dataset.ep} \${li.getAttribute('aria-current')} \${li.querySelector('.episode-picked')?.textContent}\`);
+    out.top = top.matches('section.picked-episode') ? [...top.children].map((el) => el.textContent) : top.className;
+    out.season = main.querySelector('.collection-episodes select[aria-label=Season]').value;
+    out.marked = marked();
+    const season = main.querySelector('.collection-episodes select[aria-label=Season]');
+    season.value = '1'; season.dispatchEvent(new Event('change'));
+    out.away = { marked: marked(), at: sheet.at ?? null, play: sheet.season ?? null };
+    sheet.chose = () => { out.chose = (out.chose ?? 0) + 1; }; // the page's renderPrimary: Play redrawn
+    top.querySelector('[data-picked=show]')?.click();
+    const at = sheetTarget(sheet);
+    out.back = { season: season.value, marked: marked(), focus: focused(), play: \`\${sheet.season ?? '-'} \${at.season}:\${at.episode}\`, chose: out.chose ?? 0 };`;
+
+test('picked. a search card\'s episode: its number, name and description first, its row marked; "Show in the list" brings it back', { skip }, () => {
+  const out = runRows(lookPicked, `${picked}
+    sheet.picked = sheet.at = { key: 'series/tt1', season: 2, episode: 2, name: 'Episode 2.2', picked: true };`);
+  assert.deepEqual(out.top, ['From your search', 'S2 E2 · Episode 2.2', 'The one they searched for.', 'Show in the list'],
+    'before: the page opened on the show\'s blurb, nothing said which episode was picked');
+  assert.equal(out.season, '2', 'the list opens on the picked episode\'s season');
+  assert.deepEqual(out.marked, ['2:2 true From your search']);
+  assert.deepEqual(out.away, { marked: [], at: null, play: 1 }, 'another season picked by hand: Play follows it, as before');
+  // #912 R1 (the desk): back on the pick, Play goes to it again (before: still S1 E1, the season picked by hand).
+  assert.deepEqual(out.back, { season: '2', marked: ['2:2 true From your search'], focus: '2:2 get', play: '- 2:2', chose: 1 });
+});
+
+test('picked. guard: a sheet not opened from a search card has no pick section and no marked row', { skip }, () => {
+  const out = runRows(`out.top = main.firstElementChild.className; out.marked = main.querySelectorAll('.is-picked, .episode-picked').length;`,
+    `${picked}\n    sheet.at = { key: 'series/tt1', season: 2, episode: 1 };`);
+  assert.notEqual(out.top, 'picked-episode');
+  assert.equal(out.marked, 0);
 });

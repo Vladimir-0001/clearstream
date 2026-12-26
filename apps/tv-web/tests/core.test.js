@@ -422,6 +422,20 @@ test("subtitles: picture tracks are never offered or picked from a remembered ch
   assert.equal(CS.rememberedSubtitle([list[1]], "i3"), null);
 });
 
+test("bug #26: \"Get English subtitles\" is listed but never picked by itself", () => {
+  // What the server lists for a file with no English yet (tests/test_d38_get_subtitles.py PRESS), and the picks base TV
+  // apps kept after a press: {"id": "find"} for the file and {"language": "find"} for the show.
+  const press = { id: "find", language: "", forced: false, default: false, action: "find", label: "Get English subtitles", auto: "any" };
+  const list = [press, { id: "x1", language: "fre", label: "French" }];
+  assert.deepEqual(CS.textSubtitles(list).map((t) => t.id), ["find", "x1"], "the menu still offers the press");
+  assert.equal(CS.rememberedSubtitle(list, { id: "find", language: "", forced: false }), null);
+  assert.equal(CS.rememberedSubtitle(list, JSON.stringify({ language: "find", forced: false })), null);
+  assert.equal(CS.rememberedSubtitle(list, "find"), null);
+  assert.equal(CS.rememberedSubtitle(list, { id: "s9", language: "", forced: false }), null, "no blank-language match");
+  assert.equal(CS.autoSubtitle(list, "spa", "en"), null, "the server's auto pick never lands on an action");
+  assert.equal(CS.autoSubtitle([press], "eng", "en"), null);
+});
+
 test("round 3: a hand-off brings back the track, not just its language (Signs & Songs vs Full)", () => {
   const list = [
     { id: "e0", language: "en", forced: true, label: "English Signs & Songs" },

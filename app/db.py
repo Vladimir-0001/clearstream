@@ -135,6 +135,12 @@ CREATE TABLE IF NOT EXISTS recommendation_slates (
 CREATE TABLE IF NOT EXISTS probe_cache (  -- app/transcode.py: ffprobe plans, kept across restarts
     cache_key TEXT PRIMARY KEY, plan TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS media_intro (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL, season TEXT NOT NULL,
+    fingerprint BLOB, chapter_start REAL, chapter_end REAL, start REAL, end REAL, created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS media_intro_season ON media_intro(season, created_at);
 CREATE TABLE IF NOT EXISTS media_health (  -- app/health.py: last check of each file, redone when it changes
     media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
     rel_path TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, version INTEGER NOT NULL,
@@ -272,7 +278,10 @@ _COLUMNS = {
     # but doesn't open a download to its account (routers/media.py ``_member_of``) until a save the check answered
     # saved_by, saved_from: day 20 (docs/EPISODES.md "Day 20: Pick up here"), nullable: the sign-in that saved the
     # point (``sessions`` rowid, the devices list's id) and its name then ("Clearstream app on iPhone")
-    "user_playback": {"provisional": "INTEGER NOT NULL DEFAULT 0", "saved_by": "INTEGER", "saved_from": "TEXT"},
+    # clock_offset: bugfinder #40 R2 (docs/STREAMING.md "December 23: a clock step back"), nullable: the host's wall
+    # minus monotonic clock when updated_at was stamped (``saves.clock_offset``); NULL ranks it as stamped
+    "user_playback": {"provisional": "INTEGER NOT NULL DEFAULT 0", "saved_by": "INTEGER", "saved_from": "TEXT",
+                      "clock_offset": "REAL"},
     # day 24 (docs/STREAMING.md "Day 24: adaptive quality, first step"), nullable: production's rows before it have none
     "player_starts": {"media_id": "INTEGER", "start_kbps": "INTEGER"},
     # day 38 (docs/GET-AND-PLAY.md "Binge-ahead"), nullable: binge-ahead's own opt-in, apart from openings (enabled).
@@ -632,3 +641,9 @@ class Database:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    def add_setting(self, key: str, value: str) -> bool:
+        """Set ``key`` only if nobody has: one of several requests at the same moment gets True."""
+        with self.connect() as conn:
+            return conn.execute("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
+                                (key, value)).rowcount == 1

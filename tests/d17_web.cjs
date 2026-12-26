@@ -306,6 +306,16 @@ test('A. U17-10: the next episode hasn\'t aired: the main button says when, and 
   assert.deepEqual(p.played.map((x) => x.id), [11], 'Start over plays S1 E1');
 });
 
+test('A. #912 R1: an episode picked in cold search plays, even when the next one hasn\'t aired (docs/COLD-SEARCH.md)', async () => {
+  const p = sheetPage({ title: show('2099-03-04'), local: watched(), display: () => status('upcoming', { released: '2099-03-04' }) });
+  p.sheet.at = { key: 'series/tt6000', season: 1, episode: 1, name: 'Pilot', picked: true }; // as sheetFor sets it
+  await p.render();
+  assert.equal(p.button(), 'Play S1 E1', 'before: "S2 E5 airs Mar 4, 2099" (disabled) over the pick');
+  assert.equal(p.main().disabled, false);
+  await p.press();
+  assert.deepEqual(p.played.map((x) => x.id), [11], 'one press plays the picked episode');
+});
+
 test('A. the catalog\'s date alone (no answer from the server yet, or an older one) says the same', async () => {
   const p = sheetPage({ title: show('2099-03-04'), local: watched() });
   await p.render();

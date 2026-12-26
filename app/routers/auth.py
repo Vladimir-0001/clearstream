@@ -80,6 +80,9 @@ class SessionInfo(BaseModel):
     # Day 31 (docs/SETUP.md "The first-run setup"): the administrator of a new install hasn't finished the first-run
     # guide (app/routers/firstrun.py), so the web app opens it. Never for an install that had its administrator before.
     firstrun: bool = False
+    # The name the first account will have, so the set-up page can show it (docs/NEWCOMER-TEST.md, finding 4: another
+    # device asked for a user name nobody had been told). Only while there is no account at all; never after.
+    setup_user: str | None = None
     # Day 32 (docs/SECURITY.md "Day 32: remembered accounts"): the OTHER accounts this device keeps signed in, newest
     # first. Names and pictures only; the tokens ride in an HttpOnly cookie and are never in an answer.
     accounts: list[AccountTile] = Field(default_factory=list)
@@ -161,15 +164,13 @@ def _cookie_until(session: Session) -> float:
     return max(session.expires_at, session.cap) if session.kind == "app" and session.cap else session.expires_at
 
 
-# ----- Day 32: remembered accounts (docs/SECURITY.md "Day 32: remembered accounts")
-#
-# The owner: "account switcher need to save account cookies or else it's just a glorified sign out button". A device
-# keeps each account it signed in as its own server-issued session. The ACTIVE one is the usual session cookie, so
-# every route, the rate limiter and the PT-20/PT-24 cookie rules read it exactly as before. The others' tokens ride in
-# ONE more cookie, ``cs_accounts`` (``__Host-`` over https: no other tailnet host can set it, PT-20), HttpOnly
-# and with the session cookie's SameSite: the tokens are dot-joined (a token is URL-safe base64, never a dot). Nothing
-# is signed or encrypted on top: a token is a 256-bit secret the database must still know, so a made-up or stale one
-# is dropped, and one an attacker already holds opens only what it already opens. No password is stored anywhere.
+# ----- Day 32: remembered accounts (docs/SECURITY.md "Day 32: remembered accounts") A device keeps each account it
+# signed in as its own server-issued session. The ACTIVE one is the usual session cookie, so every route, the rate
+# limiter and the PT-20/PT-24 cookie rules read it exactly as before. The others' tokens ride in ONE more cookie,
+# ``cs_accounts`` (``__Host-`` over https: no other tailnet host can set it, PT-20), HttpOnly and with the session
+# cookie's SameSite: the tokens are dot-joined (a token is URL-safe base64, never a dot). Nothing is signed or
+# encrypted on top: a token is a 256-bit secret the database must still know, so a made-up or stale one is dropped,
+# and one an attacker already holds opens only what it already opens. No password is stored anywhere.
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
 OTHERS_PATH = "/api/auth"
 
@@ -468,8 +469,9 @@ def session_info(request: Request, response: Response, state: StateDep, reconcil
                 **_choices_of(state, fixed.username, administers(request, fixed, state),
                               _tiles(state, others, fixed.username, fixed_token)))
         # Day 32: the sign-in page offers the accounts this device remembers (names and pictures, never a token).
-        return SessionInfo(authenticated=False, setup_required=not state.auth.is_configured(),
-                           accounts=_accounts_for(request, state, None))
+        setup = not state.auth.is_configured()
+        return SessionInfo(authenticated=False, setup_required=setup, accounts=_accounts_for(request, state, None),
+                           setup_user=state.settings.admin_username if setup else None)
     # Day 32 r3: an app cookie issued since r3 already lives until the cap (_cookie_until); an older one once more.
     renew = session.kind == "app" and token and not bearer and not session.capped
     if not reconcile and legacy and token and not bearer:
@@ -585,7 +587,10 @@ def setup(body: SetupRequest, request: Request, response: Response, state: State
                             retry_after=DISK_BUSY_RETRY_SECONDS, reason="disk")
     if not configured:
         log.warning("admin setup rejected")
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Setup is unavailable or the bootstrap token is invalid")
+        # Two different things, each with its own next step (docs/NEWCOMER-TEST.md, finding 7).
+        why = (SETUP_DONE if state.auth.is_configured()
+               else SETUP_LINK_OVER if state.auth.setup_link_expired(body.bootstrap_token) else SETUP_REFUSED)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, why)
     log.info("admin password configured via bootstrap setup")
     _record_admin(state, tasks, state.settings.admin_username, "completed-first-run-setup")
     with contextlib.suppress(sqlite3.Error):  # day 31: a new install: the first-run guide opens (docs/SETUP.md)
@@ -620,8 +625,9 @@ _REFUSED = {
 # the disk has stalled for 27 s or more, and the longest stall seen was 29 s: a retry a few seconds on gets through.
 DISK_BUSY = "Your library is busy writing to its disk. Try again in a moment."
 DISK_BUSY_RETRY_SECONDS = 5
-
-
+SETUP_DONE = "Static is already set up. Sign in instead."
+SETUP_REFUSED = "That isn’t this server’s set-up token. Copy all of it from the file bootstrap-token and try again."
+SETUP_LINK_OVER = "This set-up link has expired. For a new one, run sh install.sh --setup-link in Static's folder."
 SETUP_SAVED_DISK_BUSY = "Your password is set, but your library is busy writing to its disk. Sign in in a moment."
 
 
@@ -1079,7 +1085,7 @@ def device_start(body: DeviceStartRequest, request: Request, state: StateDep) ->
         raise _device_error(exc) from exc
     base = str(request.base_url).rstrip("/")
     if request.url.scheme != "https":
-        # PT-66: the TV's own address (http://192.168.1.12:8002) would have the phone type its password over plain
+        # Day 20, PT-66: the TV's own address (http://192.168.1.12:8002) would have the phone type its password over plain
         # HTTP. The phone opens the app's HTTPS address instead (the first https one of CLEARSTREAM_PUBLIC_ORIGINS).
         base = next((o for o in state.settings.public_origins if o.startswith("https://")), base)
     log.info("device sign-in code issued")

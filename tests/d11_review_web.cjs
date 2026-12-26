@@ -116,7 +116,9 @@ test('R2. not_lower, then the copy is damaged and re-encoded: Lower is on offer 
   const t = await copied({ info: { low_code: 'not_lower', low_reason: NOT_LOWER } });
   assert.equal(lowerItem(t).disabled, true, 'greyed out while the NAS copies the film (day 11, player 3)');
   await t.plays(1.2);
-  await t.decodeError(); // the copy is damaged: a re-encode at the spot (p.force)
+  await t.decodeError(); // #83: the same spot again first
+  await t.answer();
+  await t.decodeError(); // it fails there again, the copy is damaged: a re-encode at the spot (p.force)
   assert.match(t.requests.at(-1).path, /force=true/);
   await t.answer(); await t.plays(0);
   assert.equal(lowerItem(t).disabled, false, 'before: greyed out for the whole viewing, with "already small"');

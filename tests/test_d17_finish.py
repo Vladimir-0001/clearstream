@@ -40,11 +40,11 @@ def _show(client: TestClient, media_root: Any) -> dict[str, int]:
     return {i["rel_path"].rsplit(" ", 1)[-1].removesuffix(".mkv"): i["id"] for i in items}
 
 
-def _credits(client: TestClient, media_id: int, start: float | None) -> None:
+def _credits(client: TestClient, media_id: int, start: float | None, final: bool = True) -> None:
     """The credits detector's answer for this file, as the warm-up or the player's /credits ask stores it."""
     state = client.app.state.cs
     path, row = _resolve(state, media_id)
-    credits._store(state.db, path, (int(row["size"]), float(row["mtime"])), start)
+    credits._store(state.db, path, (int(row["size"]), float(row["mtime"])), start, final)
 
 
 def _watch(client: TestClient, media_id: int, position: float, duration: float, minutes_ago: float = 1) -> None:
@@ -89,6 +89,17 @@ def test_no_credits_known_the_card_s_last_20_s_count(authed: TestClient, media_r
     # Never looked at (no cache entry at all): the same fixed card.
     _watch(authed, ids["S02E04"], 165.0, 180.1, 0.5)
     assert _point(authed, ids["S02E04"]) >= 180.1 * playback.FINISHED_AT
+
+
+def test_turning_off_during_a_scene_after_the_credits_still_counts_as_watched(authed: TestClient, media_root,
+                                                                            named_afresh) -> None:  # noqa: F811
+    """Day 51 (owner's P0, docs/CREDITS.md "Post-credits scenes"): a scene follows the credits, so the player shows
+    no card there, but the credits still mark the episode watched: closing in that scene moves the show on."""
+    ids = _show(authed, media_root)
+    _credits(authed, ids["S02E03"], 1300.0, final=False)  # credits at 1300 s, a scene from 1340 s to 1500 s
+    _watch(authed, ids["S02E03"], 1420.0, 1500.0)  # turned off in the middle of the scene
+    assert _cards(authed) == [(ids["S02E04"], "Next: S2 E4")]
+    assert _point(authed, ids["S02E03"]) >= 1500.0 * playback.FINISHED_AT
 
 
 def test_before_the_card_is_still_in_progress(authed: TestClient, media_root, named_afresh) -> None:  # noqa: F811

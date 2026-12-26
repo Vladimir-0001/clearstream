@@ -47,14 +47,14 @@ DIRECT_KEEP_ALIVE = 30
 
 # Day 20, PT-67 (docs/SECURITY.md "Day 20: security"): the direct port answered every Docker network on the host (a
 # container arrives as its bridge's gateway, an RFC1918 address) and every tailnet peer, over plain HTTP. With
-# CLEARSTREAM_DIRECT_ALLOW set (for example 192.168.1.0/24), any other client gets 403 there, before the app.
+# CLEARSTREAM_DIRECT_ALLOW set (production: the home LAN, 192.168.1.0/24), any other client gets 403 there, before the app.
 DIRECT_REFUSED = b"This address answers only the local network. Use the HTTPS address."
 _REFUSALS_LOGGED = 64  # distinct refused addresses logged per process: a scan must not fill the log
 
 # Day 22, PT-77 (docs/SECURITY.md "Day 22: security"): the direct port served any Host name. A page on the internet that
 # rebinds its own name to the NAS's LAN address talked to it same-origin from a family browser at home (inside
 # CLEARSTREAM_DIRECT_ALLOW): sign-in guessing and device codes from a home address, the poll's token readable by the
-# page. It now answers only names no public DNS can hand out: any IP address (a TV's http://192.168.1.12:8002, by
+# page. It now answers only names no public DNS can hand out: any IP address (the Samsung TV's http://192.168.1.12:8002, by
 # whatever address DHCP gives the NAS), localhost, single-label and mDNS ``.local`` names, and CLEARSTREAM_LAN_HOSTS.
 # Anything else gets 421 (Misdirected Request), before the app. No Host at all (HTTP/1.0) names nothing to rebind.
 WRONG_HOST = b"This address answers only its own local names. Use the HTTPS address."

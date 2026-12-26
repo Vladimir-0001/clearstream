@@ -1,7 +1,7 @@
-"""Day 28 P0 (docs/GET-AND-PLAY.md "Day 28: the wait's percentage"): the owner's "it shows from 1% to about 25% loading
-at the start, then it begins playing". The wait's number was a share of READY_BYTES (24 MiB), the opening's stand-in
-until the warm-up probe gives the film's bitrate; the probe runs from PROBE_START_BYTES (6 MiB, 25%) and mostly lowers
-the opening to 8 MiB, so Play was ready at the next poll. The server now says the share itself (``stream.opening``,
+"""Day 28 P0 (docs/GET-AND-PLAY.md "Day 28: the wait's percentage"): the wait went from 1% to about 25%, then the film
+began. The wait's number was a share of READY_BYTES (24 MiB), the opening's stand-in until the warm-up probe gives the
+film's bitrate; the probe runs from PROBE_START_BYTES (6 MiB, 25%) and mostly lowers the opening to 8 MiB, so Play was
+ready at the next poll. The server now says the share itself (``stream.opening``,
 ``partial.opening_share``): none until the opening is settled, then a share of what "ready" waits for, 100 exactly when
 it is, the same for a qBittorrent copy and one the opening engine holds."""
 

@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -43,10 +44,12 @@ from app.releases import (
     dedupe,
     group,
     info_hash,
+    learned_piece_bytes,
     match_release,
     normalize,
     note_piece_size,
     original_language,
+    parse_quality,
     runtime_minutes,
 )
 
@@ -889,6 +892,7 @@ class ReleaseFinder:
         wait: float | None = None,
         prefetch: bool = False,
         more: bool = False,
+        early: Callable[[dict[str, Any]], bool] | None = None,
         settled: bool = False,
         account: str | None = None,
         provisional: bool = False,
@@ -932,9 +936,23 @@ class ReleaseFinder:
             else:
                 await asyncio.shield(search.task)
         elif not done.is_set() and wait > 0:
-            waiter = asyncio.ensure_future(done.wait())
+            # A bounded Play poll can return on the first eligible local answer.
+            # Never cancel the shared search or extend the original poll deadline.
+            async def poll() -> dict[str, Any] | None:
+                if early and not settled:
+                    await search.settled.wait()
+                    if not done.is_set():
+                        answer = search.snapshot()
+                        if early(answer):
+                            return answer
+                await done.wait()
+                return None
+
+            waiter = asyncio.ensure_future(poll())
             try:
-                await asyncio.wait({waiter}, timeout=wait)
+                finished, _ = await asyncio.wait({waiter}, timeout=wait)
+                if finished and (answer := waiter.result()) is not None:
+                    return answer
             finally:
                 waiter.cancel()
         return search.snapshot()
@@ -1202,6 +1220,7 @@ def local_matches(db: Any, title: Title, target: Target, username: str, *,
         # Day 31 P0 (docs/PLAY-NOW.md "Day 31: a copy that can't play"): a copy the server knows can't start, so Play
         # fetches a fresh one instead of opening it. Spots as this account's Library health shows them.
         broken = health.wont_start(conn, [row["id"] for row, _ in matched], username)
+        bad = bad_copies(conn, [row["id"] for row, _ in matched])  # healthy copies first (bugfinder #156)
         pending = pending_prunes(conn) if roots and matched else set()
     found = []
     for row, verdict in matched:
@@ -1220,7 +1239,9 @@ def local_matches(db: Any, title: Title, target: Target, username: str, *,
                 **({"unplayable": True} if row["id"] in broken else {}),
             }
         )
-    found.sort(key=lambda m: (m["season"] or 0, (m["episodes"] or [0])[0], -m["media"]["size"]))
+    found = healthy_first(found, bad)
+    found.sort(key=lambda m: (m["season"] or 0, (m["episodes"] or [0])[0], bool(m.get("health_behind")),
+                              -m["media"]["size"]))
     return found
 
 
@@ -1358,7 +1379,8 @@ def _file_rel(torrent: dict[str, Any], file: dict[str, Any], save_root: str) -> 
     return None if ".." in rel.parts else rel.as_posix()
 
 
-async def finished_files(state: Any, torrents: list[dict[str, Any]], paths: set[str]) -> set[str]:
+async def finished_files(state: Any, torrents: list[dict[str, Any]], paths: set[str],
+                         uncertain: set[str] | None = None) -> set[str]:
     """Which of these library paths are files qBittorrent reports complete inside a torrent that is still
     downloading. A pack Get & play cut down to episode 1 reads 100% once that file is done, and unfinished again
     when Play asks it for episode 2: episode 1 must not leave the library meanwhile. Only torrents holding one of
@@ -1377,6 +1399,8 @@ async def finished_files(state: Any, torrents: list[dict[str, Any]], paths: set[
     found = await asyncio.gather(*(_finished_in(state, raw, save_root) for raw, _rel in holders))
     unknown = {p for (raw, rel), done in zip(holders, found, strict=True) if parked(raw) and not done
                for p in paths if p.startswith(rel + "/")}
+    if uncertain is not None:
+        uncertain.update(unknown)  # the legacy library fallback cannot certify a warmed file
     return (set().union(*found) & paths) | unknown
 
 
@@ -2170,25 +2194,31 @@ def start_selection(state: Any, info_hash: str, link: str | None) -> None:
 FILM_RATE_WAIT = 1.0  # seconds the availability answer waits for the file's details to read its probed rate
 
 
-async def _film_rate(state: Any, torrent: dict[str, Any], stream: dict[str, Any] | None) -> float | None:
+async def _film_rate(state: Any, torrent: dict[str, Any], stream: dict[str, Any] | None,
+                     ) -> tuple[float | None, bool]:
     """Day 21 (docs/STREAMING.md "Day 21: the download, shown honestly"): the average bytes per second of the file
     Play would stream, from its own probe (its size over ffprobe's duration, ``partial.byte_rate``, the rule the
     opening's ``start_bytes`` uses), or None before the gate's warm-up probe has read it (or for a finished file).
+    Day 45: and whether that probe shows a picture whose colours would look wrong (``transcode.raw_wrong_colours``:
+    Dolby Vision with no HDR10 base layer), False until it has read it.
     The file is found again by its library path; qBittorrent's 1 s read cache answers what ``stream_option`` asked.
     A slower qBittorrent isn't waited for past FILM_RATE_WAIT (Play polls this answer): the runtime judges then."""
     from app import partial, transcode
 
     rel = ((stream or {}).get("media") or {}).get("rel_path")
     if not rel:
-        return None
+        return None, False
     try:
         pf = await asyncio.wait_for(partial.find(state, Path(state.settings.downloads_dir) / str(rel), [torrent]),
                                     FILM_RATE_WAIT)
     except Exception:  # noqa: BLE001 - not knowing the rate keeps the catalog's runtime; it never fails the answer
-        return None
-    if pf is not None and pf.piece_size > 0:
+        return None, False
+    if pf is None:
+        return None, False
+    if pf.piece_size > 0:
         note_piece_size(pf.info_hash, pf.piece_size)
-    return None if pf is None else partial.byte_rate(pf, transcode.partial_raw(pf.key))
+    raw = transcode.partial_raw(pf.key)
+    return partial.byte_rate(pf, raw), transcode.raw_wrong_colours(raw)
 
 
 async def file_stream(
@@ -2395,6 +2425,9 @@ STAGES = {
 }
 
 
+WRONG_COLOURS_LABEL = "This copy’s colours would look wrong"  # day 45: wait.dead "wrong_colours"
+
+
 def wait_facts(raw: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     """What an unfinished download is doing right now, in qBittorrent's own numbers: the page's wait says only
     these. ``peers``/``seeds`` are the peers connected now (not the swarm a tracker reports); members get only
@@ -2486,6 +2519,9 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     from app.readyahead import service as ready_ahead
     from app.routers.torrents import PAUSED_STATES, deleting_snapshot, is_deleting
 
+    worker = health.service(state).captions
+    if play and worker:
+        worker.foreground()
     admin = state.auth.is_admin(username)
     hashes = await own_tracked(state, hashes, username)
     asked = set(hashes)
@@ -2509,7 +2545,9 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     deleting = deleting_snapshot(state)
     local = await asyncio.to_thread(local_matches, state.db, title, target, username, roots=state.settings.media_roots)
     owners = await asyncio.to_thread(Attribution.load, state.db, torrents, state.settings.qbit_save_path)
-    done = await finished_files(state, torrents, {m["media"]["rel_path"] for m in local if m["root_index"] == 0})
+    uncertain: set[str] = set()
+    paths = {m["media"]["rel_path"] for m in local if m["root_index"] == 0}
+    done = await finished_files(state, torrents, paths, uncertain)
     local = [
         m
         for m in local
@@ -2680,7 +2718,14 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     rates = await asyncio.gather(*(_film_rate(state, raw, stream) for (_, raw), stream in zip(playable, streams,
                                                                                                strict=True)))
     bitrates: dict[str, float] = {}  # by hash: what a racing copy must download faster than (app/race.py)
-    for (index, raw), stream, rate in zip(playable, streams, rates, strict=True):
+    for (index, raw), stream, (rate, wrong) in zip(playable, streams, rates, strict=True):
+        if wrong:
+            # Day 45 (docs/PICTURE.md "Dolby Vision without HDR10"): its probe shows a picture whose colours would
+            # look wrong on every screen. Dead, said apart from the label as no_peers is: Play swaps to the next copy
+            # at once (app.js pressPlay), and with none left says so; no Play now, so nothing streams it.
+            downloads[index].update(phase="error", label=WRONG_COLOURS_LABEL)
+            downloads[index]["wait"]["dead"] = "wrong_colours"
+            continue
         if stream and (rate or minutes):
             # Downloading slower than the film plays means pauses to buffer: say so before Play. Day 21: by the file's
             # own probed rate (``_film_rate``); the catalog's runtime only until the file is probed. The runtime made
@@ -2707,6 +2752,20 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         owner = owners.owner(item.pop("root_index", None), item["media"]["rel_path"])
         # member_view's rule for library files too (pentest PT-7): a member sees "you", never another account's name.
         item["added_by"] = owner if admin else "you" if owner == username else None
+    if title.kind == "series":
+        from app.routers.library import subtitle_fields
+
+        indexed = {m["media"]["id"]: m for m in local}
+        evidence = (await worker.availability(username, indexed, title.id, uncertain)
+                    if worker and not play and not downloads_error else {})
+        for item in local:
+            item.update(evidence.get(item["media"]["id"], {"subtitle_ready": False}))
+        for d in downloads:
+            d.update(subtitle_fields([indexed[mid] for mid in d["media_ids"] if mid in indexed]))
+            if d.get("primed"):
+                d.update(label="Opening downloaded", subtitle_ready=False)
+            elif d["phase"] == "ready" and d["subtitle_ready"] is False:
+                d["label"] = "Downloaded"
     # Day 22: by info hash, before a member's answer replaces it.
     note_play_stages(state, downloads, {h.lower() for h in asked} if play else ())
     if racing:
@@ -2803,7 +2862,8 @@ def answer_version(result: dict[str, Any]) -> str:
 
     net = result.get("network") or {}
     seen = (
-        tuple(sorted(m["media"]["id"] for m in result["local"])),
+        tuple(sorted((m["media"]["id"], m.get("subtitle_ready"), m.get("subtitle_language"))
+                     for m in result["local"])),
         tuple((d["hash"], d["phase"], d["label"], tuple(d["media_ids"]), stream(d.get("stream")), wait(d.get("wait")),
                bool(d.get("kept")), bool(d.get("ahead")), bool(d.get("primed")))
               # By hash: qBittorrent's own order of the same downloads is no change (day-2 review).
@@ -3107,6 +3167,29 @@ async def sweep_forced(state: Any) -> list[str]:
     return released
 
 
+SIZE_BUCKETS_GB = (1, 4, 8, 16)  # a download's size on its stage line, in buckets: never the exact size (no titles)
+
+
+def _size_bucket(size: int) -> str | None:
+    if size <= 0:
+        return None
+    gb = size / 1e9
+    for low, high in zip((0, *SIZE_BUCKETS_GB), SIZE_BUCKETS_GB, strict=False):
+        if gb < high:
+            return f"<{high}" if low == 0 else f"{low}-{high}"
+    return f"{SIZE_BUCKETS_GB[-1]}+"
+
+
+def _note_shape(d: dict[str, Any], entry: dict[str, Any]) -> None:
+    """Riptide 25 follow-up (docs/GET-AND-PLAY.md "Piece size on the stage line"): the download's piece size in
+    MiB (``piece_mib``, as qBittorrent or the file reported it to ``releases.note_piece_size``) and its size bucket in
+    GB (``size_gb``: "<1", "1-4", "4-8", "8-16", "16+"), so the speed of real presses can be read per piece size."""
+    if "piece_mib" not in entry and (piece := learned_piece_bytes(d["hash"])):
+        entry["piece_mib"] = round(piece / (1024 * 1024), 2)
+    if "size_gb" not in entry and (bucket := _size_bucket(int(d.get("size", 0) or 0))):
+        entry["size_gb"] = bucket
+
+
 def _note_opening(state: Any, d: dict[str, Any], entry: dict[str, Any], at: float) -> None:
     """Day 26 (docs/PLAY-NOW.md "Day 26: what Get & play waits for"): which part of the opening came last. ``index_s``
     and ``head_s``: the first ask that saw the file's index (an MP4's moov, an MKV's Tags) and its first ``need_bytes``
@@ -3116,6 +3199,7 @@ def _note_opening(state: Any, d: dict[str, Any], entry: dict[str, Any], at: floa
 
     seen = partial.last_opening(state, d["hash"]) if d.get("stream") else None
     entry["got_bytes"] = int(d["progress"] * d.get("size", 0))
+    _note_shape(d, entry)
     if seen is None:
         return
     if seen["index"]:
@@ -3123,6 +3207,11 @@ def _note_opening(state: Any, d: dict[str, Any], entry: dict[str, Any], at: floa
     if seen["head"] >= seen["need"]:
         entry.setdefault("head_s", at)
     entry["head_bytes"] = seen["head"]
+    if seen.get("why"):
+        # Riptide 25 (docs/GET-AND-PLAY.md "Verified head by bitrate"): what sized the opening ("rule" or "cache") and
+        # the verified head's measured rate, MB/s
+        entry["need_why"] = seen["why"]
+        entry["verified_mbps"] = None if seen.get("verified") is None else round(seen["verified"] / 1e6, 2)
     if seen["gap"] != entry.get("gap_piece_now"):
         entry["gap_piece_now"], entry["gap_at"] = seen["gap"], at
     if seen["gap"] is not None and at - entry["gap_at"] >= entry.get("gap_s", 0.0):
@@ -3268,6 +3357,298 @@ def note_play_stages(state: Any, downloads: list[dict[str, Any]], asked: Collect
                    else "dead" if d["phase"] == "error" else None)
         if outcome:
             _log_stages(state, d["hash"], stages.pop(d["hash"]), outcome)
+
+
+
+# ----- healthy copies first (a bad copy no longer wins Play: bugfinder #156 PR 1a; docs/LIBRARY-HEALTH.md
+# "Healthy copies first")
+#
+# Three copies of one episode, and Play kept opening the 4K one whose check found it bad. A copy whose current check
+# (``media_health`` 'bad' or 'unreadable', the file unchanged) found it bad comes after the title's healthy copies on
+# every screen, because the server orders them: the title page (``local_matches``, the web's ``localFor``), the TV's
+# list (``/api/library``: the bad copy leaves it while a healthy one is here), the next episode and Continue watching
+# (``healthier_copies``). Nothing is removed or written: a check that comes out ok again restores the normal order. A
+# bad copy alone still plays. A play already running keeps its copy; only the next Play picks again.
+#
+# The person's place comes along (``carried_point``, ``carry_place``) when the healthy copy has none of its own, by
+# the lengths: about 4.1-4.3 % apart is a PAL speed-up (the place is scaled); up to 10 % apart, the same second a few
+# seconds early; further apart is another cut, and the healthy copy starts at its own place (or the start). A copy is
+# the same title when ``same_title`` says so: the same catalog id on both, or with an id missing on either side the
+# same name AND the same year (a year missing on one side: not the same, so a remake never shares), plus the same
+# episodes and edition words (Extended never shares). A copy is never chosen by itself over one in another sound
+# language (``may_swap``): both names must say the same language, or neither says one; otherwise the bad copy keeps
+# its place; "Switch copy" (PR 1b) offers that one in plain words.
+#
+# Lives here, not in a module of its own (scripts/ci/testmap.py, tests/test_ci_antirot.py). Its key stands on
+# ``library.file_identity`` and ``file_episodes`` only, which the live tree has too.
+
+TITLE_ID = re.compile(r"(?i)\btt\d{7,9}\b")
+_SOUND_AFTER = re.compile(r"(?i)\bs\d{1,2}[ ._-]*ep?\d{1,3}(?:[ ._-]*e?\d{1,3})*\b|\b\d{1,2}x\d{2,3}\b"
+                          r"|\b(?:19|20)\d{2}\b")  # the name ends here: language words after it are the sound's
+
+
+@dataclass(frozen=True)
+class CopyOf:
+    """Which film or episode a library video is, from its name (and on trees with title picks, the picked title)."""
+
+    kind: str  # "movie" or "series"
+    name: str  # normalized
+    year: str  # "" unknown
+    catalog: str  # catalog id ("tt…"), "" unknown
+    season: int | None
+    episodes: tuple[int, ...]
+    editions: frozenset[str]
+    sound: tuple[str, ...]  # sound languages the name says (sorted, "multi" for several), () unknown
+
+
+def copy_of(row: Any) -> CopyOf | None:
+    """``row``: a media row or dict with at least rel_path (id, root_index for picks). None when the name doesn't
+    say enough to be sure (no name, or an episode without its numbers)."""
+    from app.routers.library import _split_year, file_identity
+
+    keys = row.keys()
+    rel_path = str(row["rel_path"])
+    probe = {k: row[k] for k in ("id", "root_index") if k in keys}
+    kind, name, year = file_identity({**probe, "rel_path": rel_path, "kind": "video"})
+    if kind not in ("movie", "series"):
+        return None
+    catalog = ""
+    if "/" in name:  # a picked title: "Title/<id>" ("/none…": an administrator said it is no catalog title)
+        name, picked = name.rsplit("/", 1)
+        catalog = "" if picked.startswith("none") else picked.lower()
+        if not catalog:
+            return None
+    if not catalog and (found := TITLE_ID.search(rel_path)):
+        catalog = found.group(0).lower()
+    if kind == "series" and not year:  # "Show (2019)/Season 1/Show.S01E01…": the show's folder says the year
+        for part in reversed(PurePosixPath(rel_path).parts[:-1]):
+            folder, found_year = _split_year(re.sub(r"[._]+", " ", part))
+            if found_year and normalize(folder) == normalize(name):
+                year = found_year
+                break
+    name = normalize(name)
+    if not name:
+        return None
+    season, episodes = (None, set()) if kind == "movie" else file_episodes(rel_path)
+    if kind == "series" and (season is None or not episodes):
+        return None
+    stem = PurePosixPath(rel_path).stem
+    tail = stem[marks[-1].end():] if (marks := list(_SOUND_AFTER.finditer(stem))) else ""
+    quality = parse_quality(normalize(tail).split(), None, tail) if tail else None
+    sound = tuple(sorted({*(quality.languages if quality else ()), *(("multi",) if quality and
+                                                                      quality.multi_audio else ())}))
+    return CopyOf(kind, name, year, catalog, season, tuple(sorted(episodes)), edition_words(rel_path), sound)
+
+
+def same_title(a: CopyOf | None, b: CopyOf | None) -> bool:
+    """Two copies of one film or episode: the same catalog id on both; different ids never; an id missing on either
+    side needs the same name and the same year, and a year missing on one side is not the same."""
+    if a is None or b is None or (a.kind, a.season, a.episodes, a.editions) != (b.kind, b.season, b.episodes,
+                                                                               b.editions):
+        return False
+    if a.catalog and b.catalog:
+        return a.catalog == b.catalog
+    return a.name == b.name and bool(a.year) and a.year == b.year
+
+
+def may_swap(bad: CopyOf, healthy: CopyOf) -> bool:
+    """A bad copy may give way to this healthy copy by itself: the same sound language on both (unknown only to
+    unknown)."""
+    return bad.sound == healthy.sound
+
+
+def _media_of(m: Any) -> Any:
+    """The media row of an item (``{"media": {...}, "root_index": …}``) with its root, or the row itself."""
+    if not isinstance(m, dict) or "media" not in m:
+        return m
+    return {**m["media"], **({"root_index": m["root_index"]} if m.get("root_index") is not None else {})}
+
+
+def behind(rows: list[Any], bad: Collection[int]) -> set[int]:
+    """Of these library videos (media rows, or ``{"media": {...}}`` items), the bad ones with a healthy copy of the same
+    title here that may take their place (``same_title``, ``may_swap``)."""
+    if not bad:
+        return set()
+    seen = [(int(_media_of(r)["id"]), copy_of(_media_of(r))) for r in rows]
+    well = [(i, c) for i, c in seen if i not in bad and c is not None]
+    return {i for i, c in seen if i in bad and c is not None
+            and any(same_title(c, w) and may_swap(c, w) for _j, w in well)}
+
+
+# Words that make a different cut of one film under the same title and year.
+EDITION_WORDS = re.compile(r"\b(extended|directors?|unrated|uncut|theatrical|ultimate|final cut|special edition|"
+                           r"imax|redux|(?:part|pt|vol|volume|chapter) ?[0-9ivx]+)\b")
+
+
+def edition_words(name: str) -> frozenset[str]:
+    """The edition words in a file or release name, so Extended never shares a place with the plain film."""
+    words = re.sub(r"[^a-z0-9]+", " ", name.rsplit("/", 1)[-1].lower().replace("'", ""))
+    return frozenset(" ".join(m.group(0).split()) for m in EDITION_WORDS.finditer(words))
+
+
+PAL_SPEEDUP = (0.040, 0.045)  # 25 / 23.976 fps: a PAL copy runs about 4.1-4.3 % shorter
+CARRY_SPREAD = 0.10  # lengths further apart than this are another cut: no place carried
+CARRY_EARLY = 5.0  # seconds: an unscaled carried place starts this much early, so nothing is missed
+
+
+def carry_place(position: float, source: float | None, target: float | None) -> float | None:
+    """``position`` in a copy ``source`` seconds long, in a copy ``target`` seconds long: scaled for a PAL speed-up,
+    the same second a few seconds early up to CARRY_SPREAD apart (or when a length isn't known), None further apart."""
+    if position <= 0:
+        return 0.0
+    if source and target and source > 0 and target > 0:
+        spread = max(source, target) / min(source, target) - 1
+        if spread > CARRY_SPREAD:
+            return None
+        if PAL_SPEEDUP[0] <= spread <= PAL_SPEEDUP[1]:
+            return round(min(position * target / source, target), 3)
+    return max(0.0, position - CARRY_EARLY)
+
+
+def bad_copies(conn: sqlite3.Connection, ids: Collection[int]) -> set[int]:
+    """Of these library files, those whose current check found them bad or unreadable. Never fails a read."""
+    wanted = sorted({int(i) for i in ids})
+    if not wanted:
+        return set()
+    marks = ",".join("?" * len(wanted))
+    try:
+        return {int(r[0]) for r in conn.execute(
+            f"SELECT m.id FROM media m JOIN media_health h ON h.media_id = m.id AND {health._CURRENT} "  # noqa: S608
+            f"WHERE m.id IN ({marks}) AND h.status IN ('bad', 'unreadable')", wanted)}
+    except sqlite3.Error as exc:
+        log.warning("healthy copies first: checks unreadable", extra={"error": repr(exc)[:200]})
+        return set()
+
+
+def copy_length(conn: sqlite3.Connection, media_id: int) -> float | None:
+    """A file's length: its check's, else the longest a player reported with any account's save; None unknown."""
+    row = conn.execute("SELECT json_extract(h.result, '$.duration') FROM media m JOIN media_health h "  # noqa: S608
+                       f"ON h.media_id = m.id AND {health._CURRENT} WHERE m.id=?", (media_id,)).fetchone()
+    if row and row[0]:
+        return float(row[0])
+    row = conn.execute("SELECT MAX(duration) FROM user_playback WHERE media_id=? AND duration > 0",
+                       (media_id,)).fetchone()
+    return float(row[0]) if row and row[0] else None
+
+
+def _bad_ones(conn: sqlite3.Connection) -> list[tuple[int, CopyOf | None]]:
+    """Every library video whose current check found it bad (a few in a library), with which title it is."""
+    return [(int(r["id"]), copy_of(r)) for r in conn.execute(
+        f"SELECT m.id, m.rel_path, m.root_index FROM media m JOIN media_health h ON h.media_id = m.id AND "  # noqa: S608
+        f"{health._CURRENT} WHERE m.kind = 'video' AND h.status IN ('bad', 'unreadable')")]
+
+
+def carried_point(conn: sqlite3.Connection, username: str, media_id: int) -> tuple[float, float, float] | None:
+    """For a healthy copy this account has no place in: its newest place in a bad copy of the same title that may give
+    way to it (``same_title``, ``may_swap``), carried (``carry_place``), as (position, duration, updated_at). None
+    otherwise; never fails a resume."""
+    try:
+        bad = _bad_ones(conn)
+        if not bad:
+            return None  # the common case: one cheap read
+        row = conn.execute("SELECT id, rel_path, root_index, kind FROM media WHERE id=?", (media_id,)).fetchone()
+        if row is None or row["kind"] != "video" or media_id in {i for i, _c in bad} or (mine := copy_of(row)) is None:
+            return None
+        others = [i for i, c in bad if c is not None and same_title(c, mine) and may_swap(c, mine)]
+        if not others:
+            return None
+        marks = ",".join("?" * len(others))
+        point = conn.execute(f"SELECT position, duration, updated_at FROM user_playback WHERE username=? "  # noqa: S608
+                             f"AND media_id IN ({marks}) AND hidden=0 ORDER BY updated_at DESC LIMIT 1",
+                             (username, *others)).fetchone()
+        if point is None:
+            return None
+        length = copy_length(conn, media_id)
+        at = carry_place(float(point[0]), float(point[1]), length)
+        return None if at is None else (at, length or float(point[1]), float(point[2]))
+    except sqlite3.Error as exc:
+        log.warning("healthy copies first: no carried place", extra={"error": repr(exc)[:200]})
+        return None
+
+
+def _title_rows(conn: sqlite3.Connection, here: Any, mine: CopyOf) -> list[Any]:
+    """The library videos that may be copies of ``here``: those whose path has every word of its name, or its
+    catalog id (and, where title picks exist, the files picked as that title). Never the whole library; a copy whose
+    path spells the name otherwise is missed, and a missed copy only keeps the order as it was."""
+    words = sorted(set(mine.name.split()), key=len, reverse=True)[:6]
+    where, args = [" AND ".join(["rel_path LIKE ?"] * len(words))], [f"%{w}%" for w in words]
+    if mine.catalog:
+        where.append("rel_path LIKE ?")
+        args.append(f"%{mine.catalog}%")
+        try:
+            picked = [int(r[0]) for r in conn.execute("SELECT media_id FROM title_pick WHERE title_id=?",
+                                                       (mine.catalog,))]
+        except sqlite3.Error:
+            picked = []  # a tree without title picks
+        if picked:
+            where.append(f"id IN ({','.join('?' * len(picked))})")
+            args.extend(picked)
+    return conn.execute(f"SELECT * FROM media WHERE kind='video' AND id != ? AND ({' OR '.join(where)}) "  # noqa: S608
+                        "ORDER BY size DESC LIMIT 200", (int(here["id"]), *args)).fetchall()
+
+
+def healthier_copies(conn: sqlite3.Connection, username: str,
+                     ids: Collection[int]) -> dict[int, tuple[Any, float, float]]:
+    """Continue watching: for each of these files whose check found it bad, the title's healthy copy to list instead
+    and the place carried to it, {id: (media row, position, length)}: the biggest healthy copy of the same title
+    (``same_title``) it may give way to (``may_swap``) whose length allows a carry. Reads only the files that may be
+    that title (``_title_rows``). A bad copy without one is left out (it stays listed, and plays)."""
+    out: dict[int, tuple[Any, float, float]] = {}
+    try:
+        bad = bad_copies(conn, ids)
+        for media_id in sorted(bad):
+            here = conn.execute("SELECT * FROM media WHERE id=? AND kind='video'", (media_id,)).fetchone()
+            if here is None or (mine := copy_of(here)) is None:
+                continue
+            healthy = [r for r in _title_rows(conn, here, mine)
+                       if (c := copy_of(r)) is not None and same_title(mine, c) and may_swap(mine, c)]
+            if not healthy:
+                continue
+            point = conn.execute("SELECT position, duration FROM user_playback WHERE username=? AND media_id=?",
+                                 (username, media_id)).fetchone()
+            fine = set(map(int, (r["id"] for r in healthy))) - bad_copies(conn, [r["id"] for r in healthy])
+            for other in healthy:
+                if int(other["id"]) not in fine:
+                    continue
+                length = copy_length(conn, int(other["id"]))
+                at = carry_place(float(point[0]), float(point[1]), length) if point else 0.0
+                if at is not None:
+                    out[media_id] = (other, at, length or (float(point[1]) if point else 0.0))
+                    break
+    except sqlite3.Error as exc:
+        log.warning("healthy copies first: Continue watching as it was", extra={"error": repr(exc)[:200]})
+    return out
+
+
+def healthy_first(items: list[dict[str, Any]], bad: Collection[int], *, drop: bool = False) -> list[dict[str, Any]]:
+    """A title's library files (``{"media": {...}, position, duration, played_at, hidden, ...}``) with the copies in
+    ``bad`` marked ``health_bad``; one with a healthy copy here it may give way to (``same_title``, ``may_swap``) is
+    also marked ``health_behind`` and that copy, without a place of its own, takes the bad copy's place, carried
+    (``carry_place``). ``drop``: a ``health_behind`` copy leaves the list (the TV plays the biggest copy listed). The
+    caller sorts: ``health_behind`` after the episode, before the size."""
+    if not bad or not any(int(m["media"]["id"]) in bad for m in items):
+        return items
+    copies = [(m, int(m["media"]["id"]) in bad, copy_of(_media_of(m))) for m in items]
+    sick = [(m, c) for m, is_bad, c in copies if is_bad and c is not None]
+    well = [(m, c) for m, is_bad, c in copies if not is_bad and c is not None]
+    for m, is_bad, _c in copies:
+        if is_bad:
+            m["health_bad"] = True
+    gone: set[int] = set()
+    for m, c in well:
+        donors = [s for s, sc in sick if same_title(sc, c) and may_swap(sc, c)]
+        for s in donors:
+            s["health_behind"] = True
+            if drop:
+                gone.add(id(s))
+        newest = max(donors, key=lambda s: s.get("played_at") or 0, default=None)
+        if newest is not None and newest.get("played_at") and not m.get("played_at"):
+            at = carry_place(float(newest["position"] or 0), float(newest["duration"] or 0) or None,
+                             float(m["duration"] or 0) or None)
+            if at is not None:
+                m.update(position=at, duration=m["duration"] or newest["duration"],
+                         played_at=newest["played_at"], hidden=newest.get("hidden", False), carried_place=True)
+    return [m for m in items if id(m) not in gone]
 
 
 __all__ =["ReleaseFinder", "availability", "local_matches", "torznab_queries"]

@@ -1,9 +1,9 @@
-// Day 15 owner P0 (a screen recording): Library health's "Find another copy" opened a blank title sheet. It opens
-// openTitle({ kind, id, title }), and renderTitle read `title.directors.length` on that preview, which threw before
-// the sheet drew anything (the page logged "Cannot read properties of undefined (reading 'length')", no request went
-// out). renderTitle now gives a preview's missing lists their empty defaults; this keeps every list it uses unguarded
-// in that set. Measured in a sandbox (docs/IOS-PLAYBACK.md "Day 15 hotfix: Find another copy"): release image 6124ead, 0
-// children and that error; with the fix, the sheet drew its heading and no error.
+// Day 15 P0: Library health's "Find another copy" opened a blank title sheet. It opens openTitle({ kind, id, title
+// }), and renderTitle read `title.directors.length` on that preview, which threw before the sheet drew anything (the
+// page logged "Cannot read properties of undefined (reading 'length')", no request went out). renderTitle now gives a
+// preview's missing lists their empty defaults; this keeps every list it uses unguarded in that set. Measured in a
+// sandbox (docs/IOS-PLAYBACK.md "Day 15 hotfix: Find another copy"): release image 6124ead, 0 children and that
+// error; with the fix, the sheet drew its heading and no error.
 // Run: node --test tests/d15_find_copy.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

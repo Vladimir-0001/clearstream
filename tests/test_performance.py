@@ -283,7 +283,7 @@ def test_long_jobs_run_on_their_own_threads(authed: TestClient, tmp_path: Path, 
         threads[name] = threading.current_thread().name
         return value
 
-    monkeypatch.setattr(credits, "detect", lambda *_args: record("credits"))
+    monkeypatch.setattr(credits, "detect_ending", lambda *_args: (record("credits"), False))
     monkeypatch.setattr(warmup, "_read_ends", lambda _path: record("warm"))
     monkeypatch.setattr(health, "check", lambda *_args: record("health", health._result([])))
     state = authed.app.state.cs

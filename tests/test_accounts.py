@@ -156,7 +156,8 @@ def test_disable_reset_sign_out_and_delete(authed: TestClient) -> None:
     assert rowan.get("/api/entertainment/watchlist").status_code == 401
     assert authed.delete("/api/admin/accounts/rowan").status_code == 404
     assert authed.patch("/api/admin/accounts/nobody", json={"disabled": True}).status_code == 404
-    # The record of what they downloaded survives the account, retired so a new "rowan" doesn't inherit it.
+    # The record of what they downloaded survives the account, retired so a new account of that name doesn't inherit
+    # it.
     assert authed.get("/api/torrents/submissions").json()[0]["username"] == "removed:rowan"
     actions = [e["action"] for e in authed.get("/api/admin/activity").json()]
     assert actions[:2] == ["delete-account", "add-download"]

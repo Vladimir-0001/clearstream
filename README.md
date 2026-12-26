@@ -1,135 +1,127 @@
+<h1 align="center">
+  <picture>
+    <source media="(max-width: 540px)" srcset="docs/images/static-square.jpg">
+    <img src="docs/images/static.jpg" width="100%" alt="Static — Movie night, hosted at home. Open source media server.">
+  </picture>
+</h1>
+
 <div align="center">
 
-# Static
+**Static turns your films and shows into a shared streaming library.**<br>
+Host it on a computer or NAS. Start on your phone and finish on the TV.
 
-A self-hosted media server for your own films and shows. Start on your phone and pick up on your TV.
-
-[![Checks](https://github.com/Vladimir-0001/clearstream/actions/workflows/ci.yml/badge.svg)](https://github.com/Vladimir-0001/clearstream/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-38bdf8.svg)](LICENSE)
-[![Latest release](https://img.shields.io/github/v/release/Vladimir-0001/clearstream?color=5eead4)](https://github.com/Vladimir-0001/clearstream/releases)
-
-**[Quick start](#-quick-start)** · **[Features](#-what-you-get)** · **[Compared with Jellyfin and Plex](#-static-jellyfin-and-plex)** · **[FAQ](#-faq)** · **[Found a problem? Tell us](#-found-a-problem-tell-us)**
+**[Quick start](#quick-start)** · [Devices](#devices) · [Guides](#guides) · [Help](#get-help)
 
 </div>
 
----
+<a name="-quick-start"></a>
 
-Static runs on your computer or NAS. Watch in a browser or use a phone, TV or desktop app. Each viewer can
-resume at the same second with their own audio and subtitle choices. No cloud account, tracking or subscription.
+## Quick start
 
-Static was formerly called Clearstream. The [GitHub repository](https://github.com/Vladimir-0001/clearstream),
-folder names and setup commands still use `clearstream`.
+On a Linux computer that stays on, run this in a terminal:
 
-## 🚀 Quick start
-
-> **What you need**
-> - A computer or NAS that runs **Docker with Compose v2** (`docker compose version` prints a version)
-> - A folder of films or shows (optional: a new install has a few public-domain films to try it with)
-> - Optional: an NVIDIA GPU for faster conversion; it falls back to the CPU without one
-
-```bash
-git clone https://github.com/Vladimir-0001/clearstream.git && cd clearstream
-docker compose up -d --build
-# Wait until docker compose ps shows the app as healthy before reading the token.
-cat volumes/config/clearstream/bootstrap-token   # open http://localhost:8000 and paste this to create your account
+```sh
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/Vladimir-0001/clearstream/main/install.sh)"
 ```
 
-The first start creates the folders for you. You can leave `.env` alone. Follow the in-app guide to add your
-films, or see the [setup guide](docs/SETUP.md) for access from another computer.
+It says what it will do and asks before it changes anything. It installs Docker if that’s missing, lets you
+[choose a drive for your films](docs/SETUP.md#keep-films-on-another-drive), and ends with a link where you create your
+account. The link works once and for one hour. [What the script does](install.sh) ·
+[Install it by hand](docs/SETUP.md#install-it-by-hand) · [For AI agents](AI-AGENTS.md)
 
-`docker compose ps` shows one optional helper container as `Restarting` until you configure it
-for [optional downloads](docs/SETUP.md#6-downloads-optional-needs-a-vpn). Your own library still plays.
+**On a Mac, on Windows or on a NAS**, some of this differs. See
+[what works today](docs/SETUP.md#mac-windows-and-nas).
 
-**Running on a separate VPS?** Start with empty volumes and create a new administrator account. Never copy home
-sessions, cookies, databases or configuration. Keep the app on loopback (`127.0.0.1:8000`) behind an HTTPS reverse
-proxy. Keep credentials and the bootstrap token private and out of Git, screenshots and issue reports. If you
-enable downloads, register a fresh VPN device with its own key for the VPS.
+**Play your first film.** Home has a row of [free films](docs/FREE-FILMS.md). Pick one and press **Play**. Static fetches the
+whole film first, so a slow connection takes longer.
 
-## ✨ What you get
+**Add your own.** Films already on the drive you chose show up in the library by themselves. You can also
+[copy films in or connect a folder](docs/SETUP.md#play-a-film-you-already-have).
 
-| | |
-| --- | --- |
-| ⚡ **Fast starts** | Files in your library start playing almost at once, long films included: keyframe indexes are worked out ahead of time. |
-| 🔁 **Pick up on any screen** | Stop on one screen, carry on from the same second on another, with the same audio and subtitle choices. |
-| 🏠 **A calm home screen** | Continue watching, new episodes and per-person suggestions, with real artwork and episode details. |
-| 🎞️ **A proper player** | Scrub thumbnails, audio and subtitle menus, resume or *Start over*, keyboard shortcuts, Picture in Picture and AirPlay. |
-| ⏭️ **Next episode at the credits** | The end card appears when the closing credits begin, then counts down to the next episode. |
-| 👨‍👩‍👧 **Everyone gets their own** | Separate accounts, My List, resume points and suggestions, with kid-safe options. |
-| 📺 **TVs without typing** | Sign a TV in with a short code approved on your phone. |
-| 🩺 **Looks after itself** | Every file is checked end to end, damaged copies are flagged, and problems are explained in one plain sentence. |
+<details>
+<summary>Running on a rented server?</summary>
 
-**Where it plays:** any modern browser, iPhone, Android, Android TV and Fire TV, LG and Samsung TVs, Roku, and desktop
-apps for Windows, macOS and Linux ([apps/README.md](apps/README.md)).
+The default server listens on `127.0.0.1:8000`. For remote access, use an SSH tunnel or put an HTTPS reverse proxy
+in front of that loopback address. See the [setup guide](docs/SETUP.md) and [remote access options](docs/CONNECTORS.md).
+
+On a separate VPS, start with empty volumes and new credentials. Never copy home sessions, cookies, databases or
+configuration. Keep credentials, set-up links and tokens out of Git, screenshots and issues. For optional downloads,
+register a fresh VPN device with its own key.
+
+</details>
+
+<a name="-what-you-get"></a>
+
+## A list for everyone
+
+<p align="center">
+  <img src="docs/images/library.webp" width="80%" alt="Static desktop demo showing The Last Ferry and a shelf of five films and shows with watch progress.">
+  <img src="docs/images/phone.webp" width="17%" alt="Static phone demo showing Night Signal above a two-column library.">
+</p>
+
+*Fictional titles in the Static web demo.* [Desktop](docs/images/library.webp) · [Phone](docs/images/phone.webp)
+
+Two people can watch the same series at their own pace. Each account has its own **My List**, progress and
+recommendations. Resume on another screen with your audio and subtitle choices, or start the episode over.
+
+## Devices
+
+Open the server in a [web browser](docs/SETUP.md#3-open-it) or use a [device app](apps/README.md).
+Some apps require a local build or sideload.
+
+- **Phone and tablet** · [iPhone and iPad](mobile/README.md#build-it-yourself) · [Android](apps/android/README.md#install-on-a-real-device-free)
+- **Computer** · [macOS, Windows and Linux](apps/desktop/README.md#install)
+- **TV** · [Android TV and Fire TV](apps/android/README.md#install-on-a-real-device-free) · [LG](apps/tv-web/README.md#install-on-an-lg-tv-webos) · [Samsung](apps/tv-web/README.md#install-on-a-samsung-tv-tizen) · [Roku](apps/roku/README.md#build-test-sideload) · [Sign in with a code](docs/DEVICE-SIGNIN.md)
+
+<a name="-docs"></a>
+
+## Guides
+
+- **Start** · [Installation](docs/SETUP.md) · [The first-run guide](docs/FIRSTRUN.md) · [Free films](docs/FREE-FILMS.md)
+- **Run your server** · [Updates](docs/SETUP.md#updating) · [Watch away from home](docs/CONNECTORS.md) · [Privacy](docs/PRIVACY.md)
+- **Playback** · [Graphics cards](docs/PLAYBACK.md#graphics-cards) · [Seek previews](docs/PLAYBACK.md#seek-previews) · [Next episode](docs/PLAYBACK.md#next-episode) · [Player statistics](docs/PLAYBACK.md#player-statistics) · [Comparison with Jellyfin and Plex](docs/benchmarks/table.md)
+
+<a name="-faq"></a>
+
+<details>
+<summary>Do I need a subscription, GPU or VPN?</summary>
+
+Static accounts live on your server. You can play your own files without a subscription, GPU or VPN.
+The CPU handles conversion when a supported GPU isn’t available. Only the torrent engines use the VPN.
+Until you [set up optional downloads](docs/SETUP.md#downloads-optional-needs-a-vpn), the VPN helper may
+show `Restarting`. Your local library still works.
+
+</details>
 
 <a name="-clearstream-jellyfin-and-plex"></a>
+<a name="-static-jellyfin-and-plex"></a>
 
-## 🏁 Static, Jellyfin and Plex
+<details>
+<summary>How was playback speed measured?</summary>
 
-Static focuses on quick playback and resuming across screens. Here is how all three performed in a small local test.
+In a warm local test on 30 November 2026, median time to first frame was 38 ms for Static, 395 ms for Jellyfin
+and 141 ms for Plex. Each played the same 60-second 640 × 360 H.264 clip three times in one browser on the same host.
+Other files, devices and networks can give very different results. [See every trial](docs/benchmarks/table.md).
 
-| | Static | Jellyfin | Plex |
-| --- | ---: | ---: | ---: |
-| Play → first frame, same file and browser (median of 3, ms) | **38** | 395 | 141 |
-| Seek → next frame (median of 3, ms) | 113 | 116 | 124 |
+</details>
 
-That is a small warm local pilot (one 60-second 640×360 H.264 file, same host and browser, 2026-11-30), not a general
-speed claim: [the method, the per-trial table and its limits](docs/benchmarks/table.md). If you measure something
-different on your own hardware, [tell us](#-found-a-problem-tell-us), good or bad.
+<a name="-found-a-problem-tell-us"></a>
 
-## ❓ FAQ
+## Get help
 
-**Is it a replacement for Jellyfin or Plex?** For some households. If you want plugins, music, live TV or a huge
-device catalogue, those are better choices. If you want a small, quiet server that plays your own films fast on every
-screen, you can try Static alongside the one you already run.
+[Report a bug](https://github.com/Vladimir-0001/clearstream/issues/new?template=bug.yml) ·
+[Slow playback](https://github.com/Vladimir-0001/clearstream/issues/new?template=slow.yml) ·
+[Device problem](https://github.com/Vladimir-0001/clearstream/issues/new?template=device.yml) ·
+[Ask a question](https://github.com/Vladimir-0001/clearstream/issues/new?template=question.yml) ·
+[Browse Q&A](https://github.com/Vladimir-0001/clearstream/discussions/categories/q-a)
 
-**Do I need an account somewhere?** No. Accounts live on your server. Nothing is sent to us; there is no telemetry.
+Administrators can open **Settings → About → Report a problem** to prepare a report. Review the diagnostics
+before posting. **[Report security issues privately](SECURITY.md)** and keep personal data out of public reports.
 
-**What does it need to run?** Docker with Compose v2. An NVIDIA GPU is used when present for faster conversion
-([docs/GPU-ENCODING.md](docs/GPU-ENCODING.md)).
+<a name="-contributing-and-governance"></a>
 
-**Can I reach it away from home?** Yes, through your own Cloudflare Tunnel or Tailscale, set up in Settings →
-Connectors ([docs/CONNECTORS.md](docs/CONNECTORS.md)).
+---
 
-**Where do films come from?** From your own folders. See [optional downloads](docs/SETUP.md#6-downloads-optional-needs-a-vpn) for VPN setup.
+Static’s [repository](https://github.com/Vladimir-0001/clearstream), folders and commands still use `clearstream`.
 
-**How do I update?** Pull the latest release and run the same `docker compose up -d --build`
-([docs/SETUP.md](docs/SETUP.md)). The public repository follows tested releases only.
-
-## 🐞 Found a problem? Tell us
-
-**We want to hear about it.** Your reports help us find problems on devices we don’t own. Slow starts count as bugs.
-
-1. In Static, an admin can press **Settings → About → Report a problem**. It opens a new issue with the version,
-   platform, browser and the kinds of recent errors already filled in (never titles, names or addresses), and copies
-   the same text. You read it before anything is sent.
-2. Or pick a form:
-   - 🐛 [Something is broken](https://github.com/Vladimir-0001/clearstream/issues/new?template=bug.yml)
-   - 🐢 [It was slow](https://github.com/Vladimir-0001/clearstream/issues/new?template=slow.yml)
-   - 📺 [A TV or device problem](https://github.com/Vladimir-0001/clearstream/issues/new?template=device.yml)
-   - ❔ [A question](https://github.com/Vladimir-0001/clearstream/issues/new?template=question.yml), or ask in
-     [Discussions → Q&A](https://github.com/Vladimir-0001/clearstream/discussions/categories/q-a)
-3. A security problem? Report it privately: [SECURITY.md](SECURITY.md).
-
-## 📚 Docs
-
-| Topic | Read |
-| --- | --- |
-| 🏁 Speed against Jellyfin and Plex: a small local pilot | [docs/benchmarks/table.md](docs/benchmarks/table.md) |
-| 🚀 Set it up, step by step | [docs/SETUP.md](docs/SETUP.md) |
-| 🌐 Reach it from outside (Cloudflare Tunnel, Tailscale) | [docs/CONNECTORS.md](docs/CONNECTORS.md) |
-| 🧩 The apps for each platform | [apps/README.md](apps/README.md) |
-| ⚡ GPU encoding, with CPU fallback | [docs/GPU-ENCODING.md](docs/GPU-ENCODING.md) |
-| 🎞️ Scrub thumbnails | [docs/TRICKPLAY.md](docs/TRICKPLAY.md) |
-| ⏭️ Next episode when the credits start | [docs/CREDITS.md](docs/CREDITS.md) |
-| 📺 Link a TV with a code | [docs/DEVICE-SIGNIN.md](docs/DEVICE-SIGNIN.md) |
-| 🩺 Library health | [docs/LIBRARY-HEALTH.md](docs/LIBRARY-HEALTH.md) |
-| 🤖 What it looks after by itself | [docs/HEADLESS.md](docs/HEADLESS.md) |
-| 📊 Playback stats in the player | [docs/PLAYBACK-STATS.md](docs/PLAYBACK-STATS.md) |
-| 🚀 Load time and responsiveness measurements | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
-| 🔎 Optional downloads | [VPN setup](docs/SETUP.md#6-downloads-optional-needs-a-vpn) |
-
-## 🤝 Contributing and governance
-
-Bug reports help most. Code is welcome too, within a deliberately narrow scope: [GOVERNANCE.md](GOVERNANCE.md) says
-what's in and out (an out-of-scope idea gets a polite no and "fork it and maintain your own"), and
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change. MIT licensed ([LICENSE](LICENSE)).
+[Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Releases](https://github.com/Vladimir-0001/clearstream/releases) · [Build checks](https://github.com/Vladimir-0001/clearstream/actions/workflows/ci.yml)

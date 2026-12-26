@@ -114,7 +114,7 @@ def _video_rows(state: Any, columns: str) -> list[dict[str, Any]]:
 
 async def probe_library(state: Any) -> int:
     """Probe library videos that have no stored plan yet. Returns how many were probed."""
-    from app import transcode
+    from app import health, transcode
     from app.routers.media import _resolve
     from app.watch import finished_files, unfinished_local
 
@@ -134,6 +134,8 @@ async def probe_library(state: Any) -> int:
         for hevc in (False, True):
             with contextlib.suppress(Exception):
                 path, _ = await asyncio.to_thread(_resolve, state, int(row["id"]))
+                if await asyncio.to_thread(health.not_downloaded, path):
+                    break  # mostly holes (docs/CREDITS.md "Holey files the downloads list doesn't know")
                 key = (str(path), stamp[0], stamp[1], str(row["mime"]), hevc)
                 if await asyncio.to_thread(transcode._load_plan, state.db, key) is not None:
                     continue
@@ -155,6 +157,8 @@ async def index_library(state: Any) -> int:
         stamp = (int(row["size"]), float(row["mtime"]))
         with contextlib.suppress(Exception):
             path, _ = await asyncio.to_thread(_resolve, state, int(row["id"]))
+            if await asyncio.to_thread(health.not_downloaded, path):
+                continue  # mostly holes: its keyframes read as zeros
             for hevc in (False, True):
                 plan = await asyncio.to_thread(transcode._load_plan, state.db,
                                                (str(path), stamp[0], stamp[1], str(row["mime"]), hevc))
@@ -200,6 +204,8 @@ async def credits_library(state: Any) -> int:
         stamp = (int(row["size"]), float(row["mtime"]))
         with contextlib.suppress(Exception):
             path, _ = await asyncio.to_thread(_resolve, state, int(row["id"]))
+            if await asyncio.to_thread(health.not_downloaded, path):
+                continue  # mostly holes the downloads list doesn't know of: its end reads as zeros
             if await asyncio.to_thread(credits.looked_at, state.db, path, stamp):
                 continue
             plan = await asyncio.to_thread(transcode._load_plan, state.db,

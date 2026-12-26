@@ -1,9 +1,5 @@
-"""Day 28: subtitles found, clean and in your language (docs/PLAY-NOW.md "Day 28: subtitles").
-
-Owner, 2026-11-29: "i need more robust subtitles that don't look as gross"; "subtitles are not available on a number
-of films … that should be added to library health"; "it defaults to another language in audio and or subtitles and
-sometimes there are advertisements in the included subtitles"; "i should be able to set an account language that
-everything attempts to default to". Fixtures only, never a real title.
+"""Day 28: subtitles found, clean and in your language (docs/PLAY-NOW.md "Day 28: subtitles"). Fixtures only, never a
+real title.
 """
 
 from __future__ import annotations
@@ -38,7 +34,7 @@ def _texts(body: bytes) -> list[str]:
     return [block.split("\n", 1)[1].strip() for block in body.decode().split("\n\n")[1:] if "-->" in block]
 
 
-# ----- advertisements (owner: "sometimes there are advertisements in the included subtitles")
+# ----- advertisements
 
 
 def test_an_ad_at_the_start_and_one_at_the_end_are_dropped_and_dialogue_is_kept() -> None:
@@ -92,7 +88,7 @@ def test_a_greek_sidecar_that_isnt_utf8_reads_as_greek(tmp_path: Path) -> None:
     assert "Καλημέρα" in body
 
 
-# ----- the account's language (owner: "set an account language that everything attempts to default to")
+# ----- the account's language
 
 
 def test_an_untagged_track_takes_its_language_from_its_title_and_never_matches_otherwise() -> None:

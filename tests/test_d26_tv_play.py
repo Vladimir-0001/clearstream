@@ -1,5 +1,5 @@
-"""Day 26 P0, TV team (docs/DOWNLOADS.md "Day 26: the TV plays a download"): the owner's Hisense showed a film he had
-started on his phone as "Downloading" with no Play. The TV now plays the Library's ``downloading`` file (tv-web,
+"""Day 26 P0, TV team (docs/DOWNLOADS.md "Day 26: the TV plays a download"): a Hisense TV showed a film started on a
+phone as "Downloading" with no Play. The TV now plays the Library's ``downloading`` file (tv-web,
 apps/tv-web/tests/p0tv26.test.js) and says what is true of it: each ``downloading`` entry carries ``label``, the
 download's words for this viewer, by #153's per-account rules (``library.download_label``).
 

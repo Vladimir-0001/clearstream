@@ -1,8 +1,7 @@
 'use strict';
-// Day 32, the owner: "i download a series it then populates the new episodes with the consecutive episodes, gross if
-// anything it should at most show one card of the compiled episodes downloaded" (docs/UI.md "Day 32: New episodes,
-// one card per show"). Real Chrome at an iPhone's size, the whole web app, every API answer canned.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d32_new_episodes_browser.cjs
+// Day 32: a downloaded series filled New episodes with one card per episode; at most one card per show (docs/UI.md
+// "Day 32: New episodes, one card per show"). Real Chrome at an iPhone's size, the whole web app, every API answer
+// canned. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d32_new_episodes_browser.cjs
 // P  a season pack is ONE card with a count, not one per episode
 // C  a show already in Continue watching is not in New episodes: its Continue card says "N new"
 // S  the row starts at its first card (it kept an old scroll when Home was left and come back to)

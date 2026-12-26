@@ -1,9 +1,7 @@
-"""Day 30 P0: choose your picture (docs/UI.md "Day 30 P0: choose your picture").
-
-The owner: "LET ME CHANGE MY ICON IM THE GREEN GUY". Round 6's picture was made from the name (a colour and one of 4
-faces), so nobody could change theirs. Each account now keeps its own pick ("face:hue") in table:user_avatar, set
-by that account only, and in every identity answer. None means the picture from its name, as before (the web app
-draws it; tests/d30_p0_avatar.cjs).
+"""Day 30 P0: choose your picture (docs/UI.md "Day 30 P0: choose your picture"). Round 6's picture was made from the
+name (a colour and one of 4 faces), so nobody could change theirs. Each account now keeps its own pick ("face:hue") in
+table:user_avatar, set by that account only, and in every identity answer. None means the picture from its name, as
+before (the web app draws it; tests/d30_p0_avatar.cjs).
 """
 
 from __future__ import annotations

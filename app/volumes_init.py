@@ -150,7 +150,8 @@ def qbit_hash(password: str, salt: bytes | None = None) -> str:
     return f"@ByteArray({base64.b64encode(salt).decode()}:{base64.b64encode(key).decode()})"
 
 
-def qbit_password(root: Path, uid: int, gid: int, chosen: str, username: str = "admin") -> str | None:
+def qbit_password(root: Path, uid: int, gid: int, chosen: str, username: str = "admin",
+                  save: str = "/downloads") -> str | None:
     """Keep the app's qBittorrent password file and seed a new qBittorrent with it. Returns a warning or None."""
     if not (root / "config" / "clearstream").is_dir() or not (root / "config" / "qbittorrent").is_dir():
         return None
@@ -177,12 +178,16 @@ def qbit_password(root: Path, uid: int, gid: int, chosen: str, username: str = "
         return None
     # What the image's entrypoint writes when there is no settings file, plus the app's user name and password.
     name = username.strip() if username.strip() and not set(username) & set("\r\n\\") else "admin"
+    save = save.strip().rstrip("/")
+    if not save.startswith("/") or set(save) & set("\r\n\\"):
+        save = "/downloads"
     for folder in (conf.parent.parent, conf.parent):
         folder.mkdir(exist_ok=True)
         os.chown(folder, uid, gid)
-    conf.write_text("[BitTorrent]\nExcludedFileNamesEnabled=true\nSession\\DefaultSavePath=/downloads\n"
+    conf.write_text("[BitTorrent]\nExcludedFileNamesEnabled=true\n"
+                    f"Session\\DefaultSavePath={save}\n"
                     f"Session\\ExcludedFileNames={', '.join(JUNK_FILE_NAMES)}\nSession\\Port=6881\n"
-                    f"Session\\TempPath=/downloads/temp\n\n[Preferences]\nWebUI\\Username={name}\n"
+                    f"Session\\TempPath={save}/temp\n\n[Preferences]\nWebUI\\Username={name}\n"
                     f"WebUI\\Password_PBKDF2=\"{qbit_hash(password)}\"\n", encoding="utf-8")
     conf.chmod(0o600)
     os.chown(conf, uid, gid)
@@ -198,7 +203,8 @@ def main() -> int:
     warnings = settle(ROOT, uid, gid)
     try:
         note = qbit_password(ROOT, uid, gid, os.environ.get("CLEARSTREAM_QBIT_PASSWORD", ""),
-                             os.environ.get("CLEARSTREAM_QBIT_USERNAME", "admin"))
+                             os.environ.get("CLEARSTREAM_QBIT_USERNAME", "admin"),
+                             os.environ.get("CLEARSTREAM_QBIT_SAVE_PATH", "/downloads"))
     except OSError as exc:  # #409 review S1: never the reason the app doesn't start
         why = exc.strerror or type(exc).__name__
         note = f"couldn't write qBittorrent's password ({why}); downloads may not sign in to it"

@@ -115,8 +115,9 @@ def test_two_accounts_reporting_at_once_both_count_and_make_it_household_wide(pl
 
 
 def test_a_report_racing_the_administrators_clear_never_writes_the_cleared_mark_back(plans) -> None:
-    """mallory's mark is on the plans; sister reports while the administrator clears it. Before: sister's report read
-    mallory's mark, the clear wrote, and the report wrote mallory's mark back (household-wide too, two accounts)."""
+    """mallory's mark is on the plans; member S reports while the administrator clears it. Before: member S's report
+    read mallory's mark, the clear wrote, and the report wrote mallory's mark back (household-wide too, two
+    accounts)."""
     transcode.refuse_copy(PATH, STAMP, MIME, plans, account="mallory")
     gate = threading.Barrier(2, timeout=1)
 

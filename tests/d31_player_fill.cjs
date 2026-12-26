@@ -1,7 +1,6 @@
 'use strict';
-// Day 31, the web player's Fit / Fill (docs/IOS-PLAYBACK.md "Day 31: Fit / Fill in the web player"). Owner: "the only thing
-// I miss is the zoom fill in the native iOS player because of the camera dock". The real openPlayer in the shared harness
-// (tests/player_harness.js) with the stage and the film given real sizes.
+// Day 31, the web player's Fit / Fill (docs/IOS-PLAYBACK.md "Day 31: Fit / Fill in the web player"). The real
+// openPlayer in the shared harness (tests/player_harness.js) with the stage and the film given real sizes.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d31_player_fill.cjs
 // F1  A phone held sideways (a 844×390 stage, a 16:9 film) is offered Fill; Fill scales the picture by the stage's aspect
 //     over the film's (1.2173) and marks the stage; Fit puts it back; the choice is remembered on the device.

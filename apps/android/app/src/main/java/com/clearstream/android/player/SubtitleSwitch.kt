@@ -50,6 +50,12 @@ object SubtitleSwitch {
     /** A subtitle load's network errors, asked again every [AGAIN_MS]: about a minute of NAS drop ([TextPolicy]). */
     const val TEXT_TRIES = 30
 
+    /**
+     * Bug #26 (apps/android/README.md): the tracks this player offers. An `action` entry ("Get English subtitles") is a
+     * press the server runs only with the viewer's `at` (a 409 without it), and this player has no press: never offered.
+     */
+    fun offered(tracks: List<SubtitleTrack>): List<SubtitleTrack> = tracks.filter { it.action == null }
+
     /** Every track, the chosen one flagged so the first selection lands on it before the player lists its tracks. */
     fun configurations(tracks: List<SubtitleTrack>, chosen: String?, uri: (SubtitleTrack) -> Uri): List<MediaItem.SubtitleConfiguration> =
         tracks.map { t ->

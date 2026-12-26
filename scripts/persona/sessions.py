@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import personas
 
@@ -31,6 +32,68 @@ async def wait_until(p, fn, timeout_s: float, every_s: float = 0.5):
             return v
         await asyncio.sleep(every_s)
     return None
+
+
+# ----- the film's own timeline (docs/PERSONA-HLS.md)
+# A converted stream is an event HLS the app re-anchors: it loads a new playlist at an offset, the element's currentTime
+# starts again near 0, and the element's duration is only what has been produced so far. The app's position is
+# offset + currentTime, and its Seek slider carries that position and the whole film's length (person.VIDEO_JS: pos,
+# dur). Judge where the film is by the slider, and judge motion by the element's time only between two samples on the
+# same load with no seek between them.
+ORIGIN_SLACK_S = 2.0  # the slider shows whole seconds; the element's time has tenths
+
+
+def where(v: dict) -> float:
+    """Where the film is, in the film's own seconds; the element's time when the app does not show a position."""
+    pos = v.get("pos")
+    return float(pos) if pos is not None else float(v.get("t") or 0)
+
+
+def length(v: dict) -> float:
+    """How long the whole film is; the element's (possibly still growing) duration when the app does not know."""
+    dur = v.get("dur")
+    return float(dur) if dur and dur > 1 else float(v.get("d") or 0)
+
+
+def auto_next(a: dict, b: dict, interval: float) -> bool:
+    """Allow one watch interval on either side of the player's earliest possible credits handoff."""
+    duration = a.get("dur")
+    if not b.get("nextEpisode") or not duration or a.get("pos") is None:
+        return False
+    earliest = max(duration * 0.85, duration - 600)
+    return where(a) + interval >= earliest and where(b) <= interval + ORIGIN_SLACK_S
+
+
+def same_origin(a: dict, b: dict) -> bool:
+    """True when both samples are on one load of one timeline: no seek, no fresh load, no re-anchor between them."""
+    if b.get("nextEpisode"):
+        return False
+    if a.get("seeks") != b.get("seeks") or a.get("loads") != b.get("loads") or b.get("seeking"):
+        return False
+    if a.get("pos") is not None and b.get("pos") is not None:
+        return abs((a["pos"] - a["t"]) - (b["pos"] - b["t"])) <= ORIGIN_SLACK_S
+    return True
+
+
+def advanced(a: dict, b: dict) -> float | None:
+    """How far the picture moved from ``a`` to ``b``; None when a seek or re-anchor between them makes t meaningless."""
+    return b["t"] - a["t"] if same_origin(a, b) else None
+
+
+async def moving_now(p, gap_s: float = 3.0, tries: int = 3) -> tuple[bool | None, dict | None]:
+    """Is the picture moving right now? Two samples ``gap_s`` apart on one timeline. Returns (moved, last sample);
+    moved is None when every pair straddled a seek or re-anchor."""
+    a = await p.vstate()
+    for _ in range(tries):
+        await asyncio.sleep(gap_s)
+        b = await p.vstate()
+        if a is None or b is None:
+            return None, b
+        step = advanced(a, b)
+        if step is not None:
+            return (not b["paused"] and step >= 0.3 * gap_s), b
+        a = b
+    return None, a
 
 
 def title_key(label: str) -> str:
@@ -100,10 +163,11 @@ async def wait_playing(p, timeout_s: float | None = None, quiet: bool = False) -
         v = await p.vstate()
         if v and v["error"]:
             return {"failed": v}
-        if v and v["rs"] >= 3 and not v["paused"] and v["w"] and v["t"] > 0.3:
-            if previous is not None and v["t"] > previous:
+        if v and v["rs"] >= 3 and not v["paused"] and v["w"] and v["t"] > 0.3 and not v.get("seeking"):
+            # A seek or a fresh load moves t without a single frame shown: only motion on one timeline counts.
+            if previous is not None and same_origin(previous, v) and v["t"] > previous["t"]:
                 return v
-            previous = v["t"]
+            previous = v
         else:
             previous = None
         err = p.page.locator(f"{PLAYER} .player-error")
@@ -150,15 +214,23 @@ async def close_player(p) -> None:
     await asyncio.sleep(0.8)
 
 
-async def seek_to(p, frac: float, label: str) -> None:
-    await p.wake_controls()
-    bar = p.page.get_by_role("slider", name=re.compile("Seek", re.I)).first
-    box = await bar.bounding_box()
-    if not box:
-        p.mark(f"no seek bar for {label}")
-        return
-    p.mark(f"scrub to {frac:.0%} ({label})")
-    await p.tap_box({"x": box["x"] + box["width"] * frac - 1, "y": box["y"], "width": 2, "height": box["height"]})
+async def seek_to(p, frac: float, label: str) -> bool:
+    """Wake and remeasure once if the slider is covered. Never tap through an overlay."""
+    bar = p.page.locator(f"{PLAYER} input.player-seek").first
+    for _ in range(2):
+        await p.wake_controls()
+        if not await bar.count():
+            continue
+        handle = await bar.element_handle(timeout=2000)
+        box = await handle.bounding_box()
+        if not box:
+            continue
+        target = {"x": box["x"] + box["width"] * frac - 1, "y": box["y"], "width": 2, "height": box["height"]}
+        if await p.tap_box(target, handle):
+            p.mark(f"scrub to {frac:.1%} ({label})")
+            return True
+    p.mark(f"no reachable seek bar for {label}")
+    return False
 
 
 # ----- sessions
@@ -174,6 +246,7 @@ async def watch(p, minutes: float = 10) -> None:
     dropped_bad = False
     end = time.time() + total
     replacements = 0
+    unproven = 0  # samples in a row that straddled a seek or re-anchor
     await p.shot("watch-start")
     while time.time() < end:
         await asyncio.sleep(every)
@@ -187,9 +260,27 @@ async def watch(p, minutes: float = 10) -> None:
             p.finding("P1", f"the video errored while watching (code {v['error']})")
             await p.shot("watch-error")
             return
-        if v["t"] < last["t"] - 5 and not v["ended"]:
-            p.finding("P1", f"the film jumped back from {last['t']} s to {v['t']} s by itself")
-        if not v["paused"] and v["t"] - last["t"] < every * 0.3 and not v["ended"]:
+        handoff = auto_next(last, v, every)
+        if handoff:
+            # The counter and playhead now belong to another episode. Do not count the change as motion.
+            p.mark("the next episode opened while watching")
+            stalled_s = 0.0
+            dropped_bad = False
+            moved = None
+        else:
+            if where(v) < where(last) - 5 and not v["ended"]:
+                p.finding("P1", f"the film jumped back from {where(last):g} s to {where(v):g} s by itself")
+            moved = advanced(last, v)
+        if moved is None and not handoff:
+            # The app re-anchored (or something seeked) between samples, so t restarted. That is not a stall and not
+            # motion: hold the count once; a picture that keeps reloading without getting anywhere still stalls.
+            unproven += 1
+            moved = (where(v) - where(last)) if unproven > 1 else None
+        else:
+            unproven = 0
+        if moved is None:
+            pass
+        elif not v["paused"] and moved < every * 0.3 and not v["ended"]:
             stalled_s += every
         else:
             stalled_s = 0.0
@@ -201,6 +292,7 @@ async def watch(p, minutes: float = 10) -> None:
             # Record the stall first. Spend the rest of the sitting on another title.
             _, label = p.state.pop("good")
             p.state["broken"].add(title_key(label))
+            p.state.pop("autoplay_target", None)
             p.state.pop("last_t", None)
             await close_player(p)
             if replacements >= 2 or end - time.time() < every:
@@ -210,6 +302,7 @@ async def watch(p, minutes: float = 10) -> None:
                 return
             last = await p.vstate()
             stalled_s = 0.0
+            unproven = 0
             dropped_bad = False
             continue
         if v["total"] and v["dropped"] is not None and v["total"] > 300 and v["dropped"] / v["total"] > 0.05 \
@@ -220,7 +313,9 @@ async def watch(p, minutes: float = 10) -> None:
             p.mark("the film ended while watching")
             break
         last = v
-    p.state["last_t"] = (await p.vstate() or {}).get("t")
+    final = await p.vstate()
+    p.state.pop("autoplay_target", None)
+    p.state["last_t"] = where(final) if final else None
     await p.shot("watch-end")
 
 
@@ -254,8 +349,8 @@ async def subtitles(p) -> None:
     await asyncio.sleep(secs(p, 4, 2))
     after = await p.vstate()
     if before and after:
-        if after["t"] < before["t"] - 3:
-            p.finding("P1", f"changing the subtitles sent the film back from {before['t']} s to {after['t']} s")
+        if where(after) < where(before) - 3:
+            p.finding("P1", f"changing the subtitles sent the film back from {where(before):g} s to {where(after):g} s")
         if after["paused"] and not before["paused"]:
             p.finding("P2", "changing the subtitles paused the film")
         shown = (await btn.first.get_attribute("aria-label")) or ""
@@ -274,7 +369,7 @@ async def pause_leave(p, away_s: float = 60) -> None:
     await pause(p)
     await asyncio.sleep(1.0)
     v0 = await p.vstate()
-    p.mark(f"paused at {v0 and v0['t']}; leaving for {away_s} s")
+    p.mark(f"paused at {v0 and where(v0)}; leaving for {away_s} s")
     if v0 and not v0["paused"]:
         p.finding("P1", "pressed Pause and the film kept playing", state=v0)
         await p.shot("pause-did-nothing")
@@ -288,8 +383,8 @@ async def pause_leave(p, away_s: float = 60) -> None:
     if v1 is None:
         p.finding("P1", "came back and the player was gone")
         return
-    if v0 and v1["t"] < v0["t"] - 2:
-        p.finding("P1", f"came back and the film was at {v1['t']} s, not {v0['t']} s")
+    if v0 and where(v1) < where(v0) - 2:
+        p.finding("P1", f"came back and the film was at {where(v1):g} s, not {where(v0):g} s")
     if v0 and not v1["paused"]:
         p.finding("P2", "paused, left, and the film was playing when I came back")
     if v1["paused"]:
@@ -304,11 +399,20 @@ async def pause_leave(p, away_s: float = 60) -> None:
         if v3 and not v3["paused"]:
             p.finding("P2", "the first press of Play after coming back did nothing; the second worked", state=v2)
             v2 = v3
-    if v2 and v1 and (v2["paused"] or v2["t"] <= v1["t"] + 1):
+    if v2 and v1 and (v2["paused"] or where(v2) <= where(v1) + 1):
         p.finding("P1", "came back and the film did not move", state=v2)
         await p.shot("resume-stuck")
-    p.state["last_t"] = v2 and v2["t"]
+    p.state.pop("autoplay_target", None)
+    p.state["last_t"] = v2 and where(v2)
     await p.shot("pause-leave-end")
+
+
+def _watch_key(url: str) -> int | None:
+    """Compare the player target across Home navigation. Keep only a process-local hash, never log it."""
+    path, _, query = urlsplit(url).fragment.partition("?")
+    match = re.fullmatch(r"/?watch/([0-9]+)", path)
+    target = match[1] if match else parse_qs(query).get("watch", [""])[0]
+    return hash(("watch", target)) if re.fullmatch(r"[0-9]+", target) else None
 
 
 async def episode_end(p) -> None:
@@ -316,25 +420,89 @@ async def episode_end(p) -> None:
     if not await open_player(p) or not await wait_playing(p):
         return
     v = await p.vstate()
-    if not v or v["d"] < 30:
-        p.finding("note", "too short to run to the end")
+    # A converted stream's element duration is only what has been produced so far; the slider knows the whole film.
+    dur = length(v) if v else 0.0
+    if not v or dur < 30:
+        p.finding("note", f"too short to run to the end ({dur:g} s)")
         return
-    await seek_to(p, 0.985, "near the end")
+    if v.get("dur") is None:
+        p.mark("the player does not show the film's length; using the video's own duration")
+    # A real tap on the Seek slider, like a person dragging to the end. Aim ~40 s before the end (never past 98.5 %:
+    # a tap at the very edge lands on the last second, and taps are a few pixels wide).
+    frac = min(0.985, max(0.5, 1 - 40 / dur))
+    if not await seek_to(p, frac, "near the end"):
+        p.finding("P2", "the seek bar was covered or missing after waking the controls twice")
+        await p.shot("end-seek-covered")
+        return
+    target = frac * dur
+
+    async def landed():
+        s = await p.vstate()
+        return s if s and where(s) >= target - max(30.0, 0.02 * dur) else None
+
+    at = await wait_until(p, landed, 25, 1.0)
+    if at is None:
+        s = await p.vstate()
+        p.finding("P2", f"pressed the seek bar near the end ({target:.0f} of {dur:.0f} s) and the film stayed at "
+                        f"{s and where(s)} s", state=s)
+        await p.shot("end-seek-missed")
+        return
+    remaining = max(0.0, dur - where(at))
+    p.mark(f"at {where(at):g} of {dur:g} s; {remaining:.0f} s to the end")
     outcome = None
-    end = time.time() + secs(p, 90, 12)
+    # The film plays in real time whatever the run's scale: wait for what is left, within reason.
+    end = time.time() + max(secs(p, 90, 12), min(remaining + 30, 300))
+    offered = bool(at.get("offer"))
+    if offered:
+        p.mark("Up next offered Play now")
+    opened = False
+    previous = last_position = at
     while time.time() < end and not outcome:
         await asyncio.sleep(1.0)
         v = await p.vstate()
-        txt = await p.text(PLAYER) if v is not None else await p.text()
         if v is None:
-            outcome = "player closed by itself"
-        elif v["error"]:
+            # The old video can disappear while the new one is being attached.
+            if not offered and not opened:
+                outcome = "player closed by itself"
+            previous = None
+            continue
+        if v["error"]:
             outcome = f"error code {v['error']}"
-        elif v["ended"] or re.search(r"up next|next episode|watch again|replay|finished", txt, re.I):
-            outcome = "ended: " + txt[:160]
+            break
+        if not opened and auto_next(last_position, v, 5):
+            opened = True
+            p.mark("the next episode opened at the end")
+        if opened:
+            # The switch itself is never playback. Require progress on a single, unpaused load.
+            if previous and not previous["paused"] and not previous.get("seeking"):
+                step = advanced(previous, v)
+                frames = previous.get("total")
+                decoded = frames is None or (v.get("total") is not None and
+                    v["total"] - (v.get("dropped") or 0) > frames - (previous.get("dropped") or 0))
+                if step is not None and step >= 0.3 and decoded and not v["paused"] and v["rs"] >= 3 and v["w"]:
+                    # Continue now belongs to the new episode, even if it hasn't reached the save threshold.
+                    p.state["last_t"] = where(v)
+                    p.state["autoplay_target"] = _watch_key(p.page.url)
+                    outcome = "the next episode is playing"
+        else:
+            if v.get("dur") and where(v) >= where(last_position):
+                last_position = v
+            txt = await p.text(PLAYER)
+            if re.search(r"still watching[?]", txt, re.I):
+                outcome = "ended: Still watching?"
+            elif offered or v.get("offer") or (re.search(r"up next", txt, re.I) and re.search(r"play now", txt, re.I)):
+                if not offered:
+                    p.mark("Up next offered Play now")
+                offered = True
+            elif v["ended"] or re.search(r"up next|watch again|replay|finished", txt, re.I):
+                outcome = "ended: " + txt[:160]
+        previous = v
     p.mark(f"end of film: {outcome}")
     await p.shot("episode-end")
-    if not outcome:
+    if not outcome and (offered or opened):
+        p.finding("P2", "the next episode opened but never played" if opened else
+                  "Up next offered Play now but I could not verify the next episode opened")
+    elif not outcome:
         p.finding("P2", "ran to the end and nothing told me it was over (no end screen, no next episode, no close)")
     elif outcome.startswith("error"):
         p.finding("P1", f"the end of the film showed an {outcome}")
@@ -389,48 +557,63 @@ async def continue_watching(p) -> None:
     if not v:
         return
     last = p.state.get("last_t")
-    p.mark(f"resumed at {v['t']} s; I stopped at {last}")
-    if last and last > 30 and v["t"] < last - 20:
-        p.finding("P1", f"Continue watching started at {v['t']} s; I stopped at {last} s")
+    p.mark(f"resumed at {where(v):g} s; I stopped at {last}")
+    if "autoplay_target" in p.state:
+        expected = p.state["autoplay_target"]
+        actual = _watch_key(p.page.url)
+        if expected is None or actual is None:
+            p.finding("P2", "could not verify the episode after autoplay")
+        elif expected != actual:
+            p.finding("P1", "Continue watching opened a different file after autoplay")
+        elif abs(where(v) - last) > 20:
+            p.finding("P1", f"Continue watching started at {where(v):g} s after autoplay; I stopped at {last:g} s")
+    elif last and last > 30 and where(v) < last - 20:
+        p.finding("P1", f"Continue watching started at {where(v):g} s; I stopped at {last} s")
     await p.shot("continue-playing")
 
 
-RESULT_SEL = ("#search-suggest a, #search-suggest button, #search-suggest [role=option], "
-              "#search-results .card:not(.is-skeleton)")
+def _title_pattern(query: str) -> re.Pattern:
+    # Playwright applies this to the name alone, without year, badges or plot.
+    return re.compile(r"^\s*" + r"\s+".join(map(re.escape, query.split())) + r"\s*$", re.I)
 
 
-def results(p):
-    return p.page.locator(RESULT_SEL).filter(has_not_text=re.compile("See all", re.I))
+def _title_rows(p, query: str, *, full: bool = False):
+    if full:
+        rows, name = "#search-results .card:not(.is-skeleton)", ".card-title"
+    else:
+        rows, name = "#search-suggest [role=option]:not(.suggest-all)", ".suggest-text > span:first-child"
+    title = p.page.locator(name + ":visible").filter(has_text=_title_pattern(query))
+    return p.page.locator(rows + ":visible").filter(has=title)
 
 
 async def search_like_a_parent(p, query: str = "cast away") -> None:
-    """Type the title the way it is remembered (a slip too), and read what comes up."""
+    """Check the intended title, including after dropping a letter and pressing Enter."""
     await p.goto("/")
-    slip = query[:-2] + query[-1:] if len(query) >= 4 else query  # a letter dropped, as a hurried hand does
+    slip = query[:-2] + query[-1:] if len(query) >= 4 else query
+    suggestions = _title_rows(p, query)
     for q in dict.fromkeys((query, slip)):
         await p.type_in("#global-q", q)
-        t0 = time.time()
-        got = await wait_until(p, results(p).count, max(6.0, p.persona.patience_s * p.scale))
-        took = round(time.time() - t0, 1)
-        txt = await p.text("#search-suggest") or await p.text("#search-results") or await p.text()
+        t0 = time.monotonic()
+        patience = 6.0 if q != query else max(6.0, p.persona.patience_s * p.scale)
+        got = await wait_until(p, suggestions.count, patience)
+        took = round(time.monotonic() - t0, 1)
+        txt = await p.text("#search-suggest")
         p.read(txt, "search results")
         await p.shot(f"search-{q[:12]}")
-        if not got and q != query:  # a slip: the full results page may still find it, as a person would try next
+        if not got and q != query:
             await p.page.keyboard.press("Enter")
-            full = await wait_until(p, p.page.locator("#search-results .card:not(.is-skeleton)").count, 6)
-            p.finding("P3" if full else "P2",
-                      f"typed the slip {q!r}: no suggestions" + ("; the full results found it" if full
-                                                                  else " and the full results found nothing"),
-                      seen=txt[:120])
+            full = await wait_until(p, _title_rows(p, query, full=True).count, 8)
+            outcome = "full results showed the title" if full else "title missing from full results after 8 s"
+            p.finding("P3" if full else "P2", f"typed the slip {q!r}: no matching suggestion, {outcome}")
             await p.shot(f"search-{q[:12]}-full")
         elif not got:
-            p.finding("P1", f"typed {q!r} and nothing came up in {took} s", seen=txt[:200])
+            p.finding("P1", f"typed {q!r} and no matching suggestion appeared in {took} s")
         elif took > 6:
             p.finding("P2", f"{took} s before results for {q!r}")
         await p.page.locator("#global-q").fill("")
     await p.type_in("#global-q", query)
-    if await wait_until(p, results(p).count, 8):
-        await p.tap(results(p), "the first result")
+    if await wait_until(p, suggestions.count, 8):
+        await p.tap(suggestions, "the matching title")
         await p.shot("search-first-result")
         p.read(await p.text("#title-dialog[open]") or await p.text(), "the title sheet")
 
@@ -497,7 +680,7 @@ async def network_drop(p, seconds: float = 45) -> None:
     await asyncio.sleep(secs(p, 10, 3))
     v0 = await p.vstate()
     await p.set_network("offline")
-    p.mark(f"offline for {seconds} s at {v0 and v0['t']}")
+    p.mark(f"offline for {seconds} s at {v0 and where(v0)}")
     await asyncio.sleep(secs(p, seconds, 4))
     await p.shot("offline")
     mid = await p.vstate()
@@ -510,10 +693,15 @@ async def network_drop(p, seconds: float = 45) -> None:
     if v1 is None:
         p.finding("P1", "after the connection came back the player was gone")
         return
-    if v0 and v1["t"] < v0["t"] - 5:
-        p.finding("P1", f"after a dropped connection the film restarted at {v1['t']} s (was at {v0['t']} s)")
-    elif v0 and v1["paused"] is False and v1["t"] <= v0["t"] + 1:
-        p.finding("P1", "the connection came back and the film never moved again", state=v1)
+    if v0 and where(v1) < where(v0) - 5:
+        p.finding("P1", f"after a dropped connection the film restarted at {where(v1):g} s (was at {where(v0):g} s)")
+    elif v0 and v1["paused"] is False:
+        # The app reloads at its offset after a drop, so t restarts: compare samples on the new timeline instead.
+        moved, now = await moving_now(p, secs(p, 3, 2))
+        if moved is None and now is not None:
+            moved = where(now) > where(v1) + 1  # it kept reloading: did it at least get somewhere?
+        if moved is False:
+            p.finding("P1", "the connection came back and the film never moved again", state=now or v1)
     if mid and v0 and not mid["paused"] and txt and not re.search(r"connect|reconnect|offline|buffer|waiting|loading",
                                                                      txt, re.I):
         p.finding("P3", "offline mid-film and the player said nothing about it", seen=txt[:160])

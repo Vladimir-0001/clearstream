@@ -10,7 +10,7 @@
 3. The library answer's ``downloading``: a title still downloading names its playable media id (and progress), so a
    title page can offer Play without Continue watching (Android D13-2 follow-up).
 4. The administrator's ``/api/health`` carries ``start_timings``: per account and device, the medians of the web
-   player's day-13 start timings over the last 7 days, so the owner's iPhone start reads without logs.
+   player's day-13 start timings over the last 7 days, so an iPhone start reads without logs.
 """
 
 from __future__ import annotations
@@ -240,7 +240,7 @@ def test_next_status_of_an_unmatched_show_and_of_its_last_file(net, named_afresh
     ids = {i["rel_path"]: i["id"] for i in client.get("/api/media", params={"page_size": 100}).json()["items"]}
     first, second = (ids[f"Sandbox Show/Season 01/Sandbox Show S01E0{n}.mkv"] for n in (1, 2))
     assert _status(client, first) == {"season": 1, "episode": 2, "title": "", "state": "ready", "media_id": second,
-                                      "progress": 1.0, "released": ""}
+                                      "progress": 1.0, "released": "", "subtitle_ready": False}
     assert _status(client, second) is None, "nothing is known to come after the show's last file"
 
 

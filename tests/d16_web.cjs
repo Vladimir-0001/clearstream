@@ -1,9 +1,9 @@
 'use strict';
 // Day 16, web team (docs/IOS-PLAYBACK.md "Day 16: web").
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d16_web.cjs
-// H  the owner's recording: Library health's "Check again" took 83 s with only a greyed button. It now keeps the button
-//    disabled with a spinner, says what is happening from /api/health's `checking` (waiting for another file, or this
-//    one now) with the time so far, never a percentage, and says when it finished and what changed.
+// H  Library health's "Check again" took 83 s with only a greyed button. It now keeps the button disabled with a
+//    spinner, says what is happening from /api/health's `checking` (waiting for another file, or this one now) with
+//    the time so far, never a percentage, and says when it finished and what changed.
 // N  the title sheet's main button reads the server's `next_status` for the episode after the one watched to the end
 //    (the day-15 Up next rules): downloading plays what is playable with true words, missing is Get & play, not aired
 //    says so.

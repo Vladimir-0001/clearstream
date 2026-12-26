@@ -50,7 +50,7 @@ def _fresh(client) -> None:
 
 # What PT-13 asked, route by route (GET unless marked).
 ROUTES = ["", "/display", "/playback-info", "/subtitles", "/subtitles/e0.vtt", "/transcode?start=0", "/hls",
-          "/hls?native_vod=true", "/stream", "/poster", "/thumbnail", "/preview", "/credits", "/trickplay.json",
+          "/hls?native_vod=true", "/stream", "/poster", "/thumbnail", "/preview", "/credits", "/intro", "/trickplay.json",
           "/trickplay/k/0.jpg", "/health"]
 POSTS = ["/warm", "/health/check"]
 
@@ -129,7 +129,7 @@ def test_play_on_a_title_someone_else_is_fetching_still_streams_it(authed, famil
     saved = family.head(f"/api/media/{theirs}/stream?download=1").headers["content-disposition"]
     assert saved.startswith("attachment;") and RELEASE not in saved and saved.endswith(".mkv")  # "Download file"
     assert RELEASE in authed.head(f"/api/media/{theirs}/stream?download=1").headers["content-disposition"]
-    # Handed to rowan, not to sister, who asked about nothing.
+    # Handed to member B, not to member S, who asked about nothing.
     assert sister.get(f"/api/media/{theirs}/stream").status_code == 404
 
 
@@ -224,6 +224,7 @@ GUARDED = {
     ("GET", "/api/media/{media_id}/thumbnail"),
     ("GET", "/api/media/{media_id}/preview"),
     ("GET", "/api/media/{media_id}/credits"),
+    ("GET", "/api/media/{media_id}/intro"),
     ("GET", "/api/media/{media_id}/trickplay.json"),
     ("GET", "/api/media/{media_id}/trickplay/{key}/{name}"),
     ("GET", "/api/media/{media_id}/health"),

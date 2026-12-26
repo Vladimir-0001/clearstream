@@ -146,8 +146,12 @@ test('Back after a My List refresh restores the same film even when another shar
     id: 'tt30000' + String(i).padStart(2, '0'), title: [1, 9].includes(i) ? 'North' : 'Picture ' + i,
     kind: 'movie', year: String(2000 + i),
   }));
+  // Bug 161: a card that shows the same thing keeps its node, so the refresh gives this film a poster: its card is
+  // really drawn again, and the focus must find it, not the other film of the same name.
+  let refreshed = false;
+  const after = movies.map((m, i) => (i === 1 ? { ...m, poster: '/static/img/wordmark.svg' } : m));
   const b = await open(t, 2, 1920, {
-    '/api/entertainment/watchlist': movies,
+    '/api/entertainment/watchlist': () => (refreshed ? after : movies),
     ['/api/entertainment/title/movie/' + movies[1].id]: async () => { await pending; return movies[1]; },
   });
   await b.key('Enter');
@@ -159,6 +163,7 @@ test('Back after a My List refresh restores the same film even when another shar
   await b.evaluate(() => { window.oldCard = document.querySelector('.home .card.is-focus'); });
   await b.key('Enter');
   await b.waitFor(() => document.querySelector('.title.active .pending'));
+  refreshed = true;
   await b.key('Escape');
   await b.waitFor(() => !window.oldCard.isConnected && document.querySelector('.home.active .card.is-focus'));
   assert.equal(await b.evaluate(selected), movies[1].id);
@@ -205,7 +210,8 @@ for (const multiple of [false, true]) {
     await b.key('Enter');
     await b.waitFor(() => document.querySelector('.title.active .btn.primary:not(.pending)'));
     await b.key('Escape');
-    await b.waitFor(() => !window.oldCard.isConnected && document.querySelector('.home.active .card.is-focus'));
+    // Bug 161: back on Home the unchanged card is the same node, not drawn again (no blink); the match redraws it below.
+    await b.waitFor(() => document.querySelector('.home.active .card.is-focus') === window.oldCard);
     assert.equal(await b.evaluate(selectedKey), before.key);
     second.release();
     await b.waitFor(() => [...document.querySelectorAll('[data-row="new"] .card')].some(c => c._entry.lib.key === 'movie:tt5000025'));
@@ -249,7 +255,9 @@ test('Back restores My List when late recommendations replaced the rail behind d
   await b.key('Enter');
   await b.waitFor(() => document.querySelector('.title.active .t-head'));
   recs.release();
-  await b.waitFor(() => !window.oldCard.isConnected && document.querySelector('.title.active .is-focus'));
+  await b.waitFor(() => document.querySelector('[data-row="foryou"] .card') && document.querySelector('.title.active .is-focus'));
+  // Bug 161: the late row joins Home behind details; My List shows the same films, so its cards keep their nodes.
+  assert.equal(await b.evaluate(() => window.oldCard.isConnected), true);
   await b.key('Escape');
   await b.waitFor(() => document.querySelector('.home.active .is-focus'));
   assert.equal(await b.evaluate(() => document.querySelector('[data-row="mylist"] .is-focus')?._entry.title.id), north.id);

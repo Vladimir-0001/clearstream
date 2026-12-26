@@ -137,6 +137,27 @@ def test_an_empty_downloads_folder_is_fine_on_a_new_install(make_client, setting
     assert (folder["state"], folder["words"]) == ("ready", "Empty for now: Get & play saves what it downloads here.")
 
 
+def test_with_free_films_the_guide_ends_at_them(make_client, settings) -> None:
+    """docs/NEWCOMER-TEST.md, findings 4, 7 and 8: the folder isn't a drive, the user name is said, and the last page's
+    button goes where something plays."""
+    client = _new_install(make_client, settings, free_films=True)
+    state = client.app.state.cs
+    state.settings.free_root.mkdir(parents=True, exist_ok=True)  # Compose's volumes step makes it (app/volumes_init.py)
+    state.indexer.scan()
+    view = client.get("/api/firstrun").json()
+    assert view["free"] is True
+    folder = next(f for f in view["libraries"] if f["name"] == "Free films")
+    assert (folder["state"], folder["words"]) == (
+        "ready", "Empty for now: a free film is saved here when you press Play.")
+    assert f"your user name is {settings.admin_username}:" in view["steps"][0]["text"]
+
+
+def test_without_free_films_the_guide_never_mentions_them(make_client, settings) -> None:
+    view = _new_install(make_client, settings).get("/api/firstrun").json()
+    assert view["free"] is False
+    assert "free film" not in str(view["libraries"]).lower() and "free films on Home" not in str(view["steps"])
+
+
 def test_a_tv_session_never_opens_the_guide(make_client, settings) -> None:
     """The review of #394, N3: ``firstrun`` follows ``administers`` (not a TV, not the LAN port), as ``admin`` does."""
     client = _new_install(make_client, settings)

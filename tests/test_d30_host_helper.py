@@ -192,7 +192,7 @@ def test_a_fix_runs_only_its_fixed_command_whatever_else_the_request_carries(hos
     assert runner.changes() == [["docker", "builder", "prune", "--force", "--filter", "until=48h"]]
     assert [e["action"] for e in host.store.events()] == ["restart-outside-access", "restart-app", "prune-build-cache"]
     assert all(e["by"] == "admin" and e["ok"] for e in host.store.events())
-    # Every press reaches the owner's phone (SECURITY.md "Day 30": restarts nobody pressed can't go unnoticed).
+    # Every press reaches a phone (SECURITY.md "Day 30": restarts nobody pressed can't go unnoticed).
     assert [t for t, _ in runner.notes] == ["Static: restarted outside access (Fix it)",
                                             "Static: restarted Static (Fix it)",
                                             "Static: cleared old build files (Fix it)"]

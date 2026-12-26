@@ -311,11 +311,11 @@ body[data-auth="out"] #main {
   width:auto;
 }
 
-/* Day 37 (the owner, on the iPhone app: Home's genre pills drew over the suggestions; "nothing in the background is important
-   but we still want title colorsplash"; docs/UI.md "Day 37: search owns the screen"). On a phone, from the moment the box
-   has the focus, Home recedes: one fixed layer over the page, under the top bar (raised over Home's sticky pills, z 41, and
-   the dock, z 40), blurs it and lays the page's grain over a light dim, so the title's colour glow still tints the ground.
-   The side bands deepen to solid: Chrome's blur thins out in the screen's outer ~25 px and left a sharp pill ("Ho…") there. */
+/* Day 37 (on the iPhone app Home's genre pills drew over the suggestions; docs/UI.md "Day 37: search owns the
+   screen"). On a phone, from the moment the box has the focus, Home recedes: one fixed layer over the page, under the
+   top bar (raised over Home's sticky pills, z 41, and the dock, z 40), blurs it and lays the page's grain over a
+   light dim, so the title's colour glow still tints the ground. The side bands deepen to solid: Chrome's blur thins
+   out in the screen's outer ~25 px and left a sharp pill ("Ho…") there. */
 .search-scrim {
   display:none;
   inset:-48px; /* past the screen's edges, so the blur has no sharp rim there (an edge samples itself) */
@@ -409,6 +409,16 @@ body[data-auth="out"] #main {
   overflow-wrap:anywhere;
 }
 .search-group > .grid > .card:only-child .card-meta { color:var(--text-2); font-size:var(--fs-sm); }
+/* Cold search (docs/COLD-SEARCH.md): an episode's "S5 E5 · Treehouse of Horror IV" takes two lines before it is cut. */
+.episode-hit .card-meta { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+/* On a phone the group above Episodes keeps one row (oneRow); "Show N more" opens the rest in place. */
+.search-group > .grid > .card[hidden] { display:none; }
+.search-more { grid-column:1/-1; justify-self:start; min-height:44px; margin-top:-12px; padding:0; border:0; background:none; font:inherit; font-size:var(--fs-sm); cursor:pointer; }
+/* Cold search follow-up (docs/COLD-SEARCH.md): every group's head is as tall as one with "See all", so Episodes' (no link)
+   and a single result's (link hidden) don't sit on their posters. */
+.search-group > .shelf-head { min-height:32px; align-items:center; }
+.search-group > .shelf-head > .shelf-link[hidden] { display:none; }
+@media (pointer: coarse) { .search-group > .shelf-head { min-height:44px; } }
 
 .appbar-actions {
   display:flex;
@@ -432,6 +442,12 @@ body[data-auth="out"] #main {
   position:fixed;
   inset:calc(var(--appbar-h) - 6px) var(--gutter) auto auto;
   width:264px;
+  /* #60: a phone in landscape (818x~400) is past the phone layout's width, and the menu ran off the bottom with Sign
+     out below the screen. It ends 8px above the bottom (or the home bar) and scrolls inside, as the phone sheet does. */
+  max-height:calc(100dvh - var(--appbar-h) + 6px - max(8px, env(safe-area-inset-bottom)));
+  overflow-x:hidden;
+  overflow-y:auto;
+  overscroll-behavior:contain;
   margin:0;
   padding:6px;
   border:1px solid var(--line-strong);
@@ -1169,10 +1185,9 @@ body[data-auth="out"] #main {
   padding:clamp(24px, 3vw, 40px) var(--gutter) 72px;
 }
 
-/* Day 29 round 10 (docs/UI.md; the owner: "can we expand that revision to the entire site"): every page wears Home's
-   colour spill at its top, behind its content. The desk's review: as the page's own background, not a layer under an
-   isolated page (that made each page its own stack, and on a phone Search's suggestions, z 45, went under the dock,
-   z 40: their last ~70 px couldn't be tapped). */
+/* Day 29 round 10 (docs/UI.md): every page wears Home's colour spill at its top, behind its content. The desk's
+   review: as the page's own background, not a layer under an isolated page (that made each page its own stack, and on
+   a phone Search's suggestions, z 45, went under the dock, z 40: their last ~70 px couldn't be tapped). */
 .view.page {
   --spill:
     radial-gradient(ellipse 70% 60% at 20% 0%, rgb(56 189 248 / 0.16), #0000 70%) top / 100% 480px no-repeat,
@@ -1938,11 +1953,12 @@ dialog::backdrop {
   pointer-events:none;
 }
 
-/* Day 34 (the owner: "the glowy analog look", each page taking its atmosphere from its own art; docs/UI.md "Day 34: the title
-   page's atmosphere"): the poster's four corner colours (--a0..--a3 = tl tr bl br; the server read them, app/arttint.py) as a soft
-   mesh wash behind the page, dissolving into the sheet's own ground, the grain showing through it. app.js `wash` sets each colour's
-   strength from its brightness (--a0..--a3 are rgb() with their alpha), so the words keep AA on the brightest tint the server can
-   send; the dim labels (--text-3) are one step lighter while a wash is on. No tint: no layer, the page as it was. */
+/* Day 34 (each page takes its atmosphere from its own art; docs/UI.md "Day 34: the title page's atmosphere"): the
+   poster's four corner colours (--a0..--a3 = tl tr bl br; the server read them, app/arttint.py) as a soft mesh wash
+   behind the page, dissolving into the sheet's own ground, the grain showing through it. app.js `wash` sets each
+   colour's strength from its brightness (--a0..--a3 are rgb() with their alpha), so the words keep AA on the
+   brightest tint the server can send; the dim labels (--text-3) are one step lighter while a wash is on. No tint: no
+   layer, the page as it was. */
 #title-content::after {
   content:"";
   position:absolute;
@@ -2327,6 +2343,24 @@ dialog::backdrop {
   color:#d3cbc1;
   line-height:1.5;
 }
+
+/* Cold search follow-up (docs/COLD-SEARCH.md "The picked episode"): the episode a search card named comes first on the
+   show's page, and its row in the list carries the same mark. */
+.picked-episode {
+  display:grid;
+  justify-items:start;
+  gap:6px;
+  padding:16px 18px;
+  border:1px solid var(--line-strong);
+  border-left:3px solid var(--accent);
+  border-radius:12px;
+  background:var(--accent-soft);
+}
+.picked-eyebrow, .episode-picked { display:block; color:var(--accent); font-size:var(--fs-xs); font-weight:600; }
+.picked-episode h3 { font-size:var(--fs-md); font-weight:600; text-wrap:pretty; }
+.picked-overview { color:var(--text-2); line-height:1.5; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:4; overflow:hidden; }
+.picked-episode .btn-sm { margin-top:6px; }
+.episode.is-picked { padding-inline:12px; border-radius:12px; background:linear-gradient(90deg, var(--accent-soft), transparent 80%); box-shadow:inset 3px 0 0 var(--accent); }
 
 .episode .btn-sm {
   width:44px;
@@ -3320,7 +3354,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 /* Screen lock: nothing but the unlock pill responds. */
-.player.is-locked :is(.player-head, .player-controls, .player-center, .player-upnext, .player-note) {
+.player.is-locked :is(.player-head, .player-controls, .player-center, .player-upnext, .player-skipintro, .player-note) {
   display:none;
 }
 
@@ -3488,8 +3522,12 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 
 /* Day 12, player 2: a reload elsewhere hides the picture until it shows the spot (landCheck), so the new stream's
    keyframe a fragment before it never flashes. Opacity, not visibility or display: the element goes on decoding. */
-.player-stage video.is-landing {
+.player-stage video:is(.is-landing, .is-kept) {
   opacity:0;
+}
+/* #73: an element kept in Picture in Picture for the next episode waits on the waiting screen, unseen. */
+.player-stage video.is-kept {
+  pointer-events:none;
 }
 
 .player-stage.is-audio audio {
@@ -3668,10 +3706,10 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   transform:scale(1.25);
 }
 
-/* Subtitles (day 28, owner: "subtitles that don't look as gross"; docs/PLAY-NOW.md "Day 28: how subtitles look"):
-   white Inter at medium weight with a thin crisp edge and a soft shadow (readable on white walls and in the dark
-   without a box), sized to the screen's height (to its width on a portrait phone, where the picture is a strip),
-   a little up from the bottom edge as TV services do, and above the controls while they show. */
+/* Subtitles (day 28; docs/PLAY-NOW.md "Day 28: how subtitles look"): white Inter at medium weight with a thin crisp
+   edge and a soft shadow (readable on white walls and in the dark without a box), sized to the screen's height (to
+   its width on a portrait phone, where the picture is a strip), a little up from the bottom edge as TV services do,
+   and above the controls while they show. */
 .player-subs {
   position:absolute;
   bottom:calc(max(20px, 6vh) + env(safe-area-inset-bottom));
@@ -3708,6 +3746,23 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 [data-sub$=box] .player-subs { text-shadow:none; }
 [data-sub$=box] .player-subs > span { padding:0 0.3em; border-radius:4px; background:rgb(0 0 0 / 0.75); }
 
+/* Owner bug 103 (docs/EPISODES.md): the Up next card now also shows over the story's last 10 s, and on a phone it spans the
+   width where the words sit. While it shows, the words stand above it (--upnext-top: the card's top, set by the
+   player), never lower than they would be. :has() makes these more specific than the plain and portrait rules, so
+   their place in the file doesn't matter. */
+.player-stage:has(> .player-upnext:not([hidden])) .player-subs {
+  bottom:max(calc(max(20px, 6vh) + env(safe-area-inset-bottom)), var(--upnext-top, 0px));
+}
+.player-stage:is(.is-active, .is-paused:not(.is-dismissed)):has(> .player-upnext:not([hidden])) .player-subs {
+  bottom:max(var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))), var(--upnext-top, 0px));
+}
+@media (orientation: portrait) {
+  .player-stage:has(> .player-upnext:not([hidden])) .player-subs,
+  .player-stage:is(.is-active, .is-paused:not(.is-dismissed)):has(> .player-upnext:not([hidden])) .player-subs {
+    bottom:max(50vh - 26.125vw, var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))), var(--upnext-top, 0px));
+  }
+}
+
 /* Round 2 (the desk's review): an open menu or the scrub preview lives in the controls' own layer, under the words;
    the words step aside while one is open. */
 .player-stage:has(.player-menu:not([hidden]), .scrub-tip:not([hidden])) .player-subs {
@@ -3716,7 +3771,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 
 /* Day 40 (family fixes, docs/STREAMING.md): the Up next card stands over the scrubber's right end, where a seek to the
    credits puts the preview ("21:48" sat under the card). It steps aside for previews and open menus, then returns when they close. */
-.player-stage:has(.player-menu:not([hidden]), .scrub-tip:not([hidden])) .player-upnext {
+.player-stage:has(.player-menu:not([hidden]), .scrub-tip:not([hidden])) :is(.player-upnext, .player-skipintro) {
   opacity:0;
   visibility:hidden;
   pointer-events:none;
@@ -3892,12 +3947,44 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 
-.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) .player-upnext {
+.player:has(.player-stage:not(.is-active, .is-paused, .is-loading, .is-audio, .is-preparing, .is-error), .player-stage.is-dismissed:not(.is-active)):not(:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible)) :is(.player-upnext, .player-skipintro) {
   bottom:calc(24px + env(safe-area-inset-bottom));
 }
 
 /* The "Resumed at… · Start over" notice belongs to the controls: it fades out with them, where it stands,
    instead of sliding down through them as they fade (round-2 audit). */
+
+/* Skip Intro (docs/SKIP-INTRO.md): the Up next card's glass and place, one pill, quieter than its Play now. */
+.player-skipintro {
+  position:absolute;
+  right:max(24px, env(safe-area-inset-right));
+  bottom:calc(var(--player-controls-h, 168px) - 40px);
+  z-index:3;
+  min-height:44px;
+  padding:0 20px;
+  border:1px solid rgb(255 255 255 / 0.22);
+  border-radius:999px;
+  background:rgb(14 16 22 / 0.42);
+  -webkit-backdrop-filter:blur(18px) saturate(150%);
+  backdrop-filter:blur(18px) saturate(150%);
+  box-shadow:0 12px 32px rgb(0 0 0 / 0.35);
+  color:#fff;
+  font-size:0.92rem;
+  font-weight:650;
+  white-space:nowrap;
+  animation:upnext-in 280ms var(--ease);
+  transition:bottom var(--base) var(--ease), background var(--base) var(--ease);
+}
+
+.player-skipintro:hover {
+  background:rgb(255 255 255 / 0.2);
+}
+
+/* Compact bars (phone, landscape phone): above the controls, clear of the scrubber and the time readout. After the
+   rule above, which it must beat. */
+@media (max-height:500px), (max-width:640px) {
+  .player-skipintro { bottom:var(--player-controls-h, 168px); }
+}
 
 .player-stage:has(.player-upnext:not([hidden])) .player-center {
   display:none;
@@ -4558,7 +4645,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   cursor:progress;
 }
 
-.player-stage.is-error :is(.player-center, .player-spinner, .player-upnext, .player-resumed, .player-help, .player-subs) {
+.player-stage.is-error :is(.player-center, .player-spinner, .player-upnext, .player-skipintro, .player-resumed, .player-help, .player-subs) {
   display:none;
 }
 
@@ -4999,10 +5086,10 @@ dialog .toasts[popover]:not(:popover-open) {
   }
 }
 
-/* Day 29 round 9 (docs/UI.md; the owner: "each have a lovely loading animation on first launch"): the splash's first
-   frame is the iPhone's startup picture; then light sweeps the wordmark's letters (an overlay band that leaves the
-   dark ground dark) and its glow blooms, transform and opacity only. It fades away when the session check answers, to
-   the skeleton Home beneath; a warm start (boot.js, once a session) shows it still and drops it without a fade. */
+/* Day 29 round 9 (docs/UI.md): the splash's first frame is the iPhone's startup picture; then light sweeps the
+   wordmark's letters (an overlay band that leaves the dark ground dark) and its glow blooms, transform and opacity
+   only. It fades away when the session check answers, to the skeleton Home beneath; a warm start (boot.js, once a
+   session) shows it still and drops it without a fade. */
 .boot-mark {
   position:relative;
   overflow:hidden;
@@ -5080,9 +5167,9 @@ dialog .toasts[popover]:not(:popover-open) {
   }
 }
 
-/* Day 30 P0 (the owner: "windows 95 instant switching"): a page arrives with a short fade and rise as the dock or the
-   top bar switches it. Pages only: the player and the title sheet are dialogs, so Play and the hand-off never wait. No
-   page holds a fixed element, so the brief transform moves nothing that should stay. Reduced motion stills it. */
+/* Day 30 P0: a page arrives with a short fade and rise as the dock or the top bar switches it. Pages only: the player
+   and the title sheet are dialogs, so Play and the hand-off never wait. No page holds a fixed element, so the brief
+   transform moves nothing that should stay. Reduced motion stills it. */
 .view:not([hidden]) {
   animation:view-in 0.22s var(--ease);
 }
@@ -5193,10 +5280,10 @@ dialog .toasts[popover]:not(:popover-open) {
     gap:8px;
   }
 
-  /* Day 29 round 8 (the owner: "they float and give a transparent dock bar"): a floating rounded dock inset from the
-     edges and the safe area; rows scroll visibly behind it. --tabbar-h is the room it takes (60 px dock + its 12 px
-     float), so #main's padding, toasts and the reach note keep clear of it. The blur is the dock's alone (its small
-     area, never animated; the 2.6x compositor cost was a full-width bar's), with a solid fill where blur is missing. */
+  /* Day 29 round 8: a floating rounded dock inset from the edges and the safe area; rows scroll visibly behind it.
+     --tabbar-h is the room it takes (60 px dock + its 12 px float), so #main's padding, toasts and the reach note
+     keep clear of it. The blur is the dock's alone (its small area, never animated; the 2.6x compositor cost was a
+     full-width bar's), with a solid fill where blur is missing. */
   .tabbar {
     position:fixed;
     inset:auto 12px calc(12px + env(safe-area-inset-bottom));
@@ -5238,7 +5325,7 @@ dialog .toasts[popover]:not(:popover-open) {
     color:#fffaf1;
   }
 
-  /* Day 30 P0 (the owner: "no switching animations on the dock"): one pill that glides to the tapped tab. */
+  /* Day 30 P0: one pill that glides to the tapped tab. */
   .tabbar::before {
     content:"";
     position:absolute;
@@ -5407,14 +5494,14 @@ dialog .toasts[popover]:not(:popover-open) {
   }
 }
 
-/* Day 34: the glass top bar (docs/UI.md "Day 34: the glass top bar"; the owner, on Netflix's header: "it feels so much more
-   open because their top bar isn't stuck black"). Portrait phones only; laptops, TVs and phone landscape keep the solid
-   bar. The bar is two layers behind its marks: a dark tint gradient (everywhere: it keeps the wordmark and icons at 4.5:1
-   and up over the brightest art, and it is the whole look off iOS) and, on iOS/WebKit only, a real backdrop blur over the
-   bar strip itself (no further: the chips sit on the tint, unblurred; a taller blur cost 2.5x compositor time). No dither,
-   no texture. Home's chips float under the bar, collapsing on scroll-down and returning on scroll-up (app.js sets
-   body.bar-min); the hero's art runs up under both. Everything here is transform and opacity, so a scroll frame never
-   lays out. Under less transparency / more contrast the bar is the solid one. */
+/* Day 34: the glass top bar (docs/UI.md "Day 34: the glass top bar"). Portrait phones only; laptops, TVs and phone
+   landscape keep the solid bar. The bar is two layers behind its marks: a dark tint gradient (everywhere: it keeps
+   the wordmark and icons at 4.5:1 and up over the brightest art, and it is the whole look off iOS) and, on iOS/WebKit
+   only, a real backdrop blur over the bar strip itself (no further: the chips sit on the tint, unblurred; a taller
+   blur cost 2.5x compositor time). No dither, no texture. Home's chips float under the bar, collapsing on scroll-down
+   and returning on scroll-up (app.js sets body.bar-min); the hero's art runs up under both. Everything here is
+   transform and opacity, so a scroll frame never lays out. Under less transparency / more contrast the bar is the
+   solid one. */
 @media (max-width: 767px) and (orientation: portrait) {
   :root {
     --safe-top:max(env(safe-area-inset-top, 0px), var(--app-safe-top, 0px)); /* 0 in a browser tab; the app/PWA's status bar */
@@ -5570,10 +5657,10 @@ dialog .toasts[popover]:not(:popover-open) {
 }
 
 @media (max-width: 700px) and (min-height: 501px) {
-  /* Day 33 (the owner: the phone hero "is oversized and doesn't look good"): the art was as tall as the whole header
-     (467-601 px), so a 16:9 backdrop was zoomed 2-3x, cropped to its middle and stretched (a 828 px picture drawn 1800
-     px tall). Now the art is a band the shape of a backdrop (--art-h: 4:3 at most, 38% of the screen at most),
-     shown whole and sharp; it fades into the title's own glow, and the name, facts and buttons start on its fade. */
+  /* Day 33 (the phone hero was too large): the art was as tall as the whole header (467-601 px), so a 16:9 backdrop
+     was zoomed 2-3x, cropped to its middle and stretched (a 828 px picture drawn 1800 px tall). Now the art is a band
+     the shape of a backdrop (--art-h: 4:3 at most, 38% of the screen at most), shown whole and sharp; it fades into
+     the title's own glow, and the name, facts and buttons start on its fade. */
   .title-hero {
     --art-h:min(72vw, 38svh);
     min-height:0;
@@ -5790,7 +5877,7 @@ dialog .toasts[popover]:not(:popover-open) {
   #library-owner { min-width:11.5em; }
 }
 @media (max-width:767px) {
-  /* The first screen shows titles: type, status, owner and sort fold behind "Filters". */
+  /* The first screen shows titles: type, status, person and sort fold behind "Filters". */
   #library-form { flex-wrap:wrap; }
   #library-form .input-icon { flex:1 1 0; }
   #library-form .library-filters-toggle { display:inline-flex; flex:none; }
@@ -6446,19 +6533,19 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 
 /* Settings read as one column of panels, each as tall as what it says (U20-7): in settings.js since day 30. */
 
-/* Day 34 card glow (the owner: "make each card bleed its edge colors onto the grain card back"; docs/UI.md "Day 34: the card
-   glow"). One soft glow behind the card you are on: the hovered card, the card the keyboard or the remote is on, on a phone
-   the one being pressed. The poster's two edge colours (--c0..--c3: its four corners; the server read them, app/arttint.py) bloom in
-   behind it as one soft gradient over the page's grain, which shows through. A pseudo-element that exists only on that card,
-   painted once, faded by opacity alone. Under the poster and the words (z-index -1 in the rail's own stacking context), never tinting a poster.
-   Reduced motion: the global rule above already ends every transition. */
+/* Day 34 card glow (docs/UI.md "Day 34: the card glow"). One soft glow behind the card you are on: the hovered card,
+   the card the keyboard or the remote is on, on a phone the one being pressed. The poster's two edge colours
+   (--c0..--c3: its four corners; the server read them, app/arttint.py) bloom in behind it as one soft gradient over
+   the page's grain, which shows through. A pseudo-element that exists only on that card, painted once, faded by
+   opacity alone. Under the poster and the words (z-index -1 in the rail's own stacking context), never tinting a
+   poster. Reduced motion: the global rule above already ends every transition. */
 .grid, .rail { isolation:isolate; }
 @media (max-width: 767px) { .rail { padding-block-start:50px; margin-block-start:-44px; } } /* the phone's rows (shelf margin 20 px at 767 and narrower) sit closer: 6 px or more clear of the row above, and room for larger text */
 .card.has-tint { position:relative; }
 /* The glow has to be seen over what is next to the card, not hidden behind it: in a grid every other poster sat on top of
-   it, so a card in a middle row showed its bloom only in the 16 px gutters (the owner: "only works on the first and last
-   rows"). The card you are on is raised (its own stacking context keeps the glow under its poster); every card's words
-   are raised above that, so a neighbour's title is never washed. Only a poster takes the neighbour's light. */
+   it, so a card in a middle row showed its bloom only in the 16 px gutters. The card you are on is raised (its own
+   stacking context keeps the glow under its poster); every card's words are raised above that, so a neighbour's title
+   is never washed. Only a poster takes the neighbour's light. */
 .card.has-tint:focus-visible, .card.has-tint:active { z-index:2; }
 @media (hover: hover) { .card.has-tint:hover { z-index:2; } }
 .card.has-tint::before {
@@ -6507,7 +6594,7 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   .episode-list:not(:has(.episode-thumb)) .episode-placeholder { grid-column:2; grid-row:3; font-size:var(--fs-sm); color:var(--text-3); }
   .episode-list:not(:has(.episode-thumb)) .episode > :is(.btn,.episode-actions,[data-ep-action]) { grid-row:1/4; }
   .episode-list:not(:has(.episode-thumb)) .episode-index { grid-row:1/4; }
-  .episode:focus-within, .episode:hover { background:rgb(255 255 255 / .035); }
+  .episode:not(.is-picked):is(:focus-within, :hover) { background:rgb(255 255 255 / .035); } /* the pick keeps its mark */
 }
 
 /* Leave the notice in the measured controls so captions and status messages lift with it. */
@@ -6664,17 +6751,17 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   .tabbar a { color:#efe8e2; }
 }
 
-/* Day 33 backdrop grain (the owner: the film grain "looks too cheap", the same small tile over every page, then, shown Spotify
-   Wrapped's branding, "that's the kind of grain I want"; docs/UI.md "Day 33: the texture goes quiet"). Fine (one device pixel),
-   monochrome, organic and not repeating, on the dark ground and in the glows; never on a poster, a word or the player.
-   grain.png (scripts/grain-tile.py) is a 480 px softened-noise tile. It is drawn at 480/320/240/160 CSS px for a 1x/1.5x/2x/3x
-   screen, so a noise pixel is a device pixel, and again at 4/5 of that size and offset (--grain-size-2), so no single
-   tile repeats on its own. It is the BODY's background (the canvas: no layer, scrolls with the page, behind every card and
-   word), the title sheet's own ground (a dialog paints over the canvas), and a top background layer of the grounds that
-   paint over the canvas (the desktop hero, the title's fallback, the sign-in and the splash). Plain alpha, never a blend
-   mode: no blend surface. The page's colour spill and the title's glow are translucent, so the canvas grain shows through
-   them (and hides WebKit's gradient bands, which Chromium dithers away); the phone hero's glow is nearly opaque, so it gets
-   its own grain layer, faded at the edges. --grain:none (more contrast) turns it all off. */
+/* Day 33 backdrop grain (the film grain was the same small tile over every page; docs/UI.md "Day 33: the texture goes
+   quiet"). Fine (one device pixel), monochrome, organic and not repeating, on the dark ground and in the glows; never
+   on a poster, a word or the player. grain.png (scripts/grain-tile.py) is a 480 px softened-noise tile. It is drawn
+   at 480/320/240/160 CSS px for a 1x/1.5x/2x/3x screen, so a noise pixel is a device pixel, and again at 4/5 of that
+   size and offset (--grain-size-2), so no single tile repeats on its own. It is the BODY's background (the canvas: no
+   layer, scrolls with the page, behind every card and word), the title sheet's own ground (a dialog paints over the
+   canvas), and a top background layer of the grounds that paint over the canvas (the desktop hero, the title's
+   fallback, the sign-in and the splash). Plain alpha, never a blend mode: no blend surface. The page's colour spill
+   and the title's glow are translucent, so the canvas grain shows through them (and hides WebKit's gradient bands,
+   which Chromium dithers away); the phone hero's glow is nearly opaque, so it gets its own grain layer, faded at the
+   edges. --grain:none (more contrast) turns it all off. */
 :root {
   --grain:url("/static/grain.png");
   --grain-size:480px;

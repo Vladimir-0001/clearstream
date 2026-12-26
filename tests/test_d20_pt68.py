@@ -91,10 +91,14 @@ def test_pt68_fifty_guards_share_one_list_per_poll_and_ask_no_file_list_without_
     admin.portal.call(torrents.rewatch_metadata, state)
     guards = torrents._guarding - before
     assert len(guards) == 50, "every row is watched again: none skips its check"
-    began = time.monotonic()
-    time.sleep(1.0)
-    polls = (time.monotonic() - began) / 0.05
-    assert 3 <= len(calls) <= polls + 3, f"one list a poll for all of them, not one each: {len(calls)} in {polls:.0f}"
+    # CI 5432: the guards can still be starting when a fixed one-second sleep ends.
+    # Observe a full second from the first list call. Startup time earns no extra calls.
+    assert _until(lambda: len(calls) >= 3 and time.monotonic() - calls[0] >= 1), (
+        f"expected at least three list calls and a second of observation, got {len(calls)} calls"
+    )
+    observed = calls.copy()
+    polls = (observed[-1] - observed[0]) / torrents.METADATA_POLL
+    assert len(observed) <= polls + 3, f"one list a poll for all of them, not one each: {len(observed)} in {polls:.0f}"
     assert asked == [], "no details yet: no file list asked for (was one per guard per poll)"
     # One magnet's details arrive: a folder of its own. Only its file list is asked for; it is kept and its guard ends.
     first = hashes[0]

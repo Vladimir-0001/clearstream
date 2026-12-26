@@ -1,4 +1,4 @@
-"""Day 20, Pick up here (docs/EPISODES.md "Day 20: Pick up here"; the owner's first pick from docs/ROADMAP.md item 1).
+"""Day 20, Pick up here (docs/EPISODES.md "Day 20: Pick up here"; docs/ROADMAP.md item 1).
 
 A resume point now remembers the sign-in that saved it (``user_playback.saved_by``, the ``sessions`` rowid, and
 ``saved_from``, that sign-in's name then; both additive). ``GET /api/playback`` answers each card's ``saved_from`` for

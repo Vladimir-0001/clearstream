@@ -1,8 +1,8 @@
 """Day 30, subtitles round 3 (docs/PLAY-NOW.md "Day 30: found subtitles in time").
 
-Owner, 2026-12-03: "opensub isn't syncing properly" on production media 78753 (23.976 fps). The kept subtitle was a
-25 fps DVD's, chosen because it was trusted and downloaded most; each line came 52 s early at 15 min and 263 s at
-101 min. And the Chrome debug agent: a picture-only film's subtitle menu had no way to find any.
+2026-12-03: a found subtitle was out of step on production media 78753 (23.976 fps). The kept subtitle was a 25 fps
+DVD's, chosen because it was trusted and downloaded most; each line came 52 s early at 15 min and 263 s at 101 min.
+And the Chrome debug agent: a picture-only film's subtitle menu had no way to find any.
 """
 
 from __future__ import annotations
@@ -118,7 +118,7 @@ def test_a_subtitle_longer_than_the_film_is_passed_over_for_the_next(authed: Tes
     assert [f.ref for f in provider.downloads] == ["long", "fits"]
     srt = subfinder.fetched(video)[0]
     assert b"6900" not in srt.read_bytes() and subsync.record(srt) == {"exact": False, "fps": FPS, "fps_fit": 3,
-                                                                       "status": "unverified"}
+                                                                       "ref": "fits", "status": "unverified"}
 
 
 # ----- the fit (app/subsync.py)
@@ -318,7 +318,7 @@ def test_the_kept_record_never_names_the_account(authed: TestClient, tmp_path: P
     provider = Downloads([subfinder.Found("en", "a", False, fps=FPS)], {"a": _srt([(10, 12)])})
     asyncio.run(subfinder.find(db, provider, video, _wanted()))
     kept = json.loads(subsync.record_path(subfinder.fetched(video)[0]).read_text())
-    assert set(kept) == {"exact", "fps", "fps_fit", "status"}
+    assert set(kept) == {"exact", "fps", "fps_fit", "ref", "status"}  # day 41: the provider's file id, not the account
 
 
 def test_the_nudge_is_kept_for_this_file_and_this_account_only(make_client: Any, settings: Any,

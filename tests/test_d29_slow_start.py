@@ -1,11 +1,9 @@
-"""Day 29 P0 (docs/STREAMING.md "Day 29: a slow line starts through HLS"): playback-info's ``index_bytes``.
-
-Owner: "if he presses play and it doesn't play now he thinks it's a platform problem". On a slow phone line a direct
-MP4 showed a blank player while its index (the ``moov`` box: 4.1 MB at the library's median, the speed team's
-moov.txt) downloaded: 14-18 s at 2.5 Mbit/s. playback-info now says how big that index is, so the player can start
-through HLS on a slow line (app.js slowLine). The first test fails before (the answer had no ``index_bytes``); the
-others test the new helper and wait, so they can't run before; test_a_remux_answers_without_it is a guard that passes
-before too.
+"""Day 29 P0 (docs/STREAMING.md "Day 29: a slow line starts through HLS"): playback-info's ``index_bytes``. On a slow
+phone line a direct MP4 showed a blank player while its index (the ``moov`` box: 4.1 MB at the library's median, the
+speed team's moov.txt) downloaded: 14-18 s at 2.5 Mbit/s. playback-info now says how big that index is, so the player
+can start through HLS on a slow line (app.js slowLine). The first test fails before (the answer had no
+``index_bytes``); the others test the new helper and wait, so they can't run before; test_a_remux_answers_without_it
+is a guard that passes before too.
 """
 
 from __future__ import annotations

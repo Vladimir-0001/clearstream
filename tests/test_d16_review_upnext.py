@@ -196,10 +196,10 @@ def test_one_failing_show_leaves_the_others_listed(authed: TestClient, media_roo
     broken = ids["Bravo Show"][1]
 
     async def next_episode(state: Any, row: dict[str, object], named: dict[str, Any], username: str = "", *,
-                           groups: Any = None, torrents: Any = None, title: Any = ...) -> Any:  # the real signature
+                           groups: Any = None, torrents: Any = None, title: Any = ..., captions: Any = None) -> Any:
         if row["id"] == broken:
             raise sqlite3.OperationalError("database is locked")
-        return await real(state, row, named, username, groups=groups, torrents=torrents, title=title)
+        return await real(state, row, named, username, groups=groups, torrents=torrents, title=title, captions=captions)
 
     monkeypatch.setattr(playback, "_next_episode", next_episode)
     assert _next_ids(authed) == [ids["Charlie Show"][2], ids["Alpha Show"][2]], "before the review: a 500"

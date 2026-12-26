@@ -1,9 +1,8 @@
 'use strict';
-// Day 33 backdrop grain (docs/UI.md "Day 33: the texture goes quiet"). The owner: the film grain, one small 128 px tile
-// over every page, "looks too cheap"; then, shown Spotify Wrapped's branding: "that's the kind of grain I want". So: fine
-// (one device pixel), monochrome, organic, not repeating, on the dark ground and in the glows. Never a global overlay,
-// never a blend mode, never on a poster, a word, the bars or the player; off for more contrast; no animation.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d33_grain.cjs
+// Day 33 backdrop grain (docs/UI.md "Day 33: the texture goes quiet"). The film grain was one small 128 px tile over
+// every page. Now: fine (one device pixel), monochrome, organic, not repeating, on the dark ground and in the glows.
+// Never a global overlay, never a blend mode, never on a poster, a word, the bars or the player; off for more
+// contrast; no animation. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d33_grain.cjs
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

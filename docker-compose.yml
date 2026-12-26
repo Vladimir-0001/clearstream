@@ -67,6 +67,7 @@ services:
       CLEARSTREAM_CONFIG_DIR: /config
       CLEARSTREAM_DATA_DIR: /data
       CLEARSTREAM_DOWNLOADS_DIR: /downloads
+      # If you put your own download client here: Static can't check whether that client uses a VPN.
       CLEARSTREAM_QBIT_URL: http://qbittorrent:8080
       CLEARSTREAM_QBIT_SAVE_PATH: /downloads
       # The password the init step keeps and gives a new qBittorrent (app/volumes_init.py): no temporary password to
@@ -75,6 +76,9 @@ services:
       # A Bitmagnet "local index" isn't part of this stack, so none by default (docs/LOCAL-INDEX.md to add yours; it
       # shares gluetun's VPN namespace, e.g. http://gluetun:3333/torznab/api). Where films come from: docs/SOURCES.md.
       CLEARSTREAM_LOCAL_INDEX_URL: ${CLEARSTREAM_LOCAL_INDEX_URL-}
+      # Ten public-domain and openly licensed films from the Internet Archive, so there is something to watch before
+      # you add anything: no download client, no VPN (docs/FREE-FILMS.md). false in .env turns them off.
+      CLEARSTREAM_FREE_FILMS: ${CLEARSTREAM_FREE_FILMS:-true}
       CLEARSTREAM_CACHE_DIR: /cache
       # Stream segments in RAM: on the NAS drive each converted stream wrote and re-read them through the same
       # disk driver as the films. Old segments are pruned, so 3 GB holds a dozen viewers (docs/CONTINUITY.md).

@@ -149,7 +149,7 @@ def test_deleting_an_account_removes_its_start_timings(authed) -> None:
     state.auth.delete_user("rowan")
     with state.db.connect() as conn:
         left = [r[0] for r in conn.execute("SELECT username FROM player_starts")]
-    assert left == ["admin"], "before: rowan's device names stayed for 7 days"
+    assert left == ["admin"], "before: the member's device names stayed for 7 days"
 
 
 def test_the_sandbox_scrub_removes_or_adopts_start_timings(tmp_path: Path) -> None:
@@ -162,14 +162,14 @@ def test_the_sandbox_scrub_removes_or_adopts_start_timings(tmp_path: Path) -> No
                      "start_playing_ms INTEGER)")  # as production's day-14 database (made on first use)
         for name in ("rowan", "quill", "marlo", "admin"):
             conn.execute("INSERT INTO player_starts(username, device, at, start_answer_ms) VALUES(?, ?, 1, 100)",
-                         (name, f"Safari on {name}'s iPhone"))
+                         (name, f"Device of {name}"))
         conn.commit()
         conn.close()
         kit.scrub(copy, kit.new_credentials(tmp_path / f"creds-{adopt}"), adopt=adopt)
         conn = sqlite3.connect(copy)
         rows = conn.execute("SELECT username, device FROM player_starts").fetchall()
         conn.close()
-        assert rows == ([] if adopt is None else [(kit.MEMBER, "Safari on rowan's iPhone")]), (adopt, rows)
+        assert rows == ([] if adopt is None else [(kit.MEMBER, "Device of rowan")]), (adopt, rows)
 
 
 # ----- 3. "hls start refused", capped per screen and code

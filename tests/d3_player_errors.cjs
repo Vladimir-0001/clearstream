@@ -3,8 +3,9 @@
 // The real openPlayer, with a clock the test moves (timers run in order of their due time, intervals included when
 // asked), an hls.js whose events the test raises, and a video element whose errors it sets.
 // Run: node --test tests/d3_player_errors.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
-// U2  a decode error after the first frame: re-encode at the spot, then skip past it twice, then "This copy is damaged"
-//     (it sat paused with no word); a repair that plays ends the repair.
+// U2  a decode error after the first frame: the same spot again (#83: a fresh stream, calm words), then a re-encode at the
+//     spot, then skip past it (6, 15, 60 s), then "This copy is damaged" (it sat paused with no word); a repair that
+//     plays ends the repair.
 // U4  network failures never end in a re-encode: the stall watchdog's "nothing arriving" before the first frame is a
 //     failed start, and after it a bounded reconnect ending on "Lost the connection" (it reconnected for
 //     96 s, re-encoded, and blamed the conversion).
@@ -35,28 +36,36 @@ const statsAre = (answer) => (url) => {
 
 // ---------- U2: a copy damaged partway through
 
-test('U2. a decode error after the first frame re-encodes at the spot, skips past it twice, then says the copy is damaged', async () => {
+test('U2. a decode error after the first frame loads the spot again, then re-encodes it, then skips past it, then says the copy is damaged', async () => {
   const t = player({ choose: () => {} });
   await t.open();
   await t.answer();
   await t.plays(1.2);
   await t.decodeError();
   assert.equal(t.requests.length, 2, 'a new load, not a silent pause');
-  assert.match(t.requests[1].path, /force=true/, 'first: re-encode, which passes over a broken stretch');
+  assert.doesNotMatch(t.requests[1].path, /force=true/, 'first (#83): the same spot again, a fresh stream and decoder');
   assert.equal(t.start(t.requests[1]), 1.2);
+  assert.equal(t.note(), 'Loading this part again…', 'one error is no word of damage');
+  await t.answer();
+  await t.decodeError(); // the same spot fails again
+  assert.match(t.requests[2].path, /force=true/, 'then a re-encode, which passes over a broken stretch');
+  assert.equal(t.start(t.requests[2]), 1.2);
   assert.equal(t.note(), 'This copy is damaged at 0:01. Re-encoding it to play past the damage…'); // no Download file (day 5, U5-7)
   await t.answer();
   await t.decodeError(); // the re-encode fails too
-  assert.equal(t.requests.length, 3);
-  assert.equal(t.start(t.requests[2]), 16.2, 'then 15 s past the spot');
-  assert.doesNotMatch(t.requests[2].path, /force=true/, 'a skip goes back to the copied video: quick to start, quick to fail');
+  assert.equal(t.requests.length, 4);
+  assert.equal(t.start(t.requests[3]), 7.2, 'then the smallest skip: 6 s past the spot (#83: it was 15 at once)');
+  assert.doesNotMatch(t.requests[3].path, /force=true/, 'a skip goes back to the copied video: quick to start, quick to fail');
   assert.equal(t.note(), 'This copy is damaged at 0:01. Skipping past it…'); // no Download file (day 5, U5-7)
   await t.answer();
   await t.decodeError();
-  assert.equal(t.start(t.requests[3]), 61.2, 'then 60 s past it');
+  assert.equal(t.start(t.requests[4]), 16.2, 'then 15 s past it');
   await t.answer();
   await t.decodeError();
-  assert.equal(t.requests.length, 4, 'three repairs in all');
+  assert.equal(t.start(t.requests[5]), 61.2, 'then 60 s past it');
+  await t.answer();
+  await t.decodeError();
+  assert.equal(t.requests.length, 6, 'five repairs in all');
   assert.deepEqual(t.card(), { title: 'This copy is damaged', text: 'It’s damaged around 0:01 and can’t be played past it.',
     buttons: ['Try again', 'Choose another version', 'Close'] });
   assert.ok(t.clients.every((c) => c.destroyed), 'nothing left loading behind the card');
@@ -75,7 +84,7 @@ test('U2. hls.js and the element reporting the same failure count once; without 
   t.client().raise({ fatal: true, type: 'mediaError', details: 'bufferAppendError' }); // the old client, after the new load
   await t.answer();
   assert.equal(t.requests.length, 2, 'one repair for one failure');
-  for (let i = 0; i < 3; i++) { await t.decodeError(); await t.answer(); }
+  for (let i = 0; i < 5; i++) { await t.decodeError(); await t.answer(); }
   assert.deepEqual(t.card()?.buttons, ['Try again', 'Close']);
   assert.equal(t.card().text, 'It’s damaged around 0:30 and can’t be played past it.');
 });
@@ -87,15 +96,20 @@ test('U2. a repair step that never plays (a re-encode that produces nothing) mov
   await t.answer();
   await t.plays(1);
   await t.decodeError();
-  assert.match(t.requests[1].path, /force=true/);
-  await t.advance(44000);
-  assert.equal(t.requests.length, 2, 'still giving the re-encode its time');
+  assert.doesNotMatch(t.requests[1].path, /force=true/, 'the same spot again first (#83)');
+  await t.advance(11000);
+  assert.equal(t.requests.length, 2, 'still giving the fresh load its time (DECODE_FRESH_MS, 12 s)');
   await t.advance(2000);
-  assert.equal(t.requests.length, 3, 'the step timed out: skip past the spot');
-  assert.equal(t.start(t.requests[2]), 16);
+  assert.equal(t.requests.length, 3, 'the fresh try timed out: the re-encode');
+  assert.match(t.requests[2].path, /force=true/);
+  await t.advance(46000);
+  assert.equal(t.requests.length, 4, 'the re-encode timed out: skip past the spot');
+  assert.equal(t.start(t.requests[3]), 16, 'nothing played: past the 6 s step, the 15 s skip as on the base (#83 review)');
   for (let i = 0; i < 2; i++) await t.advance(46000); // the skips never play either
   assert.equal(t.card()?.title, 'This copy is damaged');
-  assert.ok(t.elapsed() < 150000, `${t.elapsed()} ms to the card`);
+  // #83 review: the base's bound (150 s: re-encode + two skips); the fresh try adds 12 s, the 6 s step is left out
+  assert.ok(t.elapsed() < 160000, `${t.elapsed()} ms to the card`);
+  console.log(`U2 never-plays: ${t.elapsed()} ms to the card`);
 });
 
 test('U2. a repair that plays ends the repair; a skip says what it left out; a later damaged spot starts afresh', async () => {
@@ -103,33 +117,45 @@ test('U2. a repair that plays ends the repair; a skip says what it left out; a l
   await t.open();
   await t.answer();
   await t.plays(100);
-  await t.decodeError(); // re-encode at 100
+  await t.decodeError(); // the same spot again at 100
   await t.answer();
-  await t.decodeError(); // the re-encode fails as well: skip to 115
+  await t.decodeError(); // fails again: re-encode at 100
   await t.answer();
-  assert.equal(t.start(t.requests[2]), 115);
-  await t.plays(0); // the skip's session starts at 115 (its own timeline from 0)
+  await t.decodeError(); // the re-encode fails as well: skip to 106
+  await t.answer();
+  assert.equal(t.start(t.requests[3]), 106);
+  await t.plays(0); // the skip's session starts at 106 (its own timeline from 0)
   t.video().currentTime = 4;
   t.video().emit('timeupdate');
-  assert.equal(t.note(), 'Skipped a damaged part of this copy (1:40–1:55)');
+  assert.equal(t.note(), 'Skipped a damaged part of this copy (1:40–1:46)');
   await t.advance(9000);
   assert.equal(t.note(), '', 'said for a few seconds');
-  // Much later, another damaged stretch: a new repair from its first step (the copied mode is back: re-encode).
+  // Much later, another damaged stretch: a new repair from its first step (the same spot again, copied mode).
   t.video().currentTime = 2000;
   await t.decodeError();
   await t.answer();
-  assert.match(t.requests.at(-1).path, /force=true/);
-  assert.equal(t.start(t.requests.at(-1)), 115 + 2000);
+  assert.doesNotMatch(t.requests.at(-1).path, /force=true/);
+  assert.equal(t.note(), 'Loading this part again…');
+  assert.equal(t.start(t.requests.at(-1)), 106 + 2000);
   assert.equal(t.alert(), undefined);
 });
 
-test('U2. a converted film (already re-encoded) skips at once', async () => {
+test('U2. a converted film (already re-encoded) loads the spot again, then a fresh re-encode, then skips 6 s (#83: it skipped 15 s at once)', async () => {
   const t = player({ info: { mode: 'transcode' } });
   await t.open();
   await t.answer();
   await t.plays(50);
   await t.decodeError();
-  assert.equal(t.start(t.requests[1]), 65);
+  assert.equal(t.start(t.requests[1]), 50);
+  assert.doesNotMatch(t.requests[1].path, /force=true/);
+  assert.equal(t.note(), 'Loading this part again…');
+  await t.answer();
+  await t.decodeError();
+  assert.equal(t.start(t.requests[2]), 50);
+  assert.match(t.requests[2].path, /force=true/, 'a fresh conversion, not the cached one');
+  await t.answer();
+  await t.decodeError();
+  assert.equal(t.start(t.requests[3]), 56);
   assert.equal(t.note(), 'This copy is damaged at 0:50. Skipping past it…'); // no Download file (day 5, U5-7)
 });
 
@@ -153,7 +179,7 @@ test('U2. after the first frame, hls.js’s non-fatal append errors with no elem
   for (let i = 0; i < 4; i++) t.client().raise({ fatal: false, type: 'mediaError', details: i % 2 ? 'bufferAppendError' : 'bufferAppendingError' });
   await t.answer();
   assert.equal(t.requests.length, 2, 'one repair, not one per error');
-  assert.match(t.requests[1].path, /force=true/);
+  assert.doesNotMatch(t.requests[1].path, /force=true/, 'the same spot again first (#83)');
   assert.equal(t.start(t.requests[1]), 30.1);
 });
 
@@ -428,7 +454,8 @@ test('R2. one benign append error is no damage; one hls.js resolved itself doesn
   t.client().raise({ fatal: false, type: 'mediaError', details: 'bufferAppendError' });
   await t.answer();
   assert.equal(t.requests.length, 2, 'the second in the same load: a damaged stretch');
-  assert.match(t.requests[1].path, /force=true/);
+  assert.equal(t.start(t.requests[1]), 30, 'the same spot again first (#83)');
+  assert.doesNotMatch(t.requests[1].path, /force=true/);
 });
 
 test('R2. after a re-encode repaired the spot, a load more than 60 s past it is back in the copied mode', async () => {
@@ -436,7 +463,9 @@ test('R2. after a re-encode repaired the spot, a load more than 60 s past it is 
   await t.open();
   await t.answer();
   await t.plays(100);
-  await t.decodeError(); // re-encode at 1:40
+  await t.decodeError(); // the same spot again at 1:40 (#83)
+  await t.answer();
+  await t.decodeError(); // fails again: re-encode at 1:40
   await t.answer();
   await t.plays(0);
   t.video().currentTime = 4;
@@ -445,14 +474,14 @@ test('R2. after a re-encode repaired the spot, a load more than 60 s past it is 
   t.video().currentTime = 30;
   t.client().raise({ fatal: false, type: 'networkError', details: 'fragLoadError', response: { code: 410 } }); // a reload at 2:10
   await t.answer();
-  assert.equal(t.start(t.requests[2]), 130);
-  assert.match(t.requests[2].path, /force=true/, 'within a minute of the spot: still the re-encode');
+  assert.equal(t.start(t.requests[3]), 130);
+  assert.match(t.requests[3].path, /force=true/, 'within a minute of the spot: still the re-encode');
   await t.answer(); // its session (asked for after the first answer's pass)
   await t.plays(31); // 2:41, more than 60 s past 1:40
   t.client().raise({ fatal: false, type: 'networkError', details: 'fragLoadError', response: { code: 410 } });
   await t.answer();
-  assert.equal(t.start(t.requests[3]), 161);
-  assert.doesNotMatch(t.requests[3].path, /force=true/, 'before: the healthy rest of the film held a conversion slot');
+  assert.equal(t.start(t.requests[4]), 161);
+  assert.doesNotMatch(t.requests[4].path, /force=true/, 'before: the healthy rest of the film held a conversion slot');
 });
 
 test('R3. pausing during a repair waits for the viewer: no skip past good parts, and the next step stays paused', async () => {
@@ -460,9 +489,9 @@ test('R3. pausing during a repair waits for the viewer: no skip past good parts,
   await t.open();
   await t.answer();
   await t.plays(100);
-  await t.decodeError(); // re-encode at 1:40
+  await t.decodeError(); // the same spot again at 1:40 (#83)
   await t.answer();
-  await t.plays(0); // the re-encode plays…
+  await t.plays(0); // the fresh load plays…
   const v = t.video();
   v.paused = true;
   v.emit('pause'); // …and the viewer pauses it within its first 3 s
@@ -471,7 +500,8 @@ test('R3. pausing during a repair waits for the viewer: no skip past good parts,
   // A step failing while paused (an append error as it buffers): the next step loads, paused.
   await t.decodeError();
   await t.answer();
-  assert.equal(t.start(t.requests[2]), 115);
+  assert.equal(t.start(t.requests[2]), 100, 'the next step: a re-encode of the same spot, never a skip past it');
+  assert.match(t.requests[2].path, /force=true/);
   assert.equal(t.video().paused, true, 'held where the viewer left it');
   await t.advance(100000);
   assert.equal(t.requests.length, 3, 'still waiting for the viewer');
@@ -512,8 +542,13 @@ test('R5. Safari: a decode error from a dead session is a reconnect; a stopped o
   assert.equal(stopped.requests.length, 2);
   assert.doesNotMatch(stopped.requests[1].path, /force=true/);
   assert.doesNotMatch(stopped.note(), /damaged/);
-  const damaged = await run(() => ({ ok: true, status: 200 })); // still running: the copy is damaged here
-  assert.match(damaged.requests[1].path, /force=true/);
+  const damaged = await run(() => ({ ok: true, status: 200 })); // still running: the copy may be damaged here
+  assert.doesNotMatch(damaged.requests[1].path, /force=true/, 'the same spot again first (#83)');
+  assert.equal(damaged.note(), 'Loading this part again…');
+  await damaged.answer();
+  await damaged.decodeError(); // the same spot fails again: the repair's re-encode
+  await damaged.advance(2000);
+  assert.match(damaged.requests[2].path, /force=true/);
   assert.match(damaged.note(), /^This copy is damaged at 0:50/);
 });
 

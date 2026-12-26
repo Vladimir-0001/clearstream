@@ -112,8 +112,21 @@ test('films that answer first wait for the shows, so they never sit above a grou
 
 test('a group that never answers holds the other only SEARCH_HOLD_MS', async () => {
   const { context, order, cards } = page({ ...SHOGUN, series: new Promise(() => {}) }, { hold: 20 });
+  // The hold starts in the first answer's continuation. A competing wall timer
+  // started before that continuation can expire first on a busy CI worker.
+  let release;
+  context.setTimeout = (fn, delay) => {
+    assert.equal(delay, 20);
+    assert.equal(release, undefined);
+    release = fn;
+    return 1;
+  };
+  context.clearTimeout = () => {};
   context.loadSearch('shogun');
-  await settle(60);
+  await settle();
+  assert.equal(cards('Movies'), null);
+  assert.equal(typeof release, 'function');
+  release();
   assert.ok(cards('Movies'));
   assert.deepEqual(order(), ['Movies', 'TV Shows', 'In your library']);
 });

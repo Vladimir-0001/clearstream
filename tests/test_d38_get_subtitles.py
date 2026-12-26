@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app import subfinder, subtitles, transcode
+from app import subfinder, subtitle_warm, subtitles, transcode
 from app.routers import media
 from tests.test_accounts import create, member
 from tests.test_d29_subs_p0 import VOBSUB, Provider, _films
@@ -29,8 +29,9 @@ SAME_SITE = {"Sec-Fetch-Site": "same-origin"}
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(media, "_member_presses", {}, raising=False)
-    monkeypatch.setattr(media, "_ahead_asked", set(), raising=False)
-    monkeypatch.setattr(media, "_schedule_find_ahead", lambda state, media_id: None, raising=False)  # its own test below
+    monkeypatch.setattr(media, "_ahead_tasks", {})
+    monkeypatch.setattr(subtitle_warm, "_pressure", lambda: False)
+    monkeypatch.setattr(media, "_schedule_find_ahead", lambda *args: None, raising=False)  # its own test below
 
 
 def _serve_sidecars(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -111,19 +112,19 @@ def test_found_subtitles_playing_in_an_episode_find_the_next_episode_s_ahead(aut
     fake = Provider()
     state, ids = _films(authed, media_root, {"Show.S01E01.mkv": 1, "Show.S01E02.mkv": 1}, monkeypatch, fake)
     _serve_sidecars(monkeypatch)
-    asked: list[int] = []
-    monkeypatch.setattr(media, "_schedule_find_ahead", lambda state, media_id: asked.append(media_id))
+    asked: list[tuple[int, str, str]] = []
+    monkeypatch.setattr(media, "_schedule_find_ahead", lambda state, mid, who, gen, code: asked.append((mid, who, code)))
     first, second = ids["Show.S01E01.mkv"], ids["Show.S01E02.mkv"]
     assert authed.get(f"/api/media/{first}/subtitles/find.vtt?at=0", headers=SAME_SITE).status_code == 200
     assert authed.get(f"/api/media/{first}/subtitles/fen.vtt?at=12").status_code == 200
     assert authed.get(f"/api/media/{first}/subtitles/fen.vtt?at=12&ahead=1").status_code == 200
-    assert asked == [first, first], "a found track played (the press, then the track), not a warm-ahead"
+    assert asked == [(first, "admin", "en")] * 2, "a found track played (the press, then the track), not a warm-ahead"
     searched = len(fake.searched)
-    assert asyncio.run(media._find_ahead(state, first)) == ["en"]
+    assert asyncio.run(media._find_ahead(state, first, "admin", 0, "en")) == ["en"]
     assert len(fake.searched) == searched + 1 and fake.searched[-1].name.endswith("S01E02.mkv")
     assert [t["id"] for t in authed.get(f"/api/media/{second}/subtitles").json() if not t.get("unavailable")] == \
         ["fen"], "the next episode opens with English, no press"
-    assert asyncio.run(media._find_ahead(state, first)) == [], "searched lately: not again"
+    assert asyncio.run(media._find_ahead(state, first, "admin", 0, "en")) == [], "searched lately: not again"
     assert len(fake.searched) == searched + 1
 
 
@@ -133,9 +134,9 @@ def _spy_reserve(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     reserves: list[int] = []
     real = health.find_for
 
-    async def find_for(state: Any, media_id: int, provider: Any = None, reserve: int = 0) -> list[str]:
+    async def find_for(state: Any, media_id: int, provider: Any = None, reserve: int = 0, **kwargs) -> list[str]:
         reserves.append(reserve)
-        return await real(state, media_id, provider, reserve)
+        return await real(state, media_id, provider, reserve, **kwargs)
 
     monkeypatch.setattr(health, "find_for", find_for)
     return reserves
@@ -145,7 +146,7 @@ def test_a_find_ahead_leaves_the_day_s_last_downloads_for_presses(authed: TestCl
                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     state, ids = _films(authed, media_root, {"Show.S01E01.mkv": 1, "Show.S01E02.mkv": 1}, monkeypatch, Provider())
     reserves = _spy_reserve(monkeypatch)
-    asyncio.run(media._find_ahead(state, ids["Show.S01E01.mkv"]))
+    asyncio.run(media._find_ahead(state, ids["Show.S01E01.mkv"], "admin", 0, "en"))
     assert reserves == [subfinder.PRESS_RESERVE]
 
 
@@ -155,9 +156,9 @@ def test_a_find_ahead_waits_out_the_provider_s_pause_and_never_runs_for_a_film(a
     state, ids = _films(authed, media_root, {"Show.S01E01.mkv": 1, "Show.S01E02.mkv": 1, "Film.mkv": 1},
                         monkeypatch, fake)
     monkeypatch.setattr(subfinder, "paused_for", lambda db: 600.0)
-    assert asyncio.run(media._find_ahead(state, ids["Show.S01E01.mkv"])) == [] and fake.searched == []
+    assert asyncio.run(media._find_ahead(state, ids["Show.S01E01.mkv"], "admin", 0, "en")) == [] and fake.searched == []
     monkeypatch.setattr(subfinder, "paused_for", lambda db: 0.0)
-    assert asyncio.run(media._find_ahead(state, ids["Film.mkv"])) == [] and fake.searched == []
+    assert asyncio.run(media._find_ahead(state, ids["Film.mkv"], "admin", 0, "en")) == [] and fake.searched == []
 
 
 def test_late_find_cannot_undo_a_newer_off(authed, media_root, monkeypatch):

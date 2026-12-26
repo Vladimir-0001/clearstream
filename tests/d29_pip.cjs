@@ -1,10 +1,9 @@
-// Day 29 owner P0 (docs/IOS-PLAYBACK.md "Day 29: PiP back on the bar"; owner: "the second time this ui regression
-// has happened where the pip button ... stops working ... especially on mobile"). The whole real web app in headless
-// Chrome (tests/sheet_browser.js) at phone sizes with touch, the owner's iPhone case: Quality, two soundtracks and an
-// AirPlay receiver. On 11-29 PiP moved into Options, whose scroll box is 50vh: on a phone held sideways PiP sat below
-// it and a tap there met the seek bar. The ratchet: PiP is one real tap from the shown controls, in both APIs (WebKit's
-// presentation modes, the standard one), portrait and landscape, and that tap asks for PiP inside the gesture.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_pip.cjs. Skipped without Chrome or Chromium.
+// Day 29 owner P0 (docs/IOS-PLAYBACK.md "Day 29: PiP back on the bar"). The whole real web app in headless Chrome
+// (tests/sheet_browser.js) at phone sizes with touch, an iPhone case: Quality, two soundtracks and an AirPlay
+// receiver. On 11-29 PiP moved into Options, whose scroll box is 50vh: on a phone held sideways PiP sat below it and
+// a tap there met the seek bar. The ratchet: PiP is one real tap from the shown controls, in both APIs (WebKit's
+// presentation modes, the standard one), portrait and landscape, and that tap asks for PiP inside the gesture. Run:
+// LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_pip.cjs. Skipped without Chrome or Chromium.
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -91,9 +90,9 @@ for (const [name, viewport] of [['landscape', { width: 844, height: 390 }], ['po
   }
 }
 
-// Feature (owner: "5-6x click options menu on mobile brings up the native video debug menu", meaning Clearstream's
-// player diagnostics): five quick taps on Options open the playback stats with what a stall needs; four don't; its
-// close closes it. Only this viewing's own title and copy (a copy still downloading, held by the opening engine).
+// Feature (the player's diagnostics on a phone): five quick taps on Options open the playback stats with what a stall
+// needs; four don't; its close closes it. Only this viewing's own title and copy (a copy still downloading, held by
+// the opening engine).
 test('a phone: five quick taps on Options open the player diagnostics; four do not; Close closes them', { skip }, async () => {
   const info = { ...INFO, downloading: { fraction: 0.43, playable_seconds: 2500, holder: 'engine' } };
   const b = await phone('webkit', { width: 390, height: 844 }, info);

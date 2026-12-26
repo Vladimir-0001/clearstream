@@ -85,7 +85,7 @@ object HomeTab {
      */
     fun nextUpNote(u: NextUp): String {
         val how = when (u.state) {
-            "missing" -> "Get it with Get & play in Static on the web."
+            "missing" -> u.noVpn ?: "Get it with Get & play in Static on the web."
             "downloading" -> "It plays here once it has finished."
             else -> ""
         }

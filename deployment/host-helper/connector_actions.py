@@ -9,7 +9,7 @@ app wrote under the data volume, which Compose mounts (docker-compose.yml, the `
 ``vpn-check`` profiles).
 
 The actions only act on the Compose file(s) the helper's unit names (``CLEARSTREAM_COMPOSE_FILE``, ``:``-separated).
-Unset, as on the owner's production install, every action answers ``{"ok": false, "error": "not_configured"}``
+Unset, as on a set-up made by hand, every action answers ``{"ok": false, "error": "not_configured"}``
 (``NOT_CONFIGURED``: one code for both helpers and the app, #378 S4) and runs nothing; ``access-status`` still reads
 what it can. A set-up made outside Clearstream (a cloudflared user unit, the host's tailscaled, a gluetun created from
 another compose file) is only ever read here, never stopped, recreated or changed.

@@ -186,8 +186,8 @@ def test_the_press_s_own_copy_ready_at_the_press_wins_at_once_even_with_one_peer
 
 
 def test_guard_a_one_peer_copy_ready_after_the_press_still_waits_for_a_steady_one() -> None:
-    """Guard (day 27's rule, passes before too): the owner's "a good burst from one peer, then he drops". A copy that
-    fetched its opening after the press, from one peer, doesn't win at once."""
+    """Guard (day 27's rule, passes before too): one peer sends a good burst, then drops. A copy that fetched its
+    opening after the press, from one peer, doesn't win at once."""
     from app import race
 
     r = race.Race("a", "movie", "tt1", "aa" * 20)

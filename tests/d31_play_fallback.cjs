@@ -1,9 +1,8 @@
-// Day 31 P0, Play never dead-ends (docs/PLAY-NOW.md "Day 31: a copy that can't play"). The owner: "one episode is
-// unplayable for whatever reason and it gives me an error say episode corrupt idc i pressed play therefore we get and
-// play". The real openPlayer (tests/player_harness.js) and its real freshCopy: a library copy that can't play keeps the
-// press and hands it to Get & play (pressPlay, faked here) for that episode, from where the viewer was, instead of a
-// card. Before: "Can’t play this file", "This file isn’t in your library any more", "This copy is damaged" (sandbox,
-// 2026-12-04: within 0.3 s of the press for an unreadable or missing copy).
+// Day 31 P0, Play never dead-ends (docs/PLAY-NOW.md "Day 31: a copy that can't play"). The real openPlayer
+// (tests/player_harness.js) and its real freshCopy: a library copy that can't play keeps the press and hands it to
+// Get & play (pressPlay, faked here) for that episode, from where the viewer was, instead of a card. Before: "Can’t
+// play this file", "This file isn’t in your library any more", "This copy is damaged" (sandbox, 2026-12-04: within
+// 0.3 s of the press for an unreadable or missing copy).
 // Run: node --test tests/d31_play_fallback.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -71,7 +70,7 @@ test('a copy that breaks past repair mid-film gets a fresh one from that spot', 
   await t.open();
   await t.answer();
   await t.plays(1.2);
-  for (let i = 0; i < 3; i++) { await t.decodeError(); await t.answer(); } // re-encode, skip 15 s, skip 60 s: all fail
+  for (let i = 0; i < 5; i++) { await t.decodeError(); await t.answer(); } // again, re-encode, skip 6, 15, 60 s (#83): all fail
   await t.decodeError();
   assert.equal(t.card(), undefined, 'not "This copy is damaged"');
   assert.equal(t.pressed.length, 1);

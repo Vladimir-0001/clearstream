@@ -155,9 +155,9 @@ def test_what_was_asked_of_a_pack() -> None:
     pick = pack_pick(raw, [row(10, "provider-magnet", None), row(1001, "provider-magnet", 3),
                            row(1002, "ready-ahead", 4), row(1003, "joined", 5, "sister")])
     assert pick is not None and (pick.season, pick.episodes, pick.only) == (2, [3, 4, 5], True)  # row 10: older add
-    assert pick.latest == {"rowan": 3, "sister": 5}  # ready-ahead's next episode doesn't take rowan's stream
+    assert pick.latest == {"rowan": 3, "sister": 5}  # ready-ahead's next episode doesn't take member B's stream
     whole = pack_pick(raw, [row(1001, "provider-magnet", 3), row(1002, "joined", None, "sister")])
-    assert whole is not None and whole.created and whole.whole and not whole.only  # sister wants the season
+    assert whole is not None and whole.created and whole.whole and not whole.only  # member S wants the season
     joined = pack_pick(raw, [row(1001, "provider-magnet", None, "admin"), row(1002, "joined", 3)])
     assert joined is not None and not joined.created and not joined.only
 

@@ -59,8 +59,7 @@ if it is small:
 
 ## Run the tests
 
-The README's [Development checks](README.md#development-checks) list the commands, and [docs/SETUP.md](docs/SETUP.md)
-covers running the app. In short:
+[docs/SETUP.md](docs/SETUP.md) covers running the app. The checks, in short:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
@@ -71,8 +70,7 @@ node --check app/static/app.js
 node --test apps/desktop/test/*.test.js              # the desktop app
 ```
 
-The tests use temporary volumes and mocked services, and never download a real torrent. The fuzzers are described in
-[docs/FUZZING.md](docs/FUZZING.md).
+The tests use temporary volumes and mocked services, and never download a real torrent.
 
 ## Issues
 

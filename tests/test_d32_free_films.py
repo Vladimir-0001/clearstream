@@ -10,9 +10,11 @@ Off by default (``CLEARSTREAM_FREE_FILMS``), so production, which runs with the 
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,10 +23,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import freefilms, volumes_init
+from app import freefilms, grab, volumes_init
 from app.config import Settings
 from app.entertainment import Title
-from tests.conftest import Upstream, login
+from tests.conftest import FakeQbit, Upstream, login
 from tests.helpers import wait_until
 from tests.test_accounts import create, member
 
@@ -469,7 +471,6 @@ def test_a_download_for_the_title_wins_over_the_free_copy(stranger: TestClient, 
     _title_of(monkeypatch, BBB_TITLE)
     state = stranger.app.state.cs
     answer = {"local": [], "downloads": [{"hash": "a" * 40}]}
-    import asyncio
     assert asyncio.run(freefilms.offer(state, BBB, answer)) is None
     assert asyncio.run(freefilms.offer(state, BBB, {"local": [], "downloads": []}))["state"] == "available"
 
@@ -479,7 +480,6 @@ def test_a_partial_answer_never_offers_a_copy_that_is_not_here(stranger: TestCli
     `downloads: []`, so offering on it put a free copy beside the download (Play skipped the real answer)."""
     _title_of(monkeypatch, BBB_TITLE)
     state = stranger.app.state.cs
-    import asyncio
     partial = {"local": [], "downloads": [], "partial": True}
     assert asyncio.run(freefilms.offer(state, BBB, partial)) is None
     full = {"local": [], "downloads": [{"hash": "a" * 40}]}
@@ -587,3 +587,122 @@ def test_status_never_reports_ready_before_indexing_finishes(
     _title_of(monkeypatch, BBB_TITLE)
     avail = stranger.get(f"/api/entertainment/availability/movie/{BBB}?library=true").json()
     assert len(avail["local"]) == 1, "once ready is reported, the library row is already indexed"
+
+
+# --------------------------------------- no VPN set up: nothing offers what can't work (docs/NEWCOMER-TEST.md, 3)
+
+OTHER = Title(id="tt1375666", kind="movie", title="Inception", year="2010")
+
+
+def _downloads_are(client: TestClient, verdict: str) -> None:
+    """The last reading of the download client (app/grab.py), as fresh as one just made."""
+    client.app.state.cs._grab_downloads = (time.monotonic(), verdict)
+
+
+def _sheet(client: TestClient, monkeypatch: pytest.MonkeyPatch, title: Title, *, quick: bool = False) -> dict:
+    _title_of(monkeypatch, title)
+    return client.get(f"/api/entertainment/availability/{title.kind}/{title.id}{'?library=true' if quick else ''}").json()
+
+
+@pytest.mark.parametrize("quick", [True, False])
+def test_without_a_vpn_a_free_film_s_play_is_the_free_copy_at_once(stranger: TestClient, monkeypatch: pytest.MonkeyPatch,
+                                                                   quick: bool) -> None:
+    """The newcomer pressed Get & play on a public-domain film and got a full screen about a VPN."""
+    _downloads_are(stranger, "vpn")
+    assert _sheet(stranger, monkeypatch, BBB_TITLE, quick=quick)["free"]["state"] == "available"
+
+
+def test_without_a_vpn_the_free_copy_is_offered_beside_the_household_s_own_films(
+        make_client: Callable[[Settings], TestClient], fresh: Settings, media_root: Path,
+        monkeypatch: pytest.MonkeyPatch, upstream: Upstream) -> None:
+    client = make_client(fresh.model_copy(update={"downloads_dir": media_root}))
+    login(client)
+    client.app.state.cs.indexer.scan()
+    _downloads_are(client, "vpn")
+    answer = _sheet(client, monkeypatch, BBB_TITLE, quick=True)
+    assert answer["free"]["state"] == "available", "there is no usual path to win over it"
+    assert answer["no_vpn"]["free"] is False, "Home has no free shelf on this install, so nothing points there"
+
+
+def test_without_a_vpn_a_title_that_is_downloading_still_has_no_free_copy(stranger: TestClient) -> None:
+    _downloads_are(stranger, "vpn")
+    answer = {"local": [], "downloads": [{"hash": "a" * 40}]}
+    assert asyncio.run(freefilms.offer(stranger.app.state.cs, BBB, answer)) is None
+
+
+@pytest.mark.parametrize("quick", [True, False])
+def test_without_a_vpn_the_sheet_is_told_what_is_missing(stranger: TestClient, monkeypatch: pytest.MonkeyPatch,
+                                                         quick: bool) -> None:
+    create(stranger)
+    other = member(stranger)
+    _downloads_are(stranger, "vpn")
+    answer = _sheet(stranger, monkeypatch, OTHER, quick=quick)
+    assert "free" not in answer
+    assert answer["no_vpn"] == {"words": "Downloads are off until a VPN is set up", "admin": True, "free": True}
+    assert _sheet(other, monkeypatch, OTHER, quick=quick)["no_vpn"] == {
+        "words": grab.VPN_MEMBER, "admin": False, "free": True}
+
+
+@pytest.mark.parametrize("verdict", ["ok", "down"])
+def test_an_install_with_a_vpn_gets_the_answer_it_always_had(stranger: TestClient, monkeypatch: pytest.MonkeyPatch,
+                                                             verdict: str) -> None:
+    """Working, or a VPN that is out for now: no new key, and the free copy only by the old rule."""
+    _downloads_are(stranger, verdict)
+    for title in (OTHER, BBB_TITLE):
+        for quick in (True, False):
+            assert "no_vpn" not in _sheet(stranger, monkeypatch, title, quick=quick), (title.title, quick)
+    assert "free" not in _sheet(stranger, monkeypatch, BBB_TITLE, quick=True)
+
+
+@pytest.mark.parametrize("quick", [True, False])
+def test_an_install_that_had_a_vpn_never_loses_get_and_play_to_an_unconfigured_card(
+        stranger: TestClient, monkeypatch: pytest.MonkeyPatch, quick: bool) -> None:
+    """Desk round 1 of #880: while gluetun is being recreated the helper's card says "unconfigured", so the reading is
+    "vpn" for that moment. Get & play, Choose a version and Auto-get must stay: this install has a VPN."""
+    state = stranger.app.state.cs
+    state.db.set_setting(grab.SEEN, "1")
+    assert grab.vpn_missing(state, {"state": "unconfigured"}) is True, "the words still follow the helper"
+    _downloads_are(stranger, "vpn")
+    assert "no_vpn" not in _sheet(stranger, monkeypatch, OTHER, quick=quick)
+    free = _sheet(stranger, monkeypatch, BBB_TITLE, quick=quick)
+    assert "no_vpn" not in free
+    assert ("free" in free) is not quick, "the free copy by the usual rule: never in the quick answer"
+
+
+@pytest.mark.parametrize(("had_one", "never"), [(False, True), (True, False)])
+def test_the_status_tells_never_set_up_from_not_there_now(stranger: TestClient, fake_qbit: FakeQbit, had_one: bool,
+                                                          never: bool) -> None:
+    """The page says Play in place of Get & play, and hides "Get N missing episodes", by ``no_vpn``. ``vpn_off`` (the
+    header's words) is true both times."""
+    fake_qbit.fail_with = httpx.ConnectError("gluetun is being recreated")
+    if had_one:
+        stranger.app.state.cs.db.set_setting(grab.SEEN, "1")
+    _downloads_are(stranger, "vpn")
+    status = stranger.get("/api/system/status").json()
+    assert status["vpn_off"] is True and status["no_vpn"] is never
+
+
+def test_an_install_without_free_films_is_told_too_and_pointed_nowhere(authed: TestClient,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    _downloads_are(authed, "vpn")
+    answer = _sheet(authed, monkeypatch, BBB_TITLE, quick=True)
+    assert "free" not in answer and answer["no_vpn"]["free"] is False
+
+
+def test_the_empty_library_names_the_free_films_first_and_no_missing_status(stranger: TestClient, fake_qbit: FakeQbit) -> None:
+    fake_qbit.fail_with = httpx.ConnectError("no VPN, so no client")
+    _downloads_are(stranger, "vpn")
+    answer = stranger.get("/api/library").json()
+    assert answer["stats"]["empty"].startswith("The free films on Home play now. To add your own, put a film file in ")
+    assert "Download status is unavailable" not in str(answer), "downloads nobody set up have no status to miss"
+    _downloads_are(stranger, "down")
+    answer = stranger.get("/api/library").json()
+    assert "Download status is unavailable" in str(answer), "a real outage still says so"
+    assert "free films" not in answer["stats"]["empty"], "with a VPN that is only out for now, the words are today's"
+
+
+def test_the_player_knows_a_missing_drive_by_the_server_s_own_words() -> None:
+    """The player tells a folder that is gone from a busy disk by how the server's sentence starts (finding 7)."""
+    root = Path(__file__).parents[1] / "app"
+    assert "Your library drive isn’t answering" in (root / "routers/media.py").read_text(encoding="utf-8")
+    assert "Your library drive" in (root / "static/app.js").read_text(encoding="utf-8")

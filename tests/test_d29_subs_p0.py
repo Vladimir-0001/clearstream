@@ -1,7 +1,7 @@
 """Day 29 subtitles P0 (docs/PLAY-NOW.md "Day 29: finding subtitles that work").
 
-Owner, 2026-12-02: a film with "no subtitles" (production media 78753). The file's only subtitles are a VobSub picture
-track, and every OpenSubtitles search the app made failed: the query's parameters weren't in alphabetical order, and
+2026-12-02: a film with "no subtitles" (production media 78753). The file's only subtitles are a VobSub picture track,
+and every OpenSubtitles search the app made failed: the query's parameters weren't in alphabetical order, and
 OpenSubtitles answers that with a 301 to the sorted URL, which the client didn't follow (HTTPStatusError, 47 times in
 production's log from 23:13). The fake below answers as OpenSubtitles does.
 """
@@ -232,10 +232,10 @@ def test_files_with_only_picture_subtitles_are_searched_first(authed: TestClient
     seen: list[str] = []
     real = health.find_for
 
-    async def spy(state: Any, media_id: int, provider: Any = None, reserve: int = 0) -> list[str]:
+    async def spy(state: Any, media_id: int, provider: Any = None, reserve: int = 0, **kwargs: Any) -> list[str]:
         with state.db.connect() as conn:
             seen.append(conn.execute("SELECT rel_path FROM media WHERE id = ?", (media_id,)).fetchone()[0])
-        return await real(state, media_id, provider, reserve)
+        return await real(state, media_id, provider, reserve, **kwargs)
 
     monkeypatch.setattr(health, "find_for", spy)
     asyncio.run(health.HealthMonitor(state).find_pass())
@@ -288,7 +288,7 @@ def test_the_press_ignores_the_sweep_s_memory_and_pause(authed: TestClient, medi
 
 def test_a_vobsub_only_film_gets_a_text_track_once_found(authed: TestClient, media_root: Path,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
-    """The owner's case end to end on the server: the menu offers the picture track only as "can't be shown"; after
+    """The reported case end to end on the server: the menu offers the picture track only as "can't be shown"; after
     the press, an English text track every player can show, served as WebVTT."""
     state, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
     monkeypatch.setattr(transcode, "_run_ffprobe", lambda path, *a, **k: {"streams": VOBSUB})

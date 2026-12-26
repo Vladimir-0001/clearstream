@@ -1,9 +1,8 @@
-// Day 26, P0 TV team (clearstream-nas/docs/DOWNLOADS.md "Day 26: the TV plays a download"). The owner, on the Hisense:
-// "if I start a pre-Fetch on my phone and then I open up that same page on the TV it shows it downloading instead of a
-// play button and it won't allow me to play". Reproduced in a sandbox: the phone's Get & play of The Matrix played from
-// the partial file ("Play · Waiting for sources · 40%. You can start watching now."), while the TV's title page, same
-// account, had only My List and "Downloading to your library now. It plays on this TV once it has finished." The
-// server's /api/library already listed the playable file in `downloading`; the TV read only `files`.
+// Day 26, P0 TV team (clearstream-nas/docs/DOWNLOADS.md "Day 26: the TV plays a download"). Reproduced in a sandbox:
+// the phone's Get & play of The Matrix played from the partial file ("Play · Waiting for sources · 40%. You can start
+// watching now."), while the TV's title page, same account, had only My List and "Downloading to your library now. It
+// plays on this TV once it has finished." The server's /api/library already listed the playable file in
+// `downloading`; the TV read only `files`.
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");

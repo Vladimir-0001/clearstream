@@ -150,6 +150,7 @@ sub unitTests()
     day23FlowTests()
     day23ReviewTests() ' review S6: no start before /healthz answers, a 10-minute drop comes back paused
     day40Tests() ' day 40: Roku's trickplay bar gets the server's BIF (Day40Tests.brs)
+    bug26Tests() ' bug #26: "Get English subtitles" is not offered as a track (Bug26Tests.brs)
     eq("taken words", csTakenWords("Your other screen (Roku) took it.", ""), "Your other screen (Roku) took it.  OK: play here instead · Back: return")
     eq("taken words said", csTakenWords("Took it.", "That didn't work. Try again."), "Took it.  That didn't work. Try again.  OK: play here instead · Back: return")
     eq("take-back starts", [csTakeBackFailed(204, true, ""), csTakeBackFailed(409, false, "No other screen of yours took this screen's place")], ["", ""])

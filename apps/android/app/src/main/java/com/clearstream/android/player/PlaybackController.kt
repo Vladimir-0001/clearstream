@@ -558,7 +558,7 @@ class PlaybackController(private val context: Context, private val graph: Graph)
             val point = early?.takeIf { OpeningPoint.prefetchUsable(SystemClock.elapsedRealtime() - it.at) }?.position
             if (request.startAt != null) null else point ?: runCatching { api.position(id) }.getOrNull()?.also(::learnClock)
         }
-        val subtitleCall = scope.async { runCatching { api.subtitles(id) }.getOrDefault(emptyList()) }
+        val subtitleCall = scope.async { runCatching { SubtitleSwitch.offered(api.subtitles(id)) }.getOrDefault(emptyList()) }
         val info = handoverInfo(infoCall, id, handover)
         mark("info")
         this.info = info
@@ -1752,8 +1752,8 @@ class PlaybackController(private val context: Context, private val graph: Graph)
         graph.settings.subtitleLanguage = id?.let { t -> _state.value.subtitleTracks.firstOrNull { it.id == t }?.language ?: "" } ?: "off"
         // Day 24 review: another track's wait is not this one's (SubtitleSwitch.changedNote).
         _state.update { it.copy(subtitle = id, note = if (it.subtitle != id) SubtitleSwitch.changedNote(it.note) else it.note) }
-        // Day 24 P0 (the owner, on the Hisense TV: "why does it reload when I turn on the subtitles"): every track is
-        // already on the media item, so this is a track selection. The picture, the position and the session stay.
+        // Day 24 P0: every track is already on the media item, so this is a track selection. The picture, the
+        // position and the session stay.
         SubtitleSwitch.switch(player, _state.value.subtitleTracks, id)
         Log.i(PlayLog.TAG, "subtitles ${id ?: "off"} at=${player.currentPosition}")
     }

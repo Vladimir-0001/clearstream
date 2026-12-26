@@ -1,6 +1,6 @@
-"""Day 29, the copy-rank team (docs/GET-AND-PLAY.md "Day 29: the lighter healthy copy"). The owner: Riptide "picks
-bigger files with less seeders sometimes". A heavy lead gives way to a light HD copy (``releases._lighter``), and each
-press logs the copies it was chosen from (``watch.note_play_candidates``)."""
+"""Day 29, the copy-rank team (docs/GET-AND-PLAY.md "Day 29: the lighter healthy copy"). Riptide sometimes picked
+bigger files with fewer seeders. A heavy lead gives way to a light HD copy (``releases._lighter``), and each press
+logs the copies it was chosen from (``watch.note_play_candidates``)."""
 
 from __future__ import annotations
 

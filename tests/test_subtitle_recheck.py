@@ -83,7 +83,7 @@ def test_only_the_v2_playable_is_installed(library, record):
     assert len(calls) == 1
     assert original.read_bytes() == RAW
     saved = subsync.record(srt)
-    assert saved["status"] == "aligned" and saved["fit_version"] == 2
+    assert saved["status"] == "aligned" and saved["fit_version"] == subsync.version()
     assert saved["exact"] == record["exact"]
     assert saved["b"] == 1 and saved["after"] == 2.4 and saved["cut"]
     assert srt.read_bytes() == _srt(SPOKEN)
@@ -153,10 +153,11 @@ def test_yield_before_and_during_a_read_then_resume(library, monkeypatch):
     assert asyncio.run(monitor.recheck_pass()) == 1 and len(calls) == 1
 
 
-def test_limit_the_batch_and_verify_versioned_files_without_rewriting(library):
+def test_limit_the_batch_and_verify_versioned_files_without_rewriting(library, monkeypatch):
     monitor, add, calls = library
+    monkeypatch.setattr(subtitle_recheck, "V3_PER_SWEEP", caretaker.ACTIONS_PER_TICK)  # day 41's batch: test_d41
     add({"status": "unverified", "exact": False})
-    versioned = add(OLD | {"fit_version": 2}, 2)
+    versioned = add(OLD | {"fit_version": subsync.version()}, 2)  # day 41: a version-2 fit is refitted once (test_d41)
     before = snapshot(versioned)
     stale = add(EXACT, 3)
     (stale.parent / subfinder.SIZE).write_text("4")
@@ -201,7 +202,7 @@ def test_replaced_input_during_analysis_discards_the_proposal(library, monkeypat
     monkeypatch.setattr(subsync, "speech", speech)
     assert asyncio.run(monitor.recheck_pass()) == 0
     if replace == "record":
-        assert subsync.record(srt) == OLD | {"fit_version": 2}
+        assert subsync.record(srt) == OLD | {"fit_version": subsync.version()}
         before["en.sync.json"] = subsync.record_path(srt).read_bytes()
     assert snapshot(srt) == before
 

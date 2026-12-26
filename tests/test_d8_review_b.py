@@ -183,7 +183,7 @@ def test_deleting_an_account_removes_its_player_reports(authed: TestClient) -> N
     state.auth.delete_user("rowan")
     with state.db.connect() as conn:
         left = [r[0] for r in conn.execute("SELECT username FROM player_reports")]
-    assert left == ["admin"], "before: rowan's device names stayed"
+    assert left == ["admin"], "before: the member's device names stayed"
 
 
 def test_the_sandbox_scrub_removes_or_adopts_player_reports(tmp_path: Path) -> None:

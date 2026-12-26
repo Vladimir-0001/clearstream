@@ -109,9 +109,15 @@ test('the real openPlayer runs in it: open, answer, play, a decode error, a repa
   await t.answer();
   assert.equal(t.client().source, '/api/media/hls/s0/index.m3u8', 'hls.js got the session’s playlist');
   await t.plays(12.5);
-  await t.decodeError();
+  await t.decodeError(); // #83: the same spot again first, in calm words
   assert.equal(t.requests.length, 2);
-  assert.match(t.requests[1].path, /force=true/);
+  assert.doesNotMatch(t.requests[1].path, /force=true/);
   assert.equal(t.start(t.requests[1]), 12.5);
+  assert.equal(t.note(), 'Loading this part again…');
+  await t.answer();
+  await t.decodeError(); // it fails there again: the re-encode
+  assert.equal(t.requests.length, 3);
+  assert.match(t.requests[2].path, /force=true/);
+  assert.equal(t.start(t.requests[2]), 12.5);
   assert.match(t.note(), /^This copy is damaged at 0:12\./);
 });

@@ -1,10 +1,9 @@
-// Day 37 owner report (docs/STREAMING.md "Subtitles in Picture in Picture"; owner: "Subtitles are excluded from PiP
-// even when active. They resume and track fine when going back to full picture in the app."). The player draws its
-// words in the page (.player-subs), and a PiP window shows the video element only. The whole real web app in headless
-// Chrome (tests/sheet_browser.js) at phone size: a track chosen with a 1 s nudge, PiP entered through WebKit's
-// presentation modes (an iPhone) and through the standard API (Chrome), and the words must reach the element's own
-// text track, the thing a PiP window draws, on the same clock and nudge; leaving PiP puts them back in the page only.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d37_pip_subtitles.cjs. Skipped without Chrome or Chromium.
+// Day 37 owner report (docs/STREAMING.md "Subtitles in Picture in Picture"). The player draws its words in the page
+// (.player-subs), and a PiP window shows the video element only. The whole real web app in headless Chrome
+// (tests/sheet_browser.js) at phone size: a track chosen with a 1 s nudge, PiP entered through WebKit's presentation
+// modes (an iPhone) and through the standard API (Chrome), and the words must reach the element's own text track, the
+// thing a PiP window draws, on the same clock and nudge; leaving PiP puts them back in the page only. Run:
+// LANG=en_US.UTF-8 TZ=UTC node --test tests/d37_pip_subtitles.cjs. Skipped without Chrome or Chromium.
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

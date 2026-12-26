@@ -30,6 +30,8 @@ const REPLY = Symbol('reply');
 const reply = (status, json = null, headers = []) => ({ [REPLY]: true, status, json, headers });
 // A 200 that isn't JSON (round 11: a subtitle track's WebVTT), sent as it is with its own type.
 const text = (body, type = 'text/plain') => ({ [REPLY]: true, status: 200, raw: body, type });
+// No answer at all: the request fails as a dropped connection would (#44 R1: the page's fetch rejects).
+const failed = (reason = 'ConnectionReset') => ({ [REPLY]: true, fail: reason });
 
 const chrome = () => [process.env.CHROME, '/opt/google/chrome/chrome',
   path.join(os.homedir(), '.cache/ms-playwright/chromium-1208/chrome-linux64/chrome'),
@@ -167,6 +169,7 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
         if (method !== 'GET' && /\/(diagnostic|stats)$/.test(route)) got = reply(204);
         else { unanswered.push(`${method} ${route}${query}`); got = reply(404, { detail: 'Not found' }); }
       }
+      if (got?.[REPLY] && got.fail) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: got.fail }, session);
       const shaped = !!got?.[REPLY];
       status = shaped ? got.status : 200;
       body = Buffer.from(status === 204 ? '' : shaped && got.raw != null ? got.raw : JSON.stringify(shaped ? got.json : got));
@@ -282,4 +285,4 @@ function safeJson(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-module.exports = { launch, chrome, reply, text, DEFAULTS, ORIGIN };
+module.exports = { launch, chrome, reply, text, failed, DEFAULTS, ORIGIN };

@@ -262,10 +262,15 @@ class ApiClient(
         get("/api/entertainment/releases/$kind/$id?" + query("season" to season?.toString(), "episode" to episode?.toString(),
             "wait" to "$wait", "play" to "true".takeIf { !prefetch }, "prefetch" to "true".takeIf { prefetch }))
 
-    /** [hashes]: the copies this press started or joined; [wait] with [since]: held until the answer changes. */
+    /**
+     * [hashes]: the copies this press started or joined; [wait] with [since]: held until the answer changes. A press's
+     * wait asks as the web's Play wait does (`plan=true`, docs/GET-AND-PLAY.md "December 25: a TV press is raced"), so
+     * the server races a slow copy (app/race.py) and a winner stands in under the press's hash.
+     */
     suspend fun availability(kind: String, id: String, hashes: Set<String> = emptySet(), wait: Double = 0.0, since: String? = null): Availability =
         get("/api/entertainment/availability/$kind/$id?" + query("hashes" to hashes.joinToString(",").takeIf { it.isNotEmpty() },
-            "wait" to "$wait".takeIf { wait > 0 && since != null }, "since" to since.takeIf { wait > 0 }))
+            "wait" to "$wait".takeIf { wait > 0 && since != null }, "since" to since.takeIf { wait > 0 },
+            "plan" to "true".takeIf { hashes.isNotEmpty() }))
 
     suspend fun fromResult(r: Release): Submitted = json.decodeFromString(request("POST", "/api/torrents/from-result",
         json.encodeToString(FromResultBody.serializer(),

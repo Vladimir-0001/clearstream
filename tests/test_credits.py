@@ -36,11 +36,11 @@ def test_the_credits_are_the_black_run_that_lasts_to_the_end():
     assert credits.find_start([False] * 40 + [True] * 30 + [False] * 30, first, duration) is None
 
 
-# Day 29 (owner P0: "the auto play next card never shows up on s1 ep 1 of brannock"): that file's keyframe samples
-# (sandbox-free: read from the production file, 2026-12-02), from TAIL before its 3243.563 s end. Its credits start at
-# 3063.6 s; at 3173.6 s comes the Paramount logo (7 samples), then a dubbing card, and the crew cards whose lettering
-# reads as dim split the rest into runs. Before, only the last run counted: the keyframe pass found none (its last
-# sample stands alone) and the dense pass found 3179.6 s, after the logo, so the card came 2 minutes into the credits.
+# Day 29: that file's keyframe samples (sandbox-free: read from the production file, 2026-12-02), from TAIL before its
+# 3243.563 s end. Its credits start at 3063.6 s; at 3173.6 s comes the Paramount logo (7 samples), then a dubbing
+# card, and the crew cards whose lettering reads as dim split the rest into runs. Before, only the last run counted:
+# the keyframe pass found none (its last sample stands alone) and the dense pass found 3179.6 s, after the logo, so
+# the card came 2 minutes into the credits.
 BRANNOCK_S1E1 = ("." * 45 + "###" + "." * 72  # the story, a fade at 2913.6 s
                 + "#########################..##...##.##...###..###..###.......##....#####..##.#####.###....#")
 
@@ -83,6 +83,14 @@ def _episode(authed, name: str = "Show.S01E02.mkv") -> int:
     return next(i["id"] for i in authed.get("/api/media", params={"q": "Show"}).json()["items"])
 
 
+def _runs_to_end(fake):
+    """A fake ``detect`` as ``detect_ending``: a found start runs to the end of the file (day 51)."""
+    def ending(*args):
+        start = fake(*args)
+        return start, start is not None
+    return ending
+
+
 def _probe(monkeypatch, duration: str = "1800"):
     monkeypatch.setattr(transcode, "_run_ffprobe", lambda _path: {
         "streams": [{"codec_type": "video", "codec_name": "h264", "profile": "High", "pix_fmt": "yuv420p"}],
@@ -97,7 +105,7 @@ def test_the_player_asks_once_and_the_answer_is_kept(authed, monkeypatch):
     def fake_detect(_path, duration, _prefix=()):
         calls.append(duration)
         return duration - 75.0
-    monkeypatch.setattr(credits, "detect", fake_detect)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(fake_detect))
     body = authed.get(f"/api/media/{mid}/credits").json()
     assert body == {"start": 1725.0, "duration": 1800.0}
     credits._memory.clear()  # a restart: the answer comes from SQLite
@@ -111,9 +119,9 @@ def test_a_failed_read_is_not_remembered_as_no_credits(authed, monkeypatch):
     credits._memory.clear()
     def broken(*_args):
         raise subprocess.CalledProcessError(1, "ffmpeg")
-    monkeypatch.setattr(credits, "detect", broken)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(broken))
     assert authed.get(f"/api/media/{mid}/credits").json()["start"] is None
-    monkeypatch.setattr(credits, "detect", lambda *_args: 1700.0)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda *_args: 1700.0))
     assert authed.get(f"/api/media/{mid}/credits").json()["start"] == 1700.0
 
 
@@ -125,7 +133,7 @@ def test_episodes_are_looked_at_ahead_only_while_nobody_watches(authed, monkeypa
     authed.portal.call(warmup.probe_library, state)
     credits._memory.clear()
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda path, _d, _p=(): calls.append(path.name) or None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda path, _d, _p=(): calls.append(path.name) or None))
     monkeypatch.setattr(health, "busy", lambda _state: "someone is watching")
     assert authed.portal.call(warmup.credits_library, state) == 0 and calls == []
     monkeypatch.setattr(health, "busy", lambda _state: None)
@@ -227,23 +235,76 @@ def _remember(state, path: Path, stamp, version: int, start: float | None) -> No
                      (credits._key(path, stamp, version), json.dumps({"start": start})))
 
 
-def test_a_version_1_start_stands_and_a_version_1_none_is_looked_at_again_on_play(authed, monkeypatch):
+@pytest.mark.parametrize("version", [1, 5])
+def test_still_valid_starts_stand_and_old_misses_are_rechecked_on_play(authed, monkeypatch, version):
     state = authed.app.state.cs
     mid = _episode(authed)
     _probe(monkeypatch)
     path, stamp = _stamp(state, mid)
     credits._memory.clear()
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda _p, duration, _x=(): calls.append(duration) or duration - 64.0)
-    _remember(state, path, stamp, 1, 1725.0)
-    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1725.0, "duration": 1800.0}
-    assert calls == [], "a start found by version 1 is the same under version 2: no read of the film drive"
+    monkeypatch.setattr(credits, "detect_ending",
+                        _runs_to_end(lambda _p, duration, _x=(): calls.append(duration) or duration - 64.0))
+    _remember(state, path, stamp, version, 1725.0)
+    # Day 51: an older start does not say whether a scene follows: the first play reads the file again, once.
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1736.0, "duration": 1800.0}
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1736.0, "duration": 1800.0}
+    assert calls == [1800.0], "read again once, on play, then kept"
+    calls.clear()
     with state.db.connect() as conn:
         conn.execute("DELETE FROM probe_cache WHERE cache_key LIKE '[\"credits\"%'")
     credits._memory.clear()
-    _remember(state, path, stamp, 1, None)  # S1 E2 under version 1: nothing found
+    _remember(state, path, stamp, version, None)  # S1 E2 under version 1: nothing found
     assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1736.0, "duration": 1800.0}
     assert calls == [1800.0], "the owner's next ask (mid-episode too) gets the new answer"
+
+
+# Day 51 (owner's P0; docs/CREDITS.md "Post-credits scenes"). Measured: clean endings leave at most 12 s of
+# non-credits after the credits start (end logos); every post-credits scene left 39 s or more.
+def test_only_credits_that_run_to_the_end_are_final(monkeypatch):
+    def ending(kf, dense=()):
+        monkeypatch.setattr(credits, "_frames", _fake_frames(kf, list(dense), []))
+        return credits.detect_ending(Path("S01E01.mkv"), 1497.0)
+    assert ending([SCENE] * 170 + [CREDITS] * 34 + [SCENE] * 6) == (1417.0, True), "a 12 s end logo"
+    # The credits, then a 58 s scene; its last frame is black, which once read as "credits to the end".
+    tag = ending([SCENE] * 140 + [CREDITS] * 40 + [SCENE] * 29 + [CREDITS],
+                 [SCENE] * 10 + [CREDITS] * 20 + [SCENE] * 69 + [CREDITS])
+    assert tag == (1407.0, False)
+    assert credits.detect(Path("S01E01.mkv"), 1497.0) == 1407.0, "the start still marks the episode watched"
+    # A card then credits over the picture: final only when nothing long follows.
+    assert ending([SCENE] * 210, [SCENE] * 20 + [CARD] * 74 + [SCENE] * 6) == (1417.0, True)
+    assert ending([SCENE] * 210, [SCENE] * 20 + [CARD] * 20 + [SCENE] * 60) == (1417.0, False)
+
+
+def test_a_scene_after_the_credits_gets_no_card_there(authed, monkeypatch):
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    credits._memory.clear()
+    monkeypatch.setattr(credits, "detect_ending", lambda *_a: (1600.0, False))
+    assert authed.get(f"/api/media/{mid}/credits").json() == {
+        "start": None, "credits": 1600.0, "duration": 1800.0, "guess": 1600.0}
+    credits._memory.clear()  # a restart: SQLite keeps "not final"
+    assert authed.get(f"/api/media/{mid}/credits").json()["start"] is None
+
+
+@pytest.mark.parametrize("version", [5, 6])
+def test_an_older_start_that_cannot_be_read_again_gets_no_countdown(authed, monkeypatch, version):
+    state = authed.app.state.cs
+    mid = _episode(authed)
+    _probe(monkeypatch)
+    path, stamp = _stamp(state, mid)
+    credits._memory.clear()
+    _remember(state, path, stamp, version, 1725.0)
+
+    def broken(*_args):
+        raise subprocess.CalledProcessError(1, "ffmpeg")
+    monkeypatch.setattr(credits, "detect_ending", broken)
+    assert authed.get(f"/api/media/{mid}/credits").json() == {
+        "start": None, "credits": 1725.0, "duration": 1800.0, "guess": 1725.0}
+    assert credits.cached(state.db, path, stamp) == (True, 1725.0), "watched at the credits, as before"
+    monkeypatch.setattr(credits, "detect_ending", lambda *_a: (1725.0, True))
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1725.0, "duration": 1800.0}, \
+        "a failed read is not remembered: the next play reads again"
 
 
 def test_no_credits_comes_with_a_guess_and_a_failed_read_without(authed, monkeypatch):
@@ -252,14 +313,15 @@ def test_no_credits_comes_with_a_guess_and_a_failed_read_without(authed, monkeyp
     credits._memory.clear()
     def broken(*_args):
         raise subprocess.CalledProcessError(1, "ffmpeg")
-    monkeypatch.setattr(credits, "detect", broken)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(broken))
     assert authed.get(f"/api/media/{mid}/credits").json() == {"start": None, "duration": 1800.0}
-    monkeypatch.setattr(credits, "detect", lambda *_args: None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda *_args: None))
     assert authed.get(f"/api/media/{mid}/credits").json() == {"start": None, "duration": 1800.0, "guess": 1722.0}
     assert credits.guess(120.0) is None, "a short clip keeps the last 20 s"
 
 
-def test_the_background_pass_leaves_older_answers_to_play(authed, monkeypatch):
+@pytest.mark.parametrize("version", [1, 5])
+def test_the_background_pass_leaves_older_answers_to_play(authed, monkeypatch, version):
     state = authed.app.state.cs
     mid = _episode(authed)
     _probe(monkeypatch)
@@ -268,9 +330,9 @@ def test_the_background_pass_leaves_older_answers_to_play(authed, monkeypatch):
     authed.portal.call(warmup.probe_library, state)
     path, stamp = _stamp(state, mid)
     credits._memory.clear()
-    _remember(state, path, stamp, 1, None)
+    _remember(state, path, stamp, version, None)
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda p, _d, _x=(): calls.append(p.name) or None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda p, _d, _x=(): calls.append(p.name) or None))
     assert authed.portal.call(warmup.credits_library, state) == 0 and calls == [], \
         "a version bump never sweeps the film drive: an older none is looked at again when it is played"
     _episode(authed, "Show.S01E03.mkv")
@@ -347,7 +409,7 @@ def test_downloading_episode_skips_credits_and_uses_live_stat_once_complete(auth
         conn.execute("UPDATE media SET size = 0 WHERE id = ?", (mid,))
 
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1164.8)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda _p, d, _x=(): calls.append(d) or 1164.8))
 
     async def is_downloading(*_a, **_kw):
         return True
@@ -387,7 +449,7 @@ def test_old_answers_are_rechecked_on_play_not_background_sweep(authed, monkeypa
     credits._memory.clear()
     _remember(state, path, stamp, version, 1251.0)
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1230.0)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda _p, d, _x=(): calls.append(d) or 1230.0))
     assert authed.portal.call(warmup.credits_library, state) == 0 and calls == []
     assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1230.0, "duration": 1317.0}
     assert calls == [1317.0]
@@ -450,7 +512,7 @@ def test_admin_completed_download_clears_partial_known_immediately_and_updates_m
     (getattr(state, "_finished_media", None) or {}).pop(mid, None)
 
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or 1230.0)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda _p, d, _x=(): calls.append(d) or 1230.0))
     resp = authed.get(f"/api/media/{mid}/credits").json()
     assert resp == {"start": 1230.0, "duration": 1317.0}
     assert calls == [1317.0]
@@ -472,7 +534,7 @@ def test_qbit_timeout_fails_closed_without_poisoning_credits_cache(authed, monke
     (getattr(state, "_finished_media", None) or {}).pop(mid, None)
 
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda _p, d, _x=(): calls.append(d) or None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda _p, d, _x=(): calls.append(d) or None))
 
     async def qbit_down(*_a, **_kw):
         return None
@@ -534,3 +596,102 @@ def test_ffprobe_reads_the_closing_label_on_a_colour_end_card(tmp_path):
         check=True, timeout=20,
     )
     assert credits.detect(clip, 180.0) == pytest.approx(157)
+
+
+def _paper(n, *, illustrated=True, subtitle=False):
+    # A still border with a drawing and narrow rows of dark ink in the centre.
+    frame = bytearray([190] * 2304)
+    if illustrated:
+        for y in range(20, 29):
+            frame[y * 64 + 4:y * 64 + 11] = bytes([90] * 7)
+    rows = (24, 26, 28) if subtitle else range(9, 26, 2)
+    for j, y in enumerate(rows):
+        x = 20 + (n * (j + 3) + j * j) % 13
+        frame[y * 64 + x:y * 64 + x + 8] = bytes([55] * 8)
+    return bytes(frame)
+
+
+def _paper_roll(**kwargs):
+    return [_paper(i, **kwargs) for i in range(12) for _ in range(2 + i % 2)]
+
+
+def _detect_roll(monkeypatch, roll, *, tail=8, duration=1200.0, before=SCENE):
+    dense = [before] * (100 - len(roll) - tail) + roll + [bytes(2304)] * tail
+    calls = []
+    monkeypatch.setattr(credits, "_frames", _fake_frames([SCENE] * 210, dense, calls))
+    marker = credits.detect(Path("Pilot.mkv"), duration)
+    assert len(calls) == 2
+    return marker
+
+
+def test_dark_ink_on_illustrated_paper_uses_existing_dense_samples(monkeypatch):
+    assert _detect_roll(monkeypatch, _paper_roll()) == 1162.0
+
+
+def test_a_closing_chapter_has_priority_over_paper(monkeypatch):
+    monkeypatch.setattr(credits, "_closing_chapter", lambda *_: 1167.0)
+    assert _detect_roll(monkeypatch, _paper_roll()) == 1167.0
+
+
+@pytest.mark.parametrize("case", [
+    "still", "two_cards", "subtitles", "plain", "brief", "moving", "cutaway", "no_logo",
+    "long_tail", "no_cut", "too_early", "every_second", "story_after", "blank", "solid", "dim_scene",
+])
+def test_paper_rejects_scenes_and_uncertain_endings(monkeypatch, case):
+    roll = _paper_roll(illustrated=case != "plain", subtitle=case == "subtitles")
+    options = {}
+    if case == "still":
+        roll = [roll[0]] * 30
+    if case == "two_cards":
+        roll = [_paper(i % 2) for i in range(12) for _ in range(2)]
+    if case == "blank":
+        roll[:2] = [bytes([190]) * 2304] * 2
+    if case == "solid":
+        for i in range(2):
+            frame = bytearray(roll[i])
+            for y in range(8, 27):
+                frame[y * 64 + 16:y * 64 + 48] = bytes([55] * 32)
+            roll[i] = bytes(frame)
+    if case == "brief":
+        roll = roll[-17:]
+    if case == "moving":
+        for i in range(1, len(roll), 2):
+            frame = bytearray(roll[i])
+            frame[800:816] = bytes(16)
+            roll[i] = bytes(frame)
+    if case == "cutaway":
+        roll[5] = SCENE
+    if case == "no_logo":
+        options["tail"] = 0
+    if case == "long_tail":
+        options["tail"] = 15
+    if case == "no_cut":
+        options["before"] = _paper(1)
+    if case == "too_early":
+        options["duration"] = 200.0
+    if case == "every_second":
+        roll = [_paper(i) for i in range(30)]
+    if case == "dim_scene":
+        roll += [DARK_SCENE] * 3
+    if case == "story_after":
+        roll += [SCENE] * 2
+    assert _detect_roll(monkeypatch, roll, **options) is None
+
+
+def test_incomplete_paper_samples_do_not_prove_an_ending():
+    tail = [SCENE] * 62 + _paper_roll() + [bytes(2304)] * 8
+    assert credits._paper_roll(tail[:-2], 1100.0, 1200.0) is None
+    tail[65] = b""
+    assert credits._paper_roll(tail, 1100.0, 1200.0) is None
+
+
+@pytest.mark.skipif(not transcode.available(), reason="real FFmpeg not installed")
+def test_ffmpeg_finds_first_illustrated_card(tmp_path):
+    clip = tmp_path / "Paper.S01E01.mkv"
+    frames = [SCENE] * 262 + _paper_roll() + [bytes(2304)] * 8
+    args = [
+        "ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "gray", "-video_size", "64x36",
+        "-framerate", "1", "-i", "-", "-c:v", "ffv1", "-threads", "1", str(clip),
+    ]
+    subprocess.run(args, input=b"".join(frames), check=True, timeout=15)  # noqa: S603
+    assert credits.detect(clip, 300.0) == pytest.approx(262.0, abs=1)

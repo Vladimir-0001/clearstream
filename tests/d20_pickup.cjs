@@ -100,6 +100,8 @@ function app({ wide = true, username = 'owner', stored = {} } = {}) {
     loadContinue: () => {}, loadNewEpisodes: () => {}, keepHomeSnapshot: () => {}, refreshSaved: async () => {},
     readyToWatch: () => {}, picksShelf: (label) => Object.assign(new El('section', 'shelf'), { label }), shelf: () => new El('section', 'shelf'),
     discoveryCard: () => new El(), report: () => {}, toast: () => {}, api: async () => ({}),
+    // Day 47: no press is down here, so the hero's fold draws at once (home_press_stable_browser.cjs holds a press).
+    homePress: () => (draw) => draw?.(),
   });
   vm.runInContext('function readStored(key) { try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; } }', ctx);
   vm.runInContext(slice('function fmtClock(', 'function sheetFor('), ctx);
@@ -145,7 +147,9 @@ test('Continue here is one press, and the point comes from the server (a point s
   assert.equal(opts.known.title, 'Dune: Part Two');
   // openPlayer's own ask for the point (unchanged by day 20) is what makes the press land at the right second.
   const player = slice('async function openPlayer(', '// Only unacknowledged checkpoints survive locally');
-  assert.match(player, /\(warm\?\.progress \?\? api\(`\/api\/playback\/\$\{item\.id\}`\)\)/);
+  // Lost place (docs/PHONE-REOPEN.md "Unknown place"): the warm answer, else the server's, through askSavedPoint.
+  assert.match(player, /askSavedPoint\(warm\?\.progress\)/);
+  assert.match(player, /first != null \? first : api\(`\/api\/playback\/\$\{item\.id\}`\)/);
 });
 
 test('only when it\'s true: never this screen\'s own point, a finished film, a next episode, an old point or no screen', () => {

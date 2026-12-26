@@ -122,6 +122,30 @@ class Own:
         while len(self.entries) > OWN_TITLES:
             self.entries.popitem(last=False)
 
+    def dropped_letter(self, query: str, kind: str, keep: Callable[[str], bool] | None = None) -> Entry | None:
+        """One visible spelling among this member's recent results. Never complete a prefix."""
+        prefix, _, last = " ".join(query.casefold().split()).rpartition(" ")
+        if not prefix or len(last) < 3 or not last.isalpha():
+            return None
+        choice = None
+        spelling = ""
+        for entry in self.entries.values():
+            if entry.kind != kind:
+                continue
+            start, _, word = " ".join(entry.title.casefold().split()).rpartition(" ")
+            if start != prefix or len(word) != len(last) + 1 or not word.isalpha() or word.startswith(last):
+                continue
+            gap = next(i for i, char in enumerate(last) if char != word[i])
+            if gap == 0 or word[gap + 1:] != last[gap:]:
+                continue
+            if keep is not None and not keep(entry.id):
+                continue
+            if spelling and word != spelling:
+                return None
+            if choice is None or entry.place < choice.place:
+                choice, spelling = entry, word
+        return choice
+
 
 class TitleIndex:
     """Event loop only, except ``_read``/``_write``/``_seed``, which run in a worker thread on plain data."""

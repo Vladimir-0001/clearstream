@@ -400,7 +400,7 @@
     }
     if (["missing", "downloading", "upcoming"].indexOf(ns.state) < 0) return { next: null, gap: null };
     return { next: null, gap: { season: ns.season, episode: ns.episode, title: ns.title || "", state: ns.state,
-      progress: typeof ns.progress === "number" ? ns.progress : null, fetch: ns.state === "missing" && !!d.title_id,
+      progress: typeof ns.progress === "number" ? ns.progress : null, fetch: ns.state === "missing" && !!d.title_id && !ns.no_vpn, noVpn: ns.no_vpn || "",
       titleId: d.title_id || null, show: d.title || "", skip: skip } };
   }
   // Day 41: the gap's words on the player's Up next and end card.
@@ -412,7 +412,7 @@
       return name + " is still downloading" + pct + ". It plays here once it has finished.";
     }
     if (g.state === "upcoming") return name + " hasn’t aired yet.";
-    return name + " isn’t in your library yet." + (g.fetch ? " Get & play plays it while it downloads." : "");
+    return name + " isn’t in your library yet." + (g.fetch ? " Get & play plays it while it downloads." : g.noVpn ? " " + g.noVpn : "");
   }
   // Day 41 (apps/tv-web/README.md "Day 41: Back shows what was just watched"): `left`, the point the player saved as it
   // closed ({user, id, title_id, series, position, duration, played_at, at, media, display}). The library and
@@ -558,7 +558,7 @@
     };
     const out = { season: target.season, episode: target.episode, state, file: null, instead: null,
       progress: said && typeof said.progress === "number" ? said.progress : null,
-      released: (said && said.released) || (listed && listed.released) || "" };
+      released: (said && said.released) || (listed && listed.released) || "", noVpn: (said && said.no_vpn) || "" };
     if (state === "ready") {
       const id = (said && said.media_id) || (listed && (listed.media_ids || [])[0]);
       out.file = id ? byId(id) || { media: { id, title: (said && said.title) || "", kind: "video" }, season: target.season, episodes: [target.episode] } : null;
@@ -603,8 +603,11 @@
     }
     if (w.state === "upcoming") return name + " hasn’t aired yet" + (w.released ? " (" + String(w.released).slice(0, 10) + ")" : "") + ".";
     if (w.instead) return name + " isn’t in your library yet, so Play starts " + episodeShort(w.instead) + ", the next one you have.";
-    return name + " isn’t in your library yet. " + GET_WAIT; // day 27: the main button is its Get & play
+    return name + " isn’t in your library yet. " + (w.noVpn || GET_WAIT); // day 27: the main button is its Get & play
   }
+  // No VPN was ever set up, so nothing can fetch a title and no Get & play is offered (docs/NEWCOMER-TEST.md, finding 3).
+  // The server says it (`no_vpn`), in these words where it names an episode.
+  const NO_VPN = "Downloads are off until a VPN is set up.";
   const GET_WAIT = "Get & play plays it while it downloads, as soon as its opening is in."; // the web's GET_WAIT, for a TV
   // Day 16 (D15-6, clearstream-nas/docs/PLAY-NOW.md "Day 16: apps"): the season the title page's episodes open on. The
   // one the viewer picked, else the season of the episode the main button is about (`main`: showTarget's, or the next
@@ -706,7 +709,7 @@
   function nextUpNote(e) {
     if (!e) return "";
     const said = String(e.status_words || "").trim();
-    const how = e.state === "missing" ? "Get & play it from its page."
+    const how = e.state === "missing" ? e.no_vpn || "Get & play it from its page."
       : e.state === "downloading" ? "It plays on this TV once it has finished." : "";
     if (!how) return said;
     return said ? said + ". " + how : how;
@@ -735,7 +738,7 @@
     o.api("/api/torrents/" + o.mine + (o.has ? "/keep" : "/cancel"), { method: "POST" }).catch(() => {});
     o.mine = null;
   }
-  // One Get & play press (the web's pressPlay, without its version chooser and slow-copy racing: TV slice 1). `o`: api,
+  // One Get & play press (the web's pressPlay, without its version chooser: TV slice 1). `o`: api,
   // title ({kind, id}), target ({season, episode} for an episode, else null), alive() (false once the viewer went
   // back), say(words). The release lookup's `order=true` answer lists the copies in the web's Play order (`play_order`:
   // the Recommended one first, app/routers/entertainment.py play_order) and says when the first may be taken before
@@ -743,6 +746,8 @@
   // lookup waits for every source, at most the web's 25 s). It adds that copy and says the server's words for it every
   // 1.1 s (the web's PLAY_POLL_MS) until its opening is in; a copy the server calls an error is let go and the next
   // one (by name, of the web's 3 at most) is tried.
+  // December 25 (docs/GET-AND-PLAY.md "December 25: a TV press is raced"): the wait asks as the web's Play wait does
+  // (`plan=true`), so the server races a slow copy (app/race.py) as the phone's: a winner stands in under this hash.
   // Resolves to the file to play (its download still going) or null, after `say` said why (nothing to play) or went back.
   // Day 41 (README "Day 41"): a dropped connection (no status: Wi-Fi's ERR_NETWORK_CHANGED) is asked again quietly
   // after 1 s, the wait's own words kept; only a second drop in a row says api's words ("Can’t reach the Clearstream
@@ -799,7 +804,7 @@
         while (alive()) {
           let d;
           try {
-            d = ((yield* again(() => api("/api/entertainment/availability" + q + "hashes=" + hash))).downloads || []).filter((x) => x.hash === hash)[0];
+            d = ((yield* again(() => api("/api/entertainment/availability" + q + "plan=true&hashes=" + hash))).downloads || []).filter((x) => x.hash === hash)[0];
           } catch (e) { // a busy NAS (a status): asked again (a sign-out ends alive())
             if (!alive()) break; // review (#624): gone back during again's wait: a gone press says nothing
             // Day 41 round 2: a 429's Retry-After is honored and the asks in a row are capped. An unattended Get & play
@@ -830,12 +835,12 @@
       return null;
     });
   }
-  // Day 20, Pick up here (clearstream-nas/docs/EPISODES.md "Day 20: Pick up here"; the owner's pick for TVs, option B):
-  // no banner; when another screen of this account saved the newest point in Continue watching less than
-  // PICKUP_MAX_MS ago and the film isn't finished, that first card says "From your iPhone · 4 min ago" and has the
-  // focus, and OK continues it (the player asks the server for the point, as every Continue card). Only from the
-  // server's `saved_from` (GET /api/playback), never for this TV's own point (`here`), a next episode or a finished
-  // film. `rows`: continueRows' list (newest first), `nowMs` when it was answered. {row, at: when it was saved} or null.
+  // Day 20, Pick up here (clearstream-nas/docs/EPISODES.md "Day 20: Pick up here"; option B, for TVs): no banner;
+  // when another screen of this account saved the newest point in Continue watching less than PICKUP_MAX_MS ago and
+  // the film isn't finished, that first card says "From your iPhone · 4 min ago" and has the focus, and OK continues
+  // it (the player asks the server for the point, as every Continue card). Only from the server's `saved_from` (GET
+  // /api/playback), never for this TV's own point (`here`), a next episode or a finished film. `rows`: continueRows'
+  // list (newest first), `nowMs` when it was answered. {row, at: when it was saved} or null.
   const PICKUP_MAX_MS = 30 * 60000, PICKUP_QUIET_MS = 30000;
   function pickupOf(rows, nowMs) {
     const row = rows && rows[0], from = row && row.saved_from;
@@ -962,6 +967,63 @@
     const secs = parseFloat(retryAfter);
     return 1000 * Math.min(10, Math.max(1, isFinite(secs) ? secs : 2));
   }
+
+  // Bugfinder #70 (apps/tv-web/README.md "Bugfinder #70: the save-ahead paces itself"). The NAS lets one
+  // sign-in make 600 reads a minute (a 60 s sliding window, app/ratelimit.py "read"), and the save-ahead makes two per
+  // fragment (an init and a media part). Unpaced on a fast LAN it filled the bucket, so the same person's subtitles,
+  // Next and library asks were refused too. The pacer keeps the save-ahead's reads in any 60 s under `perMinute` (half
+  // the limit by default); it counts refused reads too, so it never trails the NAS's own count. A refusal rests the
+  // whole of Retry-After and lowers the pace to two thirds of what the window held when it came (`floor` at least),
+  // so it settles under whatever limit this NAS has; refusals during that rest (the player's own fragment, retried) lower
+  // it no further. Five quiet minutes restore it. What the player waits for is never held back by it. Its clock is
+  // monotonic (performance.now, as greedyLoader's): a TV clock stepped back by NTP must not stop the save-ahead for the
+  // size of the step. With an injected or wall clock that steps back, stamps from the "future" are dropped and a rest
+  // is never longer than one refusal can ask for (61 s).
+  const PACE_PER_MINUTE = 300, PACE_FLOOR = 60, PACE_WINDOW_MS = 60000, PACE_RESTORE_MS = 300000, PACE_REST_MAX_MS = 61000;
+  // A refusal's rest in ms: all of Retry-After (the server refuses everything until then), 1..61 s, 2 s without one.
+  function restAfterMs(retryAfter) {
+    const secs = parseFloat(retryAfter);
+    return Math.min(PACE_REST_MAX_MS, 1000 * Math.max(1, isFinite(secs) ? secs : 2));
+  }
+  function createPacer(o) {
+    o = o || {};
+    const mono = typeof performance !== "undefined" && typeof performance.now === "function";
+    const now = o.now || (mono ? () => performance.now() : Date.now);
+    const top = o.perMinute || PACE_PER_MINUTE, floor = o.floor || PACE_FLOOR;
+    const reads = [];
+    let pace = top, restUntil = 0, refusedAt = -Infinity;
+    function prune(t) {
+      while (reads.length && reads[reads.length - 1] > t) reads.pop(); // the clock stepped back
+      while (reads.length && reads[0] <= t - PACE_WINDOW_MS) reads.shift();
+      if (restUntil > t + PACE_REST_MAX_MS) restUntil = t + PACE_REST_MAX_MS;
+      if (refusedAt > t) refusedAt = t;
+    }
+    return {
+      note() { const t = now(); prune(t); reads.push(t); },
+      // How long the save-ahead rests before its next `need` reads (0: go now).
+      restMs(need) {
+        const t = now();
+        need = need || 2;
+        prune(t);
+        if (t < restUntil) return restUntil - t;
+        if (pace < top && t - refusedAt >= PACE_RESTORE_MS) pace = top;
+        const over = reads.length + need - pace;
+        return over > 0 ? Math.max(1, reads[Math.min(over, reads.length) - 1] + PACE_WINDOW_MS - t) : 0;
+      },
+      refused(ms) {
+        const t = now();
+        prune(t);
+        // One lockout lowers the pace once: a refusal while already resting (the player's fragment, asked again every
+        // ≤10 s) only extends the rest.
+        if (t >= restUntil) pace = Math.max(floor, Math.min(Math.round(pace * 2 / 3), Math.round(reads.length * 2 / 3)));
+        restUntil = Math.max(restUntil, t + ms);
+        refusedAt = t;
+      },
+      get pace() { return pace; },
+    };
+  }
+  // One per TV: every feed (an episode and the next one's head start) shares the same sign-in's bucket.
+  const sharedPacer = createPacer();
 
   // ---------- greedy cache: plan and naming ----------
   function resolveUrl(rel, base) {
@@ -1412,11 +1474,12 @@
   function createFeed(o) {
     const segments = o.segments || parseVodPlaylist(o.text, o.playlist);
     const store = o.store || null, name = o.name, fetcher = o.fetcher, wait = o.wait || delay;
+    const pacer = o.pacer || sharedPacer;
     const onChange = o.onChange || (() => {}), onDead = o.onDead || (() => {});
     const budget = o.budget || (() => Infinity);
     const have = new Set(), hot = new Map(), waiters = new Map();
     const memCap = o.memoryCap || (store ? 48 : 192) * MB;
-    const stats = { fetched: 0, fetchedBytes: 0, storedBytes: 0, fromStore: 0, fromMemory: 0, aborted: 0 };
+    const stats = { fetched: 0, fetchedBytes: 0, storedBytes: 0, fromStore: 0, fromMemory: 0, aborted: 0, refused: 0 };
     let full = !store, destroyed = false, dead = false, playhead = 0, pumping = false, hotBytes = 0,
       current = -1, signal = null, wake = null, held = false;
 
@@ -1482,12 +1545,13 @@
       });
       waiters.delete(i);
     }
-    function download(url, sig) {
+    function download(url, sig, i) {
       return task(function* () {
         for (let attempt = 0; ; attempt++) {
           if (destroyed || sig.aborted) throw FeedError("aborted");
           let res = null;
           try {
+            pacer.note();
             res = yield fetcher(url, sig);
           } catch (e) {
             if (destroyed || sig.aborted) throw FeedError("aborted");
@@ -1504,6 +1568,14 @@
           if (res.status === 503 || res.status === 502 || res.status === 504) {
             const after = parseFloat(res.retryAfter);
             yield wait(isFinite(after) ? Math.min(10, after) * 1000 : 1000); // still preparing
+            continue;
+          }
+          if (res.status === 429) {
+            // #70: refused by the read limit. The save-ahead rests all of Retry-After (in pump, where a press wakes
+            // it); a fragment the player waits for is asked again after Retry-After capped at 10 s, never failed.
+            pacer.refused(restAfterMs(res.retryAfter));
+            if (!waiters.has(i)) throw FeedError("refused", 429);
+            yield wait(limitWaitMs(res.retryAfter));
             continue;
           }
           throw FeedError("Fragment failed (" + res.status + ")", res.status);
@@ -1537,11 +1609,18 @@
             wake = null;
             continue;
           }
+          // #70: the save-ahead keeps under the read limit; what the player waits for goes at once.
+          const rest = waiters.has(i) ? 0 : pacer.restMs(2);
+          if (rest > 0) {
+            yield Promise.race([wait(rest), new Promise((resolve) => { wake = resolve; })]);
+            wake = null;
+            continue;
+          }
           current = i;
           const sig = signal = { aborted: false, onabort: null };
           try {
-            const init = yield download(segments[i].init, sig);
-            const media = yield download(segments[i].media, sig);
+            const init = yield download(segments[i].init, sig, i);
+            const media = yield download(segments[i].media, sig, i);
             stats.fetched += 1;
             stats.fetchedBytes += init.byteLength + media.byteLength;
             remember(i, init, media);
@@ -1566,6 +1645,8 @@
               settle(i, null, ex);
               Array.from(waiters.keys()).forEach((w) => settle(w, null, ex));
               onDead(ex);
+            } else if (ex.status === 429 && ex.message === "refused") {
+              stats.refused += 1; // #70: not a hole; asked again after the rest
             } else if (ex.message !== "aborted") {
               settle(i, null, ex); // the player's loader reports it; the pump moves on
               if (!waiters.size) playhead = Math.max(playhead, i + 1);
@@ -1806,10 +1887,12 @@
   // Round 3 (the desk's MAJOR): a track kept for this file ({ id, language, forced }) comes back by its id, else by its
   // language and kind, never by its language alone ("English Full" is not "English Signs & Songs"); a language alone
   // (a show's pick) takes the full track before a forced one, as the web player does.
+  // Bug #26: an action ("Get English subtitles", id "find") is never chosen by itself, only pressed.
+  const pickable = list => textSubtitles(list).filter(t => !t.action);
   function rememberedSubtitle(list, wanted) {
     try { wanted = JSON.parse(wanted); } catch (e) { /* a server object or legacy language */ }
     if (!wanted || wanted === "off") return null;
-    const first = fn => textSubtitles(list).find(fn) || null;
+    const first = fn => pickable(list).find(fn) || null;
     if (typeof wanted === "object") return first((t) => t.id === wanted.id) || first((t) => (t.language === wanted.language || t.id === wanted.language) && !t.forced === !wanted.forced);
     return first((t) => t.id === wanted) || first((t) => t.language === wanted && !t.forced) || first((t) => t.language === wanted);
   }
@@ -1817,7 +1900,7 @@
   // language (a forced track), "other" under another language, "any" under both.
   function autoSubtitle(list, audio, mine) {
     const a = languageTag(audio), m = languageTag(mine), want = a && m && a !== m ? "other" : "same";
-    return textSubtitles(list).find(t => t.auto === "any" || t.auto === want) || null;
+    return pickable(list).find(t => t.auto === "any" || t.auto === want) || null;
   }
   function cueAt(cues, t, clock) {
     const out = [];
@@ -2210,6 +2293,7 @@
     WHO_IDLE_MS, whoIdle, whoStillHere, whoTiles, faceOf, // day 20: Who's watching? (day 30: faceOf)
     personName, qrCode, // day 21
     SeekAccumulator, limitWaitMs, parseVodPlaylist, greedyName, segmentAt,
+    createPacer, restAfterMs, // #70
     chooseBudget, memoryBudget, MemoryStore, IdbStore,
     createFeed, greedyLoader, firstReloadOnce, xhrFetch, parseVtt, cueAt,
     textSubtitles, rememberedSubtitle, autoSubtitle,
@@ -2219,7 +2303,7 @@
     slowLink, mbps, nextSaid, SLOW_FRAGS, ARRIVING_MS,
     steadyRate, slowSpeeds, filmRate, slowNeed, takenWords, lowForGood, lowHoldMs, // day 12
     lowHelps, LOW_MOST_BPS, LOW_NO_HELP_WORDS, // day 13
-    GET_WAIT, GET_MISS_MAX, getPlayWords, noCopyWords, letGo, getPlayRun, // day 27: Get & play
+    GET_WAIT, NO_VPN, GET_MISS_MAX, getPlayWords, noCopyWords, letGo, getPlayRun, // day 27: Get & play
     planeWanted, nativePlane, // day 38: the Android player under the page
     trickplayUsable, trickplayTile, TrickplaySheets, // day 40: scrub thumbnails
   };

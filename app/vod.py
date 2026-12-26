@@ -97,7 +97,28 @@ _FILE = re.compile(r"^(init|seg)(\d{5})\.(mp4|m4s)$")
 # (``index_ahead``, run by app/warmup.py while nobody watches) builds and stores every library film's index.
 PLAY_INDEX_SECONDS = 3.0
 AHEAD_INDEX_SECONDS = 300.0
+# #91 (2026-12-24): a film whose background read ran out of all AHEAD_INDEX_SECONDS (an MKV without a keyframe list read
+# by ffprobe) rests before the next try instead of costing a 100% core every pass for ever. Short at first, so a slow
+# disk does not brand a good film; after the last step it still gets a rare retry. A changed file (size, mtime) starts
+# clean. Play only reads the rest: a resting film converts at once instead of waiting PLAY_INDEX_SECONDS for nothing.
+INDEX_REST_SECONDS = (6 * 3600.0, 24 * 3600.0, 72 * 3600.0)
+INDEX_REST_MAX = 7 * 86400.0
+VOD_INDEX_REST_ENTRIES = 1000
 _NO_COPY = ((), ())  # stored for a film whose keyframes cannot be copied as native fragments
+
+
+class _Indexed(tuple):
+    """A copied film's index ``(boundaries, seeks)``, which it still equals and unpacks as, plus ``lead``: when its
+    first video keyframe is shown (0 to 0.1 s; ``boundaries[0]`` stays 0.0, the playlist's start). December 24
+    (docs/STREAMING.md "December 24: the first keyframe"): a run from the film's start places its pieces from there.
+    ``lead`` is None only for an index stored before December 24, until ``_index`` reads it."""
+    lead: float | None
+
+    def __new__(cls, boundaries, seeks, lead: float | None = 0.0):
+        self = super().__new__(cls, (tuple(boundaries), tuple(seeks)))
+        self.lead = lead
+        return self
+
 _db: Any = None
 # Someone pressing Play outranks other viewers' greedy download-ahead (docs/GREEDY-CACHE.md, "Start
 # priority"): it holds while a Play request prepares its session, and until the new session has served
@@ -118,7 +139,7 @@ VOD_INDEX_STORE_ENTRIES = 10_000
 _FFPROBE_INTERVAL_CHUNK = 1000  # <= ~20 KiB per -read_intervals arg, safely below Linux MAX_ARG_STRLEN (128 KiB)
 _FAST_INDEX_MAX_MOOV = 64 * 1024 * 1024
 _FAST_INDEX_MAX_CUES = 32 * 1024 * 1024
-_indexes: OrderedDict[tuple, tuple[tuple[float, ...], tuple[float, ...]]] = OrderedDict()
+_indexes: OrderedDict[tuple, tuple[tuple[float, ...], tuple[float, ...]]] = OrderedDict()  # _Indexed or _NO_COPY
 _sessions: dict[str, VodSession] = {}
 _cache: OrderedDict[tuple[str, int], tuple[bytes, bytes]] = OrderedDict()
 _cache_size = 0
@@ -223,6 +244,9 @@ class VodSession:
     # Fragment index -> run.token that produced its cached entry, so distant cached fragments survive seeks while
     # sequential playback on a new run never splices onto a stale fragment from an earlier encoder.
     cached_runs: dict[int, int] = field(default_factory=dict, repr=False)
+    # December 24: when the copied film's first video keyframe is shown (``_Indexed.lead``); a run from fragment 0
+    # begins there, not at boundaries[0] = 0.0. 0.0 for a conversion.
+    lead: float = 0.0
 
     @property
     def playlist(self) -> str:
@@ -834,8 +858,8 @@ def _mkv_keyframes(fh: BinaryIO, file_size: int) -> list[float] | None:
     return keyframes or None
 
 
-def _keyframes_to_index(keyframes: list[float], duration: float) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
-    """Turn sorted video keyframe presentation times into guarded ``(boundaries, seeks)``."""
+def _keyframes_to_index(keyframes: list[float], duration: float) -> _Indexed | None:
+    """Turn sorted video keyframe presentation times into guarded ``(boundaries, seeks)`` and the first one's time."""
     if not keyframes:
         return None
     cleaned: list[float] = []
@@ -850,7 +874,7 @@ def _keyframes_to_index(keyframes: list[float], duration: float) -> tuple[tuple[
     requests = [float(t + 1) for t in range(SEGMENT_SECONDS, math.ceil(duration), SEGMENT_SECONDS)
                 if t + 3 < duration]
     if not requests:
-        return (0.0, duration), (0.0,)
+        return _Indexed((0.0, duration), (0.0,), cleaned[0])
     if duration > SEGMENT_SECONDS * 3 and len(cleaned) < 2:
         return None
 
@@ -879,10 +903,10 @@ def _keyframes_to_index(keyframes: list[float], duration: float) -> tuple[tuple[
         return None
     if any(boundaries[i + 1] <= value for i, value in enumerate(seeks)):
         return None
-    return tuple(boundaries), tuple(seeks)
+    return _Indexed(boundaries, seeks, cleaned[0])
 
 
-def _fast_copy_index(path: Path, duration: float) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+def _fast_copy_index(path: Path, duration: float) -> _Indexed | None:
     """Fast (<20 ms) Python keyframe index from MP4 ``moov/stss`` or MKV ``Cues``; None to fall back to ffprobe."""
     try:
         file_size = path.stat().st_size
@@ -901,8 +925,37 @@ def _fast_copy_index(path: Path, duration: float) -> tuple[tuple[float, ...], tu
     return _keyframes_to_index(keyframes, duration)
 
 
+def _probe_lead(path: Path, timeout: float, prefix: tuple[str, ...] = ()) -> float:
+    """ffprobe's display time of the film's first video packet (its first keyframe) when 0 to 0.1 s, else 0.0 (the
+    index's own clock, as before December 24). Raises ``subprocess.TimeoutExpired`` only: a slow disk is no verdict."""
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired("ffprobe", timeout)
+    try:
+        out = subprocess.run(  # noqa: S603 - fixed argv, already confined media path
+            [*prefix, shutil.which("ffprobe") or "ffprobe", "-v", "error", *transcode.input_protocols(path),
+             "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_packets",
+             "-show_entries", "packet=pts_time,flags", "-of", "json", str(path)], capture_output=True,
+            timeout=timeout, check=True)
+        packet = json.loads(out.stdout)["packets"][0]
+        value = float(packet["pts_time"])
+    except subprocess.TimeoutExpired:
+        raise
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError, IndexError):
+        return 0.0
+    return value if "K" in packet.get("flags", "") and 0.0 < value <= 0.1 else 0.0
+
+
+def _film_lead(path: Path, duration: float, timeout: float, prefix: tuple[str, ...] = ()) -> float:
+    """The first video keyframe's time for an index stored before December 24: from the container's own keyframe list
+    when it has one (<20 ms), else one ffprobe packet."""
+    fast = _fast_copy_index(path, duration)
+    if fast is not None:
+        return fast.lead or 0.0
+    return _probe_lead(path, timeout, prefix)
+
+
 def _copy_index(path: Path, duration: float, budget: float = PLAY_INDEX_SECONDS,
-                prefix: tuple[str, ...] = ()) -> tuple[tuple[float, ...], tuple[float, ...]]:
+                prefix: tuple[str, ...] = ()) -> _Indexed:
     """Resolve copied GOP boundaries without scanning/decoding the whole movie.
 
     Fast path: parse MP4/M4V/MOV ``moov`` (``stss``/``stts``/``ctts``/``elst``) or Matroska/MKV ``Cues`` directly in
@@ -911,11 +964,11 @@ def _copy_index(path: Path, duration: float, budget: float = PLAY_INDEX_SECONDS,
     """
     requests = [float(t + 1) for t in range(SEGMENT_SECONDS, math.ceil(duration), SEGMENT_SECONDS)
                 if t + 3 < duration]
-    if not requests:
-        return (0.0, duration), (0.0,)
     fast = _fast_copy_index(path, duration)
     if fast is not None:
         return fast
+    if not requests:
+        return _Indexed((0.0, duration), (0.0,))
     deadline = time.monotonic() + budget
 
     def read(points):
@@ -973,7 +1026,11 @@ def _copy_index(path: Path, duration: float, budget: float = PLAY_INDEX_SECONDS,
         raise ValueError("GOPs too long for bounded native fragments")
     if any(boundaries[i + 1] <= value for i, value in enumerate(seeks)):
         raise ValueError("Invalid copied-fragment endpoint")
-    return tuple(boundaries), tuple(seeks)
+    try:
+        lead = _probe_lead(path, deadline - time.monotonic(), prefix)
+    except subprocess.TimeoutExpired:
+        lead = None  # the index is good; the first keyframe's time is read again on a later Play or by warmup
+    return _Indexed(boundaries, seeks, lead)
 
 
 def use_db(db: Any) -> None:
@@ -1000,18 +1057,61 @@ def _load_index(key: tuple) -> tuple[tuple[float, ...], tuple[float, ...]] | Non
         row = conn.execute("SELECT plan FROM probe_cache WHERE cache_key=?", (_index_key(key),)).fetchone()
         if row is not None:
             stored = json.loads(row["plan"])
-            return tuple(map(float, stored["boundaries"])), tuple(map(float, stored["seeks"]))
+            boundaries, seeks = tuple(map(float, stored["boundaries"])), tuple(map(float, stored["seeks"]))
+            if not boundaries:
+                return _NO_COPY
+            lead = stored.get("lead")  # absent: stored before December 24, ``_index`` reads it once
+            return _Indexed(boundaries, seeks, None if lead is None else float(lead))
     return None
+
+
+def _index_plan(indexed: tuple[tuple[float, ...], tuple[float, ...]]) -> dict[str, Any]:
+    plan: dict[str, Any] = {"boundaries": indexed[0], "seeks": indexed[1]}
+    lead = getattr(indexed, "lead", 0.0)
+    if lead is not None:  # unknown (slow disk): no key, so ``_index``/warmup read it again later
+        plan["lead"] = lead
+    return plan
 
 
 def _store_index(key: tuple, indexed: tuple[tuple[float, ...], tuple[float, ...]]) -> None:
     if _db is not None:  # a cache: never fail playback over it
         with contextlib.suppress(Exception), _db.connect() as conn:
             conn.execute("INSERT OR REPLACE INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
-                         (_index_key(key), json.dumps({"boundaries": indexed[0], "seeks": indexed[1]}), time.time()))
+                         (_index_key(key), json.dumps(_index_plan(indexed)), time.time()))
             conn.execute("DELETE FROM probe_cache WHERE cache_key LIKE '[\"vod-index\",%' AND cache_key NOT IN "
                          "(SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"vod-index\",%' "
                          "ORDER BY created_at DESC LIMIT ?)", (VOD_INDEX_STORE_ENTRIES,))
+
+
+def _rest_key(key: tuple) -> str:
+    return json.dumps(["vod-index-rest", *key])  # not matched by the vod-index prune's '["vod-index",%'
+
+
+def _resting(key: tuple) -> dict[str, float] | None:
+    """The film's stored rest (``tries``, ``until``) after background reads that ran out of time, or None."""
+    if _db is None:
+        return None
+    with contextlib.suppress(Exception), _db.connect() as conn:
+        row = conn.execute("SELECT plan FROM probe_cache WHERE cache_key=?", (_rest_key(key),)).fetchone()
+        if row is not None:
+            stored = json.loads(row["plan"])
+            return {"tries": int(stored["tries"]), "until": float(stored["until"])}
+    return None
+
+
+def _rest(key: tuple, before: dict[str, float] | None) -> None:
+    """One more background read ran out of its whole budget: rest the film for the next step (cache, never fails)."""
+    if _db is None:
+        return
+    tries = (before["tries"] if before else 0) + 1
+    now = time.time()
+    wait = INDEX_REST_SECONDS[tries - 1] if tries <= len(INDEX_REST_SECONDS) else INDEX_REST_MAX
+    with contextlib.suppress(Exception), _db.connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
+                     (_rest_key(key), json.dumps({"tries": tries, "until": now + wait, "at": now}), now))
+        conn.execute("DELETE FROM probe_cache WHERE cache_key LIKE '[\"vod-index-rest\",%' AND cache_key NOT IN "
+                     "(SELECT cache_key FROM probe_cache WHERE cache_key LIKE '[\"vod-index-rest\",%' "
+                     "ORDER BY created_at DESC LIMIT ?)", (VOD_INDEX_REST_ENTRIES,))
 
 
 async def _index(path: Path, duration: float, stamp: tuple[int, float] | None, budget: float,
@@ -1023,6 +1123,8 @@ async def _index(path: Path, duration: float, stamp: tuple[int, float] | None, b
     key = (str(path), int(stamp[0]), float(stamp[1]), duration)
     indexed = _indexes.get(key) or await asyncio.to_thread(_load_index, key)
     if indexed is None:
+        if budget < AHEAD_INDEX_SECONDS and await asyncio.to_thread(_resting, key) is not None:
+            return None  # #91: the background pass ran out of 300 s on this film; 3 s at Play cannot do better
         try:
             async with _index_slots:
                 indexed = await asyncio.to_thread(_copy_index, path, duration, budget, prefix)
@@ -1032,6 +1134,18 @@ async def _index(path: Path, duration: float, stamp: tuple[int, float] | None, b
             log.warning("Ambiguous native VOD copy index; using exact interval encoding")
             indexed = _NO_COPY
         await asyncio.to_thread(_store_index, key, indexed)
+    elif getattr(indexed, "lead", 0.0) is None:
+        # December 24: stored before the first keyframe's time was. Read just that (the container's keyframe list, else
+        # one ffprobe packet) and store it; a slow disk plays this session on the old clock and leaves it for later.
+        try:
+            async with _index_slots:
+                indexed = _Indexed(*indexed, await asyncio.to_thread(_film_lead, path, duration, budget, prefix))
+            await asyncio.to_thread(_store_index, key, indexed)
+        except subprocess.TimeoutExpired:
+            return _Indexed(*indexed, 0.0)
+        except Exception:  # noqa: BLE001 - never fail Play over the first keyframe's time: old clock, store nothing
+            log.warning("First keyframe time unreadable; playing this session from 0.0", exc_info=True)
+            return _Indexed(*indexed, 0.0)
     _keep(key, indexed)
     return indexed
 
@@ -1047,10 +1161,17 @@ async def index_ahead(path: Path, info: dict[str, Any], stamp: tuple[int, float]
     if not info.get("copy_video") or duration is None or duration > MAX_DURATION:
         return False
     key = (str(path), int(stamp[0]), float(stamp[1]), duration)
-    if key in _indexes or await asyncio.to_thread(_load_index, key) is not None:
-        return False
+    stored = _indexes.get(key) or await asyncio.to_thread(_load_index, key)
+    if stored is not None and getattr(stored, "lead", 0.0) is not None:
+        return False  # December 24: an index stored without its first keyframe's time is read again (``_index``)
+    rest = await asyncio.to_thread(_resting, key)
+    if rest is not None and rest["until"] > time.time():
+        return False  # #91: resting after a read that ran out of time; no ffprobe until the rest is over
     async with _ahead_index_slots:
-        return await _index(path, duration, stamp, AHEAD_INDEX_SECONDS, prefix) is not None
+        indexed = await _index(path, duration, stamp, AHEAD_INDEX_SECONDS, prefix)
+    if indexed is None:  # only a timeout of the whole AHEAD_INDEX_SECONDS returns None here
+        await asyncio.to_thread(_rest, key, rest)
+    return indexed is not None
 
 
 async def keyframe_before(path: Path, stamp: tuple[int, float], duration: float | None,
@@ -1217,8 +1338,10 @@ async def _start(path: Path, info: dict[str, Any], start_at: float, audio: int, 
         if not indexed or indexed == _NO_COPY:
             indexed = None
             info = info | {"copy_video": False}
+    lead = 0.0
     if indexed is not None:
         boundaries, seeks = indexed
+        lead = getattr(indexed, "lead", 0.0) or 0.0
     else:
         boundaries = (*map(float, range(0, math.ceil(duration), SEGMENT_SECONDS)), duration)
         seeks = boundaries[:-1]
@@ -1234,7 +1357,7 @@ async def _start(path: Path, info: dict[str, Any], start_at: float, audio: int, 
                          max(0.0, min(start_at, duration - 0.1)), seeks, owner=owner, client_id=client_id,
                          account=account, media_id=media_id, size=int(stamp[0]) if stamp else 0,
                          all_audio=transcode.every_audio(info, all_audio),
-                         exact_start=exact_start)  # after a missing index made it convert
+                         exact_start=exact_start, lead=lead)  # after a missing index made it convert
     stepped: VodSession | None = None
     ghost_sessions = [_sessions[gid] for gid in vod_ghosts if gid in _sessions]
     if transcode.optional_low(info):
@@ -2051,6 +2174,11 @@ def _scan_locked(session: VodSession, run: _Run) -> None:
                 run.high = max(run.high, int(item.name[3:8]))
         return
     known = {path for _, path in run.gops}
+    # docs/STREAMING.md "December 24: the first keyframe": a run from fragment 0 begins at the film's first
+    # keyframe, which may be shown up to 0.1 s after boundaries[0] = 0.0. Placed from 0.0, a film starting at 0.021 s
+    # had every piece 21 ms early: past the 20 ms tolerance, so each fragment took the next one's first GOP and the
+    # iPhone showed words and picture 2 s apart.
+    origin = session.lead if run.start == 0 else boundaries[run.start]
     listed: dict[str, tuple[float, float]] | None = None
     for item in sorted(run.directory.glob("gop*.m4s")):
         if item in known:
@@ -2070,14 +2198,14 @@ def _scan_locked(session: VodSession, run: _Run) -> None:
         if run.base is None or offset is None:
             decode, shown = _first_times_file(run.init, item)
             if run.base is None:  # the run begins at its indexed keyframe
-                run.base = boundaries[run.start] - decode
-                run.shift = boundaries[run.start] - shown
+                run.base = origin - decode
+                run.shift = origin - shown
         # Pieces are placed by keyframe display time, as the index is. Decode time put the piece of media 78401's
         # keyframe at 1043.000 s 0.209 s early, beyond the 20 ms tolerance: it joined the fragment before (7.9 MB,
         # 16.8 s instead of 10.4 s) and its own fragment had nothing, a silent 422 the iPhone played over.
-        run.gops.append((boundaries[run.start] + offset if offset is not None else shown + run.shift, item))
+        run.gops.append((origin + offset if offset is not None else shown + run.shift, item))
         if span:
-            run.reach = max(run.reach, boundaries[run.start] + span[1])
+            run.reach = max(run.reach, origin + span[1])
     done = transcode.ended_well(run.proc, run.directory)
     # Day 26 (docs/STREAMING.md "Day 26: the first fragment and the 503s"): a fragment is complete once ffmpeg lists the
     # piece that ends at its boundary, not once the piece after it is written too: that waited one more source GOP
@@ -2346,8 +2474,8 @@ async def file(session: VodSession, name: str, ahead: bool = False, probe: bool 
         except asyncio.CancelledError:
             # Day 9: the session ended under this request (a DELETE, a park, a replacement: ``_end`` cancels its
             # pending fragments). That is the session's 404. Raised on as a cancellation, the request answered nothing
-            # and the log said 500 with a traceback ("No response returned"; the owner's iPhone, 2026-11-21, when its
-            # player stopped a session while asking for init00001). The request's own cancellation goes on.
+            # and the log said 500 with a traceback ("No response returned"; an iPhone, 2026-11-21, when its player
+            # stopped a session while asking for init00001). The request's own cancellation goes on.
             if task.cancelled() and session.closed and not _cancelling():
                 raise transcode.HlsSessionNotFound(name) from None
             raise

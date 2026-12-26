@@ -1,9 +1,9 @@
-// Day 17, owner P0 (docs/FRONTEND-PERFORMANCE.md "Day 17: the iPhone app's return"): the owner's recording showed the
-// iPhone Home Screen app, a few seconds after leaving it, start again from nothing: 2 s of black, a grey skeleton, then
+// Day 17, owner P0 (docs/FRONTEND-PERFORMANCE.md "Day 17: the iPhone app's return"): a recording showed the iPhone
+// Home Screen app, a few seconds after leaving it, start again from nothing: 2 s of black, a grey skeleton, then
 // Home. These run the app-shell service worker (app/static/sw.js) and app.js's relaunch code (paintSnapshot,
 // settleSnapshot, keepHomeSnapshot, keepLastScreen, restoreLastScreen, registerShellWorker, and the real Continue
-// watching code) on small fakes. The server side (/sw.js, the manifest, startup images): tests/test_d17_shell_worker.py.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d17_relaunch.cjs
+// watching code) on small fakes. The server side (/sw.js, the manifest, startup images):
+// tests/test_d17_shell_worker.py. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d17_relaunch.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -335,7 +335,7 @@ class Store {
 }
 const NOW = Date.parse('2026-11-24T07:42:00Z');
 const media = (id, name) => ({ id, title: name, kind: 'video', mime: 'video/mp4', size: 1, mtime: 1, rel_path: name, has_poster: false, browser_playable: true });
-// "9 Larchmere Road", as the owner's Home showed it (7 min left), and the same point saved on the laptop since.
+// A film with 7 min left, as Home showed it, and the same point saved on the laptop since.
 const larchmere = (position) => ({ media: media(7, '9 Larchmere Road.mp4'), position, duration: 6240, played_at: 900,
   display: { title: '9 Larchmere Road', subtitle: '2016', kind: 'movie', title_id: 'tt8100011' } });
 const snapshot = (over = {}) => ({ v: 1, user: 'owner', at: NOW - 60000, hero: { id: 'tt8100018', kind: 'movie', title: 'Hollow Part Two' },
@@ -479,7 +479,7 @@ test('another account, a signed-out start or no answer never sees the remembered
   }
   // The boot code (startApp, run below) settles it on every answer, and a sign-out (showAuth, also a 401) forgets it.
   assert.match(source, /\n\/\/ The session check \(startApp, with the iPhone app's return above\)\.\nstartApp\(\);\n/);
-  assert.match(slice('function showAuth(', 'function authMessage'), /^function showAuth\(setup = false\) \{\n\s+clearResponses\(\);\n\s+forgetHomeSnapshot\(\);/);
+  assert.match(slice('function showAuth(', 'function authMessage'), /^function showAuth\(setup = false, name = null\) \{\n\s+clearResponses\(\);\n\s+forgetHomeSnapshot\(\);/);
   const a = app({ stored: { 'clearstream.home-snapshot': snapshot(), 'clearstream.last-screen': { user: 'owner', at: NOW, hash: '#/movies', y: 0 } } });
   a.ctx.forgetHomeSnapshot();
   assert.deepEqual([a.local.getItem('clearstream.home-snapshot'), a.local.getItem('clearstream.last-screen')], [null, null]);
@@ -500,7 +500,9 @@ test('hand-off: a point saved on the laptop meanwhile wins over the snapshot, on
   assert.ok(!('position' in a.calls.player[0].item));
   const player = slice('async function openPlayer(', '// Only unacknowledged checkpoints survive locally');
   assert.match(player, /: takeWarmStart\(item\.id\);/, 'only the title page\'s own fresh asks (warmPlayback) stand in for it');
-  assert.match(player, /\(warm\?\.progress \?\? api\(`\/api\/playback\/\$\{item\.id\}`\)\)/);
+  // Lost place (docs/PHONE-REOPEN.md "Unknown place"): the warm answer, else the server's, through askSavedPoint.
+  assert.match(player, /askSavedPoint\(warm\?\.progress\)/);
+  assert.match(player, /first != null \? first : api\(`\/api\/playback\/\$\{item\.id\}`\)/);
   // The server answers Home's read: its point replaces the remembered one, the row is current, and it is remembered.
   Object.assign(a.ctx.state, { username: 'owner', csrf: 't' });
   a.ctx.answers['/api/playback'] = [larchmere(6120)];

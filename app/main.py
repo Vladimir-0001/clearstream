@@ -27,6 +27,7 @@ from app import (
     caretaker,
     demo,
     diskguard,
+    episodeindex,
     ffjail,
     follow,
     freefilms,
@@ -35,12 +36,14 @@ from app import (
     greedy,
     health,
     healthnotes,
+    intro,
     ratings,
     readyahead,
     saves,
     smartget,
     sourcehealth,
     subfinder,
+    subsync,
     subtitle_recheck,
     transcode,
     trickplay,
@@ -72,11 +75,25 @@ from app.qbit import ACCOUNT as QBIT_ACCOUNT
 from app.qbit import QbitAuthError, QbitClient, QbitRequestError, QbitUnavailable
 from app.ratelimit import RateLimiter
 from app.routers import access as access_routes
-from app.routers import admin, auth, entertainment, firstrun, free, library, media, playback, search, system, torrents
+from app.routers import (
+    admin,
+    auth,
+    drives,
+    entertainment,
+    firstrun,
+    free,
+    library,
+    media,
+    playback,
+    search,
+    system,
+    torrents,
+)
 from app.routers import caretaker as caretaker_routes
 from app.routers import follow as follow_routes
 from app.routers import health as health_routes
 from app.routers import hosthealth as hosthealth_routes
+from app.routers import intro as intro_routes
 from app.routers import readyahead as readyahead_routes
 from app.routers import screens as screens_routes
 from app.routers import smartget as smartget_routes
@@ -232,6 +249,7 @@ _API_ROUTERS = (
     admin.router,
     access_routes.router,
     firstrun.router,
+    drives.router,
     entertainment.router,
     playback.router,
     search.router,
@@ -243,6 +261,7 @@ _API_ROUTERS = (
     caretaker_routes.router,
     hosthealth_routes.router,  # day 30: Settings → Health
     media.router,
+    intro_routes.router,
     library.router,
     free.router,  # day 32: free films (404 unless CLEARSTREAM_FREE_FILMS)
     screens_routes.router,  # Static Play on: hand playback between a member's open screens (docs/SCREENS-API.md)
@@ -323,14 +342,26 @@ def create_app(
         await asyncio.to_thread(grab.apply_off, app_state)
         if settings.free_films:  # day 32: half files of a fetch a stop interrupted (docs/FREE-FILMS.md)
             await asyncio.to_thread(freefilms.sweep, settings)
-        monitor = subtitle_recheck.attach(health.service(app_state))
+        subsync.ONSET = settings.subtitle_onset_fit  # day 41 off switch (docs/PLAY-NOW.md)
+        monitor = subtitle_recheck.attach(
+            health.service(app_state), warm=settings.warmup_enabled and settings.qbit_automation)
         tasks: list[asyncio.Task[None]] = []
+        monitor.intros = None
+        if start_background and settings.skip_intro and monitor.captions:
+            monitor.intros = intro.Service(app_state)
+            tasks.append(asyncio.create_task(monitor.intros.run()))
+        if start_background and settings.episode_search and not settings.demo:
+            # Cold search (docs/COLD-SEARCH.md): reads its file, then builds in the background; never awaited here. Not
+            # on the demo: its seed answers Cinemeta, ~1,200 misses a build.
+            tasks.append(episodeindex.start(app_state))
         if start_background or warm_catalog:
             # Browse's first page of films and shows, after startup (docs/CATALOG.md "Round 5"): never awaited here.
             tasks.append(asyncio.create_task(app_state.entertainment.warm()))
         if start_background:
             tasks.append(asyncio.create_task(grab.probe_local(app_state)))  # day 32: a local index that isn't there
             tasks.append(asyncio.create_task(grab.read_at_start(app_state)))  # #407: marks vpn_seen early
+            if settings.films_drive:  # chosen on the set-up page, after qBittorrent's settings were first written
+                tasks.append(asyncio.create_task(drives.save_on_the_drive(app_state)))
             tasks.append(
                 asyncio.create_task(
                     app_state.indexer.run_forever(settings.index_interval_seconds, settings.index_on_startup)
@@ -412,6 +443,8 @@ def create_app(
     # oversized body is refused before any route reads it.
     # Day 41 round 5: innermost, so it sees each answer as the route made it (``AccountGuard``)
     app.add_middleware(AccountGuard)
+    if settings.skip_intro:
+        app.add_middleware(intro.YieldOnSeek)
     app.add_middleware(AppGZipMiddleware, minimum_size=1000)
     app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(RateLimitMiddleware)

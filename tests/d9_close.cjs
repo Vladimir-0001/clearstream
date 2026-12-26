@@ -1,7 +1,6 @@
 'use strict';
-// Day 9, graceful-close team (docs/IOS-PLAYBACK.md "Day 9: closing without saying goodbye"). The owner: "most errors
-// come from a no graceful close". The real openPlayer in the player harness (tests/player_harness.js).
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d9_close.cjs
+// Day 9, graceful-close team (docs/IOS-PLAYBACK.md "Day 9: closing without saying goodbye"). The real openPlayer in
+// the player harness (tests/player_harness.js). Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d9_close.cjs
 // G1  leaving the page with the film paused parks its native-VOD session at once: POST …/park, keepalive, once a leave
 // G2  iOS pauses a hidden page's video itself (after visibilitychange): parked then; PiP and a film playing out of
 //     sight are never parked (day 34: an event-HLS session is, kept 10 min by the NAS)
@@ -20,7 +19,7 @@ const harness = require('./player_harness.js');
 const SPOT = 600;
 const vodSession = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8?playback_token=t${i}`, start: 0, timeline: 'vod' });
 
-// The owner's iPhone app: Apple's HLS, greedy playback through hls.js on ManagedMediaSource, a native-VOD session.
+// An iPhone app: Apple's HLS, greedy playback through hls.js on ManagedMediaSource, a native-VOD session.
 function iphone(options = {}) {
   const feed = { name: 'clearstream-frag:1', stored: 0, position() {}, start() {}, destroy() {}, ranges: () => [] };
   const winListeners = new Map();

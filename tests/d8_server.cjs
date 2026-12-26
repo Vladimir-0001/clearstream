@@ -21,15 +21,15 @@ async function settings(health) {
 
 test('the reports are listed per device, in plain words', { skip }, async () => {
   const b = await settings({ ...HEALTH, player_reports: [
-    { account: 'rowan', device: 'Safari on iPhone', left_reload: 3, pip_refused: 1, first_at: now - 86400, last_at: now - 120 },
-    { account: 'marlo', device: 'Chrome on Android', left_reload: 1, pip_refused: 0, first_at: now - 600, last_at: now - 600 },
+    { account: 'member-one', device: 'Safari on iPhone', left_reload: 3, pip_refused: 1, first_at: now - 86400, last_at: now - 120 },
+    { account: 'member-two', device: 'Chrome on Android', left_reload: 1, pip_refused: 0, first_at: now - 600, last_at: now - 600 },
     { account: 'admin', device: 'Safari on iPad', left_reload: 0, pip_refused: 2, first_at: now - 600, last_at: now - 900 },
   ] });
   try {
     const rows = await b.evaluate(() => [...document.querySelectorAll('.player-reports li')].map((li) => ({
       who: li.querySelector('strong').textContent, what: li.querySelector('small').textContent })));
     assert.equal(rows.length, 3);
-    assert.equal(rows[0].who, 'Safari on iPhone · rowan');
+    assert.equal(rows[0].who, 'Safari on iPhone · member-one');
     assert.match(rows[0].what, /^3 films loaded again after the app was left · Picture in Picture refused 1 time · last /);
     assert.match(rows[1].what, /^1 film loaded again after the app was left · last /);
     assert.doesNotMatch(rows[1].what, /Picture/, 'no "refused 0 times"');

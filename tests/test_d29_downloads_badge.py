@@ -1,9 +1,7 @@
-"""Day 29 P0: the Downloads badge on every page (docs/DOWNLOADS.md "Day 29: the badge on every page").
-
-The owner: "download counters on the downloads page button thing only populate when that page is active and then
-persists after page is left and only updates when the page is reopened". The header badge was written only by the
-Downloads page's own poll. ``/api/system/status``, which every page already asks, now carries ``downloading``: the
-asker's own downloads under way, by the Downloads list's own rule (``torrents._shown``), never the household's.
+"""Day 29 P0: the Downloads badge on every page (docs/DOWNLOADS.md "Day 29: the badge on every page"). The header
+badge was written only by the Downloads page's own poll. ``/api/system/status``, which every page already asks, now
+carries ``downloading``: the asker's own downloads under way, by the Downloads list's own rule (``torrents._shown``),
+never the household's.
 """
 
 from __future__ import annotations

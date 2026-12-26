@@ -1,5 +1,5 @@
 """P0 2026-11-21 (docs/IOS-PLAYBACK.md, "Resume that never started"): copied HEVC from a ``hev1`` MP4 never played on
-the owner's iPhone. FFmpeg copies such a source's ``hvcC`` verbatim when it retags it ``hvc1``, keeping
+an iPhone. FFmpeg copies such a source's ``hvcC`` verbatim when it retags it ``hvc1``, keeping
 ``array_completeness = 0``, which ``hvc1`` forbids; copied HEVC from MKV (``hvcC`` built by FFmpeg, flag 1) played."""
 
 import asyncio

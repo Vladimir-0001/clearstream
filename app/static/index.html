@@ -34,9 +34,9 @@
     <link rel="preload" href="/static/fonts/InterLatin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/static/grain.png" as="image" fetchpriority="low" media="not all and (prefers-contrast: more)" />
     <!-- Day 38: every catalog picture comes through /api/entertainment/art (docs/ARTWORK.md); no third-party host. -->
-    <link rel="stylesheet" href="/static/base.css?v=3" />
-    <link rel="stylesheet" href="/static/styles.css?v=8" />
-    <script type="module" src="/static/app.js?v=15"></script>
+    <link rel="stylesheet" href="/static/base.css?v=3" data-core />
+    <link rel="stylesheet" href="/static/styles.css?v=8" data-core />
+    <script type="module" src="/static/app.js?v=15" data-core></script>
   </head>
   <body>
     <!-- Icon sprite: reference with <svg class="icon"><use href="#i-name"/></svg>. -->
@@ -121,6 +121,13 @@
       <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8" /></symbol>
     </svg>
 
+    <dialog class="modal" id="boot-retry" aria-labelledby="boot-heading" closedby="none">
+      <div class="modal-body">
+        <h2 id="boot-heading">Static couldn’t finish loading</h2>
+        <p>Check your connection and try again.</p>
+        <button type="button" class="btn btn-primary">Try again</button>
+      </div>
+    </dialog>
     <a class="skip-link" href="#main">Skip to content</a>
 
     <!-- Shown by HTML and CSS alone while the session check runs; app.js removes it (setChrome). -->
@@ -212,10 +219,14 @@
         <form id="setup-form" class="auth-card" novalidate>
           <svg class="auth-wordmark" role="img" aria-label="Static"><use href="#i-wordmark" /></svg>
           <h1>Set up Static</h1>
-          <p class="muted">Open the file <code>bootstrap-token</code> in <code>volumes/config/clearstream</code>, next to Static's docker-compose.yml, and paste what it says: it proves this is your server.</p>
-          <div class="field">
-            <label for="setup-token">Bootstrap token</label>
+          <p class="muted" id="setup-how">Open the file <code>bootstrap-token</code> in <code>volumes/config/clearstream</code>, next to Static's docker-compose.yml, and paste what it says: it proves this is your server.</p>
+          <div class="field" id="setup-token-field">
+            <label for="setup-token">Set-up token</label>
             <input id="setup-token" required autocomplete="off" aria-describedby="setup-error" />
+          </div>
+          <div class="field">
+            <label for="setup-user">User name <span class="hint">you sign in with this</span></label>
+            <input id="setup-user" value="admin" readonly tabindex="-1" autocomplete="username" />
           </div>
           <div class="field">
             <label for="setup-pass">Password <span class="hint">12+ characters</span></label>

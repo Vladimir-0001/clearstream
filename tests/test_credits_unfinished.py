@@ -9,11 +9,13 @@ stamp until its next scan (up to 15 minutes), and ``/credits`` trusts it for a f
 (``_known_finished``): it answered the 78 s guess from the kept verdict, and the player stops asking once it has one.
 """
 
+import os
 from pathlib import Path
 
 import httpx
+import pytest
 
-from app import credits, health, transcode, warmup
+from app import credits, health, transcode, vod, warmup
 from app.routers import media
 
 NAME = "Show.S01E02.mkv"
@@ -26,6 +28,14 @@ def _episode(authed) -> tuple[int, Path]:
     state.indexer.scan()
     mid = next(i["id"] for i in authed.get("/api/media", params={"q": "Show"}).json()["items"])
     return mid, path
+
+
+def _runs_to_end(fake):
+    """A fake ``detect`` as ``detect_ending``: a found start runs to the end of the file (day 51)."""
+    def ending(*args):
+        start = fake(*args)
+        return start, start is not None
+    return ending
 
 
 def _probe(monkeypatch, duration: str = "1800"):
@@ -66,7 +76,7 @@ def test_a_downloading_episode_is_not_sampled_in_the_background(authed, fake_qbi
     _planned_while_qbit_was_down(authed, fake_qbit, monkeypatch)
     credits._memory.clear()
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda path, _d, _p=(): calls.append(path.name) or None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda path, _d, _p=(): calls.append(path.name) or None))
     monkeypatch.setattr(health, "busy", lambda _state: None)
     assert authed.portal.call(warmup.credits_library, state) == 0
     assert calls == [], "the end of a half-written file is not read"
@@ -85,7 +95,7 @@ def test_no_episode_on_the_downloads_drive_is_sampled_while_qbittorrent_does_not
     _planned_while_qbit_was_down(authed, fake_qbit, monkeypatch)
     credits._memory.clear()
     calls = []
-    monkeypatch.setattr(credits, "detect", lambda path, _d, _p=(): calls.append(path.name) or None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda path, _d, _p=(): calls.append(path.name) or None))
     monkeypatch.setattr(health, "busy", lambda _state: None)
     fake_qbit.fail_with = httpx.ConnectError("qBittorrent restarting")
     assert authed.portal.call(warmup.credits_library, state) == 0
@@ -106,7 +116,7 @@ def test_a_finished_episode_gets_its_real_credits_not_a_verdict_from_its_missing
     _planned_while_qbit_was_down(authed, fake_qbit, monkeypatch)
     credits._memory.clear()
     tail = {"written": False}
-    monkeypatch.setattr(credits, "detect", lambda _path, d, _p=(): d - 244.0 if tail["written"] else None)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda _path, d, _p=(): d - 244.0 if tail["written"] else None))
     monkeypatch.setattr(health, "busy", lambda _state: None)
     authed.portal.call(warmup.credits_library, state)  # while downloading: the tail is not there yet
     # It finishes. The library has not scanned it again; Play's own check saw it finished.
@@ -117,3 +127,54 @@ def test_a_finished_episode_gets_its_real_credits_not_a_verdict_from_its_missing
     body = authed.get(f"/api/media/{mid}/credits").json()
     assert body == {"start": 1556.0, "duration": 1800.0}, "the credits, not the 78 s guess from the missing tail"
     assert path.exists()
+
+
+async def _done(value):
+    return value
+
+
+def _holey(path: Path) -> None:
+    """A move copied without ``--sparse`` and then dug again: the size of a whole episode, mostly holes."""
+    path.write_bytes(b"\x1a\x45\xdf\xa3" + b"\0" * 4000)
+    os.truncate(path, 16 << 20)
+
+
+def test_a_holey_episode_the_downloads_list_does_not_know_is_never_sampled(authed, fake_qbit, monkeypatch):
+    """Server move, 2026-12-25 (bugfinder #149): files unfinished on the old server reached the new one, whose
+    qBittorrent doesn't list them. Every 30-minute pass probed them and sampled their zero-filled end."""
+    state = authed.app.state.cs
+    path = Path(state.settings.downloads_dir) / NAME
+    _holey(path)
+    if not health.not_downloaded(path):
+        pytest.skip("this filesystem keeps no holes")
+    state.indexer.scan()
+    mid = next(i["id"] for i in authed.get("/api/media", params={"q": "Show"}).json()["items"])
+    _probe(monkeypatch)
+    monkeypatch.setattr(warmup, "PROBE_PAUSE", 0)
+    credits._memory.clear()
+    calls = []
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(lambda p, _d, _p=(): calls.append(p.name) or None))
+    monkeypatch.setattr(health, "busy", lambda _state: None)
+    with state.db.connect() as conn:
+        size, mtime, mime = conn.execute("SELECT size, mtime, mime FROM media WHERE id=?", (mid,)).fetchone()
+
+    def planned():
+        return [transcode._load_plan(state.db, (str(path), int(size), float(mtime), str(mime), hevc))
+                for hevc in (False, True)]
+    indexed = []
+    monkeypatch.setattr(vod, "index_ahead", lambda p, *_a: indexed.append(p.name) or _done(False))
+    authed.portal.call(warmup.probe_library, state)
+    assert planned() == [None, None], "no plan for a file that is mostly holes"
+    authed.portal.call(warmup.index_library, state)
+    assert NAME not in indexed
+    assert authed.portal.call(warmup.credits_library, state) == 0
+    assert authed.get(f"/api/media/{mid}/credits").json() == {"start": None}
+    assert calls == [], "the zero-filled end is never read"
+    assert not credits.looked_at(state.db, path, (path.stat().st_size, path.stat().st_mtime)), "nothing kept"
+    # Whole at last (the same size): the next passes look at it.
+    with path.open("r+b") as f:
+        os.posix_fallocate(f.fileno(), 0, 16 << 20)
+    assert not health.not_downloaded(path)
+    authed.portal.call(warmup.probe_library, state)
+    assert all(planned()), "the whole file gets its plans"
+    assert authed.portal.call(warmup.credits_library, state) == 1 and calls == [NAME]

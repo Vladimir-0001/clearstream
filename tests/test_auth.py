@@ -89,7 +89,8 @@ def test_secure_cookie_setting(make_client: Callable[[Settings], TestClient], se
 
 def test_bootstrap_setup_flow(make_client: Callable[[Settings], TestClient], settings: Settings) -> None:
     client = make_client(settings.model_copy(update={"admin_password_hash": None}))
-    assert client.get("/api/auth/session").json()["setup_required"] is True
+    session = client.get("/api/auth/session").json()
+    assert session["setup_required"] is True and session["setup_user"] == "admin", "the page says who will sign in"
     token_file = settings.bootstrap_token_path
     assert token_file.exists()
     assert oct(token_file.stat().st_mode & 0o777) == "0o600"
@@ -97,15 +98,19 @@ def test_bootstrap_setup_flow(make_client: Callable[[Settings], TestClient], set
 
     # Login impossible before setup; wrong token and short password rejected.
     assert client.post("/api/auth/login", json={"username": "admin", "password": "whatever"}).status_code == 401
-    assert client.post("/api/auth/setup", json={"bootstrap_token": "wrong-token-123", "password": "x" * 12}).status_code == 403
+    wrong = client.post("/api/auth/setup", json={"bootstrap_token": "wrong-token-123", "password": "x" * 12})
+    assert wrong.status_code == 403 and wrong.json()["detail"].startswith("That isn’t this server’s set-up token.")
     assert client.post("/api/auth/setup", json={"bootstrap_token": token, "password": "short"}).status_code == 422
 
     resp = client.post("/api/auth/setup", json={"bootstrap_token": token, "password": "new-admin-password!"})
     assert resp.status_code == 200 and resp.json()["authenticated"]
     assert not token_file.exists()
     # Setup is one-shot.
-    assert client.post("/api/auth/setup", json={"bootstrap_token": token, "password": "another-password!"}).status_code == 403
+    again = client.post("/api/auth/setup", json={"bootstrap_token": token, "password": "another-password!"})
+    assert again.status_code == 403 and again.json()["detail"] == "Static is already set up. Sign in instead."
     client.cookies.clear()
+    session = client.get("/api/auth/session").json()
+    assert session["setup_required"] is False and session["setup_user"] is None, "never a name once there is an account"
     login(client, "new-admin-password!")
 
 

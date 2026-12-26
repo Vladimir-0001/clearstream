@@ -1,6 +1,6 @@
 'use strict';
-// Day 37 (the owner's phone screenshot, "fix this"): a show's "Seasons & episodes" sheet scrolled down at phone sizes,
-// in a real browser (headless Chrome with touch; tests/sheet_browser.js). Ten episodes in season 1: one here, one
+// Day 37 (a phone screenshot, "fix this"): a show's "Seasons & episodes" sheet scrolled down at phone sizes, in a
+// real browser (headless Chrome with touch; tests/sheet_browser.js). Ten episodes in season 1: one here, one
 // downloading, eight not here; a second season so the Season picker shows, as on the owner's show.
 // E1  Nothing draws over the sheet's bar: elementFromPoint at the bar title's left edge is the title, at 390 × 844 and
 //     430 × 932, and the page logs no error. (The owner's grey "❯" tab on the left edge was iOS's own stashed

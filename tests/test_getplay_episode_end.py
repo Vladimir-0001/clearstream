@@ -1,12 +1,13 @@
 """End-to-end Get & Play S1E1 ending journeys: release lookup, add, partial readiness,
 /credits while partial vs finished, real FFmpeg HLS end playback, and app.js player state.
 
-Exercises 4 distinct synthetic S1E1 series (no real accounts, personal content, real downloads,
+Exercises 5 distinct synthetic S1E1 series (no real accounts, personal content, real downloads,
 or network listeners) through an isolated piece-by-piece FakeQbit and in-process FastAPI TestClient:
 1. Harbor Signal S01E01 (single-episode MKV): black closing credits + distributor logo.
 2. Night Watch S01E01 (Season 1 pack MKV): dark final scene (must not be skipped) + studio logo splitting credits.
 3. Dustline S01E01 (single-episode MP4 with moov at tail, sparse keyframes): dense opening card + over-picture credits.
 4. Brightwater S01E01 (single-episode MKV): over-picture credits to the end (guess fallback, no premature guess).
+5. Paper Lantern (single-episode MKV): ten illustrated cards followed by a dark closing logo.
 
 See docs/GETPLAY-EPISODE-END.md for recorded timings, findings, and client gaps.
 """
@@ -19,7 +20,7 @@ import os
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,12 +48,15 @@ class SeriesSpec:
     release_title: str
     filename: str
     is_pack: bool
-    kind: str  # "standard" | "dark_scene_split" | "sparse_card_mp4" | "over_picture"
+    kind: str  # "standard" | "dark_scene_split" | "sparse_card_mp4" | "over_picture" | "illustrated"
     expected_start: float | None
     tolerance: float
     pre_credits_probe_s: float  # timestamp strictly before credits (e.g. dark final scene)
     in_credits_probe_s: float  # timestamp inside credits (or over-picture credits)
     player_action: str  # "autoplay" | "keep_watching" | "unattended" | "guess"
+    # Day 51 (P0, docs/CREDITS.md "A scene after the credits"): False when something other than credits follows them
+    # for longer than credits.FINAL_BREAK. The real detector then answers {start: None, credits, guess}: no card.
+    final: bool = True
 
 
 SERIES_SPECS: tuple[SeriesSpec, ...] = (
@@ -97,6 +101,7 @@ SERIES_SPECS: tuple[SeriesSpec, ...] = (
         pre_credits_probe_s=524.0,
         in_credits_probe_s=536.0,  # inside the 532..540 s opening credits card on black
         player_action="unattended",
+        final=False,  # 60 s of picture after the 8 s card: credits or a scene, the server can't tell (day 51)
     ),
     SeriesSpec(
         imdb_id="tt9100004",
@@ -112,7 +117,29 @@ SERIES_SPECS: tuple[SeriesSpec, ...] = (
         in_credits_probe_s=540.0,
         player_action="guess",
     ),
+    SeriesSpec(
+        imdb_id="tt9100005",
+        title="Paper Lantern",
+        year="2025–",
+        release_title="Paper.Lantern.S01E01.1080p.WEB-DL.x264-SYN",
+        filename="Paper.Lantern.S01E01.1080p.WEB-DL.x264-SYN.mkv",
+        is_pack=False,
+        kind="illustrated",
+        expected_start=562.0,
+        tolerance=0.25,
+        pre_credits_probe_s=561.0,
+        in_credits_probe_s=568.5,
+        player_action="autoplay",
+    ),
 )
+
+
+def _runs_to_end(fake):
+    """A fake ``detect`` as ``detect_ending``: a found start runs to the end of the file (day 51)."""
+    def ending(*args):
+        start = fake(*args)
+        return start, start is not None
+    return ending
 
 
 def _torznab_feed(items: list[tuple[str, str, int, str]], imdb: str) -> str:
@@ -132,11 +159,11 @@ def _digest_for(spec: SeriesSpec) -> str:
     return f"{idx:02x}" * 20
 
 
-def _build_synthetic_episode(dest: Path, spec: SeriesSpec) -> float:
+def _build_synthetic_episode(dest: Path, spec: SeriesSpec, *, full_size: bool = False) -> float:
     """Encode a 600 s synthetic S1E1 video with audio using real FFmpeg; returns encoding seconds."""
     t0 = time.monotonic()
-    size = "320x180"
-    common_v = f"size={size}:rate={FPS}"
+    size, fps = ("640x360", 12) if full_size else ("320x180", FPS)
+    common_v = f"size={size}:rate={fps}"
     audio = f"anullsrc=r=48000:cl=stereo:d={int(DURATION_S)}"
 
     if spec.kind == "standard":
@@ -145,7 +172,7 @@ def _build_synthetic_episode(dest: Path, spec: SeriesSpec) -> float:
             f"color=black:{common_v}:duration=58,drawbox=x=80:y=82:w=160:h=16:color=white:t=fill",
             f"testsrc2={common_v}:duration=12",
         ]
-        gop = ["-g", str(FPS * 2)]
+        gop = ["-g", str(fps * 2)]
     elif spec.kind == "dark_scene_split":
         # 495..520 s: dark final scene full of dim pixels (luma ~26-34, dim share >> MAX_DIM=0.05) -> NOT credits.
         # 520..548 s: credits run 1; 548..560 s: studio logo; 560..592 s: credits run 2; 592..600 s: end logo.
@@ -157,7 +184,7 @@ def _build_synthetic_episode(dest: Path, spec: SeriesSpec) -> float:
             f"color=black:{common_v}:duration=32,drawbox=x=80:y=82:w=160:h=16:color=white:t=fill",
             f"testsrc2={common_v}:duration=8",
         ]
-        gop = ["-g", str(FPS * 2)]
+        gop = ["-g", str(fps * 2)]
     elif spec.kind == "sparse_card_mp4":
         # Sparse keyframes every 30 s (0, 30, ..., 510, 540, 570): NO keyframe inside the 532..540 s opening card.
         # Forces credits.detect() keyframe pass to miss and dense pass (-skip_frame noref) find_card() to catch 532 s.
@@ -167,10 +194,28 @@ def _build_synthetic_episode(dest: Path, spec: SeriesSpec) -> float:
             f"testsrc2={common_v}:duration=48,eq=brightness=-0.35",
             f"testsrc2={common_v}:duration=12",
         ]
-        gop = ["-g", str(FPS * 30), "-keyint_min", str(FPS * 30), "-sc_threshold", "0"]
+        gop = ["-g", str(fps * 30), "-keyint_min", str(fps * 30), "-sc_threshold", "0"]
+    elif spec.kind == "illustrated":
+        # Ten three-second pages. A fixed ink border and changing names on light paper,
+        # independent of the detector's 1 Hz, uncompressed unit fixtures.
+        unit = 10 if full_size else 5
+        pages = (f"color=c=0xe0d9bc:{common_v}:duration=30"
+                 f",drawbox=x={4 * unit}:y={9 * unit}:w={8 * unit}:h={18 * unit}:color=0x484040:t={2 * unit}")
+        for page in range(10):
+            for line in range(9):
+                x = (18 + (page * (line + 2) + line) % 15) * unit
+                y = (8 + 2 * line) * unit
+                pages += (f",drawbox=x={x}:y={y}:w={10 * unit}:h={unit}:color=0x242424:t=fill"
+                          f":enable='gte(t,{page * 3})*lt(t,{(page + 1) * 3})'")
+        segments = [
+            f"testsrc2={common_v}:duration=562",
+            pages,
+            f"color=black:{common_v}:duration=8",
+        ]
+        gop = ["-g", str(fps * 2)]
     elif spec.kind == "over_picture":
         segments = [f"testsrc2={common_v}:duration={int(DURATION_S)}"]
-        gop = ["-g", str(FPS * 2)]
+        gop = ["-g", str(fps * 2)]
     else:
         raise ValueError(spec.kind)
 
@@ -418,11 +463,18 @@ def _verify_app_js_player_state(
     duration: float,
     partial_credits: dict[str, Any],
     finished_credits: dict[str, Any],
+    partial_info: dict[str, Any],
+    finished_info: dict[str, Any],
 ) -> dict[str, Any]:
     """Feed real API /credits replies into app.js via tests/player_harness.js to check Up next, Keep watching,
     countdown, and unattended stop."""
     assert NODE is not None, "node is required for app.js player-state checks"
+    assert partial_info.get("downloading") and not partial_info.get("download_unknown")
+    assert not finished_info.get("downloading") and not finished_info.get("download_unknown")
     payload = {
+        "downloading": partial_info["downloading"],
+        "refresh": {key: finished_info[key] for key in ("duration", "downloading", "download_unknown")
+                    if key in finished_info},
         "imdb_id": spec.imdb_id,
         "title": spec.title,
         "duration": duration,
@@ -440,10 +492,14 @@ const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '')
 
 (async () => {
   const opened = [], creditsCalls = [];
-  let nowMs = 1_700_000_000_000;
+  let nowMs = 1_700_000_000_000, refresh, finished = false;
   const t = harness.player({
     position: 0,
-    info: { mode: 'remux', duration: cfg.duration },
+    info: { mode: 'remux', duration: cfg.duration, downloading: cfg.downloading },
+    intervals: (fn, ms) => {
+      if (ms === 10000 && fn.toString().includes('playback-info')) refresh = fn;
+      return false;
+    },
     nas: harness.fakeNas({ others: [] }),
     context: {
       rightsRemembered: () => true,
@@ -476,6 +532,7 @@ const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '')
   }
   const baseApi = t.ctx.api;
   t.ctx.api = (url, opts) => {
+    if (finished && url.split('?')[0].endsWith('/playback-info')) return Promise.resolve(cfg.refresh);
     if (url.endsWith('/display')) {
       return Promise.resolve({
         title: cfg.title, subtitle: 'S1 E1 · Pilot', kind: 'series', title_id: cfg.imdb_id, season: 1, episode: 1,
@@ -486,9 +543,8 @@ const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '')
       });
     }
     if (url.endsWith('/credits')) {
-      const idx = creditsCalls.length;
       creditsCalls.push({ at: t.video()?.currentTime ?? 0, nowMs });
-      return Promise.resolve(idx === 0 ? cfg.partial : cfg.finished);
+      return Promise.resolve(finished ? cfg.finished : cfg.partial);
     }
     return baseApi(url, opts);
   };
@@ -524,9 +580,18 @@ const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '')
   assert.equal(creditsCalls.length, 1);
   assert.equal(cardShown(), false);
 
-  // 2. Near end (t = 350 s, end - t = 250 < 300 s, > 60 s later): retries /credits and receives finished verdict.
-  await at(350, 285_000);
-  assert.equal(creditsCalls.length, 2);
+  // 2. The next playback-info poll sees the completed file before the minute retry is due.
+  assert.equal(typeof refresh, 'function', 'the partial episode must poll playback-info');
+  await at(75, 10_000);
+  assert.equal(creditsCalls.length, 1, 'no timed retry after only ten seconds');
+  finished = true;
+  await refresh();
+  await t.flush();
+  assert.equal(creditsCalls.length, 2, 'completion must trigger the second credits request immediately');
+  assert.equal(creditsCalls[1].at, 75);
+  assert.equal(cardShown(), false);
+  await at(350, 275_000);
+  assert.equal(creditsCalls.length, 2, 'the final answer must stop timed retries');
   assert.equal(cardShown(), false);
 
   // 3. Before credits (dark final scene / story): card MUST stay hidden so the last scene is never skipped.
@@ -536,17 +601,28 @@ const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '')
   const target = Number.isFinite(cfg.finished.start) ? cfg.finished.start : cfg.finished.guess;
   assert.ok(Number.isFinite(target), 'expected finite credits start or guess');
 
-  // 4. Right after target: Up next card activates.
+  // 4. Right after found credits: Up next card activates. Only a guess (no credits found): no card over the story
+  // (12-23, owner: "the next episode card pops too early"; docs/EPISODES.md); the real end moves on.
   await at(target + 1, 20_000);
-  assert.equal(cardShown(), true, `card did not show at ${target + 1}s`);
+  const guessOnly = cfg.action === 'guess';
+  assert.equal(cardShown(), !guessOnly, guessOnly ? `card covered the story at the guess (${target + 1}s)` : `card did not show at ${target + 1}s`);
 
-  const out = { calls: creditsCalls.length, shownAt: target + 1, opened: 0, keepBtnText: keepBtn?.textContent ?? null,
+  const out = { calls: creditsCalls.length, shownAt: guessOnly ? null : target + 1, opened: 0, keepBtnText: keepBtn?.textContent ?? null,
                 headingText: heading?.textContent ?? null };
   if (cfg.action === 'autoplay') {
     await at(target + 9, 8_000);
     assert.ok(fills.some((f) => parseFloat(f) > 0), 'countdown ring did not advance');
-    await at(target + 17, 8_000);
+    // The card first appeared at target + 1. Waiting without playback must not use up the countdown.
+    const frozenFill = fills.at(-1);
+    await at(target + 9, 30_000);
+    assert.equal(fills.at(-1), frozenFill, 'countdown moved while playback was frozen');
+    await at(target + 15.75, 6_750);
+    assert.equal(opened.length, 0, 'advanced before 15 seconds of credits played');
+    await at(target + 16, 250);
     assert.equal(opened.length, 1, 'did not auto-advance after 15 s countdown');
+    assert.equal(opened[0][0].id, 2, 'opened the wrong episode');
+    await at(target + 17, 1_000);
+    assert.equal(opened.length, 1, 'repeated handoff');
     out.opened = opened.length;
   } else if (cfg.action === 'keep_watching') {
     keepBtn.emit('click', { detail: 1 });
@@ -562,10 +638,17 @@ const byClass = (t, name) => t.elements.find((e) => String(e.attrs?.class ?? '')
     assert.equal(out.headingText, 'Still watching?');
     assert.equal(out.keepBtnText, 'Watch credits');
   } else if (cfg.action === 'guess') {
-    // Verdict with guess is final: further playback does not retry /credits, and 15 s does not auto-skip.
+    // Verdict with guess is final: further playback does not retry /credits, no card, nothing moves on before the end.
     await at(target + 20, 70_000);
     assert.equal(creditsCalls.length, 2, 'retried /credits despite final guess verdict');
-    assert.equal(opened.length, 0, 'guess offer must not 15 s auto-skip before episode end');
+    assert.equal(cardShown(), false, 'card covered the story after the guess');
+    assert.equal(opened.length, 0, 'moved on before the episode ended');
+    // The real end moves on, once.
+    t.video().currentTime = cfg.finished.duration;
+    t.video().emit('ended');
+    await t.flush();
+    assert.equal(opened.length, 1, 'the real end did not move on');
+    assert.equal(opened[0][0].id, 2, 'opened the wrong episode');
     out.calls = creditsCalls.length;
     out.opened = opened.length;
   }
@@ -684,7 +767,12 @@ def _verify_hls_end_playback(
         assert not credits.is_credits_frame(pre_frame), (
             f"{spec.title}: pre-credits frame at {spec.pre_credits_probe_s}s misclassified as credits"
         )
-        if spec.expected_start is not None:
+        if spec.kind == "illustrated":
+            assert sum(v >= 150 for v in in_frame) > len(in_frame) * 0.7
+            assert credits._ink_lines(in_frame)
+            assert not credits.is_credits_frame(in_frame)
+            assert max(end_frame) < 32
+        elif spec.expected_start is not None:
             assert credits.is_credits_frame(in_frame) and credits.has_text(in_frame), (
                 f"{spec.title}: streamed frame at {spec.in_credits_probe_s}s did not decode as black credits with text"
             )
@@ -717,7 +805,7 @@ def _ffmpeg_works() -> bool:
 
 @pytest.fixture(scope="module")
 def synthetic_episodes(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[bytes, float]]:
-    """Build all 4 synthetic 600 s S1E1 video files once per module when real FFmpeg is available."""
+    """Build all synthetic 600 s S1E1 video files once per module when real FFmpeg is available."""
     if not _ffmpeg_works():
         return {}
     out_dir = tmp_path_factory.mktemp("s1e1_videos")
@@ -823,7 +911,7 @@ def _credits_cache_rows(client: Any) -> list[list[Any]]:
 
 
 @pytest.mark.skipif(not _ffmpeg_works(), reason="real FFmpeg not installed")
-def test_getplay_four_s1e1_series_real_ffmpeg_partial_finished_and_end_playback(
+def test_getplay_s1e1_series_real_ffmpeg_partial_finished_and_end_playback(
     make_client: Any,
     settings: Any,
     upstream: Any,
@@ -833,7 +921,7 @@ def test_getplay_four_s1e1_series_real_ffmpeg_partial_finished_and_end_playback(
     tmp_path: Path,
     fresh_playback: Any,
 ) -> None:
-    """Full real-FFmpeg Get & Play S1E1 ending matrix across 4 synthetic series."""
+    """Full real-FFmpeg Get & Play S1E1 ending matrix across five synthetic series."""
     credits._memory.clear()
     # Size partial readiness thresholds to ~25% of our compact 320x180 600 s test files so opening-ready is genuinely
     # partial while the 85-98% credits tail is still zeroed/missing on disk.
@@ -889,7 +977,13 @@ def test_getplay_four_s1e1_series_real_ffmpeg_partial_finished_and_end_playback(
         credits_finished_cold_s = time.monotonic() - t_cf0
 
         assert abs(float(finished_credits["duration"]) - DURATION_S) <= 2.0, finished_credits
-        if spec.expected_start is not None:
+        if spec.expected_start is not None and not spec.final:
+            # Day 51: found, but a picture follows the card for 60 s: where they start marks the episode watched,
+            # and the card (a guess) never counts down over what might be a scene.
+            assert finished_credits["start"] is None, f"{spec.title}: a card over a possible scene: {finished_credits}"
+            assert abs(float(finished_credits["credits"]) - spec.expected_start) <= spec.tolerance, finished_credits
+            assert finished_credits["guess"] == finished_credits["credits"], finished_credits
+        elif spec.expected_start is not None:
             assert finished_credits.get("start") is not None, f"{spec.title}: missed credits: {finished_credits}"
             assert abs(float(finished_credits["start"]) - spec.expected_start) <= spec.tolerance, (
                 f"{spec.title}: expected {spec.expected_start}±{spec.tolerance}, got {finished_credits}"
@@ -920,14 +1014,16 @@ def test_getplay_four_s1e1_series_real_ffmpeg_partial_finished_and_end_playback(
         _fresh_qbit(viewer)
         pinfo_done = viewer.get(f"/api/media/{media_id}/playback-info")
         assert pinfo_done.status_code == 200 and pinfo_done.json().get("downloading") is None, pinfo_done.json()
-        hls_info = _verify_hls_end_playback(
-            viewer, media_id, spec, finished_credits.get("start"), tmp_path
+        hls_info = _verify_hls_end_playback(  # not final: where the credits start (day 51) still seeks the tail
+            viewer, media_id, spec, finished_credits.get("start" if spec.final else "credits"), tmp_path
         )
 
         # 7. Real app.js player-state check (retry, no early skip on dark scene, countdown / Keep watching / Still watching).
         t_js0 = time.monotonic()
         player_out = _verify_app_js_player_state(
-            spec, float(finished_credits["duration"]), partial_credits, finished_credits
+            spec if spec.final else replace(spec, player_action="guess"), float(finished_credits["duration"]),
+            partial_credits, finished_credits,
+            pinfo_partial.json(), pinfo_done.json(),
         )
         player_state_s = time.monotonic() - t_js0
 
@@ -952,7 +1048,7 @@ def test_getplay_four_s1e1_series_real_ffmpeg_partial_finished_and_end_playback(
             "player_state_s": round(player_state_s, 3),
         })
 
-    assert len(timings) == 4
+    assert len(timings) == len(SERIES_SPECS)
     print("\nGETPLAY_EPISODE_END_TIMINGS=" + json.dumps(timings))
 
 
@@ -964,7 +1060,7 @@ def test_getplay_s1e1_partial_to_finished_credits_journey_without_ffmpeg(
     monkeypatch: pytest.MonkeyPatch,
     fresh_playback: Any,
 ) -> None:
-    """CI-compatible (no FFmpeg required) Get & Play S1E1 ending journey across 4 synthetic series.
+    """CI-compatible (no FFmpeg required) Get & Play S1E1 ending journey across five synthetic series.
 
     Verifies release lookup, add, pack selection, partial readiness, /credits fail-closed while partial
     (no cache poison), live-stat /credits transition on completion, and app.js player-state transitions.
@@ -975,8 +1071,9 @@ def test_getplay_s1e1_partial_to_finished_credits_journey_without_ffmpeg(
     monkeypatch.setattr(partial, "PROBE_START_BYTES", 2 * PIECE)
     monkeypatch.setattr(watch, "FIRST_LAST_AGAIN", (0.02, 0.05), raising=False)
 
-    def fake_ffprobe(path: Path) -> dict[str, Any]:
-        fmt = "mov,mp4,m4a,3gp,3g2,mj2" if path.suffix == ".mp4" else "matroska,webm"
+    def fake_ffprobe(path: Path | str) -> dict[str, Any]:
+        # Partial playback probes the local stream URL, finished playback probes the file.
+        fmt = "mov,mp4,m4a,3gp,3g2,mj2" if Path(path).suffix == ".mp4" else "matroska,webm"
         return {
             "streams": [{"codec_type": "video", "codec_name": "h264", "profile": "High", "pix_fmt": "yuv420p"}],
             "format": {"format_name": fmt, "duration": str(DURATION_S)},
@@ -989,8 +1086,10 @@ def test_getplay_s1e1_partial_to_finished_credits_journey_without_ffmpeg(
         detect_calls.append(path.name)
         return expected_by_name[path.name]
 
+    # Exercise playback-info with the stub probe even in the CI image without FFmpeg.
+    monkeypatch.setattr(transcode, "available", lambda: True)
     monkeypatch.setattr(transcode, "_run_ffprobe", fake_ffprobe)
-    monkeypatch.setattr(credits, "detect", fake_detect)
+    monkeypatch.setattr(credits, "detect_ending", _runs_to_end(fake_detect))
 
     admin, viewer = _setup_member_client(make_client, settings, upstream)
     synthetic_size = 12 * PIECE
@@ -1016,6 +1115,8 @@ def test_getplay_s1e1_partial_to_finished_credits_journey_without_ffmpeg(
 
         before_cache = len(_credits_cache_rows(admin))
         _fresh_qbit(viewer)
+        pinfo_partial = viewer.get(f"/api/media/{media_id}/playback-info")
+        assert pinfo_partial.status_code == 200
         partial_credits = viewer.get(f"/api/media/{media_id}/credits").json()
         assert partial_credits == {"start": None}
         assert len(_credits_cache_rows(admin)) == before_cache
@@ -1023,6 +1124,8 @@ def test_getplay_s1e1_partial_to_finished_credits_journey_without_ffmpeg(
 
         fake_qbit.finish_download(digest)
         _fresh_qbit(viewer)
+        pinfo_done = viewer.get(f"/api/media/{media_id}/playback-info")
+        assert pinfo_done.status_code == 200
         finished_credits = viewer.get(f"/api/media/{media_id}/credits").json()
         assert finished_credits["duration"] == DURATION_S
         if spec.expected_start is not None:
@@ -1034,4 +1137,6 @@ def test_getplay_s1e1_partial_to_finished_credits_journey_without_ffmpeg(
         assert detect_calls.count(spec.filename) == 1, "second /credits call must hit cache"
 
         if NODE is not None:
-            _verify_app_js_player_state(spec, DURATION_S, partial_credits, finished_credits)
+            _verify_app_js_player_state(
+                spec, DURATION_S, partial_credits, finished_credits, pinfo_partial.json(), pinfo_done.json()
+            )

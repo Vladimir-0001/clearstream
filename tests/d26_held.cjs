@@ -100,7 +100,10 @@ test('H2. real damage: held again at 2:00 after the fresh load, the copy is dama
 async function repairing() {
   const t = await webkit();
   await plays(t, 0.5);
-  await t.decodeError();
+  await t.decodeError(); // #83: the same spot again first
+  assert.doesNotMatch(t.requests.at(-1).path, /force=true/);
+  await t.answer();
+  await t.decodeError(); // it fails there again: the re-encode
   assert.match(t.requests.at(-1).path, /force=true/);
   assert.match(t.note(), /^This copy is damaged at 2:00\. Re-encoding it/);
   await t.answer();

@@ -1,11 +1,11 @@
 """Day 34 P0 (docs/STREAMING.md "Day 34 P0: a reopened app"): an event-HLS session whose page left with the film paused
 is kept for its return.
 
-Production, the owner's phone: a film still downloading (Get & play) plays as event HLS. The app switch froze the page
-with the film paused; nothing asked the NAS for 75 s (HLS_IDLE_SECONDS), the reaper ended the session, and the return
-found a 404: the player threw away its buffer, emptied the element (a black player) and said "Reconnecting…" while a
-new encoder started. Native VOD was parked on such a leave (vod.park) and revived by the next request; event HLS was
-left as it was ("the NAS can't revive one"). The player's POST …/park now keeps an event session HLS_PARKED_SECONDS.
+Production, a phone: a film still downloading (Get & play) plays as event HLS. The app switch froze the page with the
+film paused; nothing asked the NAS for 75 s (HLS_IDLE_SECONDS), the reaper ended the session, and the return found a
+404: the player threw away its buffer, emptied the element (a black player) and said "Reconnecting…" while a new
+encoder started. Native VOD was parked on such a leave (vod.park) and revived by the next request; event HLS was left
+as it was ("the NAS can't revive one"). The player's POST …/park now keeps an event session HLS_PARKED_SECONDS.
 """
 
 from __future__ import annotations

@@ -1,11 +1,11 @@
 'use strict';
 // Day 24 P0 (docs/STREAMING.md "Day 24 P0: play after a long pause"). The real openPlayer in the shared harness.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d24_pause.cjs
-// The owner: "when I pause for like longer than 20/32 even when I have it cached when I pressed [play] it does not play
-// immediately". The sandbox (a 4-minute 1080p copy, desktop Chrome): the player held the rest of the film (the desk's
-// 180 s), so hls.js asked nothing while it played, and the NAS's event-HLS reaper (app/transcode.py HLS_IDLE_SECONDS,
-// 75 s) ended the session under it. The next pause's 30 s probe got the 404 and rebuilt the stream ("Reconnecting…",
-// the buffer gone), so Play waited for a refill. Now the probe also runs while hls.js is quiet, playing or paused.
+// After a pause longer than about 30 s a film held on the device did not play at once. The sandbox (a 4-minute 1080p
+// copy, desktop Chrome): the player held the rest of the film (the desk's 180 s), so hls.js asked nothing while it
+// played, and the NAS's event-HLS reaper (app/transcode.py HLS_IDLE_SECONDS, 75 s) ended the session under it. The
+// next pause's 30 s probe got the 404 and rebuilt the stream ("Reconnecting…", the buffer gone), so Play waited for a
+// refill. Now the probe also runs while hls.js is quiet, playing or paused.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');

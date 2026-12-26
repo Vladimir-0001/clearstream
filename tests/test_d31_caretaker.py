@@ -351,7 +351,7 @@ def test_dedupe_keep_order_complete_then_quality_then_language_then_smaller() ->
     # then the household's language, as audio or full subtitles
     assert ids([copy(1, audio=("fr",), size=500), copy(2, audio=("fr",), subtitles=("en",), size=900)]) == [2, 1]
     assert ids([copy(1, audio=("fr",)), copy(2, audio=("es",))], wanted=("es",)) == [2, 1]
-    # day 31 (the lead, the owner's "full files at higher quality"): then more picture data per minute
+    # day 31 (the lead): then more picture data per minute
     assert ids([copy(1, size=3000), copy(2, size=1200)]) == [1, 2]
     # then the smaller file, when nothing else tells them apart
     assert ids([copy(1, size=1200) | {"duration": 1200.0}, copy(2, size=600) | {"duration": 600.0}]) == [2, 1]

@@ -1,9 +1,9 @@
 'use strict';
-// Day 33 (docs/ARTWORK.md "Day 33: title logos"): the owner said "custom font titles load noticeably slower when
-// inspecting a title card". The logo is drawn when the sheet draws, and until it arrived the heading was an empty box.
-// Now the name sits in the logo's box from the first frame, the logo fades in over it, and the logo is asked for on the
-// signals the app already has (a hover dwell, the press-start of a tap) so it is usually there before the sheet.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d33_title_logos.cjs
+// Day 33 (docs/ARTWORK.md "Day 33: title logos"): title logos arrived noticeably later than the rest of the title
+// page. The logo is drawn when the sheet draws, and until it arrived the heading was an empty box. Now the name sits
+// in the logo's box from the first frame, the logo fades in over it, and the logo is asked for on the signals the app
+// already has (a hover dwell, the press-start of a tap) so it is usually there before the sheet. Run:
+// LANG=en_US.UTF-8 TZ=UTC node --test tests/d33_title_logos.cjs
 // The real web app in headless Chrome (tests/sheet_browser.js), every API answered here.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

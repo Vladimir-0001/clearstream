@@ -283,3 +283,250 @@ def test_time_limits_grow_with_file_size(tmp_path):
     assert health._timeout(small, 30) == 30
     assert health._timeout(big, 30) == 90
     assert health._timeout(tmp_path / "gone.mkv", 30) == 30
+
+
+# ----- healthy copies first (a bad copy no longer wins Play: bugfinder #156 PR 1a, docs/LIBRARY-HEALTH.md)
+
+FOUR_K = "Show/Show.2019.S01E01.2160p.DV.HDR.mkv"  # the reported one: wrong colours, the biggest, part of a season download
+HD = "Show/Show.2019.S01E01.1080p.WEB.mkv"
+SD = "Show.2019.S01E01.720p.mkv"
+
+
+def _files(client, media_root, sizes):
+    for rel, size in sizes:
+        path = media_root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * size)
+    client.app.state.cs.indexer.scan()
+    return {i["rel_path"]: i["id"] for i in client.get("/api/media").json()["items"]}
+
+
+def _check(client, media_id, status, duration=None):
+    db = client.app.state.cs.db
+    with db.connect() as conn:
+        row = conn.execute("SELECT rel_path, size, mtime FROM media WHERE id=?", (media_id,)).fetchone()
+    health.store(db, media_id, row[0], row[1], row[2], {"status": status, "issues": [], "checked_at": time.time(),
+                                                         "version": health.VERSION,
+                                                         **({"duration": duration} if duration else {})})
+
+
+def _copies(client, username="admin"):
+    from app import watch
+    from app.entertainment import Episode, Title
+
+    show = Title(id="tt8100001", kind="series", title="Show", episodes=[Episode(season=1, episode=1, title="Pilot")])
+    return watch.local_matches(client.app.state.cs.db, show, watch.target_for(show), username)
+
+
+def _tv_files(client):
+    [show] = client.get("/api/library?kind=series").json()["items"]
+    return [f["media"]["rel_path"] for f in show["files"]]
+
+
+def test_a_bad_4k_with_a_saved_place_no_longer_beats_two_healthy_copies(authed, media_root):
+    """The reported state: the 4K copy's check found it bad, the person stopped partway in it, two healthy copies are
+    here. Every screen's Play picks a healthy copy (the web's localFor tries a bad one last; the TV plays the biggest
+    copy /api/library lists) and starts at the person's place, a few seconds early; an ok check restores the order."""
+    from app.routers.playback import CONTINUE_AFTER
+    from app.watch import CARRY_EARLY
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000), (SD, 1000)))
+    _check(authed, ids[FOUR_K], "bad")
+    place = CONTINUE_AFTER + 1200
+    assert authed.put(f"/api/playback/{ids[FOUR_K]}", json={"position": place, "duration": 2700}).status_code == 204
+    # Before: the TV plays the biggest copy /api/library lists, Continue watching opens the copy with the
+    # saved place. Neither may be the bad 4K any more.
+    assert FOUR_K not in _tv_files(authed) and _tv_files(authed)[-1] == HD, "the TV plays the biggest one listed"
+    [card] = authed.get("/api/playback").json()
+    assert (card["media"]["id"], card["position"]) == (ids[HD], place - CARRY_EARLY)
+    # The healthy copy resumes there (a player asks its own file's place)
+    assert authed.get(f"/api/playback/{ids[HD]}").json()["position"] == place - CARRY_EARLY
+    found = _copies(authed)
+    assert [m["media"]["rel_path"] for m in found] == [HD, SD, FOUR_K]  # healthy first, then by size
+    assert [bool(m.get("health_bad")) for m in found] == [False, False, True]
+    assert [m["position"] for m in found] == [place - CARRY_EARLY] * 2 + [place], "the healthy copies carry the place"
+    # A flaky probe: the repeat check comes out ok, and the normal order is back. Nothing was written.
+    _check(authed, ids[FOUR_K], "ok")
+    assert [m["media"]["rel_path"] for m in _copies(authed)] == [FOUR_K, HD, SD]
+    assert not any(m.get("health_bad") for m in _copies(authed))
+    assert _tv_files(authed)[-1] == FOUR_K
+    assert authed.get("/api/playback").json()[0]["media"]["id"] == ids[FOUR_K]
+    assert authed.get(f"/api/playback/{ids[HD]}").json()["position"] == 0
+
+
+def test_a_lone_bad_copy_stays_and_plays(authed, media_root):
+    from app.routers.playback import CONTINUE_AFTER
+
+    only = _files(authed, media_root, ((FOUR_K, 9000),))[FOUR_K]
+    assert authed.put(f"/api/playback/{only}", json={"position": CONTINUE_AFTER + 60, "duration": 2700}).status_code == 204
+    _check(authed, only, "bad")
+    assert [c["media"]["id"] for c in authed.get("/api/playback").json()] == [only]
+    assert _tv_files(authed) == [FOUR_K]
+    [copy] = _copies(authed)
+    assert copy["health_bad"] is True and copy["position"] == CONTINUE_AFTER + 60
+
+
+def test_a_healthy_copy_with_its_own_place_keeps_it(authed, media_root):
+    """Only a copy without a place of its own takes the bad copy's, and Continue watching lists one card."""
+    from app.routers.playback import CONTINUE_AFTER
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000)))
+    assert authed.put(f"/api/playback/{ids[HD]}", json={"position": CONTINUE_AFTER + 30, "duration": 2700}).status_code == 204
+    assert authed.put(f"/api/playback/{ids[FOUR_K]}", json={"position": CONTINUE_AFTER + 900, "duration": 2700}
+                      ).status_code == 204
+    _check(authed, ids[FOUR_K], "bad")
+    assert authed.get(f"/api/playback/{ids[HD]}").json()["position"] == CONTINUE_AFTER + 30
+    assert [c["media"]["id"] for c in authed.get("/api/playback").json()] == [ids[HD]]
+
+
+def test_another_cut_does_not_take_the_place(authed, media_root):
+    """Lengths more than 10 % apart: another cut. The healthy copy starts at its own place (none: the start)."""
+    from app.routers.playback import CONTINUE_AFTER
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000)))
+    _check(authed, ids[FOUR_K], "bad", duration=2700)
+    _check(authed, ids[HD], "ok", duration=3300)
+    assert authed.put(f"/api/playback/{ids[FOUR_K]}", json={"position": CONTINUE_AFTER + 600, "duration": 2700}
+                      ).status_code == 204
+    assert authed.get(f"/api/playback/{ids[HD]}").json()["position"] == 0
+    assert [c["media"]["id"] for c in authed.get("/api/playback").json()] == [ids[FOUR_K]]
+    assert _tv_files(authed)[-1] == HD  # still the healthy copy first; its own place
+
+
+def test_next_episode_tries_a_bad_copy_last(authed, media_root):
+    one, bad, good = "Show/Show.2019.S01E01.1080p.WEB.mkv", "Show/Show.2019.S01E02.2160p.DV.HDR.mkv", \
+        "Show/Show.2019.S01E02.1080p.WEB.mkv"
+    ids = _files(authed, media_root, ((one, 3000), (bad, 9000), (good, 3000)))
+    first, four_k, hd = ids[one], ids[bad], ids[good]
+
+    def nxt():
+        return authed.get(f"/api/media/{first}/display").json()["next"]["media_id"]
+
+    _check(authed, four_k, "bad")
+    assert nxt() == hd
+    _check(authed, four_k, "ok")
+    _check(authed, hd, "bad")
+    assert nxt() == four_k
+
+
+@pytest.mark.parametrize(("position", "source", "target", "expected"), [
+    (1000.0, 2700.0, 2700.0, 995.0),  # same length: the same second, a few seconds early
+    (1000.0, 2700.0, 2900.0, 995.0),  # 7 % apart: still the same second
+    (1000.0, 2700.0, 2815.0, round(1000 * 2815 / 2700, 3)),  # 4.26 %: a PAL speed-up, scaled
+    (1000.0, 2815.0, 2700.0, round(1000 * 2700 / 2815, 3)),  # and back
+    (1000.0, 2700.0, 3300.0, None),  # 22 % apart: another cut
+    (1000.0, 2700.0, None, 995.0),  # a length not known: the same second
+    (3.0, 2700.0, 2700.0, 0.0),
+    (0.0, 2700.0, 3300.0, 0.0),
+])
+def test_carry_place_rule(position, source, target, expected):
+    from app.watch import carry_place
+
+    assert carry_place(position, source, target) == expected
+
+
+def _same(a, b):
+    from app.watch import copy_of, same_title
+
+    return same_title(copy_of({"rel_path": a}), copy_of({"rel_path": b}))
+
+
+def test_edition_words_keep_cuts_apart():
+    assert _same("Films/Arrival.2016.1080p.mkv", "Arrival.2016.2160p.DV.mkv")
+    assert not _same("Arrival.2016.Extended.1080p.mkv", "Arrival.2016.1080p.mkv")
+    assert not _same("Show/Show.2019.S01E01.1080p.mkv", "Show/Show.2019.S01E02.1080p.mkv")
+    # a series' extended episode is another cut too
+    assert not _same("Show/Show.2019.S01E01.Extended.1080p.mkv", "Show/Show.2019.S01E01.1080p.mkv")
+    assert _same("Show/Show.2019.S01E01.Extended.2160p.mkv", "Show.2019.S01E01.EXTENDED.720p.mkv")
+
+
+@pytest.mark.parametrize(("a", "b", "same"), [
+    # the same catalog id on both: the same title, whatever the names say
+    ("Arrival.2016.tt2543164.1080p.mkv", "Story.of.Your.Life.tt2543164.2160p.mkv", True),
+    # different ids: different titles, even with the same name and year
+    ("Show.2019.tt1000001.S01E01.mkv", "Show.2019.tt1000002.S01E01.mkv", False),
+    # an id on one side only: the same name and the same year
+    ("Show.2019.tt1000001.S01E01.1080p.mkv", "Show.2019.S01E01.720p.mkv", True),
+    # a show and its remake with the same name: the years differ
+    ("Show.1999.S01E01.1080p.mkv", "Show.2019.S01E01.1080p.mkv", False),
+    ("Show.1999.S01E01.1080p.mkv", "Show.2019.tt1000001.S01E01.720p.mkv", False),
+    # a year missing on one side: not the same, so nothing swaps
+    ("Show.S01E01.1080p.mkv", "Show.2019.S01E01.1080p.mkv", False),
+    ("Show/Show.S01E01.1080p.mkv", "Show.S01E01.720p.mkv", False),
+    # the show's folder says the year
+    ("Show (2019)/Season 1/Show.S01E01.1080p.mkv", "Show.2019.S01E01.720p.mkv", True),
+    ("Show (1999)/Season 1/Show.S01E01.1080p.mkv", "Show.2019.S01E01.720p.mkv", False),
+])
+def test_same_title_by_catalog_id_else_name_and_year(a, b, same):
+    assert _same(a, b) is same
+    assert _same(b, a) is same
+
+
+@pytest.mark.parametrize(("bad", "healthy", "swaps"), [
+    ("Film.2010.1080p.mkv", "Film.2010.GERMAN.720p.mkv", False),  # unknown never swaps to a known language
+    ("Film.2010.GERMAN.2160p.mkv", "Film.2010.GERMAN.DL.1080p.mkv", True),  # the same language
+    ("Film.2010.GERMAN.2160p.mkv", "Film.2010.1080p.mkv", False),  # known, the healthy one's unknown
+    ("Film.2010.GERMAN.2160p.mkv", "Film.2010.FRENCH.1080p.mkv", False),  # another language
+    ("Show.2019.S01E01.iTALiAN.2160p.mkv", "Show.2019.S01E01.MULTi.1080p.mkv", False),
+    ("French.Kiss.1995.2160p.mkv", "French.Kiss.1995.1080p.mkv", True),  # a language word in the name is no sound
+])
+def test_never_swaps_by_itself_to_another_language(bad, healthy, swaps):
+    from app.watch import copy_of, may_swap, same_title
+
+    a, b = copy_of({"rel_path": bad}), copy_of({"rel_path": healthy})
+    assert same_title(a, b)
+    assert may_swap(a, b) is swaps
+
+
+def test_a_bad_copy_in_another_language_keeps_its_place(authed, media_root):
+    """The bad copy is German and the healthy one doesn't say: no screen swaps by itself ("Switch copy" offers it)."""
+    from app.routers.playback import CONTINUE_AFTER
+
+    german, plain = "Show/Show.2019.S01E01.GERMAN.2160p.mkv", "Show/Show.2019.S01E01.1080p.WEB.mkv"
+    ids = _files(authed, media_root, ((german, 9000), (plain, 3000)))
+    _check(authed, ids[german], "bad")
+    assert authed.put(f"/api/playback/{ids[german]}", json={"position": CONTINUE_AFTER + 600, "duration": 2700}
+                      ).status_code == 204
+    assert [c["media"]["id"] for c in authed.get("/api/playback").json()] == [ids[german]]
+    assert authed.get(f"/api/playback/{ids[plain]}").json()["position"] == 0
+    assert german in _tv_files(authed) and _tv_files(authed)[-1] == german
+    found = _copies(authed)
+    assert [m["media"]["rel_path"] for m in found] == [german, plain]  # by size, as before
+    assert found[0]["health_bad"] is True and not found[0].get("health_behind")
+
+
+def test_healthier_copies_reads_only_the_title(tmp_path):
+    """Continue watching with a bad copy in a library of 2,000 titles: only that title's files are read."""
+    import sqlite3
+
+    from app import watch
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("CREATE TABLE media (id INTEGER PRIMARY KEY, root_index INT, rel_path TEXT, kind TEXT, "
+                       "size INT, mtime REAL);"
+                       "CREATE TABLE media_health (media_id INT, rel_path TEXT, size INT, mtime REAL, status TEXT, "
+                       "result TEXT);"
+                       "CREATE TABLE user_playback (username TEXT, media_id INT, position REAL, duration REAL, "
+                       "updated_at REAL, hidden INT DEFAULT 0);")
+    rows = [(i, 0, f"Title {i:04d} {1950 + i % 70}/Title.{i:04d}.{1950 + i % 70}.S01E01.1080p.mkv", "video", 1000, 1.0)
+            for i in range(1, 2001)]
+    rows.append((2001, 0, "Title 0007 1957/Title.0007.1957.S01E01.2160p.mkv", "video", 9000, 1.0))
+    conn.executemany("INSERT INTO media VALUES (?,?,?,?,?,?)", rows)
+    conn.execute("INSERT INTO media_health VALUES (2001, ?, 9000, 1.0, 'bad', '{}')", (rows[-1][2],))
+    conn.execute("INSERT INTO user_playback VALUES ('a', 2001, 600, 2700, 1, 0)")
+    parsed = []
+    real = watch.copy_of
+    watch_copy_of = lambda row: parsed.append(row["rel_path"]) or real(row)  # noqa: E731
+    started = time.perf_counter()
+    try:
+        watch.copy_of = watch_copy_of
+        found = watch.healthier_copies(conn, "a", [2001])
+    finally:
+        watch.copy_of = real
+    took = time.perf_counter() - started
+    assert {k: (int(v[0]["id"]), v[1]) for k, v in found.items()} == {2001: (7, 600 - watch.CARRY_EARLY)}
+    assert len(parsed) < 20, "only the title's files are parsed, not the library"
+    print(f"healthier_copies with 2,000 titles: {took * 1000:.1f} ms, {len(parsed)} names parsed")
+
+

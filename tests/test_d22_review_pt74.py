@@ -36,7 +36,7 @@ def test_a_late_join_keeps_a_dead_magnet_one_wait_from_it_then_it_goes_for_every
     time.sleep(0.6)
     assert _magnet(sister, h, "Nobody.Shares.It").json()["joined"] is True
     joined = time.monotonic()
-    time.sleep(max(0.0, started + 1.3 - time.monotonic()))  # past rowan's own wait
+    time.sleep(max(0.0, started + 1.3 - time.monotonic()))  # past member B's own wait
     assert h in fake_qbit.torrents and _expired(state) == [], "her claim lasts a wait from her join"
     assert _waiting(state, "rowan") == 1, "still in rowan's cap meanwhile"
     # The hard end: was never (every wait's end started another, sought = 0, for good).

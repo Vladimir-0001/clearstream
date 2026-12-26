@@ -4,7 +4,9 @@ lean — comments stripped when served").
 Not a minifier: every token, every name and every line break between tokens stays, so a stack trace from a phone
 still reads like the source. Only comments, leading indentation, trailing spaces and blank lines go, and in JS (day 27,
 docs/FRONTEND-PERFORMANCE.md "Day 27: lean") a space between two tokens that can't run together, and (day 29, "Day
-29: lean") the line break before a line of closing brackets only ("}", "});"), which joins the line above. A small lexer
+29: lean") the line break before a line of closing brackets only ("}", "});"), which joins the line above, and (day
+47, "Day 47: lean", the web app.js only) the line break after a statement's ";". scripts/served-where.py turns a served
+line and column from a phone's stack trace back into the source's. A small lexer
 (strings, template literals with nested ``${}``, regex literals told from division by the token before, comments)
 decides what is code. Anything it is not sure of raises ``Unsure`` and the file is served exactly as written.
 
@@ -24,7 +26,7 @@ class Unsure(Exception):
 class _Out:
     """Output by lines: indentation at a line's start, trailing spaces and blank lines are dropped."""
 
-    def __init__(self, tight: bool = False) -> None:
+    def __init__(self, tight: bool = False, join: bool = False) -> None:
         self.parts: list[str] = []
         self.content = False  # this output line has something on it
         self.pending = ""  # spaces seen since the last lexeme on this line
@@ -33,6 +35,10 @@ class _Out:
         self.number = False  # the last lexeme was a number ("1 .x" and "1. in" need their space)
         self.line_start = 0  # where this output line's first lexeme is in `parts`
         self.closers = False  # JS (day 29): this line so far is only closing brackets, then ";" and ","
+        self.join = join  # JS (day 47, the web app.js): a line after one ending in ";" joins it
+        self.semi = False  # the last lexeme was the punctuator ";"
+        self.marks: list[tuple[int, int]] | None = None  # (index in `parts`, offset in the source) of each lexeme
+        self.at = 0  # the offset in the source of the lexeme being emitted, for `marks`
 
     def space(self, text: str) -> None:
         if self.content and not (self.after_comment and self.pending):
@@ -50,7 +56,7 @@ class _Out:
             # joins the line above. A line break before "}", ")" or "]" never changes what JS runs: "}" ends a
             # statement with or without one, and a ";" put before ")" or "]" could never parse.
             if self.closers and self.line_start and self.parts[self.line_start - 1] == "\n":
-                del self.parts[self.line_start - 1]
+                self.parts[self.line_start - 1] = ""  # emptied, not deleted: `marks` index `parts`
             self.parts.append("\n")
         self.content, self.pending, self.after_comment = False, "", False
 
@@ -58,11 +64,22 @@ class _Out:
         if self.content and self.pending and (not self.tight or _apart(self.parts[-1][-1], text[0], self.number)):
             self.parts.append(self.pending)
         if not self.content:
+            if self.join and self.semi and self.parts and self.parts[-1] == "\n":
+                # Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lean"): the line break after a statement's ";" goes.
+                # ASI never hangs on it (the ";" already ends the statement, and no restricted production ends in
+                # one), and after ";" a "/" is a regex on either side of it. Only the output joins: ``content`` is
+                # still False, so the lexer's line-start guards (a line starting with "/" or "-->") see the
+                # source's line start and stay unsure. A ";" is only ever emitted as that punctuator: strings,
+                # templates and regex literals are emitted whole, with their delimiters.
+                self.parts[-1] = ""
             self.line_start, self.closers = len(self.parts), self.tight and text in _CLOSERS
         elif self.closers:
             self.closers = text in _CLOSERS or text in {";", ","}
+        if self.marks is not None:
+            self.marks.append((len(self.parts), self.at))
         self.parts.append(text)
         self.content, self.pending, self.after_comment, self.number = True, "", False, number
+        self.semi = text == ";"
 
     def text(self, ends_with_newline: bool) -> str:
         if self.content and ends_with_newline:
@@ -116,8 +133,11 @@ _CONTROL = {"if", "while", "for", "with"}  # a ")" closing their condition can b
 _EITHER = {"yield", "await"}
 
 
-def strip_js(text: str) -> str:
-    out, i, n = _Out(tight=True), 0, len(text)
+def strip_js(text: str, join: bool = False, out: _Out | None = None) -> str:
+    """``text`` stripped; ``join``: the line break after a statement's ";" goes too (day 47, the web app.js only);
+    ``out``: the output to fill (scripts/served-where.py passes one that keeps ``marks``)."""
+    out = out or _Out(tight=True, join=join)
+    i, n = 0, len(text)
     prev, prev_value = "", ""  # the last lexeme's kind ("word", "value", "punct") and text; "" at the start
     regex_after_paren: bool | None = False  # what the last ")" allows; None: not sure
     braces: list[str] = []  # "{" or "${" (a template substitution) for each open brace
@@ -128,6 +148,7 @@ def strip_js(text: str) -> str:
         m = _JS.match(text, i)
         if not m:
             raise Unsure(f"character {text[i]!r} at {i}")
+        out.at = i
         kind, lexeme, i = m.lastgroup, m[0], m.end()
         if kind == "ws":
             out.space(lexeme)
@@ -206,7 +227,7 @@ def _template(text: str, start: int, out: _Out, braces: list[str]) -> int:
     """A template literal's text, as written, from its "`" (or the "}" ending a substitution) to its closing "`" or
     the next "${"; returns the index after it."""
     m = _TEMPLATE.match(text, start + 1)
-    end = m.end()
+    end, out.at = m.end(), start
     if text.startswith("`", end):
         out.emit(text[start:end + 1])
         return end + 1
@@ -273,6 +294,14 @@ def strippable(name: str) -> bool:
     return name.endswith((".js", ".css")) and not name.startswith("vendor/") and "/vendor/" not in name
 
 
+def joins(name: str) -> bool:
+    """Whether ``name`` is the web app's app.js, whose served lines after a statement's ";" join (day 47). The server
+    strips it as "app.js" (app/assets.py), scripts/perf-budget.py as "app/static/app.js", strip23.test.js by its full
+    path; the TV's "js/app.js" ("apps/tv-web/www/js/app.js") is another file and keeps its lines."""
+    name = name.replace("\\", "/")
+    return name == "app.js" or ("/" + name).endswith("/app/static/app.js")
+
+
 def strip(body: bytes, name: str) -> tuple[bytes, str | None]:
     """``body`` with comments and indentation out, for a ``.js`` or ``.css`` ``name``; with the reason, the original
     when the lexer isn't sure (or the file is neither)."""
@@ -284,7 +313,7 @@ def strip(body: bytes, name: str) -> tuple[bytes, str | None]:
         return body, "carriage return or form feed"
     try:
         if name.endswith(".js"):
-            return strip_js(text).encode(), None
+            return strip_js(text, joins(name)).encode(), None
         if name.endswith(".css"):
             return strip_css(text).encode(), None
     except Unsure as error:

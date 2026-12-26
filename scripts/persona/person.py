@@ -10,25 +10,56 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import random
 import re
 import time
+from collections import Counter, deque
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import personas
 
-VIDEO_JS = """() => {
+VIDEO_JS = r"""() => {
   const v = document.querySelector('#player-dialog video') || document.querySelector('video');
   if (!v) return null;
+  // Keep the two identity checks in the page. Only a boolean goes into the trace.
+  const previous = window.__pk?.episode;
+  const hash = window.location?.hash || '';
+  const watch = hash.match(/^#\/?watch\/(\d+)(?:\?|$)/)?.[1] ||
+                new URLSearchParams(hash.split('?')[1]).get('watch');
+  const title = document.querySelector('#player-title')?.textContent?.trim();
+  const ep = document.querySelector('#player-sub')?.textContent?.match(/^S(\d+) E(\d+)\b/);
+  const current = title && ep && /^\d+$/.test(watch) && document.querySelector('#player-dialog video') === v
+      ? {watch, title, season: +ep[1], number: +ep[2]} : null;
+  if (window.__pk) window.__pk.episode = current;
+  const nextEpisode = !!(current && previous && current.title === previous.title && current.watch !== previous.watch
+      && ((current.season === previous.season && current.number === previous.number + 1)
+          || (current.season === previous.season + 1 && current.number === 1)));
   const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
-  return {t: +v.currentTime.toFixed(1), d: +((v.duration || 0)).toFixed(1), paused: v.paused, ended: v.ended,
+  // Only a visible Play now on an Up next card promises an automatic transition.
+  const card = '#player-dialog[open] .player-upnext:not([hidden]) ';
+  const offer = document.querySelector(card + '.upnext-label')?.textContent?.trim() === 'Up next'
+      && document.querySelector(card + '.upnext-go:not([hidden])')?.textContent?.trim() === 'Play now';
+  return {nextEpisode, offer,
+          t: +v.currentTime.toFixed(1), d: +((v.duration || 0)).toFixed(1), paused: v.paused, ended: v.ended,
           rs: v.readyState, w: v.videoWidth, h: v.videoHeight,
           buf: v.buffered.length ? +v.buffered.end(v.buffered.length - 1).toFixed(1) : 0,
           dropped: q ? q.droppedVideoFrames : null, total: q ? q.totalVideoFrames : null,
           tracks: [...v.textTracks].map((x) => [x.kind, x.label, x.language, x.mode]),
-          error: v.error ? v.error.code : null};
+          error: v.error ? v.error.code : null, seeking: v.seeking,
+          // The app's own timeline (docs/PERSONA-HLS.md): a converted stream re-anchors, so the element's currentTime
+          // is local to the current load and its duration is only the produced tail. The Seek slider carries
+          // offset + currentTime and the whole film's length; max <= 1 means the app does not know yet.
+          ...(() => { const s = document.querySelector('#player-dialog input.player-seek');
+                      const max = s ? +s.max : 0;
+                      return max > 1 ? {pos: +s.value, dur: max} : {pos: null, dur: null}; })(),
+          // Seeks and fresh loads on the player since the page opened: a changed count means t moved for a reason
+          // other than playback.
+          ...(() => { const e = (window.__pk && window.__pk.vid) || []; const mine = e.filter((x) => x[3]);
+                      return {seeks: mine.filter((x) => x[0] === 'seeking').length,
+                              loads: mine.filter((x) => x[0] === 'loadstart' || x[0] === 'emptied').length}; })()};
 }"""
 VISIBLE_TEXT_JS = """(sel) => {
   const root = sel ? document.querySelector(sel) : document.body;
@@ -55,7 +86,8 @@ TOP_LABEL_JS = """([x, y]) => { const t = document.elementFromPoint(x, y);
 INIT_JS = r"""(() => { window.__pk = {vid: []};
   for (const n of ['playing','waiting','stalled','seeking','seeked','error','ended','pause','emptied','loadstart'])
     document.addEventListener(n, (e) => { const v = e.target; if (!v || v.tagName !== 'VIDEO') return;
-      window.__pk.vid.push([n, Math.round(performance.now()), +(v.currentTime || 0).toFixed(1)]); }, true); })();"""
+      window.__pk.vid.push([n, Math.round(performance.now()), +(v.currentTime || 0).toFixed(1),
+                            !!v.closest('#player-dialog')]); }, true); })();"""
 
 SEVERITY = ("P1", "P2", "P3", "note")
 
@@ -72,6 +104,12 @@ class Person:
         self.findings: list[dict] = []
         self.page = self.ctx = self.browser = self.cdp = None
         self.current_session = "-"
+        self._rate_limits: dict[str, Counter[str]] = {}
+        self._artwork: Counter[bytes] = Counter()
+        self._browser_failures: dict[str, Counter[str]] = {}
+        self._reads: deque[tuple[float, str]] = deque()
+        self._areas: Counter[str] = Counter()
+        self._read_window: dict[str, dict | None] = {"peak": None, "first_429": None}
         out.mkdir(parents=True, exist_ok=True)
 
     # ----- the record
@@ -79,6 +117,9 @@ class Person:
         return round(time.time() - self.t0, 1)
 
     def log(self, name: str, rec: dict) -> None:
+        if name == "video.jsonl":
+            # The video already uses t for the element clock.
+            rec = {"session": self.current_session, "elapsed": self.rel(), **rec}
         with open(self.out / name, "a") as f:
             f.write(json.dumps({"t": self.rel(), **rec}, default=str) + "\n")
 
@@ -131,13 +172,74 @@ class Person:
             "console.jsonl", {"type": m.type, "text": m.text[:400]}))
         p.on("pageerror", lambda e: (self.log("console.jsonl", {"type": "pageerror", "text": str(e)[:600]}),
                                      self.finding("P2", f"page error: {str(e)[:200]}")))
-        p.on("requestfailed", lambda r: self.log("http.jsonl", {"failed": r.failure, "url": r.url[:160]}))
-        p.on("response", lambda r: r.status >= 400 and self.log(
-            "http.jsonl", {"status": r.status, "method": r.request.method, "url": r.url[:160]}))
+        p.on("request", self._request)
+        p.on("requestfailed", self._request_failed)
+        p.on("response", self._response)
         p.on("dialog", lambda d: (self.mark(f"browser dialog: {d.message[:120]}"), asyncio.ensure_future(d.dismiss())))
         self.cdp = await self.ctx.new_cdp_session(p)
         await self.set_network(self.persona.network)
         self.mark(f"start {self.persona.name} ({self.persona.profile}, network {self.persona.network}) on {self.base}")
+
+    def _expire_reads(self, now: float) -> None:
+        while self._reads and self._reads[0][0] <= now - 60:
+            _, area = self._reads.popleft()
+            self._areas[area] -= 1
+            if not self._areas[area]:
+                del self._areas[area]
+
+    def _snapshot_reads(self) -> dict:
+        return {"session": self.current_session, "total": len(self._reads), "areas": dict(self._areas)}
+
+    def _request(self, request) -> None:
+        """Browser starts in the last minute, across recipe steps. These are not server admissions."""
+        if request.method not in {"GET", "HEAD"} or not request.url.startswith(self.base + "/"):
+            return
+        path = urlsplit(request.url).path
+        area = {"/api/entertainment/art": "art", "/api/library": "library", "/api/playback": "playback"}.get(path)
+        if not area:
+            if path.startswith("/api/media/"):
+                area = "media"
+            elif path.startswith("/api/playback/"):
+                area = "playback"
+            else:
+                area = "api" if path.startswith("/api/") else "other"
+        now = time.monotonic()
+        self._expire_reads(now)
+        self._reads.append((now, area))
+        self._areas[area] += 1
+        peak = self._read_window["peak"]
+        if peak is None or len(self._reads) > peak["total"]:
+            self._read_window["peak"] = self._snapshot_reads()
+
+    def _request_failed(self, request) -> None:
+        # Chromium reports a connection change, without establishing which interface changed or why.
+        kind = {"net::ERR_NETWORK_CHANGED": "network_changed", "net::ERR_ABORTED": "aborted"}.get(
+            request.failure, "other")
+        if request.url.startswith(self.base + "/"):
+            self._browser_failures.setdefault(self.current_session, Counter())[kind] += 1
+        self.log("http.jsonl", {"failed": request.failure, "url": request.url[:160], "failure_kind": kind})
+
+    def _response(self, response) -> None:
+        """Keep the private error trace, but only count responses from our own test origin."""
+        url, status = response.url, response.status
+        if status >= 400:
+            self.log("http.jsonl", {"status": status, "method": response.request.method, "url": url[:160]})
+        if not url.startswith(self.base + "/"):  # check_target normalizes the base, including its port
+            return
+        path = urlsplit(url).path
+        if path == "/api/entertainment/art":
+            # Full query distinguishes poster sizes. Only aggregate counts leave this object.
+            self._artwork[hashlib.sha256(url.encode()).digest()] += 1
+        if status != 429:
+            return
+        if self._read_window["first_429"] is None and response.request.method in {"GET", "HEAD"}:
+            self._expire_reads(time.monotonic())
+            self._read_window["first_429"] = self._snapshot_reads()
+        counts = self._rate_limits.setdefault(self.current_session, Counter())
+        if not counts:
+            self.finding("P2", "Static returned HTTP 429. See rate_limits in the summary for affected requests.")
+        area = {"/api/entertainment/art": "art", "/api/library": "library"}.get(path)
+        counts[area or ("api" if path.startswith("/api/") else "other")] += 1
 
     async def _tag_request(self, route) -> None:
         await route.fallback(headers={**route.request.headers, "x-request-id": f"persona-{self.persona.name}"})
@@ -275,7 +377,15 @@ class Person:
 
     # ----- looking
     async def vstate(self) -> dict | None:
-        return await self.page.evaluate(VIDEO_JS)
+        sample = await self.page.evaluate(VIDEO_JS)
+        # Keep the existing watch trace cadence. Record the other two sessions' evidence
+        # as it is sampled, without extra polls, titles, file identifiers or track labels.
+        if sample and self.current_session in {"episode_end", "network_drop"}:
+            state = {key: sample[key] for key in ("t", "pos", "dur", "loads", "seeks", "seeking", "paused",
+                                                 "rs", "total", "dropped", "error", "ended", "nextEpisode")}
+            state["offer"] = sample.get("offer", False)
+            self.log("video.jsonl", state)
+        return sample
 
     async def text(self, selector: str | None = None) -> str:
         return await self.page.evaluate(VISIBLE_TEXT_JS, selector)
@@ -292,8 +402,7 @@ class Person:
             self.finding("P2", f"engineer words in {where}: {', '.join(bad)}", seen=text[:200])
 
     async def finish(self) -> dict:
-        summary = {"persona": self.persona.name, "base": self.base, "seconds": self.rel(), "findings": self.findings,
-                   "counts": {s: sum(1 for f in self.findings if f["severity"] == s) for s in SEVERITY}}
+        seconds = self.rel()
         vid = self.page.video if self.page else None
         if self.ctx:
             await self.ctx.close()
@@ -303,5 +412,12 @@ class Person:
         if self.browser:
             await self.browser.close()
         await self._pw.stop()
+        # Closing the context can dispatch the last response. Count it before freezing the report.
+        total, unique = sum(self._artwork.values()), len(self._artwork)
+        summary = {"persona": self.persona.name, "base": self.base, "seconds": seconds, "findings": self.findings,
+                   "rate_limits": self._rate_limits,
+                   "browser_failures": self._browser_failures, "read_window": self._read_window,
+                   "artwork": {"responses": total, "unique_urls": unique, "repeats": total - unique},
+                   "counts": {s: sum(1 for f in self.findings if f["severity"] == s) for s in SEVERITY}}
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
         return summary

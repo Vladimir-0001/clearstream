@@ -1,11 +1,11 @@
 """Day 29, owner P0 (docs/GET-AND-PLAY.md "Day 29: the next episode, without stopping").
 
-"you should never have to stop watching and find another copy just because an episode pack has one corrupted file."
-The owner's Brannock S1 E2 was not a damaged download: Get & play had cut the season pack down to E1, the pack read 100%,
-and E2's file sat in the folder as long as the episode with 1 MB written (the piece it shares with E1's end). The
-library counted it (``unfinished_local`` looked at unfinished downloads only), ``/display`` said the next episode was
-"ready", and Next played 7 s of it. A pack cut down that way (``watch.parked``: 100%, ``size`` < ``total_size``) now
-holds its other files out of the library as an unfinished download does; its finished files stay (``finished_files``).
+One damaged file in a season pack must not stop the watching. The episode reported was not a damaged download: Get &
+play had cut the season pack down to E1, the pack read 100%, and E2's file sat in the folder as long as the episode
+with 1 MB written (the piece it shares with E1's end). The library counted it (``unfinished_local`` looked at
+unfinished downloads only), ``/display`` said the next episode was "ready", and Next played 7 s of it. A pack cut down
+that way (``watch.parked``: 100%, ``size`` < ``total_size``) now holds its other files out of the library as an
+unfinished download does; its finished files stay (``finished_files``).
 """
 
 from __future__ import annotations

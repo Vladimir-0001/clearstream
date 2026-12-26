@@ -151,9 +151,9 @@ def _gone_and_back(authed: TestClient, name: str = "sister") -> TestClient:
 
 def test_an_account_made_again_never_reads_nor_gets_the_old_ones_waiting_point(authed: TestClient,
                                                                              held: threading.Event) -> None:
-    """Before: the new sister's player resumed at 20:34, the old sister's place held on the disk (``pending`` by name),
-    and once the disk let it the point was written into the new account (the commit checked only that a ``sister``
-    existed)."""
+    """Before: the new account's player resumed at 20:34, the old account's place held on the disk (``pending`` by
+    name), and once the disk let it the point was written into the new account (the commit checked only that an
+    account of that name existed)."""
     state = authed.app.state.cs
     create(authed, "sister")
     old = member(authed, "sister")
@@ -227,7 +227,7 @@ def test_a_record_from_before_the_generation_still_replays_for_its_account(authe
 
 def test_the_new_accounts_hide_is_neither_held_up_nor_undone_by_the_old_ones_point(
         authed: TestClient, monkeypatch: pytest.MonkeyPatch, held: threading.Event) -> None:
-    """Before: the new sister's Hide waited for the old sister's point (settle by name) and answered 503 for a save
+    """Before: the new account's Hide waited for the old account's point (settle by name) and answered 503 for a save
     that wasn't hers; and once it landed, it was her row."""
     state = authed.app.state.cs
     monkeypatch.setattr(playback, "SAVE_WAIT_MS", 400)
@@ -243,8 +243,8 @@ def test_the_new_accounts_hide_is_neither_held_up_nor_undone_by_the_old_ones_poi
 
 def test_the_new_accounts_save_is_never_dropped_for_the_old_ones_newer_stamp(authed: TestClient,
                                                                             held: threading.Event) -> None:
-    """Before: the new sister's first save, seen a moment before the old sister's last one (``observed_at``, a phone's
-    clock), was 'older than the point waiting' for that name and answered at once without being written."""
+    """Before: the new account's first save, seen a moment before the old account's last one (``observed_at``, a
+    phone's clock), was 'older than the point waiting' for that name and answered at once without being written."""
     state = authed.app.state.cs
     create(authed, "sister")
     path, mid = _video(authed)
@@ -270,8 +270,8 @@ def test_the_administrators_saves_are_unchanged(authed: TestClient, held: thread
 
 
 def test_a_name_made_again_gets_a_generation_never_used_before(authed: TestClient, held: threading.Event) -> None:
-    """An account made between the two sisters doesn't make the new one's identity the old one's: the old sister's
-    point, queued on the disk, never lands in the new sister's account; then the numbers themselves."""
+    """An account made between the two accounts doesn't make the new one's identity the old one's: the old account's
+    point, queued on the disk, never lands in the new account's account; then the numbers themselves."""
     state = authed.app.state.cs
 
     def generation(name: str) -> int:
@@ -498,7 +498,7 @@ def test_p1_a_hidden_episode_after_a_finish_lists_no_next_episode(authed: TestCl
 def test_r2_p1a_a_hide_or_undo_held_while_the_name_is_made_again_changes_nothing_of_the_new_account(
         authed: TestClient, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     """P1-a: Hide and Undo checked the generation at the ordering wait (``settle``) and then wrote by name. The old
-    sister's request held there while the name was deleted and made again flipped the new sister's flag (her hidden
+    account's request held there while the name was deleted and made again flipped the new account's flag (her hidden
     title back, or her visible one gone), or gave her a hidden 0:00 placeholder. Now the write is for the request's
     generation only and nothing of the new account changes. Round 5: the request's account is gone by the time it
     answers, so the response guard (``middleware.AccountGuard``) answers 401 where round 2 answered 204."""
@@ -520,7 +520,7 @@ def test_r2_p1a_a_hide_or_undo_held_while_the_name_is_made_again_changes_nothing
 
             def own_point() -> None:
                 if change != "hide-placeholder":
-                    with state.db.connect() as conn:  # the new sister's own point: hidden (Undo) or listed (Hide)
+                    with state.db.connect() as conn:  # the new account's own point: hidden (Undo) or listed (Hide)
                         conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at, "
                                      "hidden) VALUES('sister', ?, 600, 3600, ?, ?)",
                                      (mid, time.time(), 1 if change == "undo" else 0))
@@ -539,8 +539,8 @@ def test_r2_p1a_a_hide_or_undo_held_while_the_name_is_made_again_changes_nothing
 
 def test_r2_p1b_a_read_in_flight_for_the_old_account_is_never_shared_with_the_name_made_again(
         authed: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-b: a Continue watching read still running was shared by (name, view). The old sister's read, held on a slow
-    database while the name was deleted and made again, answered the new sister's: the old account's 700 s card.
+    """P1-b: a Continue watching read still running was shared by (name, view). The old account's read, held on a slow
+    database while the name was deleted and made again, answered the new account's: the old account's 700 s card.
     Removing or making an account now starts that name's reads afresh. Round 5: the old read answers 401 (its account
     is gone when it answers) where round 2 answered the old account's own card."""
     import asyncio
@@ -563,7 +563,7 @@ def test_r2_p1b_a_read_in_flight_for_the_old_account_is_never_shared_with_the_na
 
     async def counted(state: Any, username: str, reuse: float = 0.0) -> Any:
         calls.append(username)
-        if len(calls) == 2:  # the new sister's read reached the sharing check (no await before it)
+        if len(calls) == 2:  # the new account's read reached the sharing check (no await before it)
             second.set()
         return await watching(state, username, reuse)
 
@@ -726,9 +726,9 @@ def _generation(state: Any, name: str) -> int:
 @pytest.mark.parametrize("route", ["/api/playback", "/api/playback/next-up"])
 def test_r3_p1_a_request_let_in_before_the_name_was_made_again_gets_401_and_nothing_of_the_new_account(
         authed: TestClient, monkeypatch: pytest.MonkeyPatch, route: str, read: str) -> None:
-    """P1 (playback.py ``_watching``/``_read_watching``): the old sister's request, past sign-in when the name was
-    removed and made again, read Continue watching by name: the new sister's 815 s card, HTTP 200 (``fresh``), or it
-    joined the new sister's read still running (``shared``). Now the read and its share key are bound to the
+    """P1 (playback.py ``_watching``/``_read_watching``): the old account's request, past sign-in when the name was
+    removed and made again, read Continue watching by name: the new account's 815 s card, HTTP 200 (``fresh``), or it
+    joined the new account's read still running (``shared``). Now the read and its share key are bound to the
     request's account generation, and a stale one answers 401 before anything is returned."""
     import asyncio
     import contextvars
@@ -748,14 +748,14 @@ def test_r3_p1_a_request_let_in_before_the_name_was_made_again_gets_401_and_noth
         seen["old"] = True
 
         def own_point() -> None:
-            with state.db.connect() as conn:  # the new sister's own point
+            with state.db.connect() as conn:  # the new account's own point
                 conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at, hidden) "
                              "VALUES('sister', ?, 815, 3600, ?, 0)", (mid, time.time()))
             playback._forget(state, "sister")
 
         _made_again(state, own_point)  # the old request is past sign-in: the name goes and comes back
-        # the new sister's read, started first and still running when the old one asks; since round 6 the name is
-        # made again only once the old request is done (the drain), so there is no new sister to read for yet
+        # the new account's read, started first and still running when the old one asks; since round 6 the name is
+        # made again only once the old request is done (the drain), so there is no new account to read for yet
         if read == "shared" and _MAKING and not _MAKING[-1][0].is_alive():
             bound = getattr(security, "ACCOUNT_GENERATION", None)
             ctx = contextvars.copy_context()
@@ -793,7 +793,7 @@ def _library_resume(client: TestClient, q: str, typing: bool) -> list[Any]:
 def test_r3_p1_a_typed_search_never_answers_the_name_made_again_from_the_old_accounts_build(
         authed: TestClient) -> None:
     """P1 (library.py ``collection``'s typed reuse): the build was kept by name for LIBRARY_Q_SECONDS. The name removed
-    and made again inside that window, the new sister's Quick Play search answered the old sister's build: her 815 s
+    and made again inside that window, the new account's Quick Play search answered the old account's build: her 815 s
     point. The build is now kept with the account's generation and its playback changes."""
     from tests.test_d37_library_typing_build import _films
 
@@ -1060,7 +1060,7 @@ def _deleted_in_the_gap(state: Any, name: str = "sister") -> None:
 
 def _replaced_meanwhile(state: Any, mids: list[int], then: Callable[[], None] | None = None, *,
                         gap: bool = False) -> None:
-    """The name ``sister`` removed and made again (``_made_again``), its new account with its own point on each of
+    """The member's name removed and made again (``_made_again``), its new account with its own point on each of
     ``mids``: 815.25 s of 1600.5 s, numbers nothing else in these tests says; then ``then``. ``gap``: the removal held
     between its commit and its count meanwhile (``_deleted_in_the_gap``)."""
 
@@ -1081,7 +1081,7 @@ def _replaced_meanwhile(state: Any, mids: list[int], then: Callable[[], None] | 
 def _at_each_connection(authed: TestClient, monkeypatch: pytest.MonkeyPatch, setup: Callable[[], TestClient],
                         ask: Callable[[TestClient], httpx.Response], mids: list[int],
                         after: Callable[[], None] | None = None) -> list[int]:
-    """The request ``ask`` (by the old ``sister`` from ``setup``) once for each database connection it borrows, the
+    """The request ``ask`` (by the old account from ``setup``) once for each database connection it borrows, the
     account replaced (``_replaced_meanwhile``) just before the k-th: every await point between its reads. Each answer
     is 401 or names nothing of the new account. The answers' codes, until a request borrowed fewer than k."""
     state = authed.app.state.cs
@@ -1426,7 +1426,7 @@ def household(fresh_playback: Any, net: Any, media_root: Any, upstream: Any,  # 
     815.25 s point on each and a finished Mr Halfway S1 E2 (its next-up: S1 E3, not on the NAS)."""
     from tests.test_d10_resume import _show
     from tests.test_d14_server import _file
-    from tests.test_episodes_library import CH_DIR, CH_FILES, INB_DIR, INB_FILES, KESTRELYN, _local, _media
+    from tests.test_episodes_library import CH_DIR, CH_FILES, KESTRELYN, INB_DIR, INB_FILES, _local, _media
     from tests.test_releases import _meta
 
     monkeypatch.setattr(playback, "NEXT_WAIT_SECONDS", 30.0)
@@ -1623,11 +1623,11 @@ def test_r5_the_response_guard_passes_the_administrator_errors_and_never_asks_wi
     asks = _guarded_continue(monkeypatch, lambda: None)
     assert sister.get("/api/playback").status_code == 200 and asks["n"] == 0, "asked with no account removed"
     once = [lambda: state.auth.delete_user("cousin")]
-    _guarded_continue(monkeypatch, lambda: once and once.pop()())  # cousin removed during the first request only
+    _guarded_continue(monkeypatch, lambda: once and once.pop()())  # member C removed during the first request only
     assert authed.get("/api/playback").status_code == 200, "the administrator has no row and is never removed"
     assert asks["n"] == 0
     assert sister.get("/api/playback").status_code == 200, "another account removed: this one is still the same"
-    assert asks["n"] == 0  # its request noted the count after cousin's removal
+    assert asks["n"] == 0  # its request noted the count after member C's removal
 
     def removed_then_refused() -> None:
         state.auth.delete_user("sister")
@@ -1641,7 +1641,7 @@ DIGEST = "d41" + "5" * 37
 
 
 def _keeper(authed: TestClient, *, make: bool = True) -> tuple[Any, int]:
-    """``sister``'s keep (Back) of a pack ``PACK.S01``, 120 s old, as ``routers/torrents`` writes it (an audit row
+    """A member's keep (Back) of a pack ``PACK.S01``, 120 s old, as ``routers/torrents`` writes it (an audit row
     ``kept-download``: the hash, the download's name), with an episode of it at the top of the downloads folder.
     ``make``: make the account first (else it exists already)."""
     state = authed.app.state.cs
@@ -1958,7 +1958,7 @@ def test_r6_an_end_landing_as_the_answer_leaves_still_answers_in_full(authed: Te
     monkeypatch.setattr(middleware, "_still_account", ended_while_still_there)
     resp = old.get("/api/playback")
     assert resp.status_code == 200, f"{resp.status_code} {resp.text[:200]}"
-    assert resp.json() == []  # whole: sister's own (empty) Continue, parsed to its end
+    assert resp.json() == []  # whole: member S's own (empty) Continue, parsed to its end
 
 
 def test_r6_making_a_name_waits_for_its_removed_accounts_request_then_says_try_again(

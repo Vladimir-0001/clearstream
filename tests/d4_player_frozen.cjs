@@ -206,22 +206,25 @@ test('F3. a re-encode with half a second of picture is the step failing: skip on
   await t.answer();
   await t.plays(100);
   await t.run(3);
-  await t.decodeError(); // day 3: the decoder refused it at 1:43; step 1 re-encodes from there
+  await t.decodeError(); // day 3: the decoder refused it at 1:43; step 1 loads that spot again (#83)
+  await t.answer();
+  await t.plays(0);
+  await t.decodeError(); // again there: step 2 re-encodes from there
   await t.answer();
   assert.equal(damagedSince(t, 1).length, 1);
-  const at = film(t, t.requests[1]);
+  const at = film(t, t.requests[2]);
   await t.plays(0);
   await t.run(1, { fps: 12 }); // half a second of picture
   await t.run(4, { fps: 0 }); // then one still frame while the broken audio runs the clock on (sandbox, day 3)
   assert.doesNotMatch(t.note(), /^Skipped/);
-  assert.equal(t.requests.length, 3, 'the frozen re-encode failed: the next step');
-  assert.equal(film(t, t.requests[2]), at + 15, 'skip 15 s past the spot, in the original mode');
-  assert.doesNotMatch(t.requests[2].path, /force=true/);
+  assert.equal(t.requests.length, 4, 'the frozen re-encode failed: the next step');
+  assert.equal(film(t, t.requests[3]), at + 6, 'skip 6 s past the spot, in the original mode');
+  assert.doesNotMatch(t.requests[3].path, /force=true/);
   await t.answer();
   await t.plays(0);
   await t.run(5);
-  assert.equal(t.note(), `Skipped a damaged part of this copy (${t.ctx.fmtClock(at)}–${t.ctx.fmtClock(at + 15)})`);
-  assert.equal(t.requests.length, 3);
+  assert.equal(t.note(), `Skipped a damaged part of this copy (${t.ctx.fmtClock(at)}–${t.ctx.fmtClock(at + 6)})`);
+  assert.equal(t.requests.length, 4);
 });
 
 test('F3. without a frame count (Apple\'s own player) a repair still ends on the clock, as on day 3', async () => {
@@ -229,13 +232,15 @@ test('F3. without a frame count (Apple\'s own player) a repair still ends on the
   await t.open();
   await t.answer();
   await t.plays(100);
-  await t.decodeError();
+  await t.decodeError(); // the same spot again (#83)
   await t.answer();
-  await t.decodeError(); // the re-encode fails too: skip to 1:55
+  await t.decodeError(); // the re-encode
+  await t.answer();
+  await t.decodeError(); // the re-encode fails too: skip to 1:46
   await t.answer();
   await t.plays(0);
   await t.run(4, { fps: 0 });
-  assert.equal(t.note(), 'Skipped a damaged part of this copy (1:40–1:55)');
+  assert.equal(t.note(), 'Skipped a damaged part of this copy (1:40–1:46)');
 });
 
 // ---------- F4: "damaged at" reports
@@ -273,7 +278,7 @@ test('F4. the "This copy is damaged" card reports the spot as unplayable; a repa
   await t.open();
   await t.answer();
   await t.plays(30);
-  for (let i = 0; i < 4; i++) { await t.decodeError(); await t.answer(); }
+  for (let i = 0; i < 6; i++) { await t.decodeError(); await t.answer(); } // again, re-encode, +6, +15, +60 (#83)
   assert.equal(t.card()?.title, 'This copy is damaged');
   await t.flush();
   assert.deepEqual(t.reports.filter((r) => r.event === 'damaged').map((r) => [r.damaged_at, r.reason, r.trigger]),

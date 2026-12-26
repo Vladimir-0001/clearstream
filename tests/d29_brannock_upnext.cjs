@@ -82,3 +82,19 @@ test('an unavailable immediate episode takes precedence over a later ready file'
   assert.equal(opened.length, 0, 'never skips the unavailable S1 E2 for S1 E3');
   t.ctx.state.player?.destroy();
 });
+
+test('where no VPN was ever set up, the missing next episode gets the reason and nothing to press, healthy catalog or not', async () => {
+  const missing = (more) => ({ ...named, next: null, next_status: { ...named.next_status, state: 'missing', media_id: null, ...more } });
+  const off = { no_vpn: 'Downloads are off until a VPN is set up.' };
+  for (const over of [{}, { catalog: async () => { throw new Error('catalog unavailable'); } }]) {
+    const { t, opened, played } = await episode({ ...over, display: missing(off) });
+    await t.at(credits); await t.at(credits + 17);
+    assert.deepEqual(t.up(), { shown: true, title: 'S1 E2 isn’t in your library yet. Downloads are off until a VPN is set up.', go: false });
+    assert.deepEqual([opened.length, played.length], [0, 0], 'no countdown into a download the server refuses');
+    t.ctx.state.player?.destroy();
+  }
+  const u = await episode({ display: missing({}) });
+  await u.t.at(credits); await u.t.at(credits + 1);
+  assert.deepEqual(u.t.up(), { shown: true, title: 'S1 E2 isn’t in your library yet', go: true }, 'with a VPN: as before');
+  u.t.ctx.state.player?.destroy();
+});

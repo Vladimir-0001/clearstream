@@ -48,7 +48,8 @@ test('files whose names give no episode leave Play to the old rule', () => {
 });
 
 test('the show card and the files sheet both play libraryPlayFile', () => {
-  assert.match(slice('function collectionShow(', 'function collectionMovie('), /const have = libraryPlayFile\(group\) \|\|/);
+  // Bug #61: the card reads libraryTarget, whose `file` is libraryPlayFile's (tests/b61_library_next.cjs renders it).
+  assert.match(slice('function collectionShow(', 'function collectionMovie('), /const pick = libraryTarget\(group\);\s+const have = pick\.file \|\|/);
   assert.match(slice('function collectionOpen(', 'function libraryPlayFile('), /primary: single \|\| m === main/);
 });
 

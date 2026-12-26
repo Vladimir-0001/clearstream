@@ -110,8 +110,8 @@ def test_browse_falls_back_to_the_last_good_title(tmp_path, monkeypatch):
 
 
 def test_search_hides_adult_titles_and_duplicates_and_tells_namesakes_apart(authed, upstream):
-    """Round-2 audit: a "... XXX parody" and duplicate cards in a family search. Owner: "Planet Earth" titles
-    (a 2006 BBC series, a 1986 stub, ...) could not be told apart."""
+    """Round-2 audit: a "... XXX parody" and duplicate cards in a family search. Titles of the same name (a well-known
+series, an empty entry, ...) could not be told apart."""
     def meta(identity, name, year, **extra):
         return {"id": identity, "imdb_id": identity, "name": name, "releaseInfo": year, "type": "series", **extra}
 

@@ -1,10 +1,9 @@
 """Advertisements inside subtitles: drop whole cues that are a site's or release group's credit, never dialogue.
 
-Day 28 (owner: "sometimes there are advertisements in the included subtitles"; docs/PLAY-NOW.md "Day 28: subtitles").
-Subtitle sites and release groups add their own cues ("Downloaded from YTS.MX", "Support us and become VIP member … www.
-OpenSubtitles.org", "Subtitles by explosiveskull"). :func:`clean` runs on every WebVTT answer (embedded, sidecar,
-cached, found) and drops a cue only when EVERY line of it is an ad line. A mixed cue (an ad line and a line of
-dialogue) is kept whole. A line is an ad line when:
+Day 28 (docs/PLAY-NOW.md "Day 28: subtitles"). Subtitle sites and release groups add their own cues ("Downloaded from
+YTS.MX", "Support us and become VIP member … www. OpenSubtitles.org", "Subtitles by explosiveskull"). :func:`clean`
+runs on every WebVTT answer (embedded, sidecar, cached, found) and drops a cue only when EVERY line of it is an ad
+line. A mixed cue (an ad line and a line of dialogue) is kept whole. A line is an ad line when:
 
 - it names a subtitle site or its web address (``_SITE``) together with an ad phrase ("Official YIFY
   movies site: YTS.BZ", "Downloaded from YTS.MX");

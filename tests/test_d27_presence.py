@@ -1,9 +1,9 @@
-"""Day 27, presence channels (docs/SECURITY.md "Day 27: presence channels (owner-permitted, mitigated)").
+"""Day 27, presence channels (docs/SECURITY.md "Day 27: presence channels (allowed, reduced)").
 
-The owner allows a member to learn that someone else is browsing or pressing now, never what, and asked for those
-channels to be shrunk until they are noise (2026-11-27: "think how SSH sends random timing back"). Member A is the
-administrator (``client``), member B is ``kid``. Every test counts work (qBittorrent's calls, adds, removals) or reads
-answers, never wall-clock time; the attacker test runs the greedy layer on a clock of its own.
+A member may learn that someone else is browsing or pressing now, never what, and those channels are shrunk until they
+are noise (2026-11-27). Member A is the administrator (``client``), member B is ``kid``. Every test counts work
+(qBittorrent's calls, adds, removals) or reads answers, never wall-clock time; the attacker test runs the greedy layer
+on a clock of its own.
 
 Also the desk's flag-on blockers of the greedy layer (docs/GET-AND-PLAY.md "Greedy: before CLEARSTREAM_GREEDY is
 turned on", items 3, 4 and 6) and the race's shared budgets."""
@@ -37,7 +37,7 @@ def _settle(layer: greedy.Greedy) -> None:
     wait_until(lambda: not layer._tasks, 5)
 
 
-def _reset(layer: greedy.Greedy, fake_qbit: Any, client: Any) -> None:
+def _reset(layer: greedy.Greedy, fake_qbit: Any, client: Any) -> None:  # noqa: F811
     """A fresh household (works on the layer as it was before day 27's presence work too)."""
     _settle(layer)
     for name in ("_warms", "_lost", "_browsed", "_watching", "_starting", "_claimed"):  # (day 29 P0: _claimed)
@@ -85,8 +85,8 @@ def test_a_s_play_lookup_never_waits_on_the_removal_of_b_s_warm(film, fake_qbit,
 # ------------------------------------------------------------------ G3: a press does the same work either way
 
 
-def test_a_s_press_does_the_same_qbittorrent_work_whether_or_not_b_warmed_that_copy(  # noqa: F811
-        film, fake_qbit) -> None:
+def test_a_s_press_does_the_same_qbittorrent_work_whether_or_not_b_warmed_that_copy(
+        film, fake_qbit) -> None:  # noqa: F811
     """A presses a copy (a chooser Download: no Play lookup of A's first). With B's warm of that very copy, it goes
     before A's add; without one, a dummy removal does the same calls (OpenSSH's dummy hash for an unknown user).
     Before: A's press removed and waited only when someone else had a warm, so A's press time told."""
@@ -127,7 +127,7 @@ class Clock:
         return self.t
 
 
-def _attacker(film: Any, fake_qbit: Any, monkeypatch: pytest.MonkeyPatch, scenario: str, trials: int,
+def _attacker(film: Any, fake_qbit: Any, monkeypatch: pytest.MonkeyPatch, scenario: str, trials: int,  # noqa: F811
               seed: int = 27) -> dict[str, Any]:
     """B opens the film's sheet and presses Play ``tau`` s later, ``trials`` times. In half the trials (drawn at
     random) A opens titles too: Play lookups at random times, 1 every 30 s on average, from 120 s before B's sheet to
@@ -139,12 +139,12 @@ def _attacker(film: Any, fake_qbit: Any, monkeypatch: pytest.MonkeyPatch, scenar
     clock = Clock()
     monkeypatch.setattr(torrents, "GUARD_CAP", 10_000)  # PT-68's guards outlive each trial's cleared fake
     monkeypatch.setattr(greedy, "time", SimpleNamespace(monotonic=clock.monotonic))
-    monkeypatch.setattr(greedy, "random", random.Random(seed), raising=False)  # (the retry's jitter, seeded)
+    monkeypatch.setattr(greedy, "random", random.Random(seed), raising=False)  # (the retry's jitter, seeded)  # noqa: S311
     client = film.client
     layer = _on(client)
     kid = _kid(client)
     release = _top(client)
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311
     labels = [i % 2 == 1 for i in range(trials)]
     rng.shuffle(labels)
     seen: Counter[tuple[bool, Any]] = Counter()
@@ -202,8 +202,8 @@ def _report(result: dict[str, Any]) -> None:
 TRIALS = int(os.environ.get("PRESENCE_TRIALS", "16"))
 
 
-def test_the_attacker_on_quick_presses_is_near_chance(  # noqa: F811
-        film, fake_qbit, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_attacker_on_quick_presses_is_near_chance(
+        film, fake_qbit, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """The TV's Get & play: the press 0.5-3 s after the lookup. Before: B's press was warm only if nobody else had
     looked anything up in the 120 s before (QUIET), so the attacker was right every time (1.0). Now A's lookups
     before B's sheet change nothing for B; only one within B's own seconds does."""
@@ -213,8 +213,8 @@ def test_the_attacker_on_quick_presses_is_near_chance(  # noqa: F811
     assert result["fast_alone"] == 1.0, result
 
 
-def test_the_attacker_on_title_sheets_learns_less(  # noqa: F811
-        film, fake_qbit, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_attacker_on_title_sheets_learns_less(
+        film, fake_qbit, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """The web's title sheet: the press 5-60 s after the lookup. A Play lookup of A's while B reads the sheet still
     removes B's warm (it must, whatever A opened: the same copy can't be warmed twice), so some information remains,
     but A's browsing before B's sheet no longer counts. Before: 1.0."""
@@ -308,8 +308,8 @@ def test_a_warm_is_added_stopped_and_force_started_so_it_holds_no_download_slot(
     assert after.index(("setForceStart", "false")) < after.index(("removeTags", None))
 
 
-def test_a_warm_whose_removal_failed_is_removed_again_and_never_fails_another_member_s_press(  # noqa: F811
-        film, fake_qbit, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_warm_whose_removal_failed_is_removed_again_and_never_fails_another_member_s_press(
+        film, fake_qbit, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """Item 3: B's Play lookup removes A's warm, and qBittorrent's removal fails. The warm is tagged and tracked by
     nothing. B's press of that very copy removes it first and is a fresh add (before: qBittorrent answered "Fails."
     and B's press failed, which showed what A had opened); a round of ``tend`` removes any such copy too."""
@@ -360,7 +360,7 @@ def test_a_member_whose_changes_qbittorrent_refuses_still_removes_another_s_warm
     assert wait_until(lambda: digest not in fake_qbit.torrents, 5)
 
 
-def test_beta_never_runs_the_greedy_layer(film) -> None:
+def test_beta_never_runs_the_greedy_layer(film) -> None:  # noqa: F811
     """Item 4: with qBittorrent automation off (beta), nothing would limit or expire a warm: no layer at all."""
     state = film.client.app.state.cs
     state.settings = state.settings.model_copy(update={"greedy": True, "qbit_automation": False})

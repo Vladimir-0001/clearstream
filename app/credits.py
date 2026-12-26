@@ -13,10 +13,16 @@ docs/EPISODES.md "Day 24: credits on 10-bit and dark endings").
 
 A dense crew roll can link two runs of black cards. If the picture still gives no
 answer, an explicit closing chapter near the end can mark credits on another background.
-See docs/PILOT-CREDITS.md for the episode checks and remaining misses.
+As a last resort, look for repeated dark lettering on fixed pale artwork (docs/PILOT-CREDITS.md).
 
 Results are kept in SQLite (``probe_cache``) per file, size and modification time; ``None`` (no black
 credits found) is kept too, so the player falls back to its end card (at ``guess``) without asking again.
+
+Day 51 (owner P0): a start alone is not enough for the Up next countdown. Some endings put a scene after the
+credits (a post-credits tag), and a 15 s countdown that starts at the credits skips it. So every verdict also says
+whether the ending is ``final``: the credits run itself reaches the end of the file, with no break longer than
+FINAL_BREAK after its start. Only a final ending gets the card at the credits; the start still marks the episode
+watched (playback.py ``_finish_point``). Measurements: docs/CREDITS.md "Day 51".
 """
 
 from __future__ import annotations
@@ -35,11 +41,12 @@ from app import jobs
 
 log = logging.getLogger(__name__)
 
-VERSION = 5  # v4 could find only the last language roll. Revisit on play, never by sweeping the drive.
+VERSION = 7  # v7 adds ``final``. A v6 "none" stays known; older found starts are read again on play (docs/CREDITS.md).
 # Day 24: found starts of these versions still stand (the new rule only answers where the keyframe pass found none).
 # Day 29: not version 2's: a start found after a studio logo is looked at again (``find_start``).
 # Day 36: not version 3's: multi-card credits before post-credits scenes were found late or missed (``find_card``).
-KEEP_FOUND = (1,)
+KEEP_FOUND = (6, 5, 1)
+KEEP_NONE = 6  # a v6 "none" is v7's "none": the start rules did not change
 TAIL = 420.0  # seconds of the file's end that are sampled
 STEP = 2  # seconds between samples
 WIDTH, HEIGHT = 64, 36
@@ -57,11 +64,12 @@ CARD_RUN = 5.0  # an opening card on black lasts this long at least (Mr Halfway:
 CARD_LEFT = 90.0  # ...and starts at most this long before the end (Mr Halfway: 56-70 s)
 POST_CREDITS_LEFT = 150.0  # a full (>= MIN_RUN) credits block may sit ahead of a post-credits scene up to here
 POST_CREDITS_FLOOR = 0.85  # ...never before 85% of runtime (app.js UP_NEXT_FLOOR / playback.py FINISH_FLOOR)
+FINAL_BREAK = 16.0  # s of non-credits after a final ending's credits start (99 files: logos 0-12 s, scenes 22 s+)
 GUESS = 78.0  # no credits found: the card is offered this long before the end, the median of 62 found (IQR 72-90 s)
 TIMEOUT = 600.0
 
 _slots = asyncio.Semaphore(1)
-_memory: dict[str, float | None] = {}  # by _key
+_memory: dict[str, tuple[float | None, bool | None]] = {}  # by _key: (start, final); final None = an old row
 
 
 def is_credits_frame(frame: bytes) -> bool:
@@ -238,50 +246,147 @@ def _closing_chapter(path: Path, duration: float, prefix: tuple[str, ...]) -> fl
     return None
 
 
-def detect(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> float | None:
-    """Run the sampler (blocking). Raises on an ffmpeg failure or timeout: that is not a verdict."""
+def _ink_lines(frame: bytes) -> bool:
+    """Sparse dark strokes with light space above or below, not a solid changing panel."""
+    ink = [i for i, v in enumerate(frame) if v < 126 and 16 <= i % WIDTH < 48 and 6 <= i // WIDTH < 29]
+    return (24 <= len(ink) <= 180
+            and sum(frame[i - WIDTH] > 145 or frame[i + WIDTH] > 145 for i in ink) >= len(ink) * 0.25)
+
+
+def _paper_roll(frames: list[bytes], first: float, duration: float) -> float | None:
+    """Dark lettering on fixed artwork. Use only the existing 1 Hz tail after all other checks miss."""
+    size = WIDTH * HEIGHT
+    if abs(first + len(frames) - duration) >= 1 or any(len(f) != size for f in frames):
+        return None
+    # Work back from a short dark logo. A return to a normal scene must break the match.
+    end = len(frames)
+    while end and sum(v < BLACK for v in frames[end - 1]) >= size * 0.85:
+        end -= 1
+    if not 3 <= len(frames) - end <= 12:
+        return None
+    begin = end
+    while begin and sum(v >= 150 for v in frames[begin - 1]) >= size * 0.60:
+        begin -= 1
+    at = first + begin
+    if not begin or end - begin < MIN_RUN or duration - at > 60 or at < duration * POST_CREDITS_FLOOR:
+        return None
+
+    paper = frames[begin]
+    if sum(abs(a - b) > 30 for a, b in zip(paper, frames[begin - 1], strict=True)) < size // 3:
+        return None  # no clear cut away from the story
+    margin = [i for i in range(size) if not 16 <= i % WIDTH < 48 and 4 <= i // WIDTH < 32]
+    if sum(paper[i] >= 150 for i in margin) < len(margin) * 0.70 or sum(paper[i] < 126 for i in margin) < 32:
+        return None  # require a drawing, not a blank field
+
+    if not _ink_lines(paper):
+        return None
+    cards = [paper]
+    held = 1
+    tall = 0
+    for frame in frames[begin + 1:end]:
+        if sum(abs(frame[i] - paper[i]) > 12 for i in margin) > 4:
+            return None
+        last = cards[-1]
+        changed = [i for i, (a, b) in enumerate(zip(frame, last, strict=True)) if abs(a - b) > 28]
+        if len(changed) <= 5:
+            held += 1
+            continue
+        # Distinct pages held for several seconds. Reject motion, flashing and alternating stills.
+        if not 2 <= held <= 4 or not 15 <= len(changed) <= 320 or not _ink_lines(frame):
+            return None
+        if any(sum(abs(a - b) > 28 for a, b in zip(frame, old, strict=True)) < 15 for old in cards[:-1]):
+            return None
+        if (len({i // WIDTH for i in changed}) >= 9
+                and sum(frame[i] < 126 and last[i] >= 150 for i in changed) >= 10
+                and sum(last[i] < 126 and frame[i] >= 150 for i in changed) >= 10):
+            tall += 1  # replacement lines of ink across the page, not one subtitle
+        cards.append(frame)
+        held = 1
+    return at if 2 <= held <= 4 and len(cards) >= 9 and tall >= 5 else None
+
+
+def _longest_break(flags: list[bool], first: float, duration: float, step: float, start: float) -> float:
+    """The longest stretch from ``start`` on that does not look like credits, the unsampled last seconds included:
+    a scene after the credits is a long break, a short end logo or a fade between cards is not."""
+    longest = run = 0.0
+    for i, flag in enumerate(flags):
+        if first + i * step >= start - step / 2:
+            run = 0.0 if flag else run + step
+            longest = max(longest, run)
+    return max(longest, run + max(0.0, duration - (first + len(flags) * step)))
+
+
+def detect_ending(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> tuple[float | None, bool]:
+    """(start, final): where the credits start and whether nothing but credits follows them (day 51). Blocking;
+    raises on an ffmpeg failure or timeout: that is not a verdict."""
     kf_first = max(0.0, duration - TAIL)
     kf_frames = _frames(path, kf_first, STEP, False, prefix)
     kf_flags = [is_credits_frame(f) for f in kf_frames]
     start = find_start(kf_flags, kf_first, duration)
     if start is not None:
-        return _before_roll(kf_frames, kf_flags, kf_first, start, duration)
+        final = _longest_break(kf_flags, kf_first, duration, STEP, start) <= FINAL_BREAK
+        return _before_roll(kf_frames, kf_flags, kf_first, start, duration), final
     first = max(0.0, duration - DENSE)
     frames = _frames(path, first, DENSE_STEP, True, prefix)
     flags = [is_credits_frame(f) for f in frames]
     start = find_start(flags, first, duration, DENSE_STEP)
     if start is not None:
-        return start
+        return start, _longest_break(flags, first, duration, DENSE_STEP, start) <= FINAL_BREAK
     card = find_card(flags, [has_text(f) for f in frames], first, duration)
     if card is None or card <= first + GAP:
         post = find_post_credits(kf_flags, [has_text(f) for f in kf_frames], kf_first, duration)
         if post is not None and (card is None or post < card):
-            return post
-    return card if card is not None else _closing_chapter(path, duration, prefix)
+            return post, False  # a scene follows by definition
+    if card is not None:
+        # An opening card then credits over the picture reads like a scene: not provably final.
+        return card, _longest_break(flags, first, duration, DENSE_STEP, card) <= FINAL_BREAK
+    chapter = _closing_chapter(path, duration, prefix)
+    if chapter is not None:
+        return chapter, True  # the labelled roll ends within 5 s of the file's end
+    paper = _paper_roll(frames, first, duration)
+    return paper, paper is not None  # the pages run up to a dark logo of at most 12 s
+
+
+def detect(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> float | None:
+    """Where the credits start (blocking). Raises on an ffmpeg failure or timeout: that is not a verdict."""
+    return detect_ending(path, duration, prefix)[0]
 
 
 def _key(path: Path, stamp: tuple[int, float], version: int = VERSION) -> str:
     return json.dumps(["credits", version, str(path), int(stamp[0]), float(stamp[1])])
 
 
-def cached(db: Any, path: Path, stamp: tuple[int, float]) -> tuple[bool, float | None]:
-    """(known, start). Unknown files have not been looked at yet, or only by an older rule that found nothing."""
+def _lookup(db: Any, path: Path, stamp: tuple[int, float]) -> tuple[bool, float | None, bool | None]:
+    """(known, start, final). ``final`` is None for a start an older rule found: read the file again to know it."""
     key = _key(path, stamp)
     if key in _memory:
-        return True, _memory[key]
+        return True, *_memory[key]
     with contextlib.suppress(Exception), db.connect() as conn:
         row = conn.execute("SELECT plan FROM probe_cache WHERE cache_key=?", (key,)).fetchone()
         if row is not None:
-            start = json.loads(row["plan"]).get("start")
-            _memory[key] = start
-            return True, start
+            plan = json.loads(row["plan"])
+            start = plan.get("start")
+            final = bool(plan.get("final")) if start is not None else False
+            _memory[key] = start, final
+            return True, start, final
         for old in KEEP_FOUND:
             row = conn.execute("SELECT plan FROM probe_cache WHERE cache_key=?", (_key(path, stamp, old),)).fetchone()
-            start = json.loads(row["plan"]).get("start") if row is not None else None
+            if row is None:
+                continue
+            start = json.loads(row["plan"]).get("start")
             if start is not None:
-                _memory[key] = start
-                return True, start
-    return False, None
+                _memory[key] = start, None
+                return True, start, None
+            if old == KEEP_NONE:
+                _memory[key] = None, False
+                return True, None, False
+    return False, None, None
+
+
+def cached(db: Any, path: Path, stamp: tuple[int, float]) -> tuple[bool, float | None]:
+    """(known, start). Unknown files have not been looked at yet, or only by an older rule that found nothing."""
+    known, start, _final = _lookup(db, path, stamp)
+    return known, start
 
 
 def looked_at(db: Any, path: Path, stamp: tuple[int, float]) -> bool:
@@ -301,35 +406,49 @@ def guess(duration: float) -> float | None:
     return duration - GUESS if duration > 2 * GUESS else None
 
 
-def _store(db: Any, path: Path, stamp: tuple[int, float], start: float | None) -> None:
+def _store(db: Any, path: Path, stamp: tuple[int, float], start: float | None, final: bool = True) -> None:
     key = _key(path, stamp)
-    _memory[key] = start
+    _memory[key] = start, final
     with contextlib.suppress(Exception), db.connect() as conn:  # a cache: never fail playback over it
         conn.execute("INSERT OR REPLACE INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
-                     (key, json.dumps({"start": start}), time.time()))
+                     (key, json.dumps({"start": start, "final": final}), time.time()))
+
+
+async def credits_verdict(db: Any, path: Path, duration: float, stamp: tuple[int, float],
+                          prefix: tuple[str, ...] = ()) -> tuple[float | None, bool]:
+    """(start, final), cached. A start an older rule found is read again here, on play only, one file at a time:
+    1-5 s for most files, up to about 2 minutes for a card ending on a busy host. Until then, or when that read
+    fails, the answer is (start, False): no countdown over what may be a scene. None when the file has no black
+    closing credits or could not be read."""
+    key = _key(path, stamp)
+    if key in _memory and _memory[key][1] is not None:
+        return _memory[key][0], bool(_memory[key][1])
+    # The SQLite lookup and store run in a worker thread: on the event loop a stalled disk froze every request
+    # (round-2 audit #9, credits.py:125-137).
+    known, start, final = await asyncio.to_thread(_lookup, db, path, stamp)
+    if known and final is not None:
+        return start, final
+    async with _slots:
+        known, start, final = await asyncio.to_thread(_lookup, db, path, stamp)  # another request may have finished
+        if known and final is not None:
+            return start, final
+        old = start
+        try:
+            start, final = await jobs.run(detect_ending, path, duration, prefix)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("credits detection failed", extra={"path": path.name, "error": exc.__class__.__name__})
+            return old, False
+    if start is None and old is not None:
+        start, final = old, False  # an older rule's start with no run to the end now: keep it for the watched mark
+    await asyncio.to_thread(_store, db, path, stamp, start, final)
+    log.info("credits detected" if start is not None else "no black credits found",
+             extra={"path": path.name, "before_end": round(duration - start, 1) if start is not None else None,
+                    "final": final})
+    return start, final
 
 
 async def credits_start(db: Any, path: Path, duration: float, stamp: tuple[int, float],
                         prefix: tuple[str, ...] = ()) -> float | None:
     """Where the credits start (cached), or None when the file has no black closing credits or could not
     be read. One file is sampled at a time."""
-    if _key(path, stamp) in _memory:
-        return _memory[_key(path, stamp)]
-    # The SQLite lookup and store run in a worker thread: on the event loop a stalled disk froze every request
-    # (round-2 audit #9, credits.py:125-137).
-    known, start = await asyncio.to_thread(cached, db, path, stamp)
-    if known:
-        return start
-    async with _slots:
-        known, start = await asyncio.to_thread(cached, db, path, stamp)  # another request may have finished it
-        if known:
-            return start
-        try:
-            start = await jobs.run(detect, path, duration, prefix)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.warning("credits detection failed", extra={"path": path.name, "error": exc.__class__.__name__})
-            return None
-    await asyncio.to_thread(_store, db, path, stamp, start)
-    log.info("credits detected" if start is not None else "no black credits found",
-             extra={"path": path.name, "before_end": round(duration - start, 1) if start is not None else None})
-    return start
+    return (await credits_verdict(db, path, duration, stamp, prefix))[0]

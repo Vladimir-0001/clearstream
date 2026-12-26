@@ -18,14 +18,14 @@ from tests.conftest import ADMIN_PASSWORD
 from tests.test_accounts import MEMBER_PASSWORD, create, member
 from tests.test_watch_member_view import _put
 
-PACK = "Brothers.Show.S01.1080p.WEB-DL.x264-SBX"  # another account's (rowan's) pack, still downloading
+PACK = "Brothers.Show.S01.1080p.WEB-DL.x264-SBX"  # another account's (member B's) pack, still downloading
 THEIRS = "c" * 40
 EPISODES = [f"{PACK}/Brothers.Show.S01E0{n}.1080p.WEB-DL.x264-SBX.mp4" for n in (1, 2)]
 
 
 @pytest.fixture
 def theirs(authed: TestClient, media_root, fake_qbit, monkeypatch) -> dict[str, Any]:
-    """rowan's pack, episode 1 done, 2 at 40 %: episode 2 is hidden from every other member (PT-13)."""
+    """member B's pack, episode 1 done, 2 at 40 %: episode 2 is hidden from every other member (PT-13)."""
     create(authed)
     rowan = member(authed)
     state = authed.app.state.cs

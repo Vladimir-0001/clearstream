@@ -127,7 +127,8 @@ def test_other_accounts_are_still_held_and_the_server_holds_twelve_in_all() -> N
 
     async def run() -> dict[str, list[float]]:
         version = (await watch.held_availability(state, answer, 0, ""))["version"]
-        # 18 asks: rowan's extra 3 are not held, then ellis, dad and kid fill the server's 12; a fifth account waits.
+        # 18 asks: member B's extra 3 are not held, then member M, member D and kid fill the server's 12; a fifth
+        # account waits.
         accounts = ["rowan"] * 6 + ["ellis"] * 3 + ["dad"] * 3 + ["kid"] * 3 + ["guest"] * 3
         got = await asyncio.gather(*(watch.held_availability(state, answer, 0.6, version, (), account=a)
                                      for a in accounts))

@@ -1,8 +1,7 @@
-"""Day 9, graceful-close team (docs/STREAMING.md "Day 9: closing without saying goodbye").
-
-The owner: "most errors come from a no graceful close". Of 381 4xx/5xx in the saved production logs nearly all were
-404s for HLS sessions that no longer existed: the iPhone left the app without closing the film, its native-VOD session
-was reaped after 180 s, and on coming back Apple's player asked for 24 fragments of the gone session in about 1 s.
+"""Day 9, graceful-close team (docs/STREAMING.md "Day 9: closing without saying goodbye"). Of 381 4xx/5xx in the saved
+production logs nearly all were 404s for HLS sessions that no longer existed: the iPhone left the app without closing
+the film, its native-VOD session was reaped after 180 s, and on coming back Apple's player asked for 24 fragments of
+the gone session in about 1 s.
 
 1. A native-VOD session nobody asked anything of for ``vod.IDLE_SECONDS`` (75 s, was 180 s) is parked, not ended: its
    places (the account's screens, the server's sessions) and GPU session are freed at once, and the reaper parks it
@@ -13,7 +12,7 @@ was reaped after 180 s, and on coming back Apple's player asked for 24 fragments
 3. ``POST /api/media/hls/{id}/park``: the page says it left with the film paused (CSRF, the account's own session).
 4. Any /stats ask of the account's own session counts as its player being there (not only ``?playing=1``).
 5. A fragment request whose session ends under it answers 404 (it said 500 "No response returned": the two 500s of
-   2026-11-21 on the owner's iPhone, init00001.mp4, each 9 ms before that player's DELETE).
+   2026-11-21 on an iPhone, init00001.mp4, each 9 ms before that player's DELETE).
 """
 
 from __future__ import annotations
@@ -204,7 +203,7 @@ async def test_a_fragment_asked_for_while_its_session_stops_answers_404(anyio_ba
     session = _session(tmp_path)
     ask = asyncio.create_task(vod.file(session, "init00001.mp4"))
     await asyncio.wait_for(started.wait(), 2)
-    await vod.stop(session.id)  # the player's DELETE, 9 ms after it asked (the owner's iPhone, 2026-11-21)
+    await vod.stop(session.id)  # the player's DELETE, 9 ms after it asked (an iPhone, 2026-11-21)
     with pytest.raises(transcode.HlsSessionNotFound):
         await asyncio.wait_for(ask, 2)
     _cleanup()

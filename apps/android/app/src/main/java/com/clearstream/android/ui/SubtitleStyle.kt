@@ -1,10 +1,10 @@
 package com.clearstream.android.ui
 
 /**
- * Day 28 (owner: "subtitles that don't look as gross"; docs/PLAY-NOW.md "Day 28: how subtitles look"). The player
- * never set a subtitle style, so Media3 took Android's own caption style, whose default is white text on solid black
- * boxes. Now the web player's and the TV app's look: white text with a black outline, no box, sized to the picture
- * and lifted off the bottom edge. A member who turned on Android's caption settings (Accessibility) keeps theirs.
+ * Day 28 (docs/PLAY-NOW.md "Day 28: how subtitles look"). The player never set a subtitle style, so Media3 took
+ * Android's own caption style, whose default is white text on solid black boxes. Now the web player's and the TV
+ * app's look: white text with a black outline, no box, sized to the picture and lifted off the bottom edge. A member
+ * who turned on Android's caption settings (Accessibility) keeps theirs.
  */
 object SubtitleStyle {
     const val FOREGROUND = 0xFFFFFFFF.toInt()

@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.routers import torrents
-from app.routers.torrents import NO_SOURCE_AFTER, READY_LABEL, STUCK_AFTER, STUCK_LABEL, is_stuck
+from app.routers.torrents import NO_SOURCE_AFTER, STUCK_AFTER, STUCK_LABEL, is_stuck
 from tests.conftest import FakeQbit
 from tests.test_accounts import create, member
 from tests.test_watch_member_view import AVAILABILITY, MINE, RELEASE, THEIRS, _put, family  # noqa: F401 - fixture
@@ -138,7 +138,7 @@ def test_member_a_sees_their_stuck_download_and_member_b_learns_nothing(authed: 
     assert [(r["stuck"], r["label"]) for r in _rows(ana) + _rows(ben)] == [(False, None), (False, None)]
 
 
-def test_a_ready_ahead_opening_says_ready_to_play_to_its_own_account_only(authed: TestClient, fake_qbit) -> None:
+def test_a_series_opening_is_labelled_only_for_its_owner_and_admin(authed: TestClient, fake_qbit) -> None:
     ana, ben = _two_members(authed)
     _download(fake_qbit, A_HASH, state="stoppedDL")  # ready-ahead paused it at its opening
     _submit(authed, "ana", A_HASH, kind="ready-ahead")
@@ -146,13 +146,13 @@ def test_a_ready_ahead_opening_says_ready_to_play_to_its_own_account_only(authed
         conn.execute("INSERT INTO ready_ahead(username, kind, title_id, season, episode, info_hash, state, created_at)"
                      " VALUES('ana', 'series', 'tt0000001', 1, 1, ?, 'primed', ?)", (A_HASH, time.time()))
     [row] = _rows(ana)
-    assert (row["paused"], row["stuck"], row["label"]) == (True, False, READY_LABEL)  # before: no label ("Paused")
-    assert _rows(authed)[0]["label"] == READY_LABEL  # the administrator sees what the house's openings are
+    assert (row["paused"], row["stuck"], row["label"]) == (True, False, "Opening downloaded")
+    assert _rows(authed)[0]["label"] == "Opening downloaded"  # the administrator sees what the house's openings are
     # B joined A's copy once: B sees the paused row as before, never that it is A's ready-ahead opening.
     _submit(authed, "ben", A_HASH, kind="joined")
     [seen] = _rows(ben)
     assert seen["paused"] is True and seen["label"] is None
-    # Resumed (Play or the row's own button): an ordinary download, "Ready to play" no longer applies.
+    # Resumed (Play or the row's own button): an ordinary download, the opening label no longer applies.
     fake_qbit.torrents[A_HASH].update(state="downloading", num_seeds=3, dlspeed=400_000)
     assert _rows(ana)[0]["label"] is None
 

@@ -70,13 +70,26 @@ test('a watch point in the closing credits is saved as the end', () => {
   assert.equal(ctx.watchPoint(1200, 1866, 1000), 1200); // implausible credits (866 s long) are not trusted
   assert.equal(ctx.watchPoint(1900, 1866, 1690), 1866); // never past the end
 });
-test('every saved checkpoint goes through watchPoint, with the credits the end card uses', () => {
+test('every saved checkpoint goes through watchPoint, with where the credits start', () => {
   // Day 10: a seek saves its target at once (`at`), still through watchPoint.
   const ckpt = slice('const writeCheckpoint = (force = false, at = null) => {', 'const flushProgress');
-  assert.match(ckpt, /position: watchPoint\(at \?\? now\(\), end, p\.creditsAt\)/);
+  // Day 51: with the credits' start whether or not a scene follows them (creditsMark), not the card's start.
+  assert.match(ckpt, /position: watchPoint\(at \?\? now\(\), end, p\.creditsMark\)/);
   assert.doesNotMatch(ckpt, /position: Math\.min\(now\(\), end\)/);
   const next = slice('const playNext = async (auto = false, choice = upNext) => {', 'nextBtn.addEventListener');
   assert.match(next, /save\(true\);/); // moving on saves first, through the same checkpoint
+});
+
+test('a scene after the credits: no card over it, the episode still marked watched there (day 51, owner P0)', () => {
+  // The server answers {start: null, credits, guess} when the credits do not run to the end.
+  const ask = slice('api(`/api/media/${item.id}/credits`).then((r) => {', '}, () => { creditsAsking = false; });');
+  assert.match(ask, /p\.creditsAt = Number\.isFinite\(r\.start\) \? r\.start : null;/);
+  assert.match(ask, /p\.creditsMark = Number\.isFinite\(r\.credits\) \? r\.credits : p\.creditsAt;/);
+  // No card at the credits: the guess (= where they start) only warms the next episode up.
+  assert.deepEqual({ ...ctx.upNextFrom(1500, null, 1300) }, { at: 1300, credits: false });
+  assert.deepEqual({ ...ctx.upNextFrom(1500, 1300, 1300) }, { at: 1300, credits: true }); // nothing follows: the card
+  // Turned off in the scene, past the credits' start: saved as the end.
+  assert.equal(ctx.watchPoint(1420, 1500, 1300), 1500);
 });
 
 // The episode list.
@@ -92,11 +105,12 @@ test('an episode row says watched, or how much is left', () => {
   assert.match(list, /const stateLabel = (?:damaged \?\? )?seen\?\.label \?\? unavailable \?\? followed\?\.label \?\? labels\[status\];/);
 });
 test('the season list opens on the season Play is in, until the viewer picks one', () => {
-  const list = slice('    renderEpisodes = () => {', '    renderEpisodes();\n');
+  const list = slice('    renderEpisodes = () => {', 'filter.addEventListener("change", renderEpisodes);');
   // Round 10 area 5: with Play's own next (sheet.next), so the list and Play agree.
-  assert.match(list, /const at = sheet\.avail && !seasonPicked \? sheetTarget\(sheet, title\) : null;/);
+  // Cold search follow-up: before availability answers, an episode picked in search (sheet.picked) opens its season.
+  assert.match(list, /const at = seasonPicked \? null : sheet\.avail \? sheetTarget\(sheet, title\) : sheet\.picked;/);
   assert.match(list, /if \(at && seasons\.includes\(at\.season\) && select\.value !== String\(at\.season\)\) select\.value = String\(at\.season\);/);
-  assert.match(list, /select\.addEventListener\("change", \(\) => \{ seasonPicked = true; sheet\.season = Number\(select\.value\); renderEpisodes\(\); sheet\.chose\?\.\(\); \}\);/);
+  assert.match(list, /select\.addEventListener\("change", \(\) => \{\s*seasonPicked = true;\s*sheet\.season = Number\(select\.value\);\s*if \(sheet\.at\?\.picked\) sheet\.at = null;\s*renderEpisodes\(\);\s*sheet\.chose\?\.\(\);\s*\}\);/);
 });
 
 test('Continue watching shows one card per show, its newest episode', async () => {

@@ -1,7 +1,4 @@
-"""Day 30: Settings' "Language & subtitles" card (docs/UI.md "Day 30: Settings, one language").
-
-Owner, day 28: "i should be able to set an account language that everything attempts to default to"; "it defaults to
-another language in audio and or subtitles"; "more robust subtitles that don't look as gross". The audit of
+"""Day 30: Settings' "Language & subtitles" card (docs/UI.md "Day 30: Settings, one language"). The audit of
 2026-12-03 found no subtitle look controls anywhere. Fixtures only, never a real title.
 """
 

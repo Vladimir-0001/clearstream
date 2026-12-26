@@ -1,4 +1,4 @@
-"""Day 13, the owner's P0 on the server (docs/STREAMING.md "Day 13: smooth fragment joins (owner P0)").
+"""Day 13, the owner's P0 on the server (docs/STREAMING.md "Day 13: smooth fragment joins (P0)").
 
 1. U13-3: copied HEVC (the iPhone's stream) had a 43 ms hole in WebKit's buffer at every 2 s fragment join, which
    hls.js stalled on and skipped (13 times in 72 s). FFmpeg's HLS fMP4 muxer rewrote the first sample of each fragment

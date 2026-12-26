@@ -1,9 +1,7 @@
-"""Day 31 P0, Play never dead-ends (docs/PLAY-NOW.md "Day 31: a copy that can't play"), the server's part.
-
-The owner: "let's say i download season pack one episode is unplayable for whatever reason and it gives me an error say
-episode corrupt idc i pressed play therefore we get and play". In the sandbox (2026-12-04, e9de8d04) a season pack's
-garbage episode, its 0-byte episode and its deleted special each ended Play on a card within 0.3 s of the press, and an
-episode whose picture was noise on a card at 3.7 s; the web player now fetches a fresh copy instead (app.js freshCopy).
+"""Day 31 P0, Play never dead-ends (docs/PLAY-NOW.md "Day 31: a copy that can't play"), the server's part. In the
+sandbox (2026-12-04, e9de8d04) a season pack's garbage episode, its 0-byte episode and its deleted special each ended
+Play on a card within 0.3 s of the press, and an episode whose picture was noise on a card at 3.7 s; the web player
+now fetches a fresh copy instead (app.js freshCopy).
 
 The server's part:
 1. a press (``playback-info?play=1``) on a finished copy that can't be read lists it in Library health as a spot at
@@ -75,7 +73,7 @@ def test_a_press_on_a_copy_that_cant_be_read_lists_it_for_the_presser(unreadable
     assert "damaged" not in body["reason"] and "corrupt" not in body["reason"] and "format" not in body["reason"]
     [spot] = _spots(authed, mid)
     assert (spot["at_seconds"], json.loads(spot["reporters"]), spot["confirmed"]) == (0, ["rowan"], 0)
-    # Play's next answer for rowan goes straight to Get & play; nobody else's Play hears of rowan's press (as
+    # Play's next answer for member B goes straight to Get & play; nobody else's Play hears of member B's press (as
     # Library health shows a member's unconfirmed spot: day-4 review, _PLAYED_VISIBLE).
     assert _marked(authed, "rowan") == [True]
     assert _marked(authed, "sister") == [False]

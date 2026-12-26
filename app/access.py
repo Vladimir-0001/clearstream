@@ -1,8 +1,7 @@
 """Settings → Connectors: the ways in (Cloudflare Tunnel, Tailscale) and a bring-your-own VPN (day 31).
 
-The owner (2026-12-03): "most people are going to be using cf tunnels or tailscale to access their own instance so both
-of thoes should be one click connectors in the connectors page, and then like easy to setup vpn tunnels byo vpn
-service ... not everyone will be using mulvad so whatever container has to be generalized".
+Most people reach their own server through a Cloudflare tunnel or Tailscale, so both are one-press connectors; the VPN
+is any provider's, not one company's (2026-12-03).
 
 What the administrator pastes is written here, never anywhere else: one file each, mode 0600 in a 0700 folder under
 the data volume (``DATA_DIR/secrets/access/``). Compose mounts each file into the one container that needs it
@@ -696,8 +695,8 @@ def door_card(name: str, label: str, files: Access, st: dict[str, Any], own: dic
     if outside:
         return _card(name, "outside", outside, outside=True, address=address, **base)
     if not snap_known:
-        return _card(name, "unknown", "Can’t check from here without the host helper. A tunnel set up on this "
-                     "server by hand may well be working.", **base)
+        return _card(name, "unknown", "Nothing to do for watching at home. Static can’t see from here whether a "
+                     "tunnel runs on this server; one you set up by hand isn’t affected.", **base)
     return _card(name, "off", "Off.", actions=("connect",), **base)
 
 
@@ -780,9 +779,9 @@ def vpn_card(files: Access, st: dict[str, Any], snap: dict[str, Any] | None,
     if gluetun is None:
         # #412 review N5: ``seen`` (app/grab.py's vpn_seen, production's): downloads worked through a VPN here, so
         # "still need a VPN" was wrong there
-        return _card("vpn", "unknown", "Can’t check the VPN from here without the host helper (a small optional "
-                     "service on the server machine). " + ("Downloads have worked through a VPN here before." if seen
-                     else "Downloads still need a VPN: set it up in Settings → Connectors."), **base)
+        return _card("vpn", "unknown", "Static can’t see the VPN from here. " + (
+            "Downloads have worked through a VPN here before." if seen else
+            "Downloads still need a VPN: set it up in Settings → Connectors."), **base)
     missing = gone(gluetun, extra)
     # A test needs the helper to act and a key that is known not to be the live one (whoever set the live one up).
     base["can_test"] = can_act and bool(candidate) and not same and not unchecked
@@ -857,7 +856,7 @@ def provider_label(found: Any) -> str:
 
 def described(found: Any) -> str:
     """The live VPN as the helper read it (connector_actions.live_vpn), in words: " Mullvad over WireGuard, no port
-    forwarding." The owner's production reads so (2026-12-03). "" when unknown."""
+    forwarding." A set-up made by hand reads so. "" when unknown."""
     name = provider_label(found)
     if not name:
         return ""

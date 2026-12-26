@@ -2,7 +2,8 @@
 // Day 23 (clearstream-nas/docs/FRONTEND-PERFORMANCE.md "Day 23: lean — comments stripped when served"): the server
 // sends JS without comments and indentation (app/strip.py). Proof that this changes nothing a browser runs: acorn's
 // token stream of each served file, every token, its value (a template's cooked text, a regex's body and flags)
-// and whether a line break comes before it (for ASI), equals the original's, except the line breaks day 29 joins (below). Runs here because CI installs acorn for this
+// and whether a line break comes before it (for ASI), equals the original's, except the line breaks day 29 joins (below)
+// and, in the web app.js only, those day 47 joins after a ";". Runs here because CI installs acorn for this
 // folder; the stripper is stdlib Python, run with python3.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -75,22 +76,25 @@ function tokens(src, sourceType) {
   return out;
 }
 
-// The first token that differs between source ``a`` and served ``b`` (null if none), and how many line breaks the
-// day-29 join took out. (Day 41 joined the line after "{", "(", "[" and "," too, until review cut it: see
-// FRONTEND-PERFORMANCE.md "Day 41: lean".)
-function compare(a, b) {
-  let joined = 0;
+// The first token that differs between source ``a`` and served ``b`` (null if none), how many line breaks the
+// day-29 join took out, and (``semi``: the web app.js) how many the day-47 join after a ";" took out. (Day 41 joined
+// the line after "{", "(", "[" and "," too, until review cut it: see FRONTEND-PERFORMANCE.md "Day 41: lean".)
+function compare(a, b, semi = false) {
+  let joined = 0, semis = 0;
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    if (!a[i] || !b[i]) return { diff: `token ${i}: ${JSON.stringify(a[i])} -> ${JSON.stringify(b[i])}`, joined };
+    if (!a[i] || !b[i]) return { diff: `token ${i}: ${JSON.stringify(a[i])} -> ${JSON.stringify(b[i])}`, joined, semis };
     // Day 29 (FRONTEND-PERFORMANCE.md "Day 29: lean"): a closing bracket may lose the line break before it.
     // No ASI hangs on that break: "}" ends a statement either way, and a ";" before ")" or "]" never parses.
     const closer = a[i][2] && !b[i][2] && ["}", ")", "]"].includes(a[i][1]);
+    // Day 47 ("Day 47: lean"): in the web app.js, a token may lose the line break after the punctuator ";" before it.
+    const afterSemi = semi && !closer && a[i][2] && !b[i][2] && i > 0 && a[i - 1][0] === ";";
     if (closer) joined++;
-    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][3] !== b[i][3] || (a[i][2] !== b[i][2] && !closer)) {
-      return { diff: `token ${i}: ${JSON.stringify(a[i])} -> ${JSON.stringify(b[i])}`, joined };
+    if (afterSemi) semis++;
+    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][3] !== b[i][3] || (a[i][2] !== b[i][2] && !closer && !afterSemi)) {
+      return { diff: `token ${i}: ${JSON.stringify(a[i])} -> ${JSON.stringify(b[i])}`, joined, semis };
     }
   }
-  return { diff: null, joined };
+  return { diff: null, joined, semis };
 }
 
 const served = JSON.parse(execFileSync("python3", ["-I", "-c", PY, path.join(NAS, "app/strip.py"),
@@ -101,9 +105,11 @@ for (const [rel, sourceType] of FILES) {
     const file = served[path.join(NAS, rel)];
     assert.equal(file.unsure, null, `the stripper fell back: ${file.unsure}`);
     assert.ok(file.served.length < file.original.length * 0.9, "comments and indentation came out");
-    const { diff, joined } = compare(tokens(file.original, sourceType), tokens(file.served, sourceType));
+    const web = rel === "app/static/app.js";  // the only file whose lines join after a ";" (strip.py joins())
+    const { diff, joined, semis } = compare(tokens(file.original, sourceType), tokens(file.served, sourceType), web);
     assert.equal(diff, null);
     if (rel.endsWith(".js") && !rel.endsWith("boot.js")) assert.ok(joined > 0, "a line of closing brackets joined the one above");
+    if (web) assert.ok(semis > 7000, `only ${semis} lines joined the one ending in ";" above`);  // 7,823 on day 47
   });
 }
 
@@ -217,9 +223,14 @@ test("a line starting with \"/\" tokenizes as JS reads it, after every statement
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("strip", sys.argv[1])
 strip = importlib.util.module_from_spec(spec); spec.loader.exec_module(strip)
-json.dump([strip.strip(text.encode(), "c.js")[0].decode() for text in json.load(sys.stdin)], sys.stdout)
+json.dump([strip.strip(text.encode(), sys.argv[2])[0].decode() for text in json.load(sys.stdin)], sys.stdout)
 `;
-  const stripped = JSON.parse(execFileSync("python3", ["-I", "-c", CORPUS_PY, path.join(NAS, "app/strip.py")],
+  // Day 47: the same corpus stripped as the web app.js too, whose lines after a ";" join.
+  for (const name of ["c.js", "app.js"]) corpus(sources, CORPUS_PY, name);
+});
+
+function corpus(sources, CORPUS_PY, name) {
+  const stripped = JSON.parse(execFileSync("python3", ["-I", "-c", CORPUS_PY, path.join(NAS, "app/strip.py"), name],
     { input: JSON.stringify(sources), encoding: "utf8", maxBuffer: 64 << 20 }));
   let checked = 0, changed = 0;
   const wrong = [];
@@ -235,13 +246,13 @@ json.dump([strip.strip(text.encode(), "c.js")[0].decode() for text in json.load(
       wrong.push(`${JSON.stringify(src)} -> ${JSON.stringify(stripped[i])}: ${e.message}`);
       return;
     }
-    const { diff } = compare(before, after);
-    if (diff) wrong.push(`${JSON.stringify(src)} -> ${JSON.stringify(stripped[i])}: ${diff}`);
+    const { diff } = compare(before, after, name === "app.js");
+    if (diff) wrong.push(`${name}: ${JSON.stringify(src)} -> ${JSON.stringify(stripped[i])}: ${diff}`);
   });
   assert.deepEqual(wrong.slice(0, 10), []);
   assert.ok(checked > 750, `only ${checked} sources parsed`);  // 789 of 97 ends x 11 lines on day 41 (r6)
   assert.ok(changed > 115, `only ${changed} of ${checked} were stripped, not served as written`);  // 132 on day 41 (r6)
-});
+}
 
 test("the TV's served scripts still parse as ES2016 (old Chromium)", () => {
   for (const rel of ["apps/tv-web/www/js/core.js", "apps/tv-web/www/js/app.js"]) {

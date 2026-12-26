@@ -87,7 +87,7 @@ def well_shared(found: dict[str, Any]) -> list[dict[str, Any]]:
     choices = sorted(found.get("choices", []), key=lambda c: not c.get("recommended"))
     releases = [c["release"] for c in choices] + [a for c in choices for a in c.get("alternates", [])]
     # year_differs: maybe a remake, never fetched without the viewer choosing it
-    return [r for r in releases if not r.get("confidence", {}).get("year_differs")
+    return [r for r in releases if not r.get("manual_only") and not r.get("confidence", {}).get("year_differs")
             and (r.get("torrent_url") or r.get("magnet_url")) and r.get("availability", {}).get("level") in WELL_SHARED]
 
 
@@ -134,6 +134,7 @@ class ReadyAhead:
         self._lock = asyncio.Lock()
         self._soon = TEND_INTERVAL  # when the next fetching opening may reach its stop
         self._missing: dict[str, float] = {}  # info_hash -> when qBittorrent's list first left it out
+        self._caption_retry: dict[str, float] = {}
         self._progress_poked: dict[str, tuple[int, float]] = {}  # username -> (media_id, monotonic)
         self._fill_deferred = False
         self._trickled: set[str] = set()  # info hashes this service held to YIELD_RATE (``_yield``)
@@ -152,8 +153,12 @@ class ReadyAhead:
         enabled = bool(row and row["enabled"])
         # Review: off, there is no sentence (Settings shows none) and no read of the disk.
         # Day 38: ``binge`` is binge-ahead's own opt-in (``set_binge``), apart from the openings switch
+        primed = [t for t in titles if t["state"] == "primed"]
+        note = self.note(len(primed)) if enabled else ""
+        if enabled and any(t["kind"] == "series" for t in primed):
+            note = "1 opening downloaded." if len(primed) == 1 else f"{len(primed)} openings downloaded."
         return {"enabled": enabled, "binge": bool(row and row["binge"]), "titles": [dict(t) for t in titles],
-                "note": self.note(sum(t["state"] == "primed" for t in titles)) if enabled else ""}
+                "note": note}
 
     def offer(self, username: str, title: Any) -> bool:
         """Binge-ahead's once-only offer on a series sheet (static/binge.js, through smart.js's ``binge``): this
@@ -494,6 +499,7 @@ class ReadyAhead:
             self._soon = TEND_INTERVAL
             tracked = {e["info_hash"] for e in entries}
             self._missing = {h: at for h, at in self._missing.items() if h in tracked}  # rows gone since
+            self._caption_retry = {h: at for h, at in self._caption_retry.items() if h in tracked}
             self.yielding = any(e["state"] in WHOLE for e in entries)
             for entry in entries:
                 await self._tend(entry, torrents)
@@ -508,6 +514,28 @@ class ReadyAhead:
                 for username in users:
                     await self._fill(username, torrents)
 
+    async def _captions(self, entry: dict[str, Any], torrent: dict[str, Any]) -> None:
+        """Only existing indexed bytes. Never select, resume, enlarge or probe a pack to find an episode."""
+        from app import health
+        from app.watch import download_path, library_episodes, torrent_files
+
+        digest, now = entry["info_hash"], time.monotonic()
+        if (entry["kind"] != "series" or not entry.get("season") or not entry.get("episode")
+                or now < self._caption_retry.get(digest, 0) or self._playback_active()):
+            return
+        self._caption_retry[digest] = now + 60
+        rel = download_path(torrent, self.state.settings.qbit_save_path)
+        if not rel:
+            return
+        with contextlib.suppress(Exception):
+            rows = await asyncio.to_thread(torrent_files, self.state.db, rel, entry["username"])
+            for row in rows:
+                season, episodes = library_episodes(row["rel_path"])
+                if season == entry["season"] and entry["episode"] in episodes:
+                    if worker := health.service(self.state).captions:
+                        worker.offer(int(row["id"]), entry["username"], title_id=entry["title_id"])
+                    return
+
     async def _tend(self, entry: dict[str, Any], torrents: dict[str, dict[str, Any]]) -> None:
         key = (entry["username"], entry["kind"], entry["title_id"])
         now = time.time()
@@ -515,6 +543,8 @@ class ReadyAhead:
         if entry["state"] in ("failed", "done"):
             if now - entry["created_at"] > RETRY_AFTER:
                 await asyncio.to_thread(self._delete, *key)
+            elif entry["state"] == "done" and t and now - entry["created_at"] < 2 * INTERVAL:
+                await self._captions(entry, t)  # a fast swarm can outrun the index
             return
         if t is None and entry["state"] in ("fetching", "whole") and now - entry["created_at"] < ADD_GRACE:
             return  # just added; qBittorrent may not list it yet
@@ -533,6 +563,7 @@ class ReadyAhead:
             if entry["state"] in AHEAD:
                 await asyncio.to_thread(self._set_state, *key, "done", now)
                 await self._lift(entry["info_hash"])
+                await self._captions(entry, t)
             return
         if entry["state"] == "primed" and not str(t.get("state", "")).startswith(("paused", "stopped")):
             await asyncio.to_thread(self._delete, *key)  # resumed from Downloads
@@ -616,6 +647,7 @@ class ReadyAhead:
         if stream and float(stream.get("fraction", 0) or 0) >= 1.0:
             await asyncio.to_thread(self._set_state, *key, "done", now)
             await self._lift(info_hash)
+            await self._captions(entry, t)
             return
         if not await self._room(t):
             if await asyncio.to_thread(self._move, key, WHOLE, "fetching"):
@@ -859,6 +891,13 @@ class ReadyAhead:
             return season in (item.get("seasons") or [])
 
         if any(covers_local(m) for m in avail["local"]):
+            from app import health
+
+            for item in avail["local"]:
+                if item.get("season") == season and episode in (item.get("episodes") or []):
+                    if worker := health.service(self.state).captions:
+                        worker.offer(item["media"]["id"], username, title_id=title.id)
+                    break
             return True
         opaque_map: dict[str, str] | None = None
         for d in avail["downloads"]:

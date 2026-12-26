@@ -1,7 +1,6 @@
 'use strict';
-// Day 29, UI round 9 (docs/UI.md "Day 29: round 9, the first launch"). The owner: "notice each have a lovely loading
-// animation on first launch" (Netflix's and Prime's, on their iPhone).
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_ui_r9.cjs
+// Day 29, UI round 9 (docs/UI.md "Day 29: round 9, the first launch"). Streaming apps play a short animation on their
+// first launch. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d29_ui_r9.cjs
 // D29_APP / D29_HTML / D29_CSS / D29_BOOT: another app.js / index.html / styles.css / boot.js (the code before).
 // O  the launch plays once a session: boot.js marks a start in the same session warm, and a warm start shows it still
 // R  it leaves when the session check answers: a fade, then the splash is gone (and a cold relaunch over the

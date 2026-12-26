@@ -81,6 +81,8 @@ data class NextStatus(
     @SerialName("media_id") val mediaId: Long? = null,
     val progress: Double? = null,
     val released: String = "",
+    /** Why a missing episode can't be fetched here, in a sentence: no VPN was ever set up. */
+    @SerialName("no_vpn") val noVpn: String? = null,
 )
 
 @Serializable
@@ -130,6 +132,7 @@ data class NextUp(
     val released: String = "",
     val words: String = "",
     @SerialName("status_words") val statusWords: String = "",
+    @SerialName("no_vpn") val noVpn: String? = null, // as NextStatus.noVpn
     @SerialName("after_media_id") val afterMediaId: Long = 0,
     @SerialName("played_at") val playedAt: Double = 0.0,
     val display: Display? = null,
@@ -363,6 +366,8 @@ data class SubtitleTrack(
     val label: String = "",
     val forced: Boolean = false,
     val default: Boolean = false,
+    /** Bug #26 (server: app/routers/media.py `_find_track`): "find" is the "Get English subtitles" press, not a file. */
+    val action: String? = null,
 )
 
 @Serializable

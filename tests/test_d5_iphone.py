@@ -1,7 +1,7 @@
 """Day 5, iphone-seek team (docs/IOS-PLAYBACK.md "Day 5: iPhone seek loop"): the diagnostics the player now sends.
 
-On 2026-11-21 the log could say only ``greedy_failed`` / ``bufferAppendError`` for the owner's iPhone, nothing for Apple's
-own player failing, and nothing for the seek that restarted the session every 11-20 s. The player now posts
+On 2026-11-21 the log could say only ``greedy_failed`` / ``bufferAppendError`` for an iPhone, nothing for Apple's own
+player failing, and nothing for the seek that restarted the session every 11-20 s. The player now posts
 ``native_failed`` (the element's MediaError), ``seek_stuck`` (a seek it gave up on) and, on ``greedy_failed``, hls.js's
 ``source_buffer`` and the error's words. The model named its fields (unknown ones were dropped silently), so each is
 declared and bounded like the others.

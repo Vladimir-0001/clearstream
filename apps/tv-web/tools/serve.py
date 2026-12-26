@@ -83,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: object) -> None:  # quiet: one line per error only
         if args and str(args[1] if len(args) > 1 else "").startswith(("4", "5")):
-            sys.stderr.write(f"{self.address_string()} {fmt % args}\n")
+            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
     def do_GET(self) -> None:
         self._dispatch()
@@ -116,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         rel = posixpath.normpath(urllib.parse.unquote(path[len("/tv/"):]) or "index.html").lstrip("/")
         target = (WWW / rel).resolve()
-        if rel.startswith("..") or (WWW not in target.parents and target != WWW) or not target.is_file():
+        if rel.startswith("..") or WWW not in target.parents and target != WWW or not target.is_file():
             self.send_error(404)
             return
         body = target.read_bytes()

@@ -1,8 +1,7 @@
 'use strict';
-// Day 35 P0 (docs/UI.md "Day 35: the dock survives toasts"). The owner, 2026-12-07 06:03Z, on the iPhone app: "weird bottom
-// liquid glass nav at the bottom when something is added to my list and is exited when the toast is still active". Their
-// recording: My List → a title → toggle My List → close the title while the toast shows → the dock is gone, and stays gone
-// on Home after the toast ends.
+// Day 35 P0 (docs/UI.md "Day 35: the dock survives toasts"). On the iPhone app (2026-12-07): My List → a title →
+// toggle My List → close the title while the toast shows → the dock is gone, and stays gone on Home after the toast
+// ends.
 //
 // The app hides the web's dock and draws its own (src/TabBar.tsx); it hides that one whenever the page reports a modal
 // or a menu, and "menu" is any open popover (mobile/src/bridge.ts menuOpen). The toast host is a popover the web kept

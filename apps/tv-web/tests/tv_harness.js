@@ -64,6 +64,14 @@ class Node {
   get firstChild() { return this.childNodes[0] || null; }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
   get nextSibling() { const p = this.parentNode; return p ? p.childNodes[p.childNodes.indexOf(this) + 1] || null : null; }
+  // Bug 161: the Home redraw compares a new card with the one on the screen by its markup, as a browser serializes it.
+  get outerHTML() {
+    if (this.nodeType === 3) return this._text;
+    const css = Object.entries(this.style).map(([k, v]) => `${k}: ${v};`).join(' ');
+    const at = Object.entries(Object.assign(this.className ? { class: this.className } : {}, this.attrs, css ? { style: css } : {}))
+      .map(([k, v]) => ` ${k}="${v}"`).join('');
+    return `<${this.localName}${at}>${this.childNodes.map((n) => n.outerHTML).join('')}</${this.localName}>`;
+  }
   get textContent() { return this.nodeType === 3 ? this._text : this.childNodes.map((n) => n.textContent).join(''); }
   set textContent(v) { for (const n of this.childNodes) n.parentNode = null; this.childNodes = []; if (v !== '' && v != null) this.appendChild(this.ownerDocument.createTextNode(String(v))); }
   appendChild(n) { if (n.parentNode) n.parentNode.removeChild(n); n.parentNode = this; this.childNodes.push(n); return n; }
@@ -239,6 +247,12 @@ async function tv(options = {}) {
       if (media[2] === 'subtitles') return respond(200, []);
       if (media[2] === 'health') return respond(200, { status: 'ok', issues: [] });
       if (media[2] === 'diagnostic') return respond(204, null);
+      // Credits found 25 s from the end, where the card came before 12-23: without credits found it never covers the
+      // story (apps19.test.js answers none). The episode's own length when a test answers its playback-info.
+      if (media[2] === 'credits') {
+        const own = answers[`/api/media/${media[1]}/playback-info`], d = (own && !own.__reply && own.duration) || info.duration;
+        return respond(200, { start: d - 25, duration: d });
+      }
     }
     const saved = /^\/api\/playback\/(\d+)$/.exec(p);
     if (saved) return method === 'PUT' ? respond(204, null) : respond(200, { position, duration: info.duration, updated_at: 0, server_time: clock / 1000 });

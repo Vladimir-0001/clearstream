@@ -60,7 +60,8 @@ function nextPress({ releases, ready = { id: 42 } }) {
     // The copy's opening is here once it was added.
     refreshAvailability: async (s) => {
       const added = calls.some((c) => c.startsWith('POST /api/torrents/from-result'));
-      s.avail = { local: [], downloads: added ? [{ hash: 'a'.repeat(40), phase: 'downloading', progress: 0.05, stream: { ready: true, media: ready } }] : [] };
+      s.avail = { local: [], downloads: added ? [{ hash: 'a'.repeat(40), phase: 'downloading', progress: 0.05,
+        season: 1, seasons: [1], episodes: [4], stream: { ready: true, media: ready } }] : [] };
     },
     api: async (url, opts = {}) => {
       calls.push(`${opts.method ?? 'GET'} ${url}`);

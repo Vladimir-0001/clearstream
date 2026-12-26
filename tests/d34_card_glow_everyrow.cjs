@@ -1,12 +1,12 @@
 'use strict';
-// Day 34 P0 (the owner, on the live site: "the glow only works on the first and last rows"): docs/UI.md "Day 34: the glow in
-// every row". The glow sat behind every poster of its grid, so in a MIDDLE row of a grid (Movies, TV Shows, My List,
-// Library, search results) the posters either side of the card and the rows above and below covered everything but the
-// 16 px gutters; only the first row (nothing above) and the last (nothing below) showed their bloom. This renders every
-// page that draws cards in real Chrome, hovers (or on a phone presses) one card in EVERY row, scrolled into view, and
-// compares a screenshot with the pointer away to one with it on the card: the bloom has to be painted over the poster
-// next to the card (not hidden behind it) and in the gap above it, and the words of the cards around it stay on top.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d34_card_glow_everyrow.cjs
+// Day 34 P0: docs/UI.md "Day 34: the glow in every row". The glow sat behind every poster of its grid, so in a MIDDLE
+// row of a grid (Movies, TV Shows, My List, Library, search results) the posters either side of the card and the rows
+// above and below covered everything but the 16 px gutters; only the first row (nothing above) and the last (nothing
+// below) showed their bloom. This renders every page that draws cards in real Chrome, hovers (or on a phone presses)
+// one card in EVERY row, scrolled into view, and compares a screenshot with the pointer away to one with it on the
+// card: the bloom has to be painted over the poster next to the card (not hidden behind it) and in the gap above it,
+// and the words of the cards around it stay on top. Run: LANG=en_US.UTF-8 TZ=UTC node --test
+// tests/d34_card_glow_everyrow.cjs
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { launch, chrome } = require('./sheet_browser.js');

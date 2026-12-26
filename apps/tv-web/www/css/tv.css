@@ -15,7 +15,6 @@ img { display: block; }
 .hidden { display: none !important; }
 .screen { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; overflow: hidden; display: none; }
 .screen.active { display: block; }
-.grad-text { background: linear-gradient(90deg, var(--aqua), var(--sky)); -webkit-background-clip: text; color: transparent; }
 
 /* ---------- focus: always obvious ---------- */
 .f { outline: none; transition: transform .16s ease-out, box-shadow .16s ease-out, background-color .16s; }
@@ -44,13 +43,15 @@ img { display: block; }
 .tab { height: 64px; padding: 0 30px; margin-right: 12px; border-radius: 32px; display: flex; align-items: center; color: var(--dim);
   font-size: 30px; font-weight: 600; }
 .tab.current { color: var(--text); }
-.tab.current:after { content: ""; display: block; position: absolute; }
 .tab .ico { width: 34px; height: 34px; margin-right: 12px; }
 .clock { margin-left: auto; color: var(--dim); font-size: 30px; font-variant-numeric: tabular-nums; }
 
 /* ---------- hero (home) ---------- */
 .display-ready { --display: "Inter", sans-serif; }
-.screen.home, .screen.whos { --text: #fffaf1; --dim: #dcd5cb; background: #100e0c; }
+/* Day 42 (README "Day 42: Home's own look"): the house grain lies on Home's dark ground (two offset tiles, plain alpha, as
+   the web's body), under every card, word and the art; never over them. */
+.screen.home, .screen.whos { --text: #fffaf1; --dim: #dcd5cb;
+  background: url("/static/grain.png") 0 0 / 480px, url("/static/grain.png") 61px 37px / 384px, #100e0c; }
 .screen.home .topbar { background: none; }
 .screen.home .tab.current:not(.is-focus) { background: rgba(255,255,255,.12); }
 .screen.home .tab.current:not(.is-focus) .ico { color: var(--aqua); }
@@ -63,29 +64,33 @@ img { display: block; }
 .hero-bg, .backdrop { position: absolute; right: 0; top: 0; width: 1500px; height: 844px; opacity: 0; transition: opacity .45s; }
 .hero-bg.show, .backdrop.show { opacity: 1; }
 .hero-bg img, .backdrop img { width: 100%; height: 100%; object-fit: cover; }
-.hero-shade, .shade { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px;
+.shade { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px;
   background: linear-gradient(90deg, #0b0b0f 22%, rgba(11, 11, 15, .82) 45%, rgba(11, 11, 15, .1) 80%),
               linear-gradient(0deg, #0b0b0f 30%, rgba(11, 11, 15, 0) 62%); }
+/* Day 42 (README "Day 42: Home's own look"). Home's art is no longer a wall behind the words: it is one framed
+   picture, a screen on the right, 16:9, with the words beside it on the plain ground and the rows below, all three in
+   their own space (nothing fades over anything). The art's own colour (Title.tint, else a warm default) glows softly
+   behind the frame, only while a picture shows, and ends above the rows. */
+.hero-bg { right: 96px; top: 140px; width: 720px; height: 405px; border-radius: 28px; overflow: hidden; z-index: 1;
+  transition: opacity .24s; }
+.hero-bg .portrait { object-position: center 24%; }
+.hero-shade { position: absolute; left: 0; top: 0; width: 1920px; height: 620px; color: #c88049; }
 /* Day 30: the web's round-10 spill (#350), its two colours at the top of Home, painted once: no blur, no motion. */
 .hero-shade:after { content: ""; position: absolute; left: 0; top: 0; width: 1920px; height: 480px;
   background: radial-gradient(70% 60% at 20% 0, rgba(56, 189, 248, .16), rgba(56, 189, 248, 0) 70%),
               radial-gradient(50% 50% at 85% 8%, rgba(94, 234, 212, .11), rgba(94, 234, 212, 0) 70%); }
-.hero-bg { width: 1344px; height: 756px; transition: opacity .24s; }
-.hero-bg .portrait { object-position: center 24%; }
-.hero-shade { color: #c88049;
-  background: linear-gradient(180deg, rgba(16,14,12,.8) 12%, transparent 24%),
-              linear-gradient(90deg, #100e0c 30%, rgba(16,14,12,.76) 45%, transparent 76%),
-              linear-gradient(0deg, #100e0c 25%, rgba(16,14,12,.72) 42%, transparent 70%); }
-.hero-shade:before { content: ""; position: absolute; width: 100%; height: 100%; opacity: .16;
-  background: radial-gradient(58% 52% at 19% 40%, currentColor, transparent 85%); }
-.hero-info { position: absolute; left: 96px; top: 140px; height: 420px; width: 926px;
-  display: flex; flex-direction: column; justify-content: center; text-shadow: 0 2px 6px #100e0c; }
-.resume-point { display: flex; align-items: center; font-size: 26px; font-weight: 600; letter-spacing: 2px; margin-bottom: 14px; }
+.hero-shade:before { content: ""; position: absolute; width: 100%; height: 100%; opacity: 0;
+  background: radial-gradient(36% 46% at 76% 56%, currentColor, transparent); }
+.show + .hero-shade:before { opacity: .24; }
+/* The words: what is next, its name (two lines at most, ending in "…"), its facts. Same height as the frame, centred. */
+.hero-info { position: absolute; left: 96px; top: 140px; height: 405px; width: 900px;
+  display: flex; flex-direction: column; justify-content: center; }
+.resume-point { display: flex; align-items: center; font-size: 28px; font-weight: 700; margin-bottom: 16px; color: var(--aqua); }
 .resume-point:empty { display: none; }
-.resume-point:before { content: ""; width: 56px; height: 4px; background: var(--aqua); margin-right: 18px; }
-.hero-title { font: 700 108px/1.12 var(--display, sans-serif); letter-spacing: -4px; padding-bottom: .16em; display: -webkit-box;
+.resume-point:before { content: ""; width: 48px; height: 4px; background: currentColor; margin-right: 18px; }
+.hero-title { font: 700 76px/1.1 var(--display, sans-serif); letter-spacing: -2px; padding-bottom: .14em; display: -webkit-box;
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-wrap: break-word; }
-.hero-title.long { font-size: 64px; letter-spacing: -2px; }
+.hero-title.long { font-size: 58px; letter-spacing: -1.5px; }
 .hero-info .meta { margin-bottom: 0; font-size: 28px; color: var(--text); }
 .hero-info .meta .part { display: inline-block; vertical-align: bottom; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .hero-info .desc:not(:empty) { margin-top: 12px; }
@@ -106,9 +111,9 @@ img { display: block; }
 
 /* ---------- rows and rails ---------- */
 .rows-viewport { position: absolute; left: 0; top: 600px; width: 1920px; height: 480px; overflow: hidden; }
-.rows { position: absolute; left: 0; top: 0; width: 1920px; transition: transform .3s ease-out; }
+.rows, .title-page { position: absolute; left: 0; top: 0; width: 1920px; transition: transform .3s ease-out; }
 .row { padding: 0 0 26px; }
-.row h2 { font-size: 36px; font-weight: 700; margin: 0 96px 26px; color: var(--text); }
+.row h2 { font-size: 32px; font-weight: 700; margin: 0 96px 26px; color: var(--dim); }
 /* day 40 (P0): Home lift and both edges of the ring need 8 + 12 px above a 354 px card. The rail's
    top room was 18 px, so the ring's top was cut by 2 px in every Home row. Keep the full 24 px clear. */
 .rail-viewport { position: relative; width: 1920px; overflow: hidden; padding: 24px 0 28px; margin-top: -24px; }
@@ -120,9 +125,9 @@ img { display: block; }
   font-size: 30px; font-weight: 700; line-height: 1.15; white-space: normal; background: linear-gradient(160deg, #1d2a33, #14141b 60%); }
 .card .badge { position: absolute; left: 12px; top: 12px; padding: 4px 12px; border-radius: 8px; font-size: 20px; font-weight: 700;
   background: rgba(11, 11, 15, .85); color: var(--dim); }
-.card .badge.local { color: var(--aqua); }
+.card .badge.local, .card .badge.pickup { color: var(--aqua); }
 .card .badge.coming { color: var(--sky); } /* day 9 follow-up: a library title still downloading */
-.card .badge.pickup { color: var(--aqua); } /* day 20: "From your iPhone · 4 min ago" (Pick up here) */
+/* .pickup, day 20: "From your iPhone · 4 min ago" (Pick up here) */
 .card.wide { width: 420px; height: 236px; }
 .card.hidden-tile { box-shadow: inset 0 0 0 3px rgba(255, 255, 255, .18); } /* day 18: "Hidden … · OK: Undo" in a card's place */
 .card.hidden-tile .caption { top: 0; display: flex; flex-direction: column; justify-content: center; padding: 20px; background: none; }
@@ -139,7 +144,7 @@ img { display: block; }
 .timed > :last-child { flex: none; white-space: pre; }
 .card .progress { position: absolute; left: 20px; right: 20px; bottom: 10px; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .25); }
 .card .progress i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--aqua), var(--sky)); }
-.empty-row { margin: 0 96px; color: var(--faint); font-size: 28px; }
+.empty-row { margin: 0 96px; color: var(--dim); font-size: 30px; }
 
 /* ---------- grid (films, series, my list, search results) ---------- */
 .grid-viewport { position: absolute; left: 0; top: 150px; width: 1920px; height: 930px; overflow: hidden; }
@@ -153,16 +158,21 @@ img { display: block; }
 
 /* ---------- title page ---------- */
 .title-viewport { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; overflow: hidden; }
-.title-page { position: absolute; left: 0; top: 0; width: 1920px; transition: transform .3s ease-out; }
-.t-head { padding: 190px 96px 40px; width: 1240px; }
-.t-head h1 { font-size: 84px; font-weight: 800; line-height: 1.05; letter-spacing: -1px; margin-bottom: 20px; }
+/* Day 42 R2: a short head still puts the episodes past makePage's 60 % line, so Down scrolls their ring on screen. */
+.t-head { padding: 190px 96px 40px; width: 1240px; min-height: 545px; }
+/* Day 42: a long name (Polish, a subtitle) is two lines at most, ending in "…", never cut mid-letter or at the side. */
+.t-head h1 { font-size: 80px; font-weight: 800; line-height: 1.08; letter-spacing: -2px; margin-bottom: 20px; padding-bottom: .06em;
+  word-wrap: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .t-head .desc { max-height: 210px; margin-bottom: 30px; }
 .t-actions { display: flex; flex-wrap: nowrap; margin: 10px 0 20px; }
 .t-note { color: var(--dim); font-size: 28px; margin-top: 14px; }
 .t-note.warn { color: var(--warn); }
 .t-note.bad { color: var(--bad); }
+/* #155: Get & play found nothing to play: readable from the sofa (36 px, bright, a warm bar), not a grey aside. */
+.t-note.miss { color: var(--text); font-size: 36px; font-weight: 600; line-height: 1.3; max-width: 1100px; margin-top: 18px;
+  padding: 18px 26px; background: var(--panel-2); border-left: 8px solid var(--warn); border-radius: 12px; }
 .t-people { color: var(--dim); font-size: 26px; margin-top: 10px; }
-.seasons { display: flex; padding: 10px 96px 6px; }
+.seasons { display: flex; padding: 10px 96px 30px; }
 .chip { height: 64px; padding: 0 32px; margin-right: 18px; border-radius: 32px; display: flex; align-items: center; font-size: 30px;
   font-weight: 600; background: var(--panel-2); color: var(--dim); flex: none; white-space: nowrap; }
 .chip.none { opacity: .5; }
@@ -285,9 +295,9 @@ img { display: block; }
 .search-box { width: 760px; height: 96px; padding: 22px 28px; border-radius: 14px; background: var(--panel); margin-bottom: 26px;
   font-size: 40px; white-space: nowrap; overflow: hidden; box-shadow: inset 0 0 0 3px var(--aqua); }
 .search-box .placeholder { color: var(--faint); }
-/* day 40 (P0, the owner on the Nebula: the result by the keyboard "gets cut off when selected"). The pane clipped at its
-   own left edge with no room, so the left column's card lost 8 px of its grown picture and its ring. The pane now starts
-   50 px sooner with 50 px of room (ring plus glow); the cards stay at x 930 and the keyboard's column ends at 876. */
+/* day 40 (P0, on a projector: the result by the keyboard was cut off when selected). The pane clipped at its own left
+   edge with no room, so the left column's card lost 8 px of its grown picture and its ring. The pane now starts 50 px
+   sooner with 50 px of room (ring plus glow); the cards stay at x 930 and the keyboard's column ends at 876. */
 .search-right { position: absolute; left: 880px; top: 150px; width: 1040px; height: 930px; overflow: hidden; }
 .search-right .grid-page { padding-left: 50px; padding-right: 60px; width: 1040px; }
 .search-right .card { width: 200px; height: 300px; margin-right: 26px; }
@@ -332,6 +342,8 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
 .scrub.f.is-focus { box-shadow: none; }
 .scrub.f.is-focus .track { top: 27px; height: 16px; border-radius: 8px; box-shadow: 0 0 0 4px rgba(255, 255, 255, .9); }
 .scrub .cached { position: absolute; top: 0; height: 100%; background: rgba(255, 255, 255, .42); border-radius: 5px; }
+/* #153: what has downloaded of an episode still downloading (s.limit): the part that plays. */
+.scrub .have { position: absolute; top: 0; height: 100%; background: rgba(94, 234, 212, .38); border-radius: 5px; }
 .scrub .played { position: absolute; left: 0; top: 0; height: 100%; border-radius: 5px; background: linear-gradient(90deg, var(--aqua), var(--sky)); }
 .scrub .knob { position: absolute; top: 19px; width: 32px; height: 32px; margin-left: -16px; border-radius: 16px; background: #fff; box-shadow: 0 0 10px #000; }
 .scrub .target { position: absolute; top: 12px; width: 6px; height: 46px; margin-left: -3px; background: #fff; border-radius: 3px; }
@@ -400,31 +412,41 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
 /* Day 39: with the controls up the card stands above them, not over their row, and the row's own Next episode steps
    aside (the card's is the same button); the subtitles keep clear of the card while it shows. */
 .player.osd-on .upnext { bottom: 340px; }
+/* Skip Intro: a calm pill where Up next sits (they never show together); white when focused, like the OSD buttons. */
+.skip-intro { position: absolute; right: 96px; bottom: 120px; height: 76px; padding: 0 40px; border-radius: 38px; display: flex;
+  align-items: center; font-size: 30px; font-weight: 650; color: var(--text); background: rgba(22, 22, 29, .86);
+  border: 2px solid rgba(255, 255, 255, .22); transition: bottom .25s; }
+.player.osd-on .skip-intro { bottom: 340px; }
+/* position again: the shared .f.is-focus sets position: relative, which threw the focused pill off screen, top left. */
+.skip-intro.armed, .skip-intro.f.is-focus { position: absolute; background: var(--text); color: #0b0b0f; border-color: var(--text); }
+/* armed = controls hidden, one OK skips: the focused look without moving the D-pad focus */
+.skip-intro.armed { box-shadow: 0 0 0 6px var(--focus), 0 0 34px 8px rgba(94, 234, 212, .45); }
+@media (prefers-reduced-motion: reduce) { .skip-intro { transition: none; } }
 .player.upnext-on .osd-btn.next { display: none; }
 .player.upnext-on .subs { right: 760px; }
-.upnext .label { color: var(--dim); font-size: 26px; }
-.upnext h3 { font-size: 36px; margin: 6px 0 22px; }
-.upnext .btn { height: 76px; padding: 0 30px; font-size: 30px; position: relative; overflow: hidden; }
+.upnext .label, .end-card .label { color: var(--dim); font-size: 26px; }
+.upnext .btn { position: relative; overflow: hidden; }
 .upnext .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(255, 255, 255, .35); }
 .upnext .btn span { position: relative; }
 /* day 12: the end of a film, in the middle of the picture (Watch again, Next episode, Close) */
 .end-card { position: absolute; left: 50%; top: 360px; width: 760px; margin-left: -380px; padding: 28px 32px; border-radius: 18px;
   background: rgba(22, 22, 29, .96); box-shadow: 0 10px 40px #000; }
-.end-card .label { color: var(--dim); font-size: 26px; }
-.end-card h3 { font-size: 36px; margin: 6px 0 22px; }
-.end-card .btn { height: 76px; padding: 0 30px; font-size: 30px; }
 /* Day 41 round 2: three or four buttons don't fit one 564 px (Up next) or 696 px (end card) row. They shrank and cut
    their own labels ("Get & play S2 E4" needs 287 px), and the end card's Close sat outside its panel. Each button keeps
    its full label and the row wraps; the arrows already move by position (CS.pickNext), so Up and Down cross the rows. */
 .upnext .t-actions, .end-card .t-actions { flex-wrap: wrap; margin-bottom: 0; }
-.upnext .btn, .end-card .btn { flex: none; margin-bottom: 18px; }
-.upnext h3, .end-card h3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } /* round 3: a long title */
+.upnext .btn, .end-card .btn { flex: none; margin-bottom: 18px; height: 76px; padding: 0 30px; font-size: 30px; }
+.upnext h3, .end-card h3 { font-size: 36px; margin: 6px 0 22px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } /* round 3: a long title */
 .upnext .words, .end-card .words { color: var(--dim); font-size: 26px; margin: -12px 0 22px; line-height: 1.35; } /* day 41: the missing next episode */
 
+/* Day 42 (docs/SUBTITLE-WARMUP.md): the tiny CC ✓ after a Continue card's or an episode's words, in their ink. Inline,
+   and line-height 1 so the line keeps its height (an episode's 28 px line grew to 29 without it; ccpill42). Here,
+   not by .meta .pill, because here it costs 9 Brotli bytes less. */
+.cc { padding: 0 6px; border: 2px solid; border-radius: 8px; margin-left: 12px; font-size: 16px; line-height: 1; }
 /* ---------- dialogs, toasts, loading ---------- */
 .modal { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: rgba(0, 0, 0, .72); display: flex; align-items: center;
   justify-content: center; z-index: 50; }
-.modal .box { width: 900px; padding: 56px; border-radius: 22px; background: var(--panel); }
+.modal .box { width: 1200px; padding: 56px; border-radius: 22px; background: var(--panel); }
 .modal h2 { font-size: 48px; margin-bottom: 16px; }
 .modal p { color: var(--dim); font-size: 30px; margin-bottom: 40px; }
 .modal p.said { color: var(--bad); margin-top: -24px; }

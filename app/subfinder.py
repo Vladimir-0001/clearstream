@@ -1,7 +1,6 @@
 """Finding subtitles a file lacks, from a subtitle provider, kept as files the player lists beside its own (day 28).
-
-Owner, 2026-11-29: "subtitles are not available on a number of films and titles". docs/PLAY-NOW.md "Day 28: finding
-subtitles". Library health says which files have no subtitles in a member's language (``health.subtitle_gaps``);
+docs/PLAY-NOW.md "Day 28: finding subtitles". Library health says which files have no subtitles in a member's language
+(``health.subtitle_gaps``);
 ``find`` asks the configured ``Provider`` for them and keeps what it gets under ``<data>/subtitles/`` (the library
 folders are read-only to the app), where ``subtitles._sidecars`` lists them as the file's own sidecars.
 
@@ -26,7 +25,7 @@ import stat
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -41,7 +40,7 @@ DAY_KEY = "subfinder.day"  # settings: {"day": "YYYY-MM-DD", "used": n}
 PRESS_RESERVE = 5
 TRIES = 2  # day 30: downloads per language when the first doesn't fit this copy (``_fits_runtime``)
 SEARCH_AGAIN = 24 * 3600.0
-SEARCHED_KEY = "subfinder.searched"  # settings: {"<media id>": unix time of its last search}
+SEARCHED_KEY = "subfinder.searched"  # settings: sweep id or ahead generation/language -> time
 PAUSE_KEY = "subfinder.pause"  # settings: {"until": unix time, "status": n}
 MAX_PAUSE = 24 * 3600.0  # the longest a 429's Retry-After stops the sweep
 MAX_BYTES = 2 * 1024 * 1024
@@ -184,7 +183,10 @@ def timing_plans(media_id: int, language: str, playable: tuple[int, ...], record
 
     Older entries held only the generation. They establish neither verdict.
     """
-    key = json.dumps(["sub-recheck-v2", media_id, language])
+    from app import subsync
+
+    # Day 41: the onset fit gives every found track already looked at one more check.
+    key = json.dumps(["sub-recheck-v3" if subsync.ONSET else "sub-recheck-v2", media_id, language])
     generation = [playable, record, size, mtime, movie]
     return key, json.dumps([*generation, True]), json.dumps([*generation, False])
 
@@ -267,7 +269,7 @@ def _read(db: Any, key: str) -> dict[str, Any]:
     return kept if isinstance(kept, dict) else {}
 
 
-def searched_lately(db: Any, media_id: int, now: float | None = None) -> bool:
+def searched_lately(db: Any, media_id: int | str, now: float | None = None) -> bool:
     """Day 29: the sweep searched this file less than SEARCH_AGAIN ago (found or not). Survives a restart."""
     at = _read(db, SEARCHED_KEY).get(str(media_id))
     return isinstance(at, int | float) and (now or time.time()) - at < SEARCH_AGAIN
@@ -276,7 +278,7 @@ def searched_lately(db: Any, media_id: int, now: float | None = None) -> bool:
 _marking = threading.Lock()
 
 
-def mark_searched(db: Any, media_id: int, now: float | None = None) -> None:
+def mark_searched(db: Any, media_id: int | str, now: float | None = None) -> None:
     """Remember this file's search; entries older than SEARCH_AGAIN are dropped as the map is written."""
     now = now or time.time()
     with _marking:
@@ -364,7 +366,8 @@ def _fits_runtime(body: bytes, wanted: Wanted) -> bool:
     return not spans or max(e for _, e in spans) <= wanted.duration * 1.01
 
 
-async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, reserve: int = 0) -> list[str]:
+async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, reserve: int = 0, *,
+               authorized: Callable[[], bool] | None = None) -> list[str]:
     """Fetch the wanted languages this file has no fetched subtitles in yet, one download each, and keep them.
     Returns the languages kept. Raises NotConfigured or OutOfDownloads (before any download; ``reserve``: downloads
     left alone, the sweep's PRESS_RESERVE), day 29: NothingFound when the provider has none of them, ProviderError on
@@ -374,20 +377,35 @@ async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, r
     where = folder(path)
     if where is None:
         raise NotConfigured("Finding subtitles isn’t set up yet")
-    await asyncio.to_thread(forget_replaced, path, wanted.size)
+    if authorized:
+        if not await asyncio.to_thread(authorized):
+            return []
+    else:
+        await asyncio.to_thread(forget_replaced, path, wanted.size)
     have = {p.stem for p in await asyncio.to_thread(fetched, path)}
     languages = [code for code in wanted.languages if code not in have and _SAFE.fullmatch(code)]
     if not languages:
         return []
     if await asyncio.to_thread(remaining, db) <= reserve:
         raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.")
+    if authorized and not await asyncio.to_thread(authorized):
+        return []
     results = await provider.search(Wanted(**{**wanted.__dict__, "languages": tuple(languages)}))
     kept: list[str] = []
     spent = False
+    from app import subsync
+
     for code in languages:
         tried: set[str] = set()
-        while not spent and len(tried) < TRIES and (best := _best(results, code, wanted, frozenset(tried))):
+        # Day 41: downloads the audio check withheld (another episode or language) are never offered again.
+        seen = await asyncio.to_thread(subsync.rejected, where / f"{code}{SUFFIX}") if subsync.ONSET else {}
+        if seen and subsync.resting(seen):
+            continue  # three withheld in a row: this language rests for days (subsync.REST)
+        refs, sums = frozenset(seen.get("refs", ())), frozenset(seen.get("sha256", ()))
+        while not spent and len(tried) < TRIES and (best := _best(results, code, wanted, frozenset(tried) | refs)):
             tried.add(best.ref)
+            if authorized and not await asyncio.to_thread(authorized):
+                return kept
             if not await asyncio.to_thread(_spend, db, reserve):
                 spent = True
                 break
@@ -398,13 +416,16 @@ async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, r
                     raise
                 await asyncio.to_thread(_used_up, db)
                 raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.") from exc
-            if not body or len(body) > MAX_BYTES or not _subrip(body) or not _fits_runtime(body, wanted):
+            if (not body or len(body) > MAX_BYTES or not _subrip(body) or not _fits_runtime(body, wanted)
+                    or hashlib.sha256(body).hexdigest() in sums):
                 continue
             # Day 30: how it was chosen, for the timing fit (app/subsync.py) and the track's label
             fit = fps_fit(best.fps, wanted.fps)
+            if authorized and not await asyncio.to_thread(authorized):
+                return kept
             await asyncio.to_thread(_keep, where / f"{code}{SUFFIX}", body, wanted.size,
-                                    {"exact": best.exact, "fps": best.fps, "fps_fit": fit,
-                                     "status": "exact" if best.exact else "unverified"})
+                                    {"exact": best.exact, "fps": best.fps, "fps_fit": fit, "ref": best.ref,
+                                     "status": "exact" if best.exact else "unverified"}, authorized)
             kept.append(code)
             break
     log.info("subtitles found", extra={"provider": provider.name, "asked": len(languages), "kept": len(kept),
@@ -416,12 +437,21 @@ async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, r
     return kept
 
 
-def _keep(target: Path, body: bytes, size: int, facts: dict[str, Any] | None = None) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    (target.parent / SIZE).write_text(str(size))  # the copy they were found for (forget_replaced)
+def _keep(target: Path, body: bytes, size: int, facts: dict[str, Any] | None = None,
+          current: Callable[[], bool] | None = None) -> None:
     from app import subsync
 
     with subsync.publication:
+        if current:
+            # Waiting for publication can outlive the requesting account, its choice or the movie.
+            # Revalidate under the lock before creating even the directory or size marker.
+            marker = target.parent / SIZE
+            if (not current() or target.exists() or target.parent.is_symlink()
+                    or (target.parent.exists() and not plain(target.parent))
+                    or (marker.exists() and marker.read_text().strip() != str(size))):
+                raise subsync.Changed(target.name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (target.parent / SIZE).write_text(str(size))
         part = target.with_suffix(".part")
         part.write_bytes(body)
         subsync.install(target, part, facts, find=True)

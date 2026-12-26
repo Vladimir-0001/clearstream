@@ -1,11 +1,9 @@
-"""Each account's language, and the one rule every player follows for audio and subtitles (day 28).
-
-Owner, 2026-11-29: "it defaults to another language in audio and or subtitles"; "i should be able to set an account
-language that everything attempts to default to". docs/PLAY-NOW.md "Day 28: subtitles" and the ROADMAP's lead
-decisions of that day. The rule lives here only; the web and TV players read its answers from the server (``language``
-in ``/api/auth/session``, ``audio_pick`` in playback-info, ``auto`` on the subtitle list). The Android app does not yet
-(its own PR): until then it starts in the file's default soundtrack and keeps its own subtitle memory. A fresh start
-only: a hand-off or a resume carries that playback's own audio and subtitles (``user_playback``, round 2).
+"""Each account's language, and the one rule every player follows for audio and subtitles (day 28). docs/PLAY-NOW.md
+"Day 28: subtitles" and the ROADMAP's lead decisions of that day. The rule lives here only; the web and TV players
+read its answers from the server (``language`` in ``/api/auth/session``, ``audio_pick`` in playback-info, ``auto`` on
+the subtitle list). The Android app does not yet (its own PR): until then it starts in the file's default soundtrack
+and keeps its own subtitle memory. A fresh start only: a hand-off or a resume carries that playback's own audio and
+subtitles (``user_playback``, round 2).
 
 - **Audio:** the account's language when the file has it (never a commentary), else the file's own default track,
   which is the original language in the releases this library holds.

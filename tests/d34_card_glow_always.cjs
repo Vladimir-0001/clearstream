@@ -1,12 +1,11 @@
 'use strict';
-// Day 34 P0 (the owner, on the live site: "it still intermittently doesn't work on some title card"): docs/UI.md "Day 34:
-// a glow that always answers". The glow keyed on the server's `tint`, and a card with none (a poster not read yet: 37% of
-// the live library's first 500 cards) had no glow at all. Every card now answers: this renders Home and Movies in real
-// Chrome, hovers EVERY card, scrolled into view, and asserts a visible glow on each: normal tints, no tint, and the
-// calmed near-black corners of a Casino. It compares a screenshot with the pointer away to one with it on the card: the
-// bloom has to be painted in the gap above the poster. A card with no tint also reads its own poster once (the art
-// route, 8x12) and glows in that poster's colours, without asking again on the next hover.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d34_card_glow_always.cjs
+// Day 34 P0: docs/UI.md "Day 34: a glow that always answers". The glow keyed on the server's `tint`, and a card with
+// none (a poster not read yet: 37% of the live library's first 500 cards) had no glow at all. Every card now answers:
+// this renders Home and Movies in real Chrome, hovers EVERY card, scrolled into view, and asserts a visible glow on
+// each: normal tints, no tint, and the calmed near-black corners of a Casino. It compares a screenshot with the
+// pointer away to one with it on the card: the bloom has to be painted in the gap above the poster. A card with no
+// tint also reads its own poster once (the art route, 8x12) and glows in that poster's colours, without asking again
+// on the next hover. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d34_card_glow_always.cjs
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');

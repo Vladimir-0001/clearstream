@@ -21,7 +21,7 @@ import pytest
 from app import follow, health, main, readyahead, trickplay, warmup, watch
 from app.partial import Pieces, gate_for
 from app.qbit import READONLY_REFUSAL, QbitClient, QbitReadOnly
-from app.routers import torrents
+from app.routers import media, torrents
 from tests.conftest import FAKE_QBIT_PASS, FAKE_QBIT_USER
 from tests.test_d18_security import _magnet, _spy_deletes, _until, pack  # noqa: F401 - fixture
 from tests.test_d20_pt68 import _digest, _waiting
@@ -141,7 +141,7 @@ class _Service:
         self.started.append(self.name)
 
 
-@pytest.mark.parametrize(("automation", "warm"), [(True, True), (False, False), (False, True)])
+@pytest.mark.parametrize(("automation", "warm"), [(True, True), (False, False), (False, True), (True, False)])
 def test_with_automation_off_the_background_writers_are_not_started(make_client, settings, monkeypatch,
                                                                      automation: bool, warm: bool) -> None:
     """Ready-ahead and Follow add, pause and remove; the kept-copy sweep removes; the guards' restart removes. Review of
@@ -164,8 +164,6 @@ def test_with_automation_off_the_background_writers_are_not_started(make_client,
 
     monkeypatch.setattr(readyahead, "service", lambda state: _Service(started, "readyahead"))
     monkeypatch.setattr(follow, "service", lambda state: _Service(started, "follow"))
-    monkeypatch.setattr(health, "service", lambda state: type("M", (_Service,), {"poke": lambda self: None})(
-        started, "health"))
     monkeypatch.setattr(trickplay, "service", lambda state: _Service(started, "trickplay"))
     monkeypatch.setattr(watch, "keep_sweeper", keep_sweeper)
     monkeypatch.setattr(torrents, "rewatch_metadata", rewatch_metadata)
@@ -180,12 +178,23 @@ def test_with_automation_off_the_background_writers_are_not_started(make_client,
     async def no_warm() -> None:
         return None
 
+    # Exercise real startup wiring and state ownership. Only stub the periodic loop.
+    monitor = health.service(state)
+    monkeypatch.setattr(monitor, "run_forever", _Service(started, "health").run_forever)
     monkeypatch.setattr(state.indexer, "run_forever", no_index)
     monkeypatch.setattr(state.entertainment, "warm", no_warm)
     writers = {"readyahead", "follow", "keep_sweeper", "rewatch_metadata"}
     others = {"indexer", "health"} | ({"warmup"} if warm else set())
-    with TestClient(main.create_app(state=state, start_background=True)):
+    with TestClient(main.create_app(state=state, start_background=True)) as client:
         assert _until(lambda: others | (writers if automation else set()) <= set(started), 5), started
+        assert monitor.recheck_pass is not None
+        assert (monitor.captions is not None) is (automation and warm)
+        assert (monitor.warm_fit is not None) is (automation and warm)
+        assert not hasattr(state, "_subtitle_warm")
+        if not (automation and warm):
+            assert client.portal is not None
+            client.portal.call(media._schedule_find_ahead, state, 1, "reader", 0, "en")
+            assert not hasattr(state, "_caption_find_after")
         time.sleep(0.2)
     assert (writers <= set(started)) is automation and (writers & set(started) == set()) is not automation
     assert ("warmup" in started) is warm

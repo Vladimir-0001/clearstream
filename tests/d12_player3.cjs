@@ -242,8 +242,8 @@ test('S2. the start diagnostic carries the start\'s timings: ask→answer, →fi
 // ---------- R3: back from the background with a decode error: re-attach on the same session, the frame held
 
 const SPOT = 554.8;
-// The owner's iPhone app (tests/d6_hidden_damage.cjs's): greedy hls.js on ManagedMediaSource, a remux on native VOD.
-// A 2d context that records draws (tests/d12_polish.cjs's), so the held frame can be seen.
+// An iPhone app (tests/d6_hidden_damage.cjs's): greedy hls.js on ManagedMediaSource, a remux on native VOD. A 2d
+// context that records draws (tests/d12_polish.cjs's), so the held frame can be seen.
 function iphone({ apple = true, hlsjs = true } = {}) {
   const feed = { name: 'clearstream-frag:1', stored: 666, position() {}, start() {}, destroy() {}, ranges: () => [] };
   const t = harness.player({ apple, position: SPOT, info: { mode: 'remux', audio: [{ codec: 'aac', channels: 6, default: true }] },

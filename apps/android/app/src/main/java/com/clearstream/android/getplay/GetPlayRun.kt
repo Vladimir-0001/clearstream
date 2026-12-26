@@ -235,7 +235,11 @@ class GetPlayRun(
         val f = found
         val outage = f != null && f.errors.isNotEmpty() && f.choices.isEmpty() && f.packs.isEmpty()
         return when {
-            f == null || f.sources == 0 -> "No sources are connected yet."
+            f == null -> "No sources are connected yet."
+            // Copies only the web app's chooser offers, as the button says. Listed copies count even when sources is 0
+            // (a search answered from the local index before source discovery finishes).
+            f.choices.isNotEmpty() -> GetPlay.CHOOSE_IN_WEB
+            f.sources == 0 -> "No sources are connected yet."
             f.packs.isNotEmpty() -> "This episode only comes as part of a bigger pack."
             outage -> "Some of your sources aren’t answering, and the others don’t have this one."
             else -> "None of your sources can supply this one right now. Try again later."

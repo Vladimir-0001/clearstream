@@ -120,7 +120,7 @@ async def test_starts_under_way_hold_their_place_and_a_third_screen_still_gets_o
         # The laptop's own second start while its first is still under way waits for it.
         with pytest.raises(transcode.TranscodeBusy, match="^This screen is still starting"):
             await play("LAPTOP")
-        # Another account is not affected by ellis's starts.
+        # Another account is not affected by member M's starts.
         other = await vod.start(tmp_path / "fast.mkv", info, 0, 0, tmp_path / "hls", owner="X", account="dad")
         release.set()
         done = await laptop

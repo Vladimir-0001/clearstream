@@ -1,9 +1,8 @@
-// Day 33 (owner: "can you do a pass on youtube previews on all platforms the preview looks ugly in its focus card huge
-// border around the yt iframe"; docs/UI.md "Day 33: the trailer is its picture"). Before, Trailer opened a 480-960 px
-// card with 24 px of padding around a 10 px-radius iframe, a heading above and a link below, and the iframe painted a
-// white or black box until YouTube drew its first frame. Now the dialog is the 16:9 picture alone: it fills its frame edge
-// to edge, has no card, border or padding, the title, × and link sit outside it, and the player stays clear (the title's
-// backdrop shows behind it) until YouTube reports it is playing, then fades in.
+// Day 33 (docs/UI.md "Day 33: the trailer is its picture"). Before, Trailer opened a 480-960 px card with 24 px of
+// padding around a 10 px-radius iframe, a heading above and a link below, and the iframe painted a white or black box
+// until YouTube drew its first frame. Now the dialog is the 16:9 picture alone: it fills its frame edge to edge, has
+// no card, border or padding, the title, × and link sit outside it, and the player stays clear (the title's backdrop
+// shows behind it) until YouTube reports it is playing, then fades in.
 // The whole real web app in headless Chrome (tests/sheet_browser.js), which refuses every request that isn't the app's own,
 // so the player never loads: the test plays YouTube's part by posting the message its player posts (the iframe's
 // "onStateChange" with state 1 = playing), from the frame's own window. No network. The browser tests skip without Chrome.

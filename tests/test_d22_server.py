@@ -179,7 +179,27 @@ def _hold_write_lock_until(client: TestClient, release: threading.Event) -> thre
     return thread
 
 
-def test_saves_during_a_stall_answer_at_once_and_the_newest_lands_after_it(authed: TestClient) -> None:
+def _steady_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The saves' wall clock never steps back. A save is stamped ``time.time()`` and an older stamp never replaces a
+    newer one (docs/PERFORMANCE.md D10-2), so a host clock step back between two saves 0.4 s apart drops the second as
+    older, as it should (CI 5698, docs/CI.md "December 23")."""
+    last = [0.0]
+
+    class Clock:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+        @staticmethod
+        def time() -> float:
+            last[0] = max(time.time(), last[0] + 0.001)
+            return last[0]
+
+    monkeypatch.setattr(playback, "time", Clock())
+    monkeypatch.setattr(saves, "time", Clock())  # the save writer's clock too (bugfinder #40's ranks read it)
+
+
+def test_saves_during_a_stall_answer_at_once_and_the_newest_lands_after_it(authed: TestClient,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """Production 16:25-16:36 UTC: a root-disk stall held the write lock 5-13 s and each save waited it out, so the NAS's
     point fell that far behind the screen. Here another writer holds the lock while the player saves every 0.4 s: each
     save answers while the lock is still held, another screen reads the newest point meanwhile, and the newest is what
@@ -187,7 +207,9 @@ def test_saves_during_a_stall_answer_at_once_and_the_newest_lands_after_it(authe
     Day 25 (docs/CI.md "Day 25"): under xdist on the Jetson one save of four took 933 ms against max < 900 (CI run
     3354: 507, 512, 933, 508 ms), a pause of the loaded worker, not a wait for the disk. So in whole milliseconds: all
     but the slowest save answer within the answer wait (+400 ms, as before), the slowest within it +1,500 ms (still far
-    short of the stall), and the lock is held until the test lets go, not a fixed 5 s a slow run could outlast."""
+    short of the stall), and the lock is held until the test lets go, not a fixed 5 s a slow run could outlast.
+    December 23 (CI 5698): the saves' order is the test's, not the host clock's (``_steady_wall_clock``)."""
+    _steady_wall_clock(monkeypatch)
     path, mid = _video(authed)
     assert authed.put(path, json={"position": 100, "duration": 3600}).status_code == 204
     release = threading.Event()

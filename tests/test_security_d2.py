@@ -100,10 +100,10 @@ async def test_event_sessions_and_re_encodes_are_shared_per_account(tmp_path, mo
                                          account=account, signin=screen)
 
     phone = await play("rowan", "phone")
-    tv = await play("rowan", "tv")  # day 3 (U1): with both slots free, rowan's phone and TV both convert...
+    tv = await play("rowan", "tv")  # day 3 (U1): with both slots free, member B's phone and TV both convert...
     assert {phone.id, tv.id} <= set(transcode._hls)
-    other = await play("marlo", "tv")  # ...and marlo still gets one: rowan's past its share of one goes
-    assert transcode.hls_count() == (2, 2)  # day 1: rowan held both, and marlo's Play was 503
+    other = await play("marlo", "tv")  # ...and marlo still gets one: member B's past its share of one goes
+    assert transcode.hls_count() == (2, 2)  # day 1: member B held both, and marlo's Play was 503
     assert phone.id not in transcode._hls and {tv.id, other.id} <= set(transcode._hls)
     with pytest.raises(transcode.AccountLimit, match="another account needed one"):
         await play("rowan", "phone")

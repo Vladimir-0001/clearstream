@@ -77,9 +77,9 @@ window.playerEpisodes = function (o) {
         const on = data.title ? n === current.season && ep.episode === current.episode : id === (tv ? s.media.id : o.mediaId);
         const future = ep.status === "upcoming";
         const status = on ? "Now playing" : id ? "Ready" : future ? "Not aired yet"
-          : ep.status === "downloading" ? "Downloading" : "Get & play";
+          : ep.status === "downloading" ? "Downloading" : o.noVpn ? "Not in your library" : "Get & play";
         rows.push({ label: short(ep) + (ep.last > ep.episode ? "–" + ep.last : "") + (ep.title ? " · " + ep.title : ""), on, status,
-          run: future ? null : () => { close(); if (!on) choose(data.title, ep, id); } });
+          run: future || status === "Not in your library" ? null : () => { close(); if (!on) choose(data.title, ep, id); } });
       });
       render(seasons.length > 1 ? "Episodes" : "Episodes · " + seasonName(n), rows);
     }

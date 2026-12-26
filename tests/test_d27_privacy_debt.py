@@ -17,7 +17,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import partial, watch
+from app import partial, qbit, watch
 from app.entertainment import Title
 from app.providers import catalog as catalog_providers
 from app.providers import declarative
@@ -89,8 +89,10 @@ def test_b_public_source_search_never_joins_a_s_in_flight() -> None:
 
     async def scenario() -> int:
         release = asyncio.Event()
+        entered: asyncio.Queue[None] = asyncio.Queue()
 
         async def slow(request: httpx.Request) -> httpx.Response:
+            entered.put_nowait(None)
             await release.wait()
             return httpx.Response(200, json=PAYLOAD)
 
@@ -101,14 +103,15 @@ def test_b_public_source_search_never_joins_a_s_in_flight() -> None:
             context.run(ASKING.set, who)
             return context.run(asyncio.ensure_future, provider.search("night", media_type=None, page=1, page_size=10))
 
-        searches = [search("admin")]
-        while not rec.requests:
-            await asyncio.sleep(0)
-        searches.append(search("kid"))  # B's, while A's is still fetching
-        for _ in range(50):
-            await asyncio.sleep(0)
-        release.set()
-        await asyncio.gather(*searches)
+        searches = []
+        try:
+            for who in ("admin", "kid"):
+                searches.append(search(who))
+                # Both requests must reach the source before either answer is released.
+                await asyncio.wait_for(entered.get(), timeout=10)
+        finally:
+            release.set()
+            await asyncio.gather(*searches)
         return len(rec.requests)
 
     assert asyncio.run(scenario()) == 2
@@ -198,7 +201,9 @@ def test_a_member_s_tokens_outlast_the_lookups_kept_for_them() -> None:
     assert watch.MEMBER_ENTRIES * per_lookup <= catalog_providers.REFS_MEMBER
 
 
-def test_b_library_reads_a_download_as_if_nobody_had_looked(show: Any, fake_qbit: Any, media_root: Any) -> None:
+def test_b_library_reads_a_download_as_if_nobody_had_looked(
+    show: Any, fake_qbit: Any, media_root: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """state._finished_cache and _files_cache: the Library page asks qBittorrent for the file list of each download
     holding a library file (which of its files are finished, and, for a member, which it lists: PT-60), kept per
     download for 30 s for everyone (and qBittorrent's read for a second). B's page found A's look's work and asked
@@ -209,16 +214,24 @@ def test_b_library_reads_a_download_as_if_nobody_had_looked(show: Any, fake_qbit
         create(client, name)
     kid, sib, pal = (member(client, name) for name in ("kid", "sib", "pal"))
 
+    # A member's page checks both completion and visibility. Keep both calls in
+    # one raw-read window even if the worker gets descheduled between them.
+    # Replace only qbit's module binding, never the event loop's clock.
+    now = qbit.time.monotonic()
+    monkeypatch.setattr(qbit, "time", SimpleNamespace(monotonic=lambda: now))
+
     def reads(viewer: TestClient) -> int:
         before = fake_qbit.calls.count(FILES)
         assert viewer.get("/api/library", params={"kind": "series"}).status_code == 200
         return fake_qbit.calls.count(FILES) - before
 
     alone = reads(pal)
-    assert reads(sib) == alone > 0  # A
+    assert reads(sib) == alone == 1  # A
     assert reads(sib) == 0  # A's own repeat: its own looks
     assert reads(kid) == alone  # B, right after A
     assert reads(client) == alone  # the administrator's view: its own looks, as before
+    now += 2  # the raw read expired, but the member's two higher-level caches still cover the pack
+    assert reads(sib) == 0
 
 
 def test_a_handed_download_is_named_by_the_catalog_not_its_release(show: Any, fake_qbit: Any, media_root: Any) -> None:
@@ -322,13 +335,12 @@ def test_b_check_again_is_never_refused_for_a_s_presses(make_client: Any, settin
     refreshed: list[str | None] = []
     find = state.releases.find
 
+    # Observe refresh accounting only. The real finder still validates every lookup option.
     async def counted(title: Title, season: int | None, episode: int | None, *, refresh: bool = False,
-                      wait: float | None = None, prefetch: bool = False, more: bool = False, settled: bool = False,
-                      account: str | None = None, provisional: bool = False) -> dict[str, Any]:  # find's signature
+                      account: str | None = None, **options: Any) -> dict[str, Any]:
         if refresh:
             refreshed.append(account)
-        return await find(title, season, episode, refresh=refresh, wait=wait, prefetch=prefetch, more=more,
-                          settled=settled, account=account, provisional=provisional)
+        return await find(title, season, episode, refresh=refresh, account=account, **options)
 
     monkeypatch.setattr(state.releases, "find", counted)
 

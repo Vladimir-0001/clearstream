@@ -529,6 +529,7 @@ test('P1-18b: warmPlayback omits ?play=1 (Day 27 M1) and never caches downloadin
     },
     hevcParam: () => '?hevc=true', preloadPlayerEngine() {},
     sessionGeneration: 1,
+    state: { resumeSeq: 0 }, // P0 cold reopen R1 (docs/PHONE-REOPEN.md): a warm start numbers its ask
   });
   vm.runInContext(`${harness.between('const warmedPlayback', '// Day 6 (docs/IOS-PLAYBACK.md')}; this.warmedPlayback = warmedPlayback; this.warmPlayback = warmPlayback; this.takeWarmStart = takeWarmStart;`, ctx);
   ctx.warmPlayback({ id: 7 });

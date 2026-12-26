@@ -11,10 +11,13 @@ and in test_d31_update_actions.py.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import importlib.util
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,7 @@ APP_IMAGE = "clearstream-nas:local"
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 OLD_REV, NEW_REV = "1" * 40, "2" * 40
 GB = 1024**3
+SCHEMA_1, SCHEMA_2 = "1" * 16, "2" * 16
 
 
 def _load(name: str, path: Path) -> Any:
@@ -49,7 +53,7 @@ class World(su.Runner):
         self.container: dict[str, Any] = {"id": "c1", "image": OLD, "running": True, "started": self.now - 86400}
         self.containers = 1
         self.git = {"head": OLD_REV, "upstream": NEW_REV, "dirty": "", "branch": "main", "ahead": 0, "behind": 3}
-        self.db: dict[str, Any] = {"schema": "s1", "library": 389}
+        self.db: dict[str, Any] = {"schema": SCHEMA_1, "library": 389}
         self.snapshots: dict[str, dict[str, Any]] = {}
         self.next_image: dict[str, Any] = {"health": "healthy", "signin": True, "size": GB}
         self.build_rc: tuple[int, str] = (0, "")
@@ -58,7 +62,7 @@ class World(su.Runner):
         self.calls: list[list[str]] = []
         self.interactive_answer: bool | None = None
         self.compose_files_seen: list[list[str]] = []
-        self.preflight: tuple[int, str] = (0, "Rackett mapping and forwarder configuration verified\n")
+        self.preflight: tuple[int, str] = (0, "")
         self.made_from: str | None = None  # the running app's com.docker.compose.project.config_files label
         self.pruned: list[list[str]] = []
         self.build_id = NEW  # the id the next build or pull makes
@@ -103,7 +107,7 @@ class World(su.Runner):
         if argv[0] == "docker":
             return self.docker(argv[1:])
         if argv[:2] == ["bash", str(ROOT / "deployment/app-update.sh")]:
-            assert argv[2] == "--check"  # the two-argument path's pre-flight (#404 review S5)
+            assert argv[2] == "--check-install"  # the pre-flight without the owner's own mapping (NEWCOMER-TEST 5)
             return self.preflight
         if str(ROOT / "deployment/prune-images.py") in argv:
             self.pruned.append(argv[2:])
@@ -159,6 +163,7 @@ class World(su.Runner):
             assert args[:7] == ["run", "--rm", "--no-deps", "-T", "--entrypoint", "python", "app"]
             assert args[7] == "-c" and args[8] == su.RESTORE_SCRIPT
             assert not self.container["running"], "the database is restored only with the app stopped"
+            assert args[10:] == [hashlib.sha256(args[9].encode()).hexdigest()]
             snap = self.snapshots[args[9]]
             if snap["schema"] == self.db["schema"]:
                 return 0, json.dumps({"restored": False, "schema": self.db["schema"]})
@@ -215,11 +220,18 @@ class World(su.Runner):
                                       "library": self.db["library"] - props.get("hides", 0),
                                       "schema": self.db["schema"], "watching": self.watching, "db_bytes": 1000})
             if script == su.SNAPSHOT_SCRIPT:
-                name, keep, needed = args[5], int(args[6]), set(args[7:])
+                name, action = args[5:7]
+                digest = hashlib.sha256(name.encode()).hexdigest()
+                if action == "rotate":
+                    assert args[7] == digest and name in self.snapshots
+                    keep, needed = int(args[8]), set(args[9:])
+                    for old in sorted(s for s in self.snapshots if s not in needed)[:-keep]:
+                        del self.snapshots[old]
+                    return 0, json.dumps({"rotated": True})
+                assert action == "publish"
                 self.snapshots[name] = dict(self.db)
-                for old in sorted(s for s in self.snapshots if s not in needed)[:-keep]:
-                    del self.snapshots[old]
-                return 0, json.dumps({"snapshot": name, "schema": self.db["schema"], "bytes": 1000})
+                return 0, json.dumps({"snapshot": name, "schema": self.db["schema"], "bytes": 8192,
+                                      "sha256": digest})
         raise AssertionError(args)
 
     # ----- git
@@ -319,7 +331,7 @@ def test_a_broken_image_rolls_back_by_itself(install: Any, broken: dict[str, Any
     assert world.container["image"] == OLD and world.container["running"]
     assert world.tags[APP_IMAGE] == OLD  # a later plain `docker compose up -d` starts the old version too
     assert world.git["head"] == OLD_REV  # and the checkout matches what runs
-    assert world.db == {"schema": "s1", "library": 389}  # the library count unchanged
+    assert world.db == {"schema": SCHEMA_1, "library": 389}  # the library count unchanged
     assert not rec["restored"] and "lost" not in rec["words"]  # the schema didn't change: no snapshot restored
     assert "went back to the version it had before, by itself" in rec["words"]
     assert world.ran("--rollbacks", "2")  # a failed try's tag counts against the two kept too (the Jetson run)
@@ -353,10 +365,10 @@ def test_errors_are_known_by_kind_not_by_their_varying_words() -> None:
 
 def test_a_schema_changing_update_that_fails_restores_the_snapshot_and_says_so(install: Any) -> None:
     world = World()
-    world.next_image.update(migrate="s2", signin=False)
+    world.next_image.update(migrate=SCHEMA_2, signin=False)
     rec = install(world).update(yes=True)
     assert rec["outcome"] == "rolled_back" and rec["restored"]
-    assert world.db == {"schema": "s1", "library": 389}
+    assert world.db == {"schema": SCHEMA_1, "library": 389}
     assert world.container["image"] == OLD
     assert "changed the database" in rec["words"] and "lost" in rec["words"]
     _vpn_stack_untouched(world)
@@ -473,14 +485,14 @@ def test_without_yes_or_a_terminal_nothing_changes(install: Any) -> None:
 
 def test_undo_goes_back_and_restores_the_database_only_if_the_schema_changed(install: Any) -> None:
     world = World()
-    world.next_image.update(migrate="s2")
+    world.next_image.update(migrate=SCHEMA_2)
     assert install(world).update(yes=True)["outcome"] == "updated"
-    assert world.db["schema"] == "s2"
+    assert world.db["schema"] == SCHEMA_2
     world.now += 3600
     rec = install(world).undo(yes=True)
     assert rec["outcome"] == "undone" and rec["ok"]
     assert world.container["image"] == OLD and world.tags[APP_IMAGE] == OLD and world.git["head"] == OLD_REV
-    assert world.db["schema"] == "s1" and rec["restored"] and "anything saved since then was lost" in rec["words"]
+    assert world.db["schema"] == SCHEMA_1 and rec["restored"] and "anything saved since then was lost" in rec["words"]
     # the version left is kept, so the undo can itself be undone
     assert world.tags[rec["rollback_tag"]] == NEW
     _vpn_stack_untouched(world)
@@ -541,8 +553,8 @@ def test_s3_a_check_waits_its_turn_too(install: Any) -> None:
     (lambda w, compose: setattr(w, "made_from", "/home/user/.config/clearstream/docker-compose.yml"),
      "started from another Compose file"),
     (lambda w, compose: w.tags.__setitem__("clearstream-nas:before-87dbe98-20261204T085640Z", OLD), "promote.sh"),
-    (lambda w, compose: setattr(w, "preflight", (1, "Refusing app update: Compose lacks the Rackett host "
-                                                    "mapping/forwarder.")), "Rackett host mapping"),
+    (lambda w, compose: setattr(w, "preflight", (1, "Refusing app update: GPU devices ['/dev/nvidia0'] are missing "
+                                                    "(NVIDIA driver not loaded).")), "GPU devices"),
 ])
 def test_s5_the_owners_host_is_refused(install: Any, tmp_path: Path, setup: Any, words: str) -> None:
     """Lead decision: never over production's live tag (the Nov 4 regression). Failed on ad4230d: none was checked."""
@@ -552,6 +564,46 @@ def test_s5_the_owners_host_is_refused(install: Any, tmp_path: Path, setup: Any,
         install(world).update(yes=True)
     _nothing_changed(world)
     assert not world.ran("tag")
+
+
+def _app_update(mode: str, tmp_path: Path, services: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    """The real app-update.sh on a Compose file that resolves to ``services`` (``docker`` stubbed on PATH)."""
+    (tmp_path / "config.json").write_text(json.dumps({"services": services}))
+    fake = tmp_path / "bin" / "docker"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\ncat '{tmp_path}/config.json'\n")
+    fake.chmod(0o755)
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text("services: {}\n")
+    script = str(ROOT / "deployment/app-update.sh")
+    return subprocess.run(["bash", script, mode, str(compose), str(tmp_path)],  # noqa: S603, S607
+                          capture_output=True, text=True, timeout=60, check=False,
+                          env={"PATH": f"{fake.parent}:/usr/bin:/bin", "HOME": str(tmp_path)})
+
+
+def test_the_preflight_lets_a_strangers_install_through_and_the_owners_check_still_refuses_it(tmp_path: Path) -> None:
+    """The newcomer test (2026-12-24, finding 5): the documented updater refused every install but the owner's, for a
+    mapping only the owner's server has. The two-argument path (promote.sh's) keeps that check."""
+    for mode, rc in (("--check-install", 0), ("--check", 1)):
+        (tmp_path / mode).mkdir()
+        done = _app_update(mode, tmp_path / mode, {"app": {"image": "static"}})
+        assert done.returncode == rc, (mode, done.stdout, done.stderr)
+        assert ("Rackett host mapping" in done.stderr) is (rc == 1)
+
+
+def test_the_strangers_preflight_still_refuses_a_missing_gpu(tmp_path: Path) -> None:
+    done = _app_update("--check-install", tmp_path, {"app": {"devices": ["/dev/nvidia-not-here:/dev/nvidia0"]}})
+    assert done.returncode == 1 and "GPU devices" in done.stderr
+
+
+def test_a_user_who_may_not_use_docker_is_told_what_to_type(install: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The newcomer test: the raw daemon error was the whole answer."""
+    world = World()
+    monkeypatch.setattr(world, "docker", lambda args: (1, "permission denied while trying to connect to the docker API "
+                                                          "at unix:///var/run/docker.sock"))
+    monkeypatch.setattr(world, "compose", lambda args: world.docker(args))
+    with pytest.raises(su.Failed, match=r"usermod -aG docker .*as powerful as root.*again with sudo in front of it"):
+        install(world).update(yes=True)
 
 
 def test_s5_a_strangers_install_started_from_its_own_compose_file_updates(install: Any, tmp_path: Path) -> None:
@@ -694,9 +746,14 @@ def _script(script: str, data: Path, *args: str) -> dict[str, Any]:
     return json.loads(out.stdout.strip().splitlines()[-1])  # type: ignore[no-any-return]
 
 
-def test_snapshots_are_one_0600_file_each_two_kept_and_restored_only_on_a_schema_change(tmp_path: Path) -> None:
-    import sqlite3
+def _publish_and_rotate(data: Path, name: str, *needed: str) -> dict[str, Any]:
+    receipt = _script(su.SNAPSHOT_SCRIPT, data, name, "publish")
+    assert receipt["snapshot"] == name and receipt["sha256"] == hashlib.sha256((data / name).read_bytes()).hexdigest()
+    assert _script(su.SNAPSHOT_SCRIPT, data, name, "rotate", receipt["sha256"], "2", *needed)["rotated"]
+    return receipt
 
+
+def test_snapshots_are_one_0600_file_each_two_kept_and_restored_only_on_a_schema_change(tmp_path: Path) -> None:
     db = sqlite3.connect(tmp_path / "clearstream.sqlite3")
     db.execute("PRAGMA journal_mode=WAL")  # as the app runs it (app/db.py)
     db.execute("CREATE TABLE media (id INTEGER PRIMARY KEY, path TEXT)")
@@ -705,7 +762,7 @@ def test_snapshots_are_one_0600_file_each_two_kept_and_restored_only_on_a_schema
     db.commit()
     names = [f"clearstream.sqlite3.before-update-2026120{d}T000000Z" for d in (1, 2, 3)]
     for name in names:
-        got = _script(su.SNAPSHOT_SCRIPT, tmp_path, name, "2")
+        got = _publish_and_rotate(tmp_path, name)
         assert got["snapshot"] == name and (tmp_path / name).stat().st_mode & 0o777 == 0o600
     left = sorted(p.name for p in tmp_path.iterdir() if "before-update" in p.name)
     assert left == names[1:]  # the newest two, and no -wal/-shm file beside any of them (found on the Jetson)
@@ -799,3 +856,351 @@ def test_an_update_of_a_compose_without_an_init_step_never_asks_for_one(install:
     world = World()
     rec = install(world).update(yes=True)
     assert rec["ok"] and world.init_runs == []
+
+
+# Real rollback rehearsals. No service, Docker volume, or installed database is involved.
+LIVE = "clearstream.sqlite3"
+COPIES = [f"{LIVE}.before-update-2026120{n}T000000Z" for n in range(1, 5)]
+
+
+def _family(path: Path) -> sqlite3.Connection:
+    from app.db import SCHEMA
+
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    db.executescript("""
+        INSERT INTO users VALUES ('one', 'fake-a'), ('two', 'fake-b');
+        INSERT INTO media(id, root_index, rel_path, title, kind, mime, size, mtime, indexed_at)
+        VALUES (7,0,'a.mp4','A','movie','video/mp4',123,1,2), (8,0,'b.mp4','B','movie','video/mp4',456,2,3);
+        INSERT INTO user_playback(username, media_id, position, duration, updated_at)
+        VALUES ('one',7,53.75,300,10), ('two',7,101,300,11), ('two',8,77,250,12);
+    """)
+    return db
+
+
+def _damage(path: Path) -> None:
+    # Break a b-tree outside sqlite_master. A schema fingerprint still succeeds.
+    with closing(sqlite3.connect(path)) as db:
+        page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='sessions'").fetchone()[0]
+        size = db.execute("PRAGMA page_size").fetchone()[0]
+    with path.open("r+b") as f:
+        f.seek((page - 1) * size)
+        f.write(b"\x00")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] > 0
+
+
+@pytest.mark.parametrize("bad", ["missing", "zero", "empty", "unrelated", "corrupt"])
+def test_bad_source_never_publishes_or_prunes(tmp_path: Path, bad: str) -> None:
+    live = tmp_path / LIVE
+    _family(live).close()
+    for name in COPIES[:2]:
+        _script(su.SNAPSHOT_SCRIPT, tmp_path, name, "2")
+    if bad == "corrupt":
+        _damage(live)
+    else:
+        live.unlink()
+        if bad != "missing":
+            with closing(sqlite3.connect(live)) as db:
+                if bad == "empty":
+                    db.execute("VACUUM")
+                if bad == "unrelated":
+                    db.execute("CREATE TABLE unrelated (id)")
+    def files() -> dict[str, bytes]:
+        # A read-only WAL connection can leave the live shared-memory index and empty WAL behind.
+        return {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.name not in (LIVE + "-shm", LIVE + "-wal")}
+
+    previous = files()
+    with pytest.raises(subprocess.CalledProcessError):
+        _script(su.SNAPSHOT_SCRIPT, tmp_path, COPIES[2], "2")
+    assert files() == previous
+
+
+@pytest.mark.parametrize("bad", ["missing", "zero", "corrupt", "truncated", "sidecar"])
+def test_bad_legacy_copy_cannot_replace_live(tmp_path: Path, bad: str) -> None:
+    live, snap = tmp_path / LIVE, tmp_path / COPIES[0]
+    with closing(_family(live)) as db:
+        _script(su.SNAPSHOT_SCRIPT, tmp_path, snap.name, "2")
+        db.executescript("CREATE TABLE migrated(x); UPDATE user_playback SET position = 120;")
+    if bad == "corrupt":
+        _damage(snap)
+    elif bad == "zero":
+        snap.write_bytes(b"")
+    elif bad == "missing":
+        snap.unlink()
+    elif bad == "sidecar":
+        (tmp_path / (snap.name + "-wal")).write_bytes(b"incomplete")
+    else:
+        snap.write_bytes(snap.read_bytes()[:-4096])
+    original = live.read_bytes()
+    with pytest.raises(subprocess.CalledProcessError):
+        _script(su.RESTORE_SCRIPT, tmp_path, snap.name)
+    assert live.read_bytes() == original
+
+
+def test_offline_restore_rehearsal_from_open_wal(tmp_path: Path) -> None:
+    live, snap = tmp_path / LIVE, tmp_path / COPIES[0]
+    with closing(_family(live)) as db:
+        got = _script(su.SNAPSHOT_SCRIPT, tmp_path, snap.name, "2")
+        assert got["sha256"] == hashlib.sha256(snap.read_bytes()).hexdigest()
+        assert got["bytes"] == snap.stat().st_size
+        db.executescript("CREATE TABLE migrated(x); DELETE FROM users; DELETE FROM media; DELETE FROM user_playback;")
+    back = _script(su.RESTORE_SCRIPT, tmp_path, snap.name, got["sha256"])
+    assert back == {"restored": True, "schema": got["schema"]}
+    with closing(sqlite3.connect(live)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("SELECT * FROM users ORDER BY username").fetchall() == [("one", "fake-a"), ("two", "fake-b")]
+        assert db.execute("SELECT id, rel_path FROM media ORDER BY id").fetchall() == [(7, "a.mp4"), (8, "b.mp4")]
+        assert db.execute("SELECT username, media_id, position FROM user_playback ORDER BY 1,2").fetchall() == [
+            ("one", 7, 53.75), ("two", 7, 101), ("two", 8, 77)]
+
+
+@pytest.mark.parametrize("fault", ["missing_rows", "disk_full", "interrupted", "timeout", "sync"])
+def test_backup_fault_preserves_previous_generations(tmp_path: Path, fault: str) -> None:
+    with closing(_family(tmp_path / LIVE)) as db:
+        for name in COPIES[:2]:
+            _script(su.SNAPSHOT_SCRIPT, tmp_path, name, "2")
+        previous = {name: (tmp_path / name).read_bytes() for name in COPIES[:2]}
+        db.executescript("UPDATE user_playback SET position = 121;")
+        # Inject at the actual SQLite backup boundary. A "successful" copy can still be
+        # structurally valid and have the right schema but lack an account's Continue rows.
+        injection = """
+import os, sqlite3, sys
+fault = sys.argv.pop()
+original = sqlite3.connect
+class Fault(sqlite3.Connection):
+    def backup(self, dst, **kwargs):
+        if fault == "disk_full":
+            dst.execute("PRAGMA max_page_count = 2")
+        if fault == "timeout":
+            global deadline
+            deadline = 0
+        super().backup(dst, **kwargs)
+        if fault == "missing_rows":
+            dst.execute("DELETE FROM user_playback WHERE username = 'one'")
+            dst.commit()
+        if fault == "interrupted":
+            os._exit(137)
+def fail_sync(fd):
+    raise OSError(28, "no space left")
+if fault == "sync":
+    os.fsync = fail_sync
+sqlite3.connect = lambda *a, **kw: original(*a, factory=Fault, **kw)
+"""
+        with pytest.raises(subprocess.CalledProcessError) as err:
+            _script(injection + su.SNAPSHOT_SCRIPT, tmp_path, COPIES[2], "2", fault)
+        if fault == "disk_full":
+            assert "database or disk is full" in err.value.stderr
+        if fault == "interrupted":
+            assert err.value.returncode == 137
+        if fault == "timeout":
+            assert "TimeoutError" in err.value.stderr
+        assert not (tmp_path / COPIES[2]).exists()
+        assert {name: (tmp_path / name).read_bytes() for name in previous} == previous
+        if fault != "interrupted":
+            assert not any(p.name.endswith(".part") for p in tmp_path.iterdir())
+        else:
+            # A hard kill can leave private staging files. A retry never reuses them.
+            assert _publish_and_rotate(tmp_path, COPIES[2], COPIES[0])["snapshot"] == COPIES[2]
+            assert (tmp_path / COPIES[0]).read_bytes() == previous[COPIES[0]]
+
+
+def test_hold_collision_and_clock_rollback(tmp_path: Path) -> None:
+    with closing(_family(tmp_path / LIVE)) as db:
+        for name in COPIES[1:]:
+            _script(su.SNAPSHOT_SCRIPT, tmp_path, name, "0")
+        held = {name: (tmp_path / name).read_bytes() for name in COPIES[1:]}
+        db.executescript("DELETE FROM user_playback;")
+        with pytest.raises(subprocess.CalledProcessError):
+            _script(su.SNAPSHOT_SCRIPT, tmp_path, COPIES[1], "0")
+        assert all((tmp_path / name).read_bytes() == content for name, content in held.items())
+        _publish_and_rotate(tmp_path, COPIES[0], COPIES[1])
+        assert sorted(p.name for p in tmp_path.iterdir() if "before-update" in p.name) == [*COPIES[:2], COPIES[3]]
+
+
+def test_changed_but_well_formed_snapshot_refused_before_restore(tmp_path: Path) -> None:
+    live, snap = tmp_path / LIVE, tmp_path / COPIES[0]
+    with closing(_family(live)) as db:
+        got = _script(su.SNAPSHOT_SCRIPT, tmp_path, snap.name, "2")
+        db.executescript("CREATE TABLE migrated(x);")
+    with closing(sqlite3.connect(snap)) as copy:
+        copy.executescript("UPDATE user_playback SET position = 0;")
+        assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    original = live.read_bytes()
+    with pytest.raises(subprocess.CalledProcessError):
+        _script(su.RESTORE_SCRIPT, tmp_path, snap.name, got["sha256"])
+    assert live.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout", "no_answer", "wrong_name", "bad_size", "no_digest", "wrong_schema"])
+def test_no_switch_without_verified_receipt(install: Any, failure: str) -> None:
+    class BadAnswer(World):
+        def docker(self, args: list[str]) -> tuple[int, str]:
+            if su.SNAPSHOT_SCRIPT not in args:
+                return super().docker(args)
+            if failure in ("error", "timeout"):
+                return (124 if failure == "timeout" else 1), "private row or path"
+            if failure == "no_answer":
+                return 0, "{}"
+            result: dict[str, Any] = {"snapshot": args[5], "schema": SCHEMA_1, "bytes": 8192, "sha256": "a" * 64}
+            result.update({"wrong_name": {"snapshot": COPIES[0]}, "bad_size": {"bytes": 0},
+                           "no_digest": {"sha256": None}, "wrong_schema": {"schema": SCHEMA_2}}[failure])
+            return 0, json.dumps(result)
+
+    world = BadAnswer()
+    inst = install(world)
+    previous = {"outcome": "updated", "snapshot": COPIES[0], "rollback_tag": "previous"}
+    inst.write("last.json", previous)
+    with pytest.raises(su.Refused, match="stopped before restarting") as exc:
+        inst.update(yes=True)
+    assert "private" not in str(exc.value) and "disk" in str(exc.value)
+    assert inst.read("last.json") == previous
+    _nothing_changed(world)
+
+
+def test_no_restore_success_on_bad_or_missing_response(install: Any) -> None:
+    class BadRestore(World):
+        def compose(self, args: list[str]) -> tuple[int, str]:
+            if su.RESTORE_SCRIPT in args:
+                return 0, json.dumps({"restored": "false", "schema": SCHEMA_1})
+            return super().compose(args)
+
+    world = BadRestore()
+    world.next_image.update(migrate=SCHEMA_2, signin=False)
+    rec = install(world).update(yes=True)
+    assert rec["outcome"] == "rollback_failed" and not rec["restored"]
+    assert "could not confirm the restore" in rec["words"]
+    assert not world.container["running"] and not world.pruned
+
+
+def test_legacy_undo_passes_no_digest(install: Any) -> None:
+    class Legacy(World):
+        def compose(self, args: list[str]) -> tuple[int, str]:
+            if su.RESTORE_SCRIPT in args:
+                assert args[9:] == [name]
+                return 0, json.dumps({"restored": False, "schema": SCHEMA_1})
+            return super().compose(args)
+
+    world = Legacy()
+    inst = install(world)
+    rec = inst.update(yes=True)
+    name = rec["snapshot"]
+    del rec["snapshot_sha256"]
+    inst.write("last.json", rec)
+    world.now += 60
+    assert inst.undo(yes=True)["outcome"] == "undone"
+    assert world.ran(su.RESTORE_SCRIPT)
+
+
+def test_restore_uses_only_verified_pages_during_concurrent_edit(tmp_path: Path) -> None:
+    live, snap = tmp_path / LIVE, tmp_path / COPIES[0]
+    with closing(_family(live)) as db:
+        db.executescript("""
+            CREATE TABLE padding(x);
+            WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n < 6000)
+            INSERT INTO padding SELECT zeroblob(3000) FROM seq;
+            UPDATE user_playback SET position=612.75 WHERE username='one';
+        """)
+        receipt = _script(su.SNAPSHOT_SCRIPT, tmp_path, snap.name, "2")
+        db.executescript("CREATE TABLE migrated(x); UPDATE user_playback SET position=999;")
+    # Over 6,000 pages. Edit the public copy after verification but before SQLite fetches uncached pages.
+    injection = """
+import sqlite3
+original = sqlite3.connect
+class Race(sqlite3.Connection):
+    def backup(self, dst, **kw):
+        self.execute("PRAGMA cache_size=256")
+        assert self.execute("PRAGMA page_count").fetchone()[0] > 6000
+        edit = original(snap)
+        edit.executescript("UPDATE user_playback SET position=111;")
+        edit.close()
+        super().backup(dst, **kw)
+sqlite3.connect = lambda *a, **kw: original(*a, factory=Race, **kw)
+"""
+    assert _script(injection + su.RESTORE_SCRIPT, tmp_path, snap.name, receipt["sha256"])["restored"]
+    assert hashlib.sha256(snap.read_bytes()).hexdigest() != receipt["sha256"]
+    with closing(sqlite3.connect(live)) as restored:
+        assert restored.execute("SELECT position FROM user_playback ORDER BY username, media_id").fetchall() == [
+            (612.75,), (101.0,), (77.0,)]
+
+
+@pytest.mark.parametrize("phase", ["after_file_sync", "after_directory_sync", "schema_change", "before_rotation"])
+def test_prior_generations_survive_failed_publication(tmp_path: Path, phase: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(su, "legal_hold", lambda: False)
+    with closing(_family(tmp_path / LIVE)) as db:
+        for name in COPIES[:2]:
+            receipt = _script(su.SNAPSHOT_SCRIPT, tmp_path, name, "2")
+        if phase == "schema_change":
+            db.execute("CREATE TABLE changed_since_probe(x)")
+        else:
+            (tmp_path / COPIES[1]).write_bytes(b"damaged")
+    previous = {name: (tmp_path / name).read_bytes() for name in COPIES[:2]}
+
+    class RealCopies(World):
+        def docker(self, args: list[str]) -> tuple[int, str]:
+            assert su.SNAPSHOT_SCRIPT in args
+            injection = """
+import os, stat
+sync = os.fsync
+def fault(fd):
+    sync(fd)
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        os.truncate(part,4096)
+os.fsync = fault
+"""
+            if phase == "after_directory_sync":
+                injection = injection.replace("S_ISREG", "S_ISDIR").replace("truncate(part", "truncate(snap")
+            if phase == "before_rotation" and args[6] == "rotate":
+                (tmp_path / COPIES[2]).write_bytes(b"changed after acceptance")
+            script = (injection if phase.startswith("after_") else "") + su.SNAPSHOT_SCRIPT
+            try:
+                return 0, json.dumps(_script(script, tmp_path, *args[5:]))
+            except subprocess.CalledProcessError as exc:
+                return exc.returncode, exc.stderr
+
+    world = RealCopies()
+    inst = su.Install(tmp_path / "compose.yml", tmp_path, tmp_path / "state", world)
+    with pytest.raises(su.Failed):
+        inst.snapshot("c1", 1796256000, {"schema": receipt["schema"]})
+    assert bool(world.ran("rotate")) == (phase == "before_rotation")
+    assert {name: (tmp_path / name).read_bytes() for name in previous} == previous
+
+
+def test_detached_legacy_wal_cannot_replace_live(tmp_path: Path) -> None:
+    live, snap = tmp_path / LIVE, tmp_path / COPIES[0]
+    with closing(_family(live)) as db:
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.executescript("UPDATE user_playback SET position=612.75 WHERE username='one';")
+        snap.write_bytes(live.read_bytes())
+        assert snap.read_bytes()[18:20] == b"\x02\x02"
+        db.executescript("CREATE TABLE migrated(x); UPDATE user_playback SET position=999;")
+    previous = live.read_bytes()
+    with pytest.raises(subprocess.CalledProcessError):
+        _script(su.RESTORE_SCRIPT, tmp_path, snap.name)
+    assert live.read_bytes() == previous
+
+
+@pytest.mark.parametrize("invalid", [None, "", False, "ab", 42, ["bad"]])
+def test_present_invalid_digest_cannot_use_legacy_restore(install: Any, invalid: Any) -> None:
+    world = World()
+    inst = install(world)
+    entry = inst.update(yes=True)
+    entry["snapshot_sha256"] = invalid
+    inst.write("last.json", entry)
+    previous = inst.path("last.json").read_bytes()
+    world.now += 60
+    with pytest.raises(su.Refused, match="checksum"):
+        inst.undo(yes=True)
+    assert not world.ran("stop") and not world.ran(su.RESTORE_SCRIPT)
+    assert inst.path("last.json").read_bytes() == previous
+
+
+def test_legal_hold_never_authorizes_rotation(install: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(su, "legal_hold", lambda: True)
+    world = World()
+    world.snapshots = {name: dict(world.db) for name in COPIES}
+    assert install(world).update(yes=True)["ok"]
+    assert world.ran("publish") and not world.ran("rotate")
+    assert set(COPIES) < set(world.snapshots)

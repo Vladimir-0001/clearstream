@@ -387,8 +387,8 @@ def test_a_drive_seen_with_its_marker_and_now_without_is_not_the_drive(tmp_path:
 
 @pytest.mark.parametrize("kind", ["folder", "link", "bytes"])
 def test_only_a_regular_empty_file_is_a_marker(tmp_path: Path, kind: str) -> None:
-    """A download named .clearstream-library (a folder, or a file with bytes) or a link is never the owner's marker,
-    so its later absence never makes the root "unmarked"."""
+    """A download named .clearstream-library (a folder, or a file with bytes) or a link is never the administrator's
+    marker, so its later absence never makes the root "unmarked"."""
     downloads, root = tmp_path / "downloads", tmp_path / "drive"
     downloads.mkdir()
     _library(root, 3)
@@ -682,7 +682,7 @@ def test_401c_b1_a_folder_the_scan_couldnt_read_is_never_offered(tmp_path: Path,
     idx.scan()
     assert idx.forget_offer() is not None
     real = idx._walk
-    monkeypatch.setattr(idx, "_walk", lambda r: (real(r)[0], [str(r / "Films")] if r == root.resolve() else []))
+    monkeypatch.setattr(idx, "_walk", lambda r, *rows: (real(r, *rows)[0], [str(r / "Films")] if r == root.resolve() else []))
     idx.scan()  # this scan couldn't read a folder of the drive
     assert idx.forget_offer() is None
 
@@ -974,3 +974,121 @@ def test_401c_n1_qbittorrent_is_asked_about_the_marker(client: TestClient, fake_
                                      "tags": ""}
     state.qbit._read_cache.clear()
     assert marker_listed(state, loop, marker) is True
+
+
+def test_a_whole_drive_with_the_download_folder_on_it_lists_each_film_once(tmp_path: Path) -> None:
+    """install.sh's drive: the library is the whole drive, and downloads go into its Static folder."""
+    drive = tmp_path / "drive"
+    _library(drive, 3)
+    _library(drive / "Static", 2)
+    for junk in ("$RECYCLE.BIN", "System Volume Information", "lost+found"):
+        (drive / junk).mkdir()
+        (drive / junk / "Deleted Film (2020).mkv").write_bytes(b"x" * 200)
+    db = _db(tmp_path)
+    MediaIndexer(db, [drive / "Static", drive]).scan()
+    with db.connect() as conn:
+        rows = dict(conn.execute("SELECT root_index, COUNT(*) FROM media GROUP BY root_index").fetchall())
+        assert not conn.execute("SELECT 1 FROM media WHERE rel_path LIKE '%Deleted%'").fetchall()
+    assert rows == {0: 2, 1: 3}
+
+
+EVERYTHING = (*PERSONAL, "playback", "media_finished", "media_intro", "media_damage")
+
+
+def _everything(db: Database) -> None:
+    """_places, and the rest that hangs on a file's row: finished marks, intro and credits, damage."""
+    _places(db)
+    with db.connect() as conn:
+        for (media_id,) in conn.execute("SELECT id FROM media").fetchall():
+            for table in EVERYTHING[len(PERSONAL):]:
+                values = {"media_id": media_id}
+                for _, name, kind, notnull, default, _ in conn.execute(f"PRAGMA table_info({table})"):
+                    if notnull and default is None and name != "media_id":
+                        values[name] = "x" if kind.upper().startswith("TEXT") else 1
+                conn.execute(f"INSERT INTO {table}({','.join(values)}) "
+                             f"VALUES({','.join('?' * len(values))})", tuple(values.values()))
+
+
+def _rows(db: Database) -> dict[str, list[tuple]]:
+    with db.connect() as conn:
+        return {"media": [tuple(r) for r in conn.execute("SELECT id, root_index, rel_path FROM media ORDER BY id")],
+                **{t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY media_id")]  # noqa: S608
+                   for t in EVERYTHING}}
+
+
+def _from_before(tmp_path: Path, films: int = 6) -> tuple[MediaIndexer, Database, Path, list[Path]]:
+    """An install from before the nested-folder rule: the library is a drive, the downloads folder is on it, and the
+    films in it (and one in the drive's lost+found) have a row for each, with everybody's places on them."""
+    drive = tmp_path / "drive"
+    _library(drive, films)
+    nested = _library(drive / "Static", 9)
+    (drive / "lost+found").mkdir()
+    (drive / "lost+found" / "Rescued Film (2020).mkv").write_bytes(b"x" * 200)
+    db = _db(tmp_path)
+    idx = MediaIndexer(db, [drive / "Static", drive])
+    for root_index, root in enumerate((drive / "Static", drive)):
+        for f in sorted(root.rglob("*.mkv")):
+            assert idx.index_file(root_index, f)
+    _everything(db)
+    return idx, db, drive, nested
+
+
+def test_a_library_from_before_the_nested_rule_keeps_every_row_and_everyones_places(tmp_path: Path) -> None:
+    """The desk on #896: a film listed twice before lost its second row, with the places on it. No row goes."""
+    idx, db, _, _ = _from_before(tmp_path)
+    before = _rows(db)
+    assert [len(before[t]) for t in ("media", *EVERYTHING)] == [9 + 16] * (1 + len(EVERYTHING))
+    for _ in range(3):
+        assert idx.scan().removed == 0
+    assert _rows(db) == before
+    assert not idx.held
+    assert idx.forget_offer() is None and idx.note() is None  # nothing to alarm anyone about, or to forget
+
+
+def test_forget_them_takes_the_films_that_are_gone_and_never_a_row_from_before(tmp_path: Path) -> None:
+    """The lead on #896: the rows from before mustn't wait in a hold for "Forget them" to wipe their places."""
+    idx, db, drive, _ = _from_before(tmp_path, films=30)
+    before = _rows(db)
+    gone = sorted((drive / "Films").rglob("*.mkv"))[:12]
+    for f in gone:
+        f.unlink()
+    assert idx.scan().removed == 0
+    offer = idx.forget_offer()
+    assert offer and offer[0] == 12, "the 12 that are gone, not the 10 the rule leaves out"
+    assert idx.forget(offer[1], offer[0]) == 12
+    lost = {r[0] for r in before["media"] if r[1] == 1 and drive / r[2] in gone}
+    assert len(lost) == 12
+    now = _rows(db)
+    assert now["media"] == [r for r in before["media"] if r[0] not in lost]
+    assert idx.scan().removed == 0 and idx.forget_offer() is None
+    with db.connect() as conn:
+        for table in EVERYTHING:
+            kept = {i for (i,) in conn.execute(f"SELECT media_id FROM {table}")}  # noqa: S608
+            assert kept == {r[0] for r in now["media"]}, table
+
+
+def test_beside_rows_from_before_a_new_film_is_listed_once_and_a_deleted_one_goes(tmp_path: Path) -> None:
+    idx, db, drive, nested = _from_before(tmp_path)
+    new = drive / "Static" / "Films" / "Film 00 (2020)" / "New Film (2021).mkv"
+    new.write_bytes(b"x" * 300)
+    (drive / "lost+found" / "Another (2021).mkv").write_bytes(b"x" * 300)
+    before = {r[0] for r in _rows(db)["media"]}
+    assert idx.scan().removed == 0
+    now = _rows(db)["media"]
+    assert before <= {r[0] for r in now}
+    assert [(r[1], r[2]) for r in now if r[0] not in before] == [(0, new.relative_to(drive / "Static").as_posix())]
+    nested[3].unlink()
+    assert idx.scan().removed == 2  # its row in each folder
+    assert not [r for r in _rows(db)["media"] if r[2].endswith(nested[3].name) and "Static" in r[2]]
+
+
+def test_a_library_folder_inside_the_downloads_folder_is_read_as_before(tmp_path: Path) -> None:
+    """Only the downloads folder's own rows know an unfinished download, so nothing on it is left to another root."""
+    downloads = tmp_path / "downloads"
+    _library(downloads, 2)
+    _library(downloads / "Kept", 2)
+    db = _db(tmp_path)
+    MediaIndexer(db, [downloads, downloads / "Kept"]).scan()
+    with db.connect() as conn:
+        rows = dict(conn.execute("SELECT root_index, COUNT(*) FROM media GROUP BY root_index").fetchall())
+    assert rows == {0: 4, 1: 2}

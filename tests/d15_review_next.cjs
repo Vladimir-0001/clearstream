@@ -132,7 +132,7 @@ test('words alone when nothing can be played or fetched', async () => {
       'S1 E4 is still downloading to your library…'],
   ];
   for (const [what, opts, words] of cases) {
-    const t = await episode(opts);
+    const t = await episode({ ...opts, credits: 1780 }); // 12-23: the card waits for credits found (else the end has the words)
     await t.at(1790);
     assert.deepEqual(t.card(), { shown: true, title: words, go: null }, what);
     assert.equal(t.next(), undefined, `${what}: no Next button`);
@@ -143,12 +143,24 @@ test('words alone when nothing can be played or fetched', async () => {
 });
 
 test('a show the catalog doesn\'t know, E4 playable now: its own file plays, never S1 E5', async () => {
-  const t = await episode({ status: status('downloading', 4, 0.5), library: true });
+  const t = await episode({ status: status('downloading', 4, 0.5), library: true, credits: 1780 });
   await t.at(1790);
   assert.deepEqual(t.card(), { shown: true, title: 'S1 E4 · Four · still downloading… 50% so far', go: 'Play now' });
   t.go.emit('click', { detail: 1 }); await t.flush();
   assert.deepEqual(t.opened.map((a) => a[0].id), [4]);
   assert.deepEqual({ ...t.opened[0][3].known }, { title: 'Mr Halfway', subtitle: 'S1 E4' }); // round 13: one episode form (was "S1 · E4")
+});
+
+// 12-23: with no credits found the last 20 s were a guess that covered a cartoon's last scene. Now nothing covers the
+// story; the words wait for the real end, which moves on as before.
+test('no credits found: no card over the story, the words at the real end', async () => {
+  const t = await episode({ status: status('downloading', null, 0.3) });
+  for (const at of [1700, 1780, 1790, 1799]) {
+    await t.at(at);
+    assert.equal(t.card().shown, false, `${at} s: before, the card covered the last 20 s`);
+  }
+  await t.toEnd();
+  assert.equal(t.endNext(), 'S1 E4 is still downloading to your library… 30% so far');
 });
 
 test('a catalog show whose episode list hasn\'t come yet: words, never its file opened past the show', async () => {

@@ -99,7 +99,7 @@ def removed_accounts(conn: Any) -> set[str]:
 
 
 def shown_owner(username: str | None, removed: set[str]) -> str | None:
-    """What to call a download's owner on screen: the name, or "Removed account"."""
+    """What to call the person who asked for a download on screen: the name, or "Removed account"."""
     if username is None:
         return None
     if username.startswith(RETIRED_PREFIX) or username in removed:

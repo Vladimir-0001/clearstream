@@ -237,9 +237,9 @@ test("Review: Get & play again on a copy Back kept paused resumes it before its 
 });
 
 test("day 28 P0: no number until the server knows the opening, then the server's, which never goes back", async () => {
-  // The owner: "1% to about 25% loading at the start, then it begins playing" (a share of the 24 MB stand-in before the
-  // probe). The server now says null until then (partial.opening_share); a later lower share (the opening grew back
-  // when the download slowed) is held at what the TV already said.
+  // The wait went from 1% to about 25%, then the film began (a share of the 24 MB stand-in before the probe). The
+  // server now says null until then (partial.opening_share); a later lower share (the opening grew back when the
+  // download slowed) is held at what the TV already said.
   const at = (opening) => row(HASH_A, { phase: "downloading", label: "Downloading", dlspeed: 1, stream: { media: FILM, ready: false, fraction: 0.01, opening } });
   const t = await matrixPage({ rights: true, rows: [[at(null)], [at(40)], [at(30)], [at(55)]] });
   await t.key("ok");
@@ -277,4 +277,27 @@ test("Get & play starts movie captions before a delayed display can lose the ope
   identify(MATRIX);
   await t.flush();
   assert.equal(asked(t, /e0.vtt/).length, 1);
+});
+
+// Owner bug, 25 December (docs/GET-AND-PLAY.md "December 25: a TV press is raced"): a TV press waited on a copy with
+// one sharer and nothing arriving, for minutes, and pressing again joined the same copy. The server races a slow press copy
+// (app/race.py: partners woken at 8 s with no first MiB, the winner standing in under the press's own hash), but it arms
+// that race only from a Play wait's ask (`plan=true`, the web's refreshAvailability). The TV's wait never said so.
+test("owner bug: the press's wait asks as a Play wait (plan=true), so the server can race a slow copy and swap in another", async () => {
+  // The race's winner stands in under the press's hash (race.rewrite): the TV plays it as its own copy.
+  const swapped = row(HASH_A, { phase: "downloading", label: "Switched to a faster copy",
+    stream: { media: FILM, ready: true, fraction: 0.05, opening: 100 } });
+  const t = await matrixPage({ rights: true, rows: [[row(HASH_A)], [row(HASH_A)], [swapped]] });
+  await t.key("ok");
+  await t.advance(3300);
+  // Step limit (25 December: an earlier draft took this PC down). 3.3 s of a 1.1 s wait is a handful of asks, and
+  // every assert below compares strings and counts only: node's assert renders a failing DOM element of this fake page,
+  // getters and all, and that render alone grew past 30 GB.
+  assert.ok(t.requests.length < 60, `the press made ${t.requests.length} asks in 3.3 s: a wait spun`);
+  const waits = asked(t, /\/availability\//).filter((r) => new RegExp("hashes=" + HASH_A).test(r.query));
+  assert.ok(waits.length >= 3, "the wait asked every 1.1 s");
+  for (const w of waits) assert.match(w.query, /(^|&)plan=true(&|$)/, "was hashes= alone: no race armed for a TV press");
+  assert.equal(t.screen(), "player", "the swapped-in copy plays as the press's own");
+  await t.key("back");
+  assert.equal(t.screen(), "title");
 });

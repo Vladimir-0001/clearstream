@@ -66,7 +66,7 @@ test("a download that finishes during play: credits asked at once, not a minute 
   assert.match(t.upnext(), /Up next/);
 });
 
-test("controls: a verdict of none found or implausible credits is final, the card stays at the last 25 s", async () => {
+test("controls: a verdict of none found or implausible credits is final, and no card covers the story", async () => {
   for (const [answer, why] of [[{ start: null, duration: 1300, guess: 1222 }, "none found (guess)"],
     [{ start: 1000, duration: 1300 }, "implausible credits"]]) {
     const t = await episode([answer, HIT]);
@@ -78,11 +78,12 @@ test("controls: a verdict of none found or implausible credits is final, the car
     assert.equal(asks(t), 1, why + ": asked once");
     assert.equal(t.upnext(), "", why + ": no card at 100 s left (no new skip at the guess)");
     await t.plays(1280);
-    assert.match(t.upnext(), /Up next/, why + ": day 18's window");
+    assert.equal(t.upnext(), "", why + ": 12-23, no card in the last 25 s either (before: day 18's window)");
+    assert.equal(asks(t), 1, why + ": still once");
   }
 });
 
-test("controls: inconclusive answers are asked at most once a minute, never in the last 20 s, and never mid-episode", async () => {
+test("controls: inconclusive answers are asked at most once a minute, asked again never in the last 20 s, and never mid-episode", async () => {
   const t = await episode([{ start: null }]);
   await t.plays(600);
   assert.equal(asks(t), 0, "mid-episode: not asked");
@@ -93,8 +94,15 @@ test("controls: inconclusive answers are asked at most once a minute, never in t
   await late.plays(1000);
   await late.advance(61000);
   await late.plays(1285);
-  assert.equal(asks(late), 1, "not in the last 20 s");
-  assert.match(late.upnext(), /Up next/);
+  assert.equal(asks(late), 1, "not again in the last 20 s");
+  assert.equal(late.upnext(), "", "12-23: no credits found, no card over the story");
+  // A jump straight into the last 20 s still asks once (the card needs the credits found).
+  const jump = await episode([{ start: null }]);
+  await jump.plays(1290);
+  assert.equal(asks(jump), 1, "the first ask comes at any point");
+  await jump.advance(61000);
+  await jump.plays(1295);
+  assert.equal(asks(jump), 1, "but never again in the last 20 s");
 });
 
 test("controls: one ask at a time, and an answer for the last episode never lands on the next one", async () => {

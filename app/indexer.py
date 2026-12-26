@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,9 @@ AUDIO_EXT = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".f
 POSTER_NAMES = ("poster", "folder", "cover")
 POSTER_EXT = (".jpg", ".jpeg", ".png", ".webp")
 MAX_DEPTH = 12
+# What Windows and Linux keep at the top of every drive. lost+found can't be read, so a scan of a whole drive would
+# always count as incomplete.
+DRIVE_FOLDERS = frozenset({"$recycle.bin", "system volume information", "lost+found"})
 # The caretaker's set-aside copies (app/caretaker.py imports it from here): never indexed. Defined here so the indexer,
 # which most of the app and the tests import, never imports the caretaker (the CI test map counted every test as
 # reaching the caretaker, and every change ran the full tier).
@@ -93,12 +96,9 @@ EXTRAS_FILE = re.compile(
     r"(?i)(?:^sample(?:$|-)|[ ._-]sample$|^outtakes?$|[ ._-]outtakes?$"
     r"|-(?:trailer|featurette|behindthescenes|deleted|deletedscene|interview|outtakes?|extra)$)"
 )
-# Day 40 (beta user team): a release site's promo clip inside a film's folder (``WOLVERDONFILMES.com.mkv``, 1.1 MB
-# beside the 1.7 GB Drive) became a library film called "WOLVERDONFILMES com" on Home and the TV. A video whose whole
-# name is a bare web address (``www.site.org``, ``SITE.com``: one word before the ending, so never a release name
-# that ends in its group's site, ``Drive.2011.1080p.Dual-SITE.COM``) and that is clip-sized is a promo, not a title.
-# The size bound keeps a real film someone named like a domain; an existing row goes at the next scan like any file
-# that went away (the row only: the file stays where it is).
+# Some releases bundle a short promotional video alongside the feature.
+# Match the entire filename stem so a domain embedded in a longer name
+# does not qualify. The size cap protects full films named like domains.
 PROMO_NAME = re.compile(
     r"(?i)^(?:www\.)?[a-z0-9][a-z0-9-]*\."
     r"(?:com|net|org|info|biz|io|co|tv|me|cc|to|ws|xyz|club|site|top|online|ru|br|in|mx|lol|vip|pro)(?:\.[a-z]{2})?$"
@@ -107,7 +107,7 @@ PROMO_MAX_BYTES = 200 * 1024 * 1024
 
 
 def is_promo(path: Path) -> bool:
-    """A release site's clip named after its web address (``WOLVERDONFILMES.com.mkv``), at most PROMO_MAX_BYTES."""
+    """Identify a promo by its domain-style filename stem and size limit."""
     if not PROMO_NAME.match(path.stem.strip()):
         return False
     try:
@@ -207,7 +207,7 @@ def classify(path: Path) -> tuple[str, str] | None:
 
 
 def is_extra(path: Path, root: Path) -> bool:
-    """A sample, bonus or promo video (``movie-sample.mkv``, ``Featurettes/...``, ``SITE.com.mkv``), not a title."""
+    """Return whether the video is a sample, bonus feature or promo."""
     folders = path.relative_to(root).parts[:-1] if path.is_relative_to(root) else path.parts[:-1]
     if any(re.sub(r"[._-]+", " ", f).strip().casefold() in EXTRAS_DIRS for f in folders):
         return True
@@ -395,7 +395,7 @@ class MediaIndexer:
                 else:
                     scanned_roots.append(root_index)
                 root_resolved = root.resolve()
-                paths, failed = self._walk(root_resolved)
+                paths, failed = self._walk(root_resolved, {rel for i, rel in existing if i == root_index})
                 if failed:  # a folder the walk couldn't read: its files only look deleted (the desk's review, S1)
                     log.warning("media root partly unreadable; removing nothing from it",
                                 extra={"root": str(root), "folders": len(failed)})
@@ -768,22 +768,41 @@ class MediaIndexer:
     def _waiting_for_marker(self) -> bool:
         return any(e[3] or len(e[1]) >= CONFIRM_ONLY_SHARE * e[2] for e in list(self.held.values()))
 
-    def _walk(self, root: Path) -> tuple[list[Path], list[str]]:
+    def _walk(self, root: Path, rows: Collection[str] = ()) -> tuple[list[Path], list[str]]:
         """The files under ``root``, and the folders it couldn't read (``onerror``: before, a folder lost to a
-        permission or I/O error was skipped silently and its files looked deleted)."""
+        permission or I/O error was skipped silently and its files looked deleted).
+        A drive's own folders, and the downloads or library folders on it, add nothing here: their films are listed
+        once, by their own root. A file there that already has a row (``rows``: this root's) is still listed, so an
+        install from before this rule keeps everybody's place, finished marks, tracks and intros."""
         found: list[Path] = []
         failed: list[str] = []
         base_depth = len(root.parts)
+        # Never for the downloads folder (the first root): only its own rows know an unfinished download.
+        inside = {r.resolve() for r in self.roots if root != self.roots[0].resolve()} - {root}
+        aside: set[Path] = set()  # such folders with rows from before
+
+        def add(current: Path, name: str) -> bool:
+            folder = current / name
+            if current not in aside and folder not in inside and name.casefold() not in DRIVE_FOLDERS:
+                return True
+            start = folder.relative_to(root).as_posix() + "/"
+            if any(rel.startswith(start) for rel in rows):
+                aside.add(folder)
+                return True
+            return False
+
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False,
                                                     onerror=lambda err: failed.append(str(err.filename))):
             current = Path(dirpath)
             if len(current.parts) - base_depth >= MAX_DEPTH:
                 dirnames[:] = []
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and add(current, d)]
             for name in filenames:
                 if name.startswith("."):
                     continue
                 path = current / name
+                if current in aside and path.relative_to(root).as_posix() not in rows:
+                    continue
                 try:
                     link = path.is_symlink()
                 except OSError:  # unreadable (an I/O error): listed, so the scan keeps its row (the desk's review, S2)

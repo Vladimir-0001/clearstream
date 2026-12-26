@@ -9,8 +9,15 @@ case "${1:-}" in
   check|update|undo|status) exec python3 "$(cd "$(dirname "$0")" && pwd)/safe-update.py" "$@" ;;
 esac
 check_only=false
+owners_server=true
 if [[ "${1:-}" == --check ]]; then
   check_only=true
+  shift
+elif [[ "${1:-}" == --check-install ]]; then
+  # safe-update.py's pre-flight for everybody else's install: it has turned the owner's server away by then, and the
+  # Rackett mapping below exists only there. A check only, always: no form that deploys can skip the mapping.
+  check_only=true
+  owners_server=false
   shift
 fi
 # Day 31 (docs/CONNECTORS.md "Installing on an existing server"): add Settings → Connectors' services to the install's
@@ -32,22 +39,23 @@ project_dir=$2
 # Consume the resolved config privately: it includes environment secrets, so do
 # not echo it. Test the exact missing mapping that caused the Nov 4 regression.
 docker compose --project-directory "$project_dir" -f "$compose_file" config --format json |
-  python3 -c '
-import json, sys
+  OWNERS_SERVER=$owners_server python3 -c '
+import json, os, sys
 services = json.load(sys.stdin)["services"]
 hosts = services["app"].get("extra_hosts", [])
 if isinstance(hosts, dict):
     hosts = [f"{key}={value}" for key, value in hosts.items()]
 expected = "nas.example.ts.net=host-gateway"
-if expected not in hosts or "rackett-tailnet" not in services:
+owners = os.environ["OWNERS_SERVER"] != "false"
+if owners and (expected not in hosts or "rackett-tailnet" not in services):
     sys.exit("Refusing app update: Compose lacks the Rackett host mapping/forwarder. Use the reviewed merged configuration, not the stale project-root file.")
-print("Rackett mapping and forwarder configuration verified")
+if owners:
+    print("Rackett mapping and forwarder configuration verified")
 devices = [d.get("source", "") if isinstance(d, dict) else str(d).split(":")[0]
            for d in services["app"].get("devices", [])]
 nvidia = [d for d in devices if d.startswith("/dev/nvidia")]
 if nvidia:
     # A device that does not exist stops the container from starting; refuse instead (docs/GPU-ENCODING.md).
-    import os
     missing = [d for d in nvidia if not os.path.exists(d)]
     if missing:
         sys.exit(f"Refusing app update: GPU devices {missing} are missing (NVIDIA driver not loaded). "

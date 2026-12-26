@@ -18,7 +18,20 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app import arttint, artwork, freefilms, grab, greedy, idle, race, ratings, readyahead, recommend, titleindex
+from app import (
+    arttint,
+    artwork,
+    episodeindex,
+    freefilms,
+    grab,
+    greedy,
+    idle,
+    race,
+    ratings,
+    readyahead,
+    recommend,
+    titleindex,
+)
 from app.attribution import record
 from app.deps import AdminCsrfDep, AdminDep, CsrfDep, SessionDep, StateDep
 from app.entertainment import BROWSE_MAX_SKIP, GENRES, MEMBERS_KEPT, Title, TitleKind, TitleNotFound, known_genre
@@ -26,7 +39,7 @@ from app.providers.base import ProviderError
 from app.providers.catalog import LOCAL_INDEX_ID, LocalIndexProvider
 from app.qbit import QbitError
 from app.ratelimit import RateLimiter
-from app.releases import start_cost
+from app.releases import preferences, start_cost
 from app.routers import library
 from app.watch import availability as title_availability
 from app.watch import finished_files, local_matches, target_for, unfinished_local
@@ -64,13 +77,22 @@ async def catalog(
     respell = not suggest and bool(q.strip()) and not (
         titleindex.of(state).owns(q, keep)
         or (keep is None and await asyncio.to_thread(library.owns_name, state, q)))
+    recall = own.dropped_letter(q, kind, keep) if own and not wanted and sort == "default" else None
     page = await state.entertainment.browse(kind, q.strip(), wanted, skip, sort, disambiguate=True,
-                                            respell=respell, account=session.username)
+                                            respell=respell, account=session.username,
+                                            preferred=recall.title.lower() if recall and respell else None)
+    if suggest and recall and not skip and not any(t["match"] or t["id"] == recall.id for t in page["items"]):
+        # Only the typeahead pool. Keep literal hits first and never label a near match exact.
+        item = state.entertainment.scrub(titleindex.of(state).item(recall, q))
+        total = page["total"] + 1
+        page = {**page, "items": [item, *page["items"]][:24], "total": total, "has_more": total > 24}
     # Day 30 (docs/PLAY-NOW.md "Day 30: clean suggestions"): a search that found nothing, respelled word by word too,
     # may be answered for the title index's nearest name (_nearest_page), within NEAR_SECONDS; failed or late: the
     # typed one's empty answer.
-    if own is not None and not (suggest or skip or page["items"]):
-        with contextlib.suppress(ProviderError, TimeoutError):
+    # A recalled spelling already had its chance. The looser nearest-name fallback
+    # could repeat that request and accept unrelated results for the same spelling.
+    if own is not None and not (suggest or skip or page["items"] or recall):
+        with contextlib.suppress(ProviderError, asyncio.TimeoutError):
             page = await asyncio.wait_for(_nearest_page(state, session.username, own, kind, q.strip(), wanted, sort,
                                                         page), NEAR_SECONDS)
     artwork.prewarm(state, [u for t in page["items"][:12] for u in (t["backdrop"], t.get("logo"))],
@@ -147,6 +169,22 @@ async def suggest_titles(state: StateDep, session: SessionDep, q: str = Query(""
     }
 
 
+
+@router.get("/episodes")
+async def episodes(state: StateDep, session: SessionDep, q: str = Query("", max_length=200)) -> dict[str, object]:
+    """Cold search (docs/COLD-SEARCH.md): the episodes a caption names ("Treehouse of Horror IV", "Dinner Party (S4
+    E13)"), from the episode index in memory (app/episodeindex.py): never a call out, never waits for the index (not
+    built yet: no items, ``ready`` false), and ``q`` is never logged. Shows this person may not see are dropped before
+    anything is ranked or counted (docs/PARENTAL.md). Off (``episode_search`` false): always empty."""
+    if not state.settings.episode_search:
+        return {"items": [], "ready": False}
+    index = episodeindex.of(state)
+    keep = ratings.keeper(state, session.username) if ratings.restricted(state, session.username) else None
+    # find and item in one call, over one index (a rebuild swapped in between would mix two: desk #902 R1).
+    items = await asyncio.to_thread(index.answer, q, keep or (lambda _identity: True))
+    return {"items": [state.entertainment.scrub(i) for i in items], "ready": index.ready}
+
+
 HERO_WATCHING_WAIT = 0.3  # day 30: seconds the hero waits for the account's Continue watching after a change to it
 
 
@@ -191,10 +229,7 @@ async def recommendations(state: StateDep, session: SessionDep) -> dict[str, obj
     # Slates are stored: images marked wrong since (admin "Wrong artwork") are dropped on the way out.
     result: dict[str, Any] = state.entertainment.scrub(await recommend.recommendations(state, session.username))
     result = await _hero_not_watching(state, session.username, result)
-    free = await freefilms.shelf(state)
-    if free and ratings.restricted(state, session.username):  # day 36: the shelf's films within the person's level
-        films = ratings.only(state, session.username, free["films"])
-        free = {**free, "films": films} if films else None
+    free = await _free_shelf(state, session.username)
     if setup := grab.hero(state, state.auth.is_admin(session.username)):
         # Day 32 (docs/SOURCES.md): an install that can't grab yet never features a title it couldn't fetch.
         empty = await freefilms.library_empty(state)
@@ -452,6 +487,7 @@ async def releases(
     more: bool = False,
     play: bool = False,
     order: bool = False,
+    early: bool = False,
 ) -> dict[str, object]:
     """Verified releases of this movie or episode, grouped into quality choices. Never downloads.
 
@@ -463,6 +499,7 @@ async def releases(
     Local index first (docs/LOCAL-INDEX.md): ``prefetch`` asks only the local index (title sheet open, hover
     intent); ``more`` also asks the public sources after a good local answer ("More versions"), and the
     answer's ``more`` says whether they are still searching ("searching") or were not asked ("available").
+    ``early``: a bounded web Play poll can wake for a verified local result before public sources finish.
     ``play``: Play's own lookup or the opened title sheet's, which someone is waiting on: never queued behind the
     server-wide cap on searches in flight (still charged to the per-user one)."""
     ratings.require(state, session.username, identity)  # day 36: no lookup (so no Get & play) above the person's level
@@ -491,7 +528,11 @@ async def releases(
         # Raises 429 past the per-user cap, or (not for Play) past the server-wide one.
         await search_slot(state, session.username, queue=not play)
         searching(state).add(key)
+    # Preserve full ranking when choosing for size, seeders or highest quality.
+    fast_poll = (early and play and wait and not (prefetch or more or order or real is not None)
+                 and preferences["prefer"] == "balanced")
     found = await state.releases.find(title, season, episode, refresh=refresh, wait=wait, prefetch=prefetch,
+                                      early=_early_play if fast_poll else None,
                                       more=more, account=session.username, provisional=real is not None)
     if real is not None:
         # Review M3: a lookup on the title index's title is provisional; the catalog's, once in (now or later), takes
@@ -523,9 +564,23 @@ async def releases(
     copies = play_order(found)[:PLAY_COPIES]
     # Review m-B: a provisional answer (judged without the catalog's title) is never taken before every source has
     # answered: the TV would take the copy the stripped title picked at once.
-    return {**found, "play_order": copies, "play_now": bool(copies) and not found.get("provisional")
-            and start_cost(copies[0]) == 0
-            and (copies[0].get("availability") or {}).get("level") in readyahead.WELL_SHARED}
+    return {**found, "play_order": copies, "play_now": _play_now(found, copies)}
+
+
+def _play_now(found: dict[str, Any], copies: list[dict[str, Any]]) -> bool:
+    return bool(copies) and not found.get("provisional") and start_cost(copies[0]) == 0 and (
+        copies[0].get("availability") or {}
+    ).get("level") in readyahead.WELL_SHARED
+
+
+def _early_play(found: dict[str, Any]) -> bool:
+    """Only wake early for a ranked, well-shared Full HD copy. Never look past the first choice."""
+    if found.get("stale_sources") or preferences["prefer"] != "balanced":
+        return False
+    copies = play_order(found)
+    language = preferences["language"]
+    return (_play_now(found, copies) and (copies[0].get("quality") or {}).get("resolution") == 1080
+            and (not language or language in (copies[0].get("languages") or [])))
 
 
 PLAY_COPIES = 3  # copies one Get & play press starts at most (app.js PLAY_MAX_COPIES): the answer lists no more
@@ -552,7 +607,8 @@ def play_order(found: dict[str, Any]) -> list[dict[str, Any]]:
     seen: set[Any] = set()
     for r in copies:
         if ((r.get("torrent_url") or r.get("magnet_url")) and (r.get("availability") or {}).get("level") != "none"
-                and not (r.get("confidence") or {}).get("year_differs") and r.get("title") not in seen):
+                and not (r.get("confidence") or {}).get("year_differs")
+                and not r.get("manual_only") and r.get("title") not in seen):
             out.append(r)
         seen.add(r.get("title"))
     return out
@@ -710,6 +766,9 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
         return found
 
     local = await asyncio.to_thread(lookup)
+    if title.kind == "series":
+        for item in local:
+            item["subtitle_ready"] = False  # the partial answer never checks the download
     return {
         "local": local,
         "downloads": [],
@@ -720,12 +779,30 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
     }
 
 
-async def _with_free(state: Any, title: Title, result: dict[str, Any]) -> dict[str, Any]:
+async def _free_shelf(state: Any, username: str) -> dict[str, Any] | None:
+    """Home's shelf of free films as this account sees it (day 36: within the person's level), or None."""
+    free = await freefilms.shelf(state)
+    if free and ratings.restricted(state, username):
+        films = ratings.only(state, username, free["films"])
+        free = {**free, "films": films} if films else None
+    return free
+
+
+async def _with_free(state: Any, title: Title, result: dict[str, Any], username: str) -> dict[str, Any]:
     """Day 32 (docs/FREE-FILMS.md): a film on the free list says so, so Play can fetch it over HTTPS (no torrent, no
     VPN, no rights question: its licence is on the card), but only while the household has no films of its own and
-    nothing is downloading for it (``freefilms.offer``). Any other title's answer is as it was."""
+    nothing is downloading for it (``freefilms.offer``). Any other title's answer is as it was.
+
+    While no VPN has ever been set up, the answer also says so (``no_vpn``): Get & play can't fetch anything, so the
+    title sheet says what is missing in place of a button that would end in a refusal (docs/NEWCOMER-TEST.md, finding
+    3). An install that ever had a VPN never gets the key (``grab.never_set_up``), an outage of it or its
+    container being recreated included."""
     if title.kind == "movie" and (offer := await freefilms.offer(state, title.id, result)) is not None:
-        return {**result, "free": offer}
+        result = {**result, "free": offer}
+    if await grab.cannot_fetch(state):
+        admin = state.auth.is_admin(username)
+        result = {**result, "no_vpn": {"words": grab.VPN_OFF if admin else grab.VPN_MEMBER, "admin": admin,
+                                       "free": await _free_shelf(state, username) is not None}}
     return result
 
 
@@ -763,7 +840,7 @@ async def availability(
     title = ((await title_soon(state, kind, identity, session.username))[0] if library or kind == "movie"
              else await state.entertainment.detail(kind, identity, account=session.username))
     if library:
-        return await _with_free(state, title, await library_answer(state, title, session.username))
+        return await _with_free(state, title, await library_answer(state, title, session.username), session.username)
     tracked = {h.lower() for h in hashes.split(",") if len(h) in (40, 64)}
     # Filtered once here (PT-5), for the answer and for the held ask's piece maps alike: a member's held ask no longer
     # makes the NAS read the piece map of a download that isn't theirs, or of a hash qBittorrent doesn't list.
@@ -788,7 +865,7 @@ async def availability(
         note_play_wait(state, session.username, result)  # Play's queued rescue by opaque id (PT-12, ``front``)
     if plan:
         result["plans"] = await handoff_plans(request=request, state=state, session=session, result=result, hevc=hevc)
-    return await _with_free(state, title, result)
+    return await _with_free(state, title, result, session.username)
 
 
 async def handoff_plans(*, request: Request, state: Any, session: Any, result: dict[str, Any],

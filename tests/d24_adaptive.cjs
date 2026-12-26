@@ -1,10 +1,10 @@
 'use strict';
-// Day 24: adaptive quality, first step (docs/STREAMING.md "Day 24: adaptive quality, first step"). The owner's iPhone
-// in the van: "a lot of buffering" on a 9.4 Mbit/s copy (media 78607, 6 s parts of 7.06 MB) over 2.8-7.6 Mbit/s. Its
-// first part took 8-21 s, then the film stopped 1.4-14 s about every 6 s until Auto stepped down after 15 s of stops
-// (docs/IOS-PLAYBACK.md "Day 24: iPhone starts on big films"). Now the start's own bytes decide, before the first stop.
-// The real openPlayer in the shared harness (tests/player_harness.js) on the virtual clock.
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d24_adaptive.cjs
+// Day 24: adaptive quality, first step (docs/STREAMING.md "Day 24: adaptive quality, first step"). An iPhone on a
+// moving mobile connection: much buffering on a 9.4 Mbit/s copy (media 78607, 6 s parts of 7.06 MB) over 2.8-7.6
+// Mbit/s. Its first part took 8-21 s, then the film stopped 1.4-14 s about every 6 s until Auto stepped down after 15
+// s of stops (docs/IOS-PLAYBACK.md "Day 24: iPhone starts on big films"). Now the start's own bytes decide, before
+// the first stop. The real openPlayer in the shared harness (tests/player_harness.js) on the virtual clock. Run:
+// LANG=en_US.UTF-8 TZ=UTC node --test tests/d24_adaptive.cjs
 // A1  the iPhone app (greedy feed) resumed at 5:00 on 5 Mbit/s: Auto asks for the lower quality (ask-first, a copy) about
 //     2 s into the first part, before any stop, at the resume spot; then plays it with no stop, says so once, and
 //     never saves a point before 5:00 (promise 5)

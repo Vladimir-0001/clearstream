@@ -1,7 +1,7 @@
 """Day 20 server team: downloading films start fast (docs/STREAMING.md "Day 20: downloading films").
 
-1. An event playlist says where to start (``transcode.with_start``): the owner's iPhone pressed Play on a downloading
-   film at 0:00 and Apple's player joined the "live" playlist at 0:54, on a piece still downloading.
+1. An event playlist says where to start (``transcode.with_start``): an iPhone pressed Play on a downloading film at
+   0:00 and Apple's player joined the "live" playlist at 0:54, on a piece still downloading.
 2. Subtitles of a file still downloading are read through the partial-file gate under a key that doesn't move with
    every piece qBittorrent writes, so the next ask reuses the window and no whole-file read starts.
 3. Play's availability wait is a held ask (``wait``): its access-line time is the hold, not slow work.

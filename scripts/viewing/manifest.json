@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Static viewing check",
+  "version": "1.0",
+  "incognito": "split",
+  "permissions": ["activeTab", "scripting"],
+  "action": { "default_popup": "arm.html" }
+}

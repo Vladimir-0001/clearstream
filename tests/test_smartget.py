@@ -533,6 +533,11 @@ def test_the_sheet_says_only_what_is_true_now(sg: Any, fake_qbit: Any) -> None:
         library_file(sg.state, f"Breaking Bad/Season 1/Breaking.Bad.S01E0{e}.1080p.mkv")
     sg.run()
     sg.state.qbit._read_cache.clear()
+    # A finished file alone says nothing about the viewer's captions.
+    assert sg.client.get(f"/api/smart-get/{SHOW}").json()["line"] == "The next episode is in your library"
+    with sg.state.db.connect() as conn:
+        conn.execute("INSERT INTO user_tracks(username, media_id, subtitle, updated_at) "
+                     "SELECT 'admin', id, 'off', 1 FROM media WHERE rel_path LIKE '%S01E04%'")
     assert sg.client.get(f"/api/smart-get/{SHOW}").json()["line"] == "The next episode is ready, since you’re watching"
     agree(sg, False)
     assert sg.client.get(f"/api/smart-get/{SHOW}").json()["line"] == ""  # off: it says nothing

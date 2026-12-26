@@ -1,8 +1,5 @@
 """Day 29 owner P0: leaving Get & play's wait keeps the download going (docs/GET-AND-PLAY.md "Day 29: leaving the wait
-keeps downloading").
-
-The owner, in person: "people press play it says downloading they exit then go back and it pauses download and doesn't
-restart they think it's broken". The mechanism: closing the wait with data on the NAS sends ``/keep`` (app.js
+keeps downloading"). The mechanism: closing the wait with data on the NAS sends ``/keep`` (app.js
 ``pressPlay``'s ``letGo``, the TV's ``CS.letGo``), and ``torrents.keep`` paused the copy. Coming back, the title read
 "Paused on its way to your library", nothing moved, and ``watch.sweep_kept`` deleted it 30 min later (production: 10
 of the 17 family keeps since 11-25). Now the keep leaves the copy downloading, its force start released to the queue.

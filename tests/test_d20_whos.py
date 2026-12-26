@@ -180,7 +180,7 @@ def test_a_password_typed_on_the_tv_is_never_kept_and_ends_when_someone_is_chose
     link(phone_signed_in(app, "cousin", MEMBER_PASSWORD), tv)
     assert [p["name"] for p in people(tv)] == ["admin", "cousin"]
     # A member types a password on the TV's sign-in form: that sign-in ends the session it replaces (login's own
-    # rule, the cousin's link here); the TV web app offers the form only to a TV nobody has linked.
+    # rule, another member's link here); the TV web app offers the form only to a TV nobody has linked.
     signed = tv.post("/api/auth/login", json={"username": MEMBER, "password": MEMBER_PASSWORD})
     assert signed.status_code == 200
     tv.headers["X-CSRF-Token"] = signed.json()["csrf_token"]

@@ -151,7 +151,12 @@ test('S4. a repair step whose forced conversion answers 422 goes straight to the
   const v = t.video();
   v.emit('loadedmetadata');
   await t.plays(107);
-  await t.decodeError(); // the damaged MP4: re-encode from 1:47
+  await t.decodeError(); // the damaged MP4: first the same spot again, the file as it is (#83)
+  assert.equal(t.note(), 'Loading this part again…');
+  assert.equal(t.requests.length, 0, 'no conversion for one error');
+  v.emit('loadedmetadata');
+  await t.flush();
+  await t.decodeError(); // the same spot fails again: re-encode from 1:47
   assert.match(t.requests[0].path, /force=true/);
   await t.answer(); // its playlist: 422 "This file couldn't be converted for playback"
   await t.flush();
@@ -159,7 +164,7 @@ test('S4. a repair step whose forced conversion answers 422 goes straight to the
   assert.equal(t.video().src, '/api/media/1/stream', 'the skip plays the file as it is (direct)');
   v.duration = 270;
   v.emit('loadedmetadata');
-  assert.equal(v.currentTime, 122, '15 s past the spot');
+  assert.equal(v.currentTime, 113, 'the smallest skip: 6 s past the spot (#83)');
   await t.advance(20000);
   assert.equal(t.requests.length, 1, 'one forced conversion, not three');
   assert.doesNotMatch(t.note(), /Reconnecting/);
@@ -184,7 +189,7 @@ test('S6. a 429 on a session ask (a repair step\'s too) waits its Retry-After an
   await t.open();
   await t.answer();
   await t.plays(30);
-  await t.decodeError(); // damaged: the repair's first step (a skip: it was converting)
+  await t.decodeError(); // a decode error: the repair's first step (#83: the same spot again)
   await t.answer(); // ...answered 429 by the rate limit
   assert.equal(t.note(), SLOW, 'says what happened, no Download file');
   assert.equal(t.card(), undefined);
@@ -192,7 +197,7 @@ test('S6. a 429 on a session ask (a repair step\'s too) waits its Retry-After an
   assert.equal(t.requests.length, 2, 'waits the 3 s it was asked to');
   await t.advance(200);
   assert.equal(t.requests.length, 3);
-  assert.equal(t.start(t.requests[2]), 45, 'the same step, again');
+  assert.equal(t.start(t.requests[2]), 30, 'the same step, again');
   await t.plays(0);
   assert.equal(t.card(), undefined);
 });
@@ -249,7 +254,8 @@ test('S7. hls.js re-attaching the film over and over (each resolved) is damage a
   t.client().raise({ fatal: false, type: 'mediaError', details: 'bufferAppendError', errorAction: { resolved: true } });
   await t.flush();
   assert.equal(t.requests.length, 2);
-  assert.match(t.note(), /^This copy is damaged at 0:28\. Re-encoding it/);
+  assert.equal(t.start(t.requests[1]), 28);
+  assert.equal(t.note(), 'Loading this part again…', 'the repair\'s first step (#83): the same spot again');
 });
 
 test('S7. one append error hls.js resolved by re-attaching, left paused at the spot: damage after 3 s, not silence', async () => {
@@ -292,7 +298,7 @@ test('S7. hls.js\'s fatal media error, recovered once by re-attaching: it plays 
   await t.advance(4000);
   assert.equal(t.requests.length, 2);
   assert.equal(t.start(t.requests[1]), 28.09);
-  assert.match(t.note(), /^This copy is damaged at 0:28\./);
+  assert.equal(t.note(), 'Loading this part again…', 'the repair\'s first step (#83): the same spot again');
 });
 
 test('S8. after the first frame, nothing more arriving with no network error says the NAS stopped sending, not "Reconnecting…"', async () => {

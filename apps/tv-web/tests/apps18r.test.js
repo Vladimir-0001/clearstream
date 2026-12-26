@@ -41,7 +41,9 @@ function held() {
 // What GET /api/playback answers now (a test changes it to what the server says after a Hide or an Undo).
 async function homeWith(extra = {}) {
   const state = { points: [larkspur(), point(7, 900)] };
-  const t = await tv({ library: library(), answers: Object.assign({ "/api/playback": () => state.points, "/api/playback/next-up": [entry()],
+  // Larkspur S02E02 (31) is on the server though not in this library list: the fake server plays it (bugfinder #96: a 404
+  // from it would be a file gone from the server, its own card).
+  const t = await tv({ library: library(), media: [31], answers: Object.assign({ "/api/playback": () => state.points, "/api/playback/next-up": [entry()],
     "/api/playback/31/restore": reply(204, null), "/api/playback/23/restore": reply(204, null) }, extra) });
   t.state = state;
   return t;

@@ -17,9 +17,9 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 /**
- * Day 24 P0 (apps/android/README.md "Day 24 P0: subtitles without a reload"): the owner's "why does it reload when I turn
- * on the subtitles" on the Hisense TV. Turning subtitles on, switching and turning them off change the text selection
- * only: no setMediaItem, no prepare, no stop, no seek (the picture and position stay: promises 3 and 5).
+ * Day 24 P0 (apps/android/README.md "Day 24 P0: subtitles without a reload"): turning subtitles on reloaded the film
+ * on a Hisense TV. Turning subtitles on, switching and turning them off change the text selection only: no
+ * setMediaItem, no prepare, no stop, no seek (the picture and position stay: promises 3 and 5).
  */
 @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
 class Day24SubtitleTest {

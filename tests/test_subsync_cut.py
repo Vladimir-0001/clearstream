@@ -413,7 +413,7 @@ def test_retry_finalizes_matching_cut_after_aligned_migration(tmp_path: Path, mo
     assert asyncio.run(monitor.fit_pass()) == 1
     kept = subsync.record(srt)
     assert (kept["a"], kept["b"], kept.get("cut"), kept.get("after")) == (1, 1, 780.501, 2.4)
-    assert kept["fit_version"] == 2 and kept["status"] == "aligned"
+    assert kept["fit_version"] == subsync.version() and kept["status"] == "aligned"
     assert srt.read_bytes() == spoken and srt.stat().st_ino == inode
     assert asyncio.run(monitor.fit_pass()) == 0 and len(calls) == 1
 
@@ -660,13 +660,13 @@ def test_find_during_analysis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
                 spans = [(1.00025 * s + 0.2, 1.00025 * e + 0.2) for s, e in spans]
             steps = 0 if stage == "unverified" else _speech(spans, noise=0)
             phase.setattr(subsync, "speech", lambda *args: (steps, 1.0))
-            original = subsync.fit
+            original = subsync.judged  # align asks judged (day 41) for the verdict and the fit
 
             def swap(*args):
                 replace()
                 return original(*args)
 
-            phase.setattr(subsync, "fit", swap)
+            phase.setattr(subsync, "judged", swap)
         first = asyncio.run(monitor.fit_pass())
     assert subsync.record(srt) == facts and first == 0
     assert asyncio.run(monitor.fit_pass()) == 1
@@ -713,8 +713,18 @@ def test_silent_does_not_publish_a_global_pal_peak(tmp_path: Path, monkeypatch: 
     spans = _cues(7, 1400)
     spoken = [(s * 25 / FPS + 15.8, e * 25 / FPS + 15.8) for s, e in spans]
     monkeypatch.setattr(subsync, "_anchors", lambda *args: [])
+    monkeypatch.setattr(subsync, "ONSET", False)  # day 30's own rule; the onset fit below never reads _anchors
     kept, result = _publish(tmp_path, monkeypatch, spans, subsync._bits(spoken))
     assert kept["status"] == "unverified" and result == spans
+
+
+def test_onset_fit_finds_the_pal_rate_without_day30_anchors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spans = _cues(7, 1400)
+    spoken = [(s * 25 / FPS + 15.8, e * 25 / FPS + 15.8) for s, e in spans]
+    monkeypatch.setattr(subsync, "_anchors", lambda *args: [])
+    kept, result = _publish(tmp_path, monkeypatch, spans, subsync._bits(spoken))
+    assert kept["status"] == "aligned" and abs(kept["a"] - 25 / FPS) < 1e-3
+    assert max(abs(r[0] - p[0]) for r, p in zip(result, spoken, strict=True)) < 0.5
 
 
 def test_find_during_resolve_cannot_charge_the_wrong_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

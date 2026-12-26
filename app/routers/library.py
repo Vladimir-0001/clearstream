@@ -24,7 +24,16 @@ from app.providers import ProviderError
 from app.qbit import QbitError
 from app.releases import GOOD_SEEDERS, Match, match_release, normalize
 from app.routers.media import _hidden_from, _item, _member_name, download_progress
-from app.watch import _local_match, availability, catalog_episodes, library_episodes, library_path, target_for
+from app.watch import (
+    _local_match,
+    availability,
+    bad_copies,
+    catalog_episodes,
+    healthy_first,
+    library_episodes,
+    library_path,
+    target_for,
+)
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 log = logging.getLogger(__name__)
@@ -113,6 +122,13 @@ def released_episode(episode: Any) -> bool | None:
         return None
 
 
+def subtitle_fields(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """A pack or a choice among several cuts is not a single confirmed track."""
+    if len(items) == 1 and "subtitle_ready" in items[0]:
+        return {k: items[0][k] for k in ("subtitle_ready", "subtitle_language") if k in items[0]}
+    return {"subtitle_ready": False}
+
+
 def episode_inventory(
     title: Title, local: list[dict[str, Any]], downloads: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -147,7 +163,8 @@ def episode_inventory(
             if aired
             else "unknown"
         )
-        result.append({**ep.model_dump(), "status": state, "media_ids": [m["media"]["id"] for m in files]})
+        result.append({**ep.model_dump(), "status": state, "media_ids": [m["media"]["id"] for m in files],
+                       **subtitle_fields(files)})
     return result
 
 
@@ -490,7 +507,7 @@ def download_label(state: Any, username: str, admin: bool, rel_path: str, torren
     # the TV's Play before it plays, as the phone's is (/api/torrents/{resume}/resume); never another's hash.
     resume = digest if status in PAUSED_STATES and (admin or took_part or primed) else None
     if status in PAUSED_STATES and primed:
-        return READY_LABEL, resume
+        return ("Opening downloaded" if digest in view.series else READY_LABEL), resume
     if (admin or took_part) and is_stuck(raw, time.time()):
         return STUCK_LABEL, resume
     return PHASES.get(status, ("downloading", "Downloading"))[1], resume
@@ -539,6 +556,28 @@ def finished_lately(local: list[dict[str, Any]]) -> bool:
     since = time.time() - NEXT_UP_SECONDS
     return any(m["season"] and m["duration"] and m["position"] >= m["duration"] * FINISHED_AT
                and m["played_at"] >= since for m in local)
+
+
+def library_next(local: list[dict[str, Any]], episodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Bug #61 (docs/EPISODES.md "Bug #61: the Library card and the show page agree"): the episode after the viewer's
+    newest file watched to the end, with this read's ``episode_inventory`` state, in ``/display``'s ``next_status``
+    shape ({media, status: {season, episode, state, released}}) so the web's ``primaryTarget`` reads it as the show
+    page reads ``/display``. The card knew only the files on disk: with S1 E2 still downloading (the payload's
+    ``downloading``, not ``files``), missing or not aired yet it said "Play S1 E1" while the show page said S1 E2.
+    None without a finished episode or without one after it."""
+    from app.routers.playback import FINISHED_AT
+
+    done = [m for m in local if m["season"] and m["episodes"] and m["played_at"] and m["duration"]
+            and m["position"] >= m["duration"] * FINISHED_AT]
+    last = max(done, key=lambda m: m["played_at"], default=None)  # the first of a tie, as the web's stable sort
+    if last is None:
+        return None
+    end = (last["season"], last["episodes"][-1])
+    after = next((e for e in episodes if e["season"] > 0 and (e["season"], e["episode"]) > end), None)
+    if after is None:
+        return None
+    return {"media": last["media"]["id"], "status": {"season": after["season"], "episode": after["episode"],
+                                                     "state": after["status"], "released": after.get("released") or ""}}
 
 
 def resume_target(kind: str, local: list[dict[str, Any]], coming: list[dict[str, Any]],
@@ -649,12 +688,25 @@ class Fetching:
 GET_AND_PLAY = "Search for a film and press Get & play"
 
 
-def empty_words(admin: bool, downloads: str) -> str:
+def film_place(downloads: PurePosixPath) -> str:
+    """Where a person puts a film of their own. With docker-compose.drive.yml it's the drive they picked, as
+    install.sh named it: the folder next to docker-compose.yml isn't read then."""
+    parts = downloads.parts
+    if parts[1:2] == ("media-drives",) and len(parts) > 2:
+        return f"on the drive {parts[2]}"
+    return "in the downloads folder (volumes/downloads)"
+
+
+def empty_words(admin: bool, downloads: str, free: bool = False,
+                place: str = "in the downloads folder (volumes/downloads)") -> str:
     """The empty library's words (docs/SETUP.md "Play a film you already have"): a file and Scan library work with no
     VPN; Get & play only once downloads can start (app/grab.py)."""
-    own = "put a film file in the downloads folder (volumes/downloads), then press Scan library"
+    own = f"put a film file {place}, then press Scan library"
     if downloads == "ok":
         return f"{GET_AND_PLAY}, or {own}." if admin else f"{GET_AND_PLAY}."
+    if free and downloads == "vpn":  # they come over the web: the one thing that plays now comes first
+        return (f"The free films on Home play now. To add your own, {own}. {grab.VPN_OFF}." if admin
+                else f"The free films on Home play now. {grab.VPN_OFF}.")
     return f"{own[0].upper()}{own[1:]}. {grab.VPN_OFF}." if admin else grab.VPN_MEMBER
 
 
@@ -687,7 +739,10 @@ async def collection(
             # Day 41 round 3: a request let in for an account since removed (and maybe made again) gets nothing
             if not account_is(conn, state, session.username, session.generation):
                 raise StaleAccount()
+            bad.update(bad_copies(conn, [r["id"] for r in got]))  # healthy copies first (bugfinder #156)
             return got
+
+    bad: set[int] = set()
 
     admin = state.auth.is_admin(session.username)
     level = ratings.level_of(state, session.username)
@@ -726,7 +781,8 @@ async def collection(
         torrents = await state.qbit.torrents()
     except QbitError:
         torrents, torrents_error = [], True
-        errors.append("Download status is unavailable; completion counts may be out of date.")
+        if grab.downloads_known(state) != "vpn":  # downloads nobody set up have no status to be missing
+            errors.append("Download status is unavailable; completion counts may be out of date.")
     from app.watch import finished_files, parked
 
     # PT-71: the downloads, read once for every title, off the event loop (a path parse each: 1,200 took ~10 ms)
@@ -809,6 +865,9 @@ async def collection(
                             "episodes": match.episodes,
                         }
                     )
+        # Bugfinder #156 (docs/LIBRARY-HEALTH.md "Healthy copies first"): a copy whose check found it bad leaves the
+        # list while a healthy copy of it is here, its place carried: the TV plays the biggest copy listed.
+        local = healthy_first(local, bad, drop=True)
         if g["kind"] == "series":
             # Episode order (specials and unnumbered files last), not the database's row order (day 2, F2).
             local.sort(key=episode_order)
@@ -848,6 +907,8 @@ async def collection(
                 ],
                 "metadata_available": bool(episodes) if g["kind"] == "series" else bool(title),
                 "resume": resume,
+                # Bug #61: what the card's Play offers after a finished episode, as the show page decides it.
+                "next": library_next(local, episodes) if episodes else None,
                 "added_by": contributors,
                 "downloading": downloading,
                 # Day 34 (review of #473): a name the catalog has no title for passes no catalog adult rule; the name
@@ -887,7 +948,8 @@ async def collection(
         # Day 32, round 2: "Download a film or show to get started" was a dead end on an install without a VPN. #412
         # review N1: the Library's own qBittorrent read answered, so downloads work now (a VPN added since); else Home's
         # last reading. Never an ask of its own (the #412 follow-up): Home and the start reading keep it fresh.
-        "empty": (empty_words(admin, "ok" if not torrents_error else grab.downloads_known(state))
+        "empty": (empty_words(admin, "ok" if not torrents_error else grab.downloads_known(state),
+                              freefilms.enabled(state), film_place(PurePosixPath(state.settings.downloads_dir)))
                   if not rows else None),
         # Day 30 (docs/DOWNLOADS.md "Day 30: Downloads in family words"): the filter names people, not "Removed
         # account"; round 12 (UX pass 2 area 18): nor the team's measuring accounts (`probe-getplay-…`, …).
@@ -961,7 +1023,8 @@ async def inventory(identity: str, state: StateDep, session: SessionDep) -> dict
 
 
 def release_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    return [r for c in [*payload["choices"], *payload["packs"]] for r in [c["release"], *c["alternates"]]]
+    return [r for c in [*payload["choices"], *payload["packs"]] for r in [c["release"], *c["alternates"]]
+            if not r.get("manual_only")]
 
 
 TIER_RANK = {"2160": 4, "1080": 3, "720": 2, "sd": 1, "unknown": 0, "cam": -1}

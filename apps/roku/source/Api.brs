@@ -1514,8 +1514,8 @@ function csMediaAuthHeader(token as dynamic, cookie as dynamic) as string
     return "Cookie: " + csText(cookie)
 end function
 
-' Day 40 (clearstream-nas/docs/TRICKPLAY.md, the owner: "why no keyframes on 10foot"): ask for scrub thumbnails for
-' this playback-info? Not for a file still downloading (its frames aren't drawn) nor with thumbnails off.
+' Day 40 (clearstream-nas/docs/TRICKPLAY.md): ask for scrub thumbnails for this playback-info? Not for a file still
+' downloading (its frames aren't drawn) nor with thumbnails off.
 function csTrickplayWanted(info as dynamic) as boolean
     if type(info) <> "roAssociativeArray" then return false
     if info.downloading <> invalid then return false

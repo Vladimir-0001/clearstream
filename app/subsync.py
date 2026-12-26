@@ -1,8 +1,6 @@
-"""Fitting a found subtitle's timing to the file's own speech, once per file (day 30).
-
-Owner, 2026-12-03: "opensub isn't syncing properly". Production media 78753 had kept an OpenSubtitles file made for a
-25 fps DVD (the most downloaded trusted one): each line came 52 s early at 15 min, 158 s at 58 min and 263 s at
-101 min. docs/PLAY-NOW.md "Day 30: found subtitles in time".
+"""Fitting a found subtitle's timing to the file's own speech, once per file (day 30). Production media 78753 had kept
+an OpenSubtitles file made for a 25 fps DVD (the most downloaded trusted one): each line came 52 s early at 15 min,
+158 s at 58 min and 263 s at 101 min. docs/PLAY-NOW.md "Day 30: found subtitles in time".
 
 How (no numpy in the image; everything here is ffmpeg plus Python integers):
 1. ``speech``: ffmpeg reads the file's soundtrack once and prints the level of its dialogue and of the rest every
@@ -13,20 +11,30 @@ How (no numpy in the image; everything here is ffmpeg plus Python integers):
    Fit a robust line through them, allowing one edit when the observations disagree.
 3. Insufficient evidence leaves the playable file alone. Keep the original beside a
    retimed track (``<code>.orig.srt``) and the result in ``<code>.sync.json``.
+
+Day 41 (owner P0, bugs #3 and #50): ``judged`` first lines every cue's start up with the moments speech begins
+(``_onset``). It also finds a steady drift (``_slope``) and tells a file from another episode or language
+(``withhold``). The steps above stay the fallback. ``ONSET = False`` restores them alone.
+docs/PLAY-NOW.md "Day 41: found subtitles checked against the episode".
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import logging
+import math
+import os
 import re
 import resource
+import statistics
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from operator import add
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,6 +56,13 @@ FPS_RANGE = (10.0, 121.0)
 MAX_STEPS = int(48 * 3600 / RES)  # no bitset reaches past 48 h of film, whatever the cues' times or the ratio
 _TIME = re.compile(rb"(\d{1,2}):(\d\d):(\d\d)[,.](\d{3})")
 _CUE = re.compile(rb"(\d{1,2}:\d\d:\d\d[,.]\d{3})\s*-->\s*(\d{1,2}:\d\d:\d\d[,.]\d{3})")
+# Day 41: the onset fit and the wrong-episode check (``judged``). Off (settings.subtitle_onset_fit) = day 30's fit only.
+ONSET = True
+
+
+def version() -> int:
+    """``fit_version`` of a record written now: 3 once the onset fit has looked at it."""
+    return 3 if ONSET else 2
 
 
 @dataclass(frozen=True)
@@ -450,9 +465,250 @@ def _verdict(spans: list[Span], speech: int, fps: float | None) -> tuple[
 
 def fit(spans: list[Span], speech: int, fps: float | None) -> Fit | None:
     """Keep current timing on silence or unresolved disagreement."""
-    verdict, result = _verdict(spans, speech, fps)
+    verdict, result = judged(spans, speech, fps)
     log.debug("subtitle timing evidence", extra={"verdict": verdict})
     return result
+
+
+# ----- day 41: the onset fit (owner P0, bugs #3 and #50)
+# 20 found tracks (19 of one series) were from 0.5 s to 8 s off, or from another episode, while marked "exact" or
+# left as found. The overlap scan above abstained on them: subtitle lines last longer than the speech under them, so
+# a long track's overlap barely changes within a second or two of the right place. What does change is where speech
+# BEGINS. Each cue start is scored against the onset contrast at its time (speech just after minus speech just
+# before). Each sixth of the track is pooled with ±1.5 s of play, so a slow drift still adds up, and the best lag is
+# judged by how far it stands above all other lags (a robust z score). Measured on 75 production found tracks
+# against a speech-recognition yardstick: docs/PLAY-NOW.md "Day 41".
+ON_W = 6  # 0.6 s on each side of an onset
+ON_REACH = 1500  # ±150 s, MAX_SHIFT in steps
+ON_TOL = 15  # ±1.5 s of play per sixth
+ON_PARTS = 6
+ON_LOCAL = 50  # ±5 s around the global lag for one release cut
+ON_MINSEG = 25  # cues on each side of a cut; a track needs twice this
+ON_Z_FIT = 6.0  # the best lag stands out this far: a fit
+ON_Z_NEAR = 3.3  # below Z_FIT, nothing within ±10 s even this far: another episode or language
+ON_LIFT = 0.055  # ...unless the overlap scan still sees one (a sparse or partial track)
+ON_STEP = 0.5  # a cut moves the clock at least this much, seconds
+ON_T_MIN = 2.5  # each side prefers its own clock by this t statistic
+ON_Z_SIDE = 4.0  # and its own peak stands out this far
+ON_GAIN = 0.25  # a better split that fails those tests: leave it to the day-30 fit
+ON_PREFER = 1.3  # another frame rate must beat rate 1 by this share
+ON_BIAS = 0.2  # a cue starts about this long after speech does (median over the 54 tracks already in time)
+ON_FINE = tuple(round(0.95 + 0.002 * i, 4) for i in range(55))  # the slope search: any rate from 0.95 to 1.058
+ON_SLOPE_Z = 8.0  # a fine rate must stand out this far
+ON_SLOPE_X = 1.5  # and this many times the best standard rate
+ON_SLOPE_SPREAD = 1.5  # while its sixths agree within this many seconds
+
+
+def _prefix(speech: int) -> list[int]:
+    out = [0]
+    for bit in bin(speech)[:1:-1]:
+        out.append(out[-1] + (bit == "1"))
+    return out
+
+
+def _contrast(speech: int, pad: int) -> list[int]:
+    """Speech in [t, t+W) minus speech in [t-W, t), with ``pad`` zeros each side."""
+    c = _prefix(speech)
+    n = len(c) - 1
+
+    def at(t: int) -> int:
+        return c[min(max(t, 0), n)]
+
+    return [0] * pad + [at(t + ON_W) - 2 * at(t) + at(t - ON_W) for t in range(n)] + [0] * (pad + 1)
+
+
+def _zpeak(curve: list[int], at: int, guard: int) -> float:
+    rest = curve[:max(0, at - guard)] + curve[at + guard + 1:]
+    if len(rest) < 20:
+        return 0.0
+    med = statistics.median(rest)
+    mad = statistics.median([abs(x - med) for x in rest]) * 1.4826 + 1e-6
+    return (curve[at] - med) / mad
+
+
+def _maxfilter(v: list[int], r: int) -> list[int]:
+    return [max(v[i - r:i + r + 1]) for i in range(r, len(v) - r)]
+
+
+def _coarse(onsets: list[int], contrast: list[int], pad: int) -> tuple[int, float, float]:
+    """(best lag in steps, its z score, the best z within ±10 s of no shift)."""
+    span = ON_REACH + ON_TOL
+    total = [0] * (2 * ON_REACH + 1)
+    n = len(onsets)
+    for p in range(ON_PARTS):
+        acc = [0] * (2 * span + 1)
+        for o in onsets[p * n // ON_PARTS:(p + 1) * n // ON_PARTS]:
+            i = o + pad - span
+            acc = list(map(add, acc, contrast[i:i + 2 * span + 1]))
+        total = list(map(add, total, _maxfilter(acc, ON_TOL)))
+    best = max(range(len(total)), key=total.__getitem__)
+    guard = 2 * ON_TOL + 12
+    near = max(range(ON_REACH - 100, ON_REACH + 101), key=total.__getitem__)
+    return best - ON_REACH, _zpeak(total, best, guard), _zpeak(total, near, guard)
+
+
+def _t(v: list[int]) -> float:
+    if len(v) <= 2:
+        return 0.0
+    return sum(v) / len(v) / (statistics.pstdev(v) + 1e-6) * math.sqrt(len(v))
+
+
+def _onsets(spans: list[Span], rate: float, limit: int) -> list[int]:
+    return [min(max(round(rate * s / RES), 0), limit) for s, _ in spans]
+
+
+def _onset(spans: list[Span], fps: float | None, contrast: list[int], pad: int, go: Callable[[], None]) -> tuple[
+    Literal["wrong", "silent", "supported"], Fit | None, float
+]:
+    """The onset fit at the standard frame rates, with at most one release cut. Also returns the best z score."""
+    limit = len(contrast) - 2 * pad - 1
+    per = {}
+    for a in ratios(fps):
+        go()
+        on = _onsets(spans, a, limit)
+        per[a] = (on, *_coarse(on, contrast, pad))
+    rate = 1.0
+    for a, v in per.items():
+        if v[2] > ON_PREFER * per[1.0][2] and v[2] > per[rate][2]:
+            rate = a
+    on, lag, z, near = per[rate]
+    if z < ON_Z_FIT:
+        return ("wrong" if near < ON_Z_NEAR else "silent"), None, z
+    lo = lag - ON_LOCAL
+    width = 2 * ON_LOCAL + 1
+    rows = [contrast[o + pad + lo:o + pad + lo + width] for o in on]
+    cum = [[0] * width]
+    for row in rows:
+        cum.append(list(map(add, cum[-1], row)))
+    tot = cum[-1]
+    one = max(range(width), key=tot.__getitem__)
+    best = None
+    for k in range(ON_MINSEG, len(on) - ON_MINSEG):
+        left = cum[k]
+        right = [x - y for x, y in zip(tot, left, strict=True)]
+        score = max(left) + max(right)
+        if best is None or score > best[0]:
+            best = (score, k, left, right)
+    if best is not None:
+        score, k, left, right = best
+        i, j = max(range(width), key=left.__getitem__), max(range(width), key=right.__getitem__)
+        bl, br = (i + lo) * RES, (j + lo) * RES
+        big = abs(bl - br) >= ON_STEP - 1e-6
+        ok = (big and min(_t([r[i] - r[j] for r in rows[:k]]), _t([r[j] - r[i] for r in rows[k:]])) >= ON_T_MIN
+              and min(_zpeak(left, i, 12), _zpeak(right, j, 12)) >= ON_Z_SIDE)
+        if big and not ok and (score - tot[one]) / max(tot[one], 1e-6) >= ON_GAIN:
+            return "silent", None, z
+        if ok:
+            return "supported", Fit(rate, bl - ON_BIAS, z, 0.0, ON_PARTS, spans[k][0], br - ON_BIAS), z
+    return "supported", Fit(rate, (one + lo) * RES - ON_BIAS, z, 0.0, ON_PARTS), z
+
+
+def _slope(spans: list[Span], contrast: list[int], pad: int, base: float, go: Callable[[], None]) -> Fit | None:
+    """A steady drift no standard frame rate explains: a fine rate that stands out far above them, its sixths in
+    agreement, refined by a line through the sixths' lags."""
+    limit = len(contrast) - 2 * pad - 1
+    best = None
+    for a in ON_FINE:
+        go()
+        on = _onsets(spans, a, limit)
+        lag, z, _ = _coarse(on, contrast, pad)
+        if best is None or z > best[2]:
+            best = (a, on, z, lag)
+    rate, on, z, lag = best  # type: ignore[misc]
+    if z < ON_SLOPE_Z or z < ON_SLOPE_X * base:
+        return None
+    n = len(on)
+    parts = [on[p * n // ON_PARTS:(p + 1) * n // ON_PARTS] for p in range(ON_PARTS)]
+    lags = []
+    for part in parts:
+        acc = [0] * (2 * ON_LOCAL + 1)
+        for o in part:
+            i = o + pad + lag - ON_LOCAL
+            acc = list(map(add, acc, contrast[i:i + 2 * ON_LOCAL + 1]))
+        lags.append((max(range(len(acc)), key=acc.__getitem__) - ON_LOCAL) * RES)
+    if max(lags) - min(lags) > ON_SLOPE_SPREAD:
+        return None
+    ts = [sum(part) / max(1, len(part)) * RES for part in parts]
+    mt, ml = sum(ts) / ON_PARTS, sum(lags) / ON_PARTS
+    beta = sum((t - mt) * (x - ml) for t, x in zip(ts, lags, strict=True)) / max(sum((t - mt) ** 2 for t in ts), 1e-9)
+    return Fit(rate * (1 + beta), lag * RES + ml - beta * mt - ON_BIAS, z, 0.0, ON_PARTS)
+
+
+def _at(found: Fit, t: float) -> float:
+    return found.a * t + (found.after if found.cut is not None and t >= found.cut else found.b)
+
+
+def _sixths(spans: list[Span], found: Fit, contrast: list[int], pad: int) -> list[tuple[float, float]]:
+    """Per sixth of the track moved by ``found``: (how far its pooled onset peak sits from where the fit puts it, net
+    of ON_BIAS; that peak's z). A right fit leaves every clear peak near 0."""
+    limit = len(contrast) - 2 * pad - 1
+    on = [min(max(round(_at(found, s) / RES), 0), limit) for s, _ in spans]
+    n, width, out = len(on), 2 * ON_LOCAL + 1, []
+    for p in range(ON_PARTS):
+        acc = [0] * width
+        for o in on[p * n // ON_PARTS:(p + 1) * n // ON_PARTS]:
+            i = o + pad - ON_LOCAL
+            acc = list(map(add, acc, contrast[i:i + width]))
+        j = max(range(width), key=acc.__getitem__)
+        out.append(((j - ON_LOCAL) * RES - ON_BIAS, _zpeak(acc, j, 12)))
+    return out
+
+
+def _spread(rows: list[tuple[float, float]]) -> float:
+    """How unevenly the clear sixths sit about their fit, with the one worst left out; inf below three clear."""
+    clear = sorted(off for off, z in rows if z >= ON_Z_SIDE)
+    return min(clear[-2] - clear[0], clear[-1] - clear[1]) if len(clear) >= 3 else math.inf
+
+
+def judged(spans: list[Span], speech: int, fps: float | None, stop: Callable[[], bool] | None = None) -> tuple[
+    Literal["silent", "contradicted", "supported", "wrong"], Fit | None
+]:
+    """Day 41: day 30's fit (``_verdict``) stays unless the onset fit (or a steady drift) holds in every sixth and
+    moves some cue more than ON_STEP away from it, or day 30 abstained. "wrong": the track belongs to another episode
+    or language (nothing near its own clock, nothing anywhere, and no day-30 fit). ``stop`` (the desk's M1) is asked
+    between rates: the fit can take 10-19 s of CPU, so it ends with Deferred, changing nothing, once someone plays."""
+
+    def go() -> None:
+        if stop is not None and stop():
+            raise Deferred("playback started")
+
+    old = _verdict(spans, speech, fps)
+    if (not ONSET or len(spans) < 2 * ON_MINSEG or not speech or len(spans) > 10000
+            or max(e for _, e in spans) > 6 * 3600 or any(t < s for (s, _), (t, _) in itertools.pairwise(spans))):
+        return old
+    pad = ON_REACH + ON_TOL + ON_LOCAL + 10
+    contrast = _contrast(speech, pad)
+    verdict, found, z = _onset(spans, fps, contrast, pad, go)
+    kept = old[1]
+
+    def better(new: Fit | None) -> bool:
+        if new is None:
+            return False
+        rows = _sixths(spans, new, contrast, pad)
+        # Clear sixths more than ON_STEP off: one is forgiven (a cold open or a theme can mislead one sixth).
+        if sum(z >= ON_Z_SIDE and abs(off) > ON_STEP for off, z in rows) >= 2:
+            return False
+        if kept is None:
+            return True
+        # Over day 30's fit only when it moves some cue more than ON_STEP AND lines the clear sixths up more evenly
+        # (the spread, not the level: cue starts can lead speech by a steady amount, which neither fit should judge).
+        return (max(abs(_at(new, s) - _at(kept, s)) for s, _ in spans) > ON_STEP
+                and _spread(rows) + ON_STEP / 2 < _spread(_sixths(spans, kept, contrast, pad)))
+
+    # A cut on another frame rate is left to day 30's anchors.
+    if found is not None and found.a != 1.0 and found.cut is not None:
+        verdict, found = "silent", None
+    if better(found):
+        return "supported", found
+    if verdict != "supported" or kept is None:
+        found = _slope(spans, contrast, pad, z, go)
+        if better(found):
+            return "supported", found
+    if verdict == "wrong" and old[0] != "supported":
+        lift = max(go() or _scan(speech, _bits(spans, a), int(MAX_SHIFT / RES))[0] for a in ratios(fps))
+        if lift < ON_LIFT:
+            return "wrong", None
+    return old
 
 
 # ----- the file's soundtrack
@@ -615,7 +871,7 @@ def _read_record(srt: Path) -> dict[str, Any]:
 
 def note(srt: Path, **fields: Any) -> dict[str, Any]:
     if "fitted_at" in fields:
-        fields["fit_version"] = 2  # includes failed reads recorded by the health sweep
+        fields["fit_version"] = version()  # includes failed reads recorded by the health sweep
     return _write_record(srt, record(srt) | fields)
 
 
@@ -735,6 +991,58 @@ class Changed(RuntimeError):
     """Round 4 (the desk): the found file changed while it was being fitted (a new Find): left to the next pass."""
 
 
+# The desk's round 1: a language whose track was withheld more than REFILLS times rests for REST before Find fetches
+# another (each fetch costs a download of the daily quota).
+REFILLS = 2
+REST = 7 * 86400.0
+
+
+def rejected(srt: Path) -> dict[str, Any]:
+    """Day 41: the downloads withheld for this language (``withhold``): provider ids and sha256 of their bytes, how
+    many were withheld and when the last was. A list from another ``fit_version`` starts clean (M2)."""
+    try:
+        kept = json.loads(srt.with_name(f"{srt.stem}.rejected.json").read_text())
+    except (OSError, ValueError):
+        kept = {}
+    if not isinstance(kept, dict) or kept.get("fit_version") != version():
+        kept = {}
+    out: dict[str, Any] = {k: [str(x) for x in kept.get(k) or [] if isinstance(x, str)] for k in ("refs", "sha256")}
+    for k in ("withheld", "at"):
+        out[k] = kept[k] if isinstance(kept.get(k), int | float) else 0
+    return out
+
+
+def resting(seen: dict[str, Any]) -> bool:
+    """Find leaves the language alone: withheld more than REFILLS times, the last less than REST ago."""
+    return seen.get("withheld", 0) > REFILLS and time.time() - seen.get("at", 0) < REST
+
+
+def withhold(srt: Path, bodies: Iterable[bytes | None], kept: dict[str, Any], fd: int | None = None) -> dict[str, Any]:
+    """Day 41, under publication: ``srt`` is from another episode or language. Never served again: it moves aside
+    to ``<code>.wrong.<sha8>.srt``, its download is remembered so Find takes the next one, and the language becomes a
+    gap the health sweep fills (or says plainly that nothing fits)."""
+    from app import subfinder
+
+    mine = fd is None
+    if fd is None:
+        fd = os.open(srt.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        seen = rejected(srt)
+        refs = [*seen["refs"], *([str(kept["ref"])] if kept.get("ref") else [])]
+        sums = [hashlib.sha256(b).hexdigest() for b in bodies if b is not None]
+        listed = {"refs": sorted(set(refs)), "sha256": sorted({*seen["sha256"], *sums}), "fit_version": version(),
+                  "withheld": seen["withheld"] + 1, "at": time.time()}
+        subfinder.replace_bytes(fd, f"{srt.stem}.rejected.json", json.dumps(listed).encode())
+        # M2: each withheld track keeps its own name (a second one in the language never overwrites the first)
+        os.replace(srt.name, f"{srt.stem}.wrong.{(sums or ['0' * 8])[0][:8]}.srt", src_dir_fd=fd, dst_dir_fd=fd)
+        subfinder.replace_bytes(fd, record_path(srt).name, json.dumps(kept).encode())
+    finally:
+        if mine:
+            os.close(fd)
+    log.info("subtitle withheld", extra={"refs": len(listed["refs"]), "cpu_s": kept.get("cpu_s")})
+    return kept
+
+
 def align(path: Path, srt: Path, facts: dict[str, Any] | None = None,
           stop: Callable[[], bool] | None = None, expected: Identity | None = None) -> dict[str, Any]:
     """Fit ``srt`` (a found ``<code>.srt``) to the speech of ``path`` once, rewriting it when a fit stands out.
@@ -772,7 +1080,14 @@ def align(path: Path, srt: Path, facts: dict[str, Any] | None = None,
     if identity(srt) != stamp:
         raise Changed(srt.name)
     begin_fit = time.process_time()
-    found = fit(cues(body), steps, facts.get("fps"))
+    verdict, found = judged(cues(body), steps, facts.get("fps"), stop)
+    if verdict == "wrong":
+        cpu += time.process_time() - begin_fit
+        with publication:
+            if identity(srt) != stamp:
+                raise Changed(srt.name)
+            return withhold(srt, (live, backup), kept | {
+                "status": "wrong", "fitted_at": time.time(), "fit_version": version(), "cpu_s": round(cpu, 1)})
     candidate = _retime(body, found) if found else None
     installed = candidate == live and backup is not None
     before = cues(live)
@@ -801,7 +1116,7 @@ def align(path: Path, srt: Path, facts: dict[str, Any] | None = None,
                 "status": "aligned", "a": round(found.a, 6), "b": round(found.b, 3), "lift": round(found.lift, 4),
                 "runner_up": round(found.runner_up, 4), "windows": found.windows, "cut": found.cut,
                 "after": round(found.after, 3) if found.cut is not None else None,
-                "fitted_at": time.time(), "fit_version": 2, "cpu_s": round(cpu, 1),
+                "fitted_at": time.time(), "fit_version": version(), "cpu_s": round(cpu, 1),
             }
             if installed:
                 _write_record(srt, kept)

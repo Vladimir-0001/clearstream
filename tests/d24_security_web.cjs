@@ -32,7 +32,7 @@ function page() {
   const asked = [];
   const ctx = vm.createContext({
     Map, Set, Promise, Date, URLSearchParams, globalThis: {},
-    state: { saved: new Map(), follows: new Map(), tracked: new Map(), homeSeq: 0, browse: { seq: 0 }, library: { seq: 0 }, admin: false, accounts: [] },
+    state: { saved: new Map(), follows: new Map(), tracked: new Map(), resumeAcked: new Map(), homeSeq: 0, browse: { seq: 0 }, library: { seq: 0 }, admin: false, accounts: [] },
     // As the server answers whoever is signed in (the session cookie): `who` is the account the next ask is for.
     who: 'sbx-member', points: { 'sbx-member': 12, 'sbx-ana': 4 },
     api: (path) => {

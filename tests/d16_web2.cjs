@@ -321,7 +321,7 @@ test('D. guards: a healthy copy, a member or a server without the health answer,
   assert.deepEqual(unknown.look(1), { state: 'Ready', cls: 'is-ready', buttons: ['Play S1 E1 One'] });
   const other = episodeRows({ local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, id: 99 }] }); // another file's problem
   assert.equal(other.look(1).state, 'Ready', 'its own copy is fine (round 10 area 5: a row here says so)');
-  // Day 37 (the owner's "fix this": every row the same ▶): a row not here in a show partly here says so, in quiet grey.
+  // Day 37 (every row had the same ▶): a row not here in a show partly here says so, in quiet grey.
   assert.equal(other.look(3).state, 'Not downloaded');
   assert.equal(other.look(3).cls, 'is-absent', 'no warning colour');
   assert.ok(other.look(3).buttons.some((b) => /^Get and play S1 E3/.test(b)), other.look(3).buttons.join());

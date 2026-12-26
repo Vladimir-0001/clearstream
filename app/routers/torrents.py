@@ -289,7 +289,8 @@ class DownloadsView:
     db: Any = None  # whose database this is (tests run several apps in one process)
     gone: list[dict[str, Any]] = field(default_factory=list)  # PT-71: recent EXPIRED_MAGNET rows, with their names
     primed: set[tuple[str, str]] = field(default_factory=set)  # (username, hash): a ready-ahead opening, paused by us
-    hidden: set[tuple[str, str]] = field(default_factory=set)  # (username, hash): off their Downloads (``_hide``)
+    hidden: set[tuple[str, str]] = field(default_factory=set)  # (username, hash): off their Downloads
+    series: set[str] = field(default_factory=set)
 
 
 _view: DownloadsView | None = None
@@ -315,6 +316,8 @@ def _load_view(state: Any) -> DownloadsView:
             "AND s.username = a.username "  # day 22, PT-78: the adder's own name for it, never another account's
             "AND s.name IS NOT NULL ORDER BY s.id DESC LIMIT 1) AS name FROM audit a WHERE a.action = ? "
             "AND a.created_at > ? ORDER BY a.created_at DESC LIMIT 200", (EXPIRED_MAGNET, time.time() - REMOVED_SHOWN))]
+        series = {r[0] for r in conn.execute(
+            "SELECT lower(info_hash) FROM ready_ahead WHERE kind='series' AND info_hash IS NOT NULL")}
         primed = {(r["username"], r["hash"]) for r in conn.execute(
             "SELECT username, lower(info_hash) AS hash FROM ready_ahead "
             "WHERE state = 'primed' AND info_hash IS NOT NULL")}
@@ -333,7 +336,7 @@ def _load_view(state: Any) -> DownloadsView:
               if float(h["at"]) >= max(latest.get((h["username"], h["hash"]), 0.0),
                                        float((adds.get(h["hash"]) or {}).get("created_at") or 0))
               and float(h["at"]) > float(h["ended"] or 0)}  # day 28: a pending pause's hold ended (``sweep_hidden``)
-    return DownloadsView(adds, joins, removed, time.monotonic(), state.db, gone, primed, hidden)
+    return DownloadsView(adds, joins, removed, time.monotonic(), state.db, gone, primed, hidden, series)
 
 
 def downloads_view(state: Any) -> DownloadsView:
@@ -463,11 +466,14 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         # Day 26: ready-ahead paused this opening itself, so "Paused" claimed a press nobody made. A member sees the
         # words only on their own opening (rule 13), the administrator on everyone's, as the title sheet says it.
         if t.paused and ((me, digest) in view.primed or (admin and any(h == digest for _, h in view.primed))):
-            t.label = READY_LABEL
+            t.label = "Opening downloaded" if digest in view.series else READY_LABEL
         ids = files.get(finished.get(digest, ""), [])
         t.files, t.media_id = len(ids), ids[0] if len(ids) == 1 else None
         if done and t.state not in ERROR_STATES:
-            t.label = READY_LABEL if t.files else ADDING_LABEL  # day 30: a finished row's words, said here
+            match = download_match(t.name, catalog)
+            series = (digest in view.series or t.files > 1 or library_episodes(t.name)[0] is not None
+                      or (match and match.kind == "series"))
+            t.label = ("Downloaded" if series else READY_LABEL) if t.files else ADDING_LABEL
         if admin:
             t.added_by = shown_owner(owner, view.removed)
         else:

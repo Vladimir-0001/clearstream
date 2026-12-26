@@ -18,7 +18,7 @@ const node = (tag = 'div', props = {}, ...children) => ({
 });
 
 // Timings from the production log of 2026-11-21 (13:07, a member's Get & play from the local index): availability
-// answers in ~13 ms, the add in 25-150 ms, polls arrived every ~2.08 s. RTT 80 ms is the owner's iPhone
+// answers in ~13 ms, the add in 25-150 ms, polls arrived every ~2.08 s. RTT 80 ms is an iPhone's
 // (docs/PLAYBACK-LATENCY.md). qBittorrent's reads are cached for 1 s (qbit.py, partial.PIECES_TTL).
 function run({
   rtt = 80, searchAt = 0, localAt = 900, doneAt = 12000, addMs = 150, metaAfter = 2500, readyAfter = 8000,

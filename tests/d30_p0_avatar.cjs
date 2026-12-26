@@ -1,7 +1,7 @@
 'use strict';
-// Day 30 P0 (docs/UI.md "Day 30 P0: choose your picture"). The owner: "LET ME CHANGE MY ICON IM THE GREEN GUY". The
-// picture was made from the name only (round 6), so nobody could change theirs. The server side (own picture only, 403
-// for another's, it lasts) is tests/test_d30_avatar.py.
+// Day 30 P0 (docs/UI.md "Day 30 P0: choose your picture"). The picture was made from the name only (round 6), so
+// nobody could change theirs. The server side (own picture only, 403 for another's, it lasts) is
+// tests/test_d30_avatar.py.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d30_p0_avatar.cjs
 // The real web app in headless Chrome (tests/sheet_browser.js), every API answered here.
 const { test } = require('node:test');

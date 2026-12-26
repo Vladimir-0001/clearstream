@@ -20,7 +20,6 @@ from app import partial, transcode, watch
 from app.releases import group
 from app.routers.entertainment import play_order
 from tests.helpers import wait_until
-from tests.test_local_index import URL as RELEASES_URL
 from tests.test_d27_getplay_speed import (  # noqa: F401 - the imported fixtures
     AVAILABILITY,
     EPISODE_PIECES,
@@ -35,6 +34,7 @@ from tests.test_d27_getplay_speed import (  # noqa: F401 - the imported fixtures
     net,
     show,
 )
+from tests.test_local_index import URL as RELEASES_URL
 
 # ------------------------------------------------------------------ 1: the partner is picked by health
 
@@ -64,9 +64,9 @@ def test_the_partner_is_a_well_shared_copy_not_the_smallest_one_seeder() -> None
     ])
     order = [r["title"] for r in play_order({"choices": choices})]
     assert order == ["rec 1080p", "small 720p", "shared 1080p", "converted 1080p", "few 1080p", "dud 1080p",
-                     "cam", "dubbed 1080p"], order
+                     "cam"], order
     ranks = sorted((r["play_rank"], r["title"]) for c in choices for r in (c["release"], *c["alternates"]))
-    assert [t for _, t in ranks] == order, "every copy carries its place, the Recommended one first"
+    assert [t for _, t in ranks] == [*order, "dubbed 1080p"], "the manual dub stays listed, outside automatic play"
 
 
 def test_a_copy_with_no_seeder_count_goes_after_the_well_shared_and_before_the_weak() -> None:
@@ -246,7 +246,7 @@ def _long_gop_mp4(path: Path, *, gop_s: int = 20, rate: int = 500_000) -> tuple[
     ftyp = _box(b"ftyp", b"isom", b"\0\0\x02\0", b"isom")
     at = len(ftyp) + 8
     video_chunks, audio_chunks = [], []
-    for second in range(seconds):
+    for _second in range(seconds):
         video_chunks.append(at)
         at += fps * frame
         audio_chunks.append(at)

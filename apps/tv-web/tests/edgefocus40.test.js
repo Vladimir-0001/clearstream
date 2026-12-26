@@ -1,11 +1,10 @@
 'use strict';
-// Day 40 P0 (README "Day 40: a focused card is never cut at a pane's edge"; the owner, on the Nebula: "on search a title
-// closest to the keyboard its edge closest to the search (left side) gets cut off when selected"). A focused card grows
-// (scale 1.08) and wears a 6 px ring; the Search results pane clipped at its own left edge with no room for either, so
-// the left column's card lost 8 px of picture and its ring on that side. Home's rows cut the ring's top by 2 px the same way.
-// Here the real app (www/) runs in headless Chrome at 1920x1080 against a fake server (../../../tests/sheet_browser.js),
-// is driven with the remote's keys only, and every focused card's box with its ring must lie inside every box that
-// clips it (each ancestor whose overflow is not visible).
+// Day 40 P0 (README "Day 40: a focused card is never cut at a pane's edge"). A focused card grows (scale 1.08) and
+// wears a 6 px ring; the Search results pane clipped at its own left edge with no room for either, so the left
+// column's card lost 8 px of picture and its ring on that side. Home's rows cut the ring's top by 2 px the same way.
+// Here the real app (www/) runs in headless Chrome at 1920x1080 against a fake server
+// (../../../tests/sheet_browser.js), is driven with the remote's keys only, and every focused card's box with its
+// ring must lie inside every box that clips it (each ancestor whose overflow is not visible).
 // Run: node --test tests/edgefocus40.test.js. Skipped without Chrome or Chromium (CHROME=path to choose one).
 // TV_WWW: another tree's www/ (the code before this change, to see it fail there).
 // E1  Search: the left column's card (the one by the keyboard), then every column and the rows below it

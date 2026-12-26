@@ -462,7 +462,7 @@ test('returning to a player whose server session ended reconnects at the same po
   assert.match(t.requests.at(-1).path, /start=420\.00/);
 });
 
-// New videos sometimes started without sound on the owner's phone.
+// New videos sometimes started without sound on a phone.
 test('a load that decodes no audio is reported and reloaded once at the same point', async () => {
   const t = setup({ info: { audio: [{ codec: 'aac', default: true }] } }); await t.open(); await t.respond(0);
   const v = t.media();
@@ -738,8 +738,8 @@ test('a film in another language starts with the viewer\'s subtitles on', async 
   assert.deepEqual(await shownSubs(t), ['/api/media/1/subtitles/e0.vtt']);
 });
 
-// Day 28 (owner: "it defaults to another language … in subtitles"): a device-wide choice made once came back on every
-// film. A film's pick is kept for no other title; a show's for its episodes (d28_subtitles.cjs).
+// Day 28: a device-wide choice made once came back on every film. A film's pick is kept for no other title; a show's
+// for its episodes (d28_subtitles.cjs).
 test('Off chosen in a film never carries to another film, nor does an old device-wide choice', async () => {
   const storage = new Map([['clearstream.player.subtitles', 'off']]); // left by an older build
   const t = setup({ info: hollowmere, subtitles: hollowmereSubs, storage });
@@ -763,7 +763,7 @@ test('under English audio a forced Ukrainian track stays off', async () => {
 });
 
 // ----- audio health after pause and seek (docs/IOS-PLAYBACK.md, 2026-11-20)
-// The owner's iPhone lost sound for good after a pause or a 10 s skip back while the picture played on.
+// An iPhone lost sound for good after a pause or a 10 s skip back while the picture played on.
 const withAudio = { info: { audio: [{ codec: 'aac', default: true }] } };
 const playingAt = (v, time) => { v.paused = false; v.seeking = false; v.ended = false; v.currentTime = time; };
 
@@ -825,22 +825,36 @@ test('a fault that survives two repairs is reported once and never loops', async
 });
 
 test('the audio look runs a few seconds after a resume or seek, not while paused', async () => {
-  const t = setup(withAudio); await t.open(); await t.respond(0);
-  const v = t.media();
-  playingAt(v, 300); v.audioTracks = { length: 1, 0: { enabled: false } };
-  v.emit('playing'); // the start: the six-second start check goes first, so no look yet
-  t.tick();
-  assert.ok(!t.diagnostics().some(d => d.event === 'audio_gap'));
-  v.emit('pause'); v.paused = true;
-  t.tick();
-  v.paused = false; v.emit('playing');
-  t.tick();
-  assert.ok(!t.diagnostics().some(d => d.event === 'audio_gap'), 'not at once: the engine settles first');
-  await new Promise(resolve => setTimeout(resolve, 2600));
-  t.tick();
-  const report = t.diagnostics().find(d => d.event === 'audio_gap');
-  assert.ok(report, 'looked about 2.5 s after the resume');
-  assert.equal(report.trigger, 'resume');
+  for (const trigger of ['resume', 'seek']) {
+    const t = setup(withAudio);
+    // Drive the player's deadline and the interval tick together, only in this VM.
+    let now = Date.now();
+    vm.runInContext('Date', t.ctx).now = () => now;
+    await t.open(); await t.respond(0);
+    const v = t.media();
+    playingAt(v, 300); v.audioTracks = { length: 1, 0: { enabled: false } };
+    const check = (ms, expected, phase) => {
+      now += ms;
+      t.tick();
+      const gaps = t.diagnostics().filter(d => d.event === 'audio_gap');
+      assert.deepEqual(gaps.map(d => d.trigger), expected, `${trigger}: ${phase}`);
+    };
+    v.emit('playing');
+    check(0, [], 'start');
+    check(2500, [], 'the start check goes first');
+    if (trigger === 'resume') {
+      v.paused = true; v.emit('pause');
+    } else {
+      v.seeking = true; v.emit('seeking');
+    }
+    check(16000, [], 'still paused or seeking past the original deadline');
+    if (trigger === 'resume') v.paused = false;
+    else { v.currentTime = 330; v.seeking = false; v.emit('seeked'); }
+    v.emit('playing');
+    check(0, [], 'not at once');
+    check(2499, [], 'the engine is still settling at 2499 ms');
+    check(1, [trigger], 'one report at 2500 ms');
+  }
 });
 
 // ----- round-2 audit player items (2026-11-20)

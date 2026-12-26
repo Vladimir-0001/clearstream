@@ -1,7 +1,6 @@
-// Day 31 (the owner: "the mobile app sucks compared to even the web browser on phone … the bottom nav is now glued to the
-// bottom instead of our floating bar … so many regressions from the webapp"). The app's page is the site's own mobile
-// web UI, and its floating dock is drawn natively from the site's own markup and CSS. These tests read the site and fail
-// the day the app's copy drifts from it, so a web redesign can't silently leave the app behind again.
+// Day 31. The app's page is the site's own mobile web UI, and its floating dock is drawn natively from the site's own
+// markup and CSS. These tests read the site and fail the day the app's copy drifts from it, so a web redesign can't
+// silently leave the app behind again.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -245,8 +244,8 @@ test("the dock is the real iOS material through expo-glass-effect, and the app a
 });
 
 test("guard: the app has no native player, so iOS's own video controls can never show over the site's player", () => {
-  // Day 31 (the owner: the native player "is gross and bulky"). Apple's controls sat under the app's own overlay in the
-  // same corners: two control layers at once. The site's player plays every film in the page and is the only chrome.
+  // Day 31. Apple's controls sat under the app's own overlay in the same corners: two control layers at once. The
+  // site's player plays every film in the page and is the only chrome.
   const files = [
     "App.tsx",
     "src/bridge.ts",

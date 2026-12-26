@@ -104,6 +104,8 @@ async function episode({ status = () => undefined, library = false, saved = null
   };
   t.ctx.api = (url, opts) => {
     if (vttStatus && url.endsWith('/subtitles')) return Promise.resolve([{ id: 'e0', label: 'English', language: 'en' }]);
+    // Credits found 20 s from the end (12-23: without them the card never covers the story, tests/d15_review_next.cjs).
+    if (url.endsWith('/credits')) return Promise.resolve({ start: 1780 });
     if (!url.endsWith('/display')) return api(url, opts);
     t.displayAsks += 1;
     return Promise.resolve({ title: 'Mr Halfway', subtitle: 'S1 · E3 · Three', kind: 'series', title_id: library ? null : 'tt7', season: 1,
@@ -118,7 +120,7 @@ async function episode({ status = () => undefined, library = false, saved = null
   await t.flush(); await t.answer(); await t.plays(0);
   t.card = () => ({ shown: !byClass(t, 'player-upnext').hidden, title: byClass(t, 'upnext-title').textContent,
     go: !byClass(t, 'upnext-go').hidden });
-  // The film reaches its last 10 s (the card, with no credits found: the last 20 s).
+  // The film reaches its last 10 s (the card, over the credits found 20 s from the end).
   t.credits = async (at = 1790) => { const v = t.video(); v.currentTime = at; v.emit('timeupdate'); await t.flush(); };
   t.endNext = () => { const n = byClass(t, 'player-end-next'); return !n || n.hidden ? null : n.textContent; }; // none before day 15
   return t;

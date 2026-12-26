@@ -1,8 +1,8 @@
 'use strict';
 // Day 34 P0 (docs/STREAMING.md "Day 34 P0: a reopened app"). The real openPlayer in the shared harness.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d34_reopen.cjs
-// The owner's iPhone app, on reopening: audio and video cut out; sometimes a black empty player; and "it will pause
-// for 5-7 seconds and then say reconnecting when we have more cached, that definitely shouldn't be a problem".
+// The iPhone app, on reopening: audio and video cut out; sometimes a black empty player; and a pause of 5-7 seconds,
+// then "Reconnecting", though more of the film was cached.
 // 1. A film still downloading (Get & play) is event HLS, which the NAS reaped 75 s after a frozen page's last word. The
 //    leave now says so (POST …/park) for event sessions too, and the NAS keeps them (tests/test_d34_event_park.py).
 // 2. A session found gone while the film plays with seconds buffered said "Reconnecting…" at once, though the buffer

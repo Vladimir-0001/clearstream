@@ -47,4 +47,5 @@ def test_css_keeps_its_spaces() -> None:
 
 def test_the_served_app_has_no_space_around_its_assignments() -> None:
     served = strip((STATIC_DIR / "app.js").read_bytes(), "app.js")[0]
-    assert served.count(b" = ") == 0 and served.count(b"} else {") == 0 and b"\nconst state={\n" in served
+    # Day 47 joins the line after a statement's ";", so "const state={" follows the line above's ";".
+    assert served.count(b" = ") == 0 and served.count(b"} else {") == 0 and b";const state={\n" in served

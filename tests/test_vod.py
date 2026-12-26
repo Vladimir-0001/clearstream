@@ -256,6 +256,89 @@ async def test_a_film_that_cannot_be_copied_is_remembered(tmp_path, monkeypatch,
     assert calls == [1]  # the verdict came from the stored index the second time
 
 
+REST, REST_MAX = (6 * 3600.0, 24 * 3600.0, 72 * 3600.0), 7 * 86400.0  # #91: the promised rest schedule
+
+
+@pytest.mark.anyio
+async def test_a_background_read_that_runs_out_of_time_rests_the_film(tmp_path, monkeypatch, stored_indexes):
+    """#91: an MKV without a keyframe list used to cost a 100% ffprobe for all 300 s on every 30 min pass, for ever,
+    and every Play of it waited the full 3 s first. One full-budget timeout now rests the film, also across a restart;
+    Play reads the rest and converts at once; the rest grows, stays capped, and a changed file starts clean."""
+    src = tmp_path / "movie.mkv"
+    src.write_bytes(b"fixture")
+    stamp = (src.stat().st_size, src.stat().st_mtime)
+    info = transcode.plan(_probe(MKV), "video/x-matroska")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(vod.time, "time", lambda: clock[0])
+    budgets = []
+    def slow(_path, _duration, budget, _prefix):
+        budgets.append(budget)
+        raise subprocess.TimeoutExpired("ffprobe", budget)
+    monkeypatch.setattr(vod, "_copy_index", slow)
+
+    def rest_rows():
+        with stored_indexes.connect() as conn:
+            return [json.loads(r["plan"]) for r in conn.execute(
+                "SELECT plan FROM probe_cache WHERE cache_key LIKE '[\"vod-index-rest\",%'")]
+
+    s = await vod.start(src, info, 600, 0, tmp_path, stamp)  # Play before any background pass: tries 3 s
+    assert budgets == [vod.PLAY_INDEX_SECONDS] and not s.info["copy_video"]
+    assert rest_rows() == []  # the 3 s try at Play never writes a rest
+    await vod.stop_all()
+
+    assert not await vod.index_ahead(src, info, stamp)
+    assert budgets[1:] == [vod.AHEAD_INDEX_SECONDS]
+    assert not await vod.index_ahead(src, info, stamp)  # the next pass skips it
+    assert budgets[1:] == [vod.AHEAD_INDEX_SECONDS], "the next pass ran the 300 s ffprobe again"
+    assert [(r["tries"], r["until"] - clock[0]) for r in rest_rows()] == [(1, REST[0])]
+    vod._indexes.clear()  # a restart
+    clock[0] += 3600
+    assert not await vod.index_ahead(src, info, stamp)
+    assert len(budgets) == 2  # no ffprobe while it rests
+
+    s = await vod.start(src, info, 600, 0, tmp_path, stamp)  # Play of a resting film: no 3 s wait
+    assert len(budgets) == 2 and not s.info["copy_video"]
+    assert s.boundaries[1] == vod.SEGMENT_SECONDS
+    assert [r["tries"] for r in rest_rows()] == [1]  # Play neither writes nor lengthens it
+    await vod.stop_all()
+
+    waits = []
+    for _ in range(5):  # once each rest is over, one more full read; the rest grows, then stays at the cap
+        clock[0] = rest_rows()[0]["until"] + 1
+        assert not await vod.index_ahead(src, info, stamp)
+        waits.append(rest_rows()[0]["until"] - clock[0])
+    assert waits == [*REST[1:], REST_MAX, REST_MAX, REST_MAX]
+    assert budgets[2:] == [vod.AHEAD_INDEX_SECONDS] * 5
+
+    changed = (stamp[0] + 1, stamp[1] + 1)  # a replaced file starts clean, with a 3 s try at Play
+    s = await vod.start(src, info, 600, 0, tmp_path, changed)
+    assert budgets[-1] == vod.PLAY_INDEX_SECONDS
+
+
+@pytest.mark.anyio
+async def test_a_rested_film_that_reads_in_time_is_stored(tmp_path, monkeypatch, stored_indexes):
+    src = tmp_path / "movie.mkv"
+    src.write_bytes(b"fixture")
+    stamp = (src.stat().st_size, src.stat().st_mtime)
+    info = transcode.plan(_probe(MKV), "video/x-matroska")
+    index = ((0.0, 5.5, 11.0, 1234.5), (0.0, 7.0, 13.0))
+    clock = [1_000_000.0]
+    monkeypatch.setattr(vod.time, "time", lambda: clock[0])
+    outcomes = [subprocess.TimeoutExpired("ffprobe", vod.AHEAD_INDEX_SECONDS), index]
+    def read(*_args):
+        got = outcomes.pop(0)
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(vod, "_copy_index", read)
+    assert not await vod.index_ahead(src, info, stamp)
+    clock[0] += REST[0] + 1  # a slow disk that night, a good film: the retry stores it
+    assert await vod.index_ahead(src, info, stamp)
+    vod._indexes.clear()
+    s = await vod.start(src, info, 600, 0, tmp_path, stamp)
+    assert s.info["copy_video"] and s.boundaries == index[0] and not outcomes
+
+
 def test_copy_index_moves_seek_requests_away_from_irregular_gop_boundaries(tmp_path, monkeypatch):
     calls = []
     def probe(args, **_kwargs):

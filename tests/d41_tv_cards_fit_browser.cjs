@@ -68,7 +68,9 @@ async function tvAtEnd(heading) {
     answers[`/api/media/${id}/playback-info`] = INFO;
     answers[`/api/media/${id}/subtitles`] = [];
     answers[`/api/media/${id}/display`] = display;
-    answers[`/api/media/${id}/credits`] = { start: null };
+    // The credits are known (a { start: null } answer is asked again until the server knows: 9e9c8d123), so Up next
+    // shows when they start, as on a real episode.
+    answers[`/api/media/${id}/credits`] = { start: DURATION - 60 };
     answers[`/api/media/${id}/hls`] = { session: `s${id}`, playlist: `/api/media/hls/s${id}/index.m3u8`, start: 0, timeline: 'event' };
     answers[`/api/media/hls/s${id}/index.m3u8`] = text(PLAYLIST, 'application/vnd.apple.mpegurl');
     answers[`/api/media/hls/s${id}/seg0.ts`] = never;

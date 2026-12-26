@@ -1,8 +1,8 @@
 'use strict';
-// Day 17: player (docs/IOS-PLAYBACK.md "Day 17: player"), the owner's standing P0 ("a jump or a skip or a jitter that
-// doesn't feel polished"). The real openPlayer in the shared harness (tests/player_harness.js) on the virtual clock,
-// with hls.js's fragment requests (t.fragment()), an element whose play()/pause() fire their events (mediaEvents) and
-// the shared slow-link model (t.slowLink()).
+// Day 17: player (docs/IOS-PLAYBACK.md "Day 17: player"), the standing P0: no jump, skip or jitter. The real
+// openPlayer in the shared harness (tests/player_harness.js) on the virtual clock, with hls.js's fragment requests
+// (t.fragment()), an element whose play()/pause() fire their events (mediaEvents) and the shared slow-link model
+// (t.slowLink()).
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d17_player.cjs
 // F1  Chrome's frozen-with-data stop (sandbox b700/a700: every 4th stop sat ~2 s with its fragment in, until the
 //     watchdog's nudge): nudged LAND_NUDGE_MS after its data is buffered; a real wait, an element about to play, a

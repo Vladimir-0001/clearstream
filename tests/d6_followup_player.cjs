@@ -1,7 +1,7 @@
 // Day 6 follow-up, player team (docs/IOS-PLAYBACK.md "Day 6 follow-up"): two of the user team's day-6 cases in the
 // real openPlayer (tests/player_harness.js).
 // Run: node --test tests/d6_followup_player.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
-// S1  U6-2: damaged sound mid-film (Chrome's "Failed to send audio packet"): the repair is the same, its words say
+// S1  U6-2: damaged sound mid-film (Chrome's "Failed to send audio packet"): the repair is the same (after #83's fresh try at the spot), its words say
 //     it is the sound ("The sound is damaged around 0:58. Playing on…"), and once it plays the health place says so
 // S2  hls.js's audio buffer refused it: the sound's words; the picture's buffer, or a video decode error: as before
 // S3  the repair's conversion answers X-Clearstream-Audio silent: that note shows, not the damage one
@@ -36,6 +36,10 @@ test('S1. U6-2: direct play, Chrome\'s audio decode error at 0:58: re-encoded as
   await t.open();
   await t.plays(58.86);
   await decode(t, AUDIO_ERROR);
+  assert.equal(t.requests.length, 0, '#83: first the same spot again in the element (a fresh decoder), nothing asked');
+  assert.equal(t.note(), 'Loading this part again…');
+  t.video().emit('loadedmetadata'); await t.flush();
+  await decode(t, AUDIO_ERROR); // it fails there again: the repair
   assert.equal(t.requests.length, 1, 'the repair (the first conversion of a direct play)');
   assert.match(t.requests[0].path, /force=true/, 'the repair itself is kept: a forced re-encode');
   assert.ok(Math.abs(t.start(t.requests[0]) - 58.86) < 0.01);
@@ -55,6 +59,10 @@ test('S1. the picture\'s decode error keeps "This copy is damaged", and no sound
   await t.open();
   await t.plays(58.86);
   await decode(t, 'PIPELINE_ERROR_DECODE: video decode error');
+  assert.equal(t.requests.length, 0, '#83: first the same spot again in the element (a fresh decoder), nothing asked');
+  assert.equal(t.note(), 'Loading this part again…');
+  t.video().emit('loadedmetadata'); await t.flush();
+  await decode(t, 'PIPELINE_ERROR_DECODE: video decode error'); // it fails there again: the repair
   assert.equal(t.note(), 'This copy is damaged at 0:58. Re-encoding it to play past the damage…');
   await t.answer();
   await repaired(t);
@@ -68,12 +76,23 @@ test('S2. hls.js: append errors from the audio buffer are the sound; from the au
     await t.answer();
     await t.plays(0);
     t.video().currentTime = 4;
-    for (let i = 0; i < 2; i++) {
-      t.client().raise({ type: 'mediaError', details: 'bufferAppendError', fatal: false, sourceBufferName: buffer, frag: { start: 6 } });
-      await t.flush();
-    }
-    assert.equal(t.requests.length, 2, `${buffer}: the repair`);
-    assert.match(t.requests[1].path, /force=true/);
+    const fails = async (start) => {
+      for (let i = 0; i < 2; i++) {
+        t.client().raise({ type: 'mediaError', details: 'bufferAppendError', fatal: false, sourceBufferName: buffer, frag: { start } });
+        await t.flush();
+      }
+    };
+    await fails(6);
+    assert.equal(t.requests.length, 2, `${buffer}: #83, the same spot again first`);
+    assert.doesNotMatch(t.requests[1].path, /force=true/);
+    assert.doesNotMatch(t.note(), /damaged/);
+    const s = t.start(t.requests[1]);
+    await t.answer();
+    await t.plays(0);
+    t.video().currentTime = Math.max(0, 604 - s);
+    await fails(606 - s); // the same fragment, on the reload's own timeline
+    assert.equal(t.requests.length, 3, `${buffer}: the repair`);
+    assert.match(t.requests[2].path, /force=true/);
     assert.match(t.note(), words, buffer);
   }
 });
@@ -85,7 +104,13 @@ test('S2. hls.js attached, the element\'s MediaError names audio: the sound', as
   await t.plays(0);
   t.video().currentTime = 8;
   await decode(t, AUDIO_ERROR);
-  assert.match(t.requests[1].path, /force=true/);
+  assert.doesNotMatch(t.requests[1].path, /force=true/, '#83: the same spot again first');
+  const s = t.start(t.requests[1]);
+  await t.answer();
+  await t.plays(0);
+  t.video().currentTime = 608 - s;
+  await decode(t, AUDIO_ERROR);
+  assert.match(t.requests[2].path, /force=true/);
   assert.equal(t.note(), 'The sound is damaged around 10:08. Playing on…');
 });
 
@@ -94,6 +119,8 @@ test('S3. the repair\'s conversion says its sound is silent (X-Clearstream-Audio
     playlist: (url) => ({ ok: true, status: 200, headers: /\/s0\//.test(url) ? { 'x-clearstream-audio': 'silent' } : {} }) });
   await t.open();
   await t.plays(58.86);
+  await decode(t, AUDIO_ERROR);
+  t.video().emit('loadedmetadata'); await t.flush(); // #83: the same spot again first
   await decode(t, AUDIO_ERROR);
   await t.answer();
   await repaired(t);

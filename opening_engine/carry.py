@@ -30,7 +30,8 @@ first wave over two ticks); the newest cluster is left out while it
 is younger than CARRY_YOUNG (a read inside a tick's 10-80 ms spread sees only part of it); a counter still for
 CARRY_STALL reads 0. After the grace, for CARRY_TRACK s from the adopt, ``after_grace`` keeps libtorrent's smoothed
 rate (3-5 s behind the swarm) between the counter's lowest and highest recent rate: a swarm that falls loses the fast
-tier within a poll, and one that catches up never dips under what it sends.
+tier within a poll, and one that catches up never dips under what it sends. A stalled counter reads 0 there too, also
+before the three sending clusters the bounds need (the grace can end early, on libtorrent's own rate).
 """
 
 from __future__ import annotations
@@ -117,13 +118,17 @@ def reading(peak: int, rate: int, sent: float | None, all_choked: bool) -> tuple
 
 
 def after_grace(rate: int, ticks: Ticks) -> int:
-    """``dlspeed`` after the grace, within CARRY_TRACK: libtorrent's smoothed ``rate`` kept between the counter's
-    lowest recent rate (last two spans, whole run) and its highest (last two spans; 0 on a stall). Libtorrent's rate
-    alone as-is before three sending clusters."""
+    """``dlspeed`` after the grace, within CARRY_TRACK: 0 on a stall (a counter that moved, then stood still longer than
+    CARRY_STALL); otherwise libtorrent's smoothed ``rate`` kept between the counter's lowest recent rate (last two
+    spans, whole run) and its highest (last two spans). Libtorrent's rate as-is before three sending clusters, unless
+    stalled: CI 5624 crossed the grace on libtorrent's own rate after two sending clusters, then its counter stood still
+    1.5 s while that lagging rate still read fast (docs/CI.md "Day 45 · A stall before three sending clusters")."""
+    if ticks.stalled():
+        return 0
     pts = ticks.sending()
     if len(pts) < 3:
         return rate
     spans = _spans(pts)[-2:]
-    hi = 0.0 if ticks.stalled() else max(spans)
+    hi = max(spans)
     lo = min([*spans, _span(pts[0], pts[-1])])
     return int(min(max(rate, lo), hi))

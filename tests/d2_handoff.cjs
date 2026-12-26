@@ -162,7 +162,7 @@ function refresher(avail, failed = false, hevc = false) {
   const asked = [];
   const sheet = { title: { kind: 'movie', id: 'tt1' }, tracked: new Set(['a'.repeat(40)]), avail, failed, listeners: new Set() };
   const ctx = vm.createContext({
-    URLSearchParams, state: { sheet }, $: () => ({ hidden: true }), toast() {}, refreshStatus() {}, loadFollowStatus() {},
+    URLSearchParams, AbortController, state: { sheet }, $: () => ({ hidden: true }), toast() {}, refreshStatus() {}, loadFollowStatus() {},
     hevcParam: () => (hevc ? '?hevc=true' : ''), setTimeout: () => 0, clearTimeout() {}, document: { hidden: false },
     api: async (path) => { asked.push(path); return { local: [], downloads: [] }; },
   });
@@ -265,7 +265,7 @@ function run({ rtt = 80, metaAfter = 2500, readyAfter = 8000, size = 2000 * MB, 
     return null;
   };
   const context = vm.createContext({
-    state, api, URLSearchParams, URL, navigator: { vendor: '' }, toast() {}, console: { warn: (...a) => process.env.PLAYNOW_DEBUG && console.error(...a) },
+    state, api, URLSearchParams, URL, AbortController, navigator: { vendor: '' }, toast() {}, console: { warn: (...a) => process.env.PLAYNOW_DEBUG && console.error(...a) },
     presentPlayer: d => d.showModal(), refreshStatus() {}, loadFollowStatus() {}, hevcParam: () => '',
     document: { hidden: false, body: { append() {} }, createElement: () => ({ canPlayType: () => '' }) },
     Date: { now: () => clock },

@@ -59,6 +59,28 @@ FAST_HOLD_SECONDS = 30.0  # how long playback-info (speed=None) honors a recent 
 # pause: 0.0 MB/s once in the kit) no longer turns 8 MiB into 24, and a download that stays slow still gets 24.
 STEADY_SECONDS = 5.0
 PROBE_START_BYTES = 2 * 1024 * 1024
+# Riptide 25 (docs/GET-AND-PLAY.md "Verified head by bitrate"): the full startup cache asks for READY_BYTES only
+# while it must. Once the film's bitrate and the verified head's own growth rate are both known and the head grows at
+# least as fast as the film plays, it asks for VERIFIED_START_SECONDS of the film plus what the download can't cover
+# of VERIFIED_MARGIN x the bitrate over VERIFIED_COVER_SECONDS; never less than the first copied segment or
+# FAST_MIN_START_BYTES, never more than READY_BYTES. Unknown bitrate or rate, or a head slower than the film: today's
+# READY_BYTES. The rate is the verified head's growth over the last VERIFIED_WINDOW (at least VERIFIED_MIN_SPAN),
+# capped by the file's downloaded bytes' own growth over the same span and counted only once those grew by at least
+# VERIFIED_MIN_PIECES pieces: a missing piece landing behind pieces already fetched out of order moves the head by many
+# pieces at once, and that jump is not download speed (#870 review).
+VERIFIED_START_SECONDS = 8.0  # 4 HLS segments: the first copied one plus HLS_STARTUP_AHEAD, with room to spare
+VERIFIED_MARGIN = 1.5
+VERIFIED_COVER_SECONDS = 30.0
+VERIFIED_WINDOW = 20.0
+VERIFIED_MIN_SPAN = 2.0
+VERIFIED_MIN_PIECES = 2
+VERIFIED_EVERY = 0.5  # s between kept head samples (closer ones replace the newest): <= 41 samples per file
+# s a "ready" granted under the rule stands, so playback-info agrees with the availability answer that offered Play;
+# as long as Tier 1's fast hold, and dropped at once when the verified rate is gone (a stalled window, a recheck)
+VERIFIED_HOLD = FAST_HOLD_SECONDS
+# The rule's off switch: CLEARSTREAM_HEAD_RULE=0 sizes every full-cache opening as before Riptide 25 (READY_BYTES or
+# the first copied segment), and so does any error inside the rule. The start report then says "off" or "error".
+HEAD_RULE_ENV = "CLEARSTREAM_HEAD_RULE"
 PROBE_WAIT = 1.0  # an availability poll waits this long for a probe it started, so Play is offered in that poll
 PROBE_RETRY = 30.0  # a probe that failed (the opening was not readable yet) is tried again after this
 PROBE_SLOTS = 2  # background probes at once: the probe pool (4 threads) stays free for someone pressing Play
@@ -989,6 +1011,124 @@ def row_carried(row: dict[str, Any] | None) -> bool:
     return bool(isinstance(row, dict) and row.get("dlspeed_carried"))
 
 
+# Riptide 25: per file, (time, verified head, downloaded bytes) samples of the last VERIFIED_WINDOW; and per file,
+# (time, need) of the last "ready" the bitrate rule granted. Both pruned by time alone, no shared cap or account
+# (rule 9).
+_heads: dict[str, list[tuple[float, int, int]]] = {}
+_granted: dict[str, tuple[float, int]] = {}
+
+
+def verified_rate(key: str, head: int, now: float | None = None, *, done: int | None = None,
+                  piece: int = 0) -> float | None:
+    """Riptide 25: how fast this file's verified contiguous head grew (bytes/s) over the last VERIFIED_WINDOW, from
+    the readiness looks themselves, never faster than its downloaded bytes ``done`` grew over the same span (a head
+    that jumps as a missing piece lands behind out-of-order ones is not speed). None until VERIFIED_MIN_SPAN of samples,
+    while ``done`` grew by under VERIFIED_MIN_PIECES pieces of ``piece`` bytes, or when the head did not grow. Counted
+    from the window's oldest sample (often head 0 before the swarm connects), so it errs low, never high. Without
+    ``done`` the head is its own download count."""
+    now = time.monotonic() if now is None else now
+    done = head if done is None else done
+    with _state_lock:
+        for stale in [k for k, seen in _heads.items() if seen[-1][0] < now - VERIFIED_WINDOW]:
+            del _heads[stale]
+        seen = [s for s in _heads.get(key, []) if s[0] >= now - VERIFIED_WINDOW]
+        if seen and (head < seen[-1][1] or done < seen[-1][2]):
+            seen = []  # the file shrank (a recheck, a new copy): its old samples no longer describe it
+        if seen and now - seen[-1][0] < VERIFIED_EVERY and len(seen) > 1:
+            seen[-1] = (now, head, done)
+        else:
+            seen.append((now, head, done))
+        _heads[key] = seen
+        first_at, first_head, first_done = seen[0]
+    span = now - first_at
+    grew = min(head - first_head, done - first_done)
+    if span < VERIFIED_MIN_SPAN or grew <= 0 or done - first_done < VERIFIED_MIN_PIECES * piece:
+        return None
+    return grew / span
+
+
+def done_bytes(pf: PartialFile, pieces: list[int]) -> int:
+    """The file's downloaded pieces, in bytes (whole pieces; the rule reads only its growth)."""
+    if pf.size <= 0:
+        return 0
+    return pieces[pf.piece(0):pf.piece(pf.size - 1) + 1].count(HAVE) * pf.piece_size
+
+
+def verified_start_bytes(size: int, rate: float | None, verified: float | None, floor: int = 0) -> tuple[int, str]:
+    """Riptide 25: the full startup cache's need for a file of ``size`` bytes playing at ``rate`` bytes/s whose
+    verified head grows at ``verified`` bytes/s, never below ``floor`` (its first copied segment). Returns (need, why):
+    "cache" is today's READY_BYTES (unknown bitrate or rate, a head slower than the film, or the rule reaching it),
+    "rule" the smaller bitrate-sized head."""
+    cache = min(size, max(READY_BYTES, floor))
+    if not rate or rate <= 0 or not math.isfinite(rate) or verified is None or verified < rate:
+        return cache, "cache"
+    want = rate * VERIFIED_START_SECONDS + max(0.0, VERIFIED_MARGIN * rate - verified) * VERIFIED_COVER_SECONDS
+    need = max(FAST_MIN_START_BYTES, floor, math.ceil(want))
+    if need >= cache:
+        return cache, "cache"
+    return min(size, need), "rule"
+
+
+def _verified_need(pf: PartialFile, pieces: list[int], head: int, floor: int,
+                   now: float | None = None) -> tuple[int, str, float | None]:
+    """The full startup cache's need for ``pf`` now, given its first copied segment ``floor``: the bitrate rule, or
+    a smaller need it granted "ready" on within VERIFIED_HOLD (so playback-info, asking right after the availability
+    answer that offered Play, never takes it back). A grant is dropped once the verified rate or the bitrate is gone."""
+    from app import transcode
+
+    now = time.monotonic() if now is None else now
+    verified = verified_rate(pf.key, head, now, done=done_bytes(pf, pieces), piece=pf.piece_size)
+    raw = transcode.partial_raw(pf.key)
+    rate = byte_rate(pf, raw)
+    # Only ``copy_video`` is read, and it doesn't depend on the container type (only ``direct`` does), so the empty
+    # mime is exact here. A file played direct needs no segment cut at all, so the copy answer is the strict one.
+    if not floor and (raw is None or transcode.plan(raw, "", hevc=True)["copy_video"]):
+        # Phone check: a copied picture cuts its first HLS segment only at a keyframe 2 s in or later; with a 10 s GOP
+        # 8 s of the film held no whole segment. Where that end isn't read (HEVC or BlockGroup Matroska, an unprobed
+        # file, a whole file) the full cache stays. A transcode forces its own keyframes, so any head can start it.
+        rate = None
+    need, why = verified_start_bytes(pf.size, rate, verified, floor)
+    usable = verified is not None and bool(rate) and math.isfinite(rate or 0.0)
+    with _state_lock:
+        for stale in [k for k, (at, _) in _granted.items() if at < now - VERIFIED_HOLD]:
+            del _granted[stale]
+        if not usable:
+            _granted.pop(pf.key, None)
+        granted = _granted.get(pf.key)
+    if granted is not None and granted[1] < need:
+        need, why = granted[1], "rule"
+    return need, why, verified
+
+
+def _grant(key: str, need: int, now: float | None = None) -> None:
+    now = time.monotonic() if now is None else now
+    with _state_lock:
+        held = _granted.get(key)
+        _granted[key] = (now, need if held is None else min(held[1], need))
+
+
+_rule_failed = False  # the first error inside the rule is logged with its trace; later ones only show as "error"
+
+
+def full_cache_need(pf: PartialFile, pieces: list[int], head: int) -> tuple[int, dict[str, Any]]:
+    """The full startup cache's need, and what sized it for the start report. The pre-Riptide-25 need (READY_BYTES or
+    the first copied segment) when the rule is switched off (HEAD_RULE_ENV=0) or raises; else ``_verified_need``,
+    which itself returns exactly that need unless the rule fires ("rule")."""
+    global _rule_failed
+    floor = first_segment_bytes(pf, pieces)
+    old = min(pf.size, max(READY_BYTES, floor))
+    if os.environ.get(HEAD_RULE_ENV, "1").strip() == "0":
+        return old, {"need_why": "off", "verified_bps": None}
+    try:
+        need, why, verified = _verified_need(pf, pieces, head, floor)
+    except Exception:  # any failure in the rule falls back to today's need, never fails a start
+        if not _rule_failed:
+            _rule_failed = True
+            log.exception("Riptide 25 head rule failed; full startup cache used")
+        return old, {"need_why": "error", "verified_bps": None}
+    return need, {"need_why": why, "verified_bps": None if verified is None else round(verified)}
+
+
 SAME_SPEED = -1.0  # ``start_bytes``'s ``fast_speed`` default: the fast tier judges ``speed`` itself
 
 
@@ -1098,18 +1238,22 @@ def readiness(
     index_ready = ranges is not None and all(contiguous(pf, pieces, a, b) == b - a for a, b in ranges)
     if _probed_byte_rate(pf, transcode.partial_raw(pf.key)) is None:
         container_byte_rate(pf, pieces)
+    extra: dict[str, Any] = {}
     if full_cache:
-        # Swarm speed, even on a just-adopted warm, cannot stand in for verified contiguous bytes.
-        need = min(pf.size, max(READY_BYTES, first_segment_bytes(pf, pieces)))
+        # Swarm speed, even on a just-adopted warm, cannot stand in for verified contiguous bytes: the rule reads the
+        # verified head's own growth (Riptide 25, ``verified_start_bytes``).
+        need, extra = full_cache_need(pf, pieces, head)
     else:
         need = opening_bytes(pf, pieces, speed, engine=engine, peers=peers, seeds=seeds, head_bytes=head,
                              warm_grace=warm_grace, fast_speed=fast_speed)
     probe_ready = index_ready and head >= min(pf.size, PROBE_START_BYTES) and _has_data(pf)
     ready = head >= need and index_ready and (not full_cache or probe_ready)
+    if ready and extra.get("need_why") == "rule":
+        _grant(pf.key, need)
     return {"ready": ready, "head_bytes": head,
             "head_fraction": head / pf.size if pf.size else 0.0, "index_ready": index_ready, "need_bytes": need,
             "probe_ready": probe_ready,
-            "opening": 100 if ready else opening_share(pf, pieces, head, need, ranges, settled=full_cache)}
+            "opening": 100 if ready else opening_share(pf, pieces, head, need, ranges, settled=full_cache), **extra}
 
 
 def opening_share(pf: PartialFile, pieces: list[int], head: int, need: int,
@@ -2163,7 +2307,7 @@ async def opening(state: Any, pf: PartialFile, speed: float | None = None, *, fo
         gate.focus(pf, position=0, playing=False, need=focus_need)
     gate.openings[pf.info_hash] = {"head": head, "index": found["index_ready"], "need": found["need_bytes"],
                                    "gap": None if head >= found["need_bytes"] else pf.piece(head) - pf.piece(0),
-                                   "grew": grown}
+                                   "grew": grown, "why": found.get("need_why"), "verified": found.get("verified_bps")}
     while len(gate.openings) > OPENINGS_KEPT:
         gate.openings.pop(next(iter(gate.openings)))
     return found
@@ -2181,6 +2325,9 @@ def forget(state: Any, info_hash: str) -> None:
     with _state_lock:
         for k in [k for k in list(_fast_keys) if k.startswith(prefix)]:
             _fast_keys.pop(k, None)
+        for k in [k for k in [*_heads, *_granted] if k.startswith(prefix)]:
+            _heads.pop(k, None)
+            _granted.pop(k, None)
     for k in [k for k in _speeds if k.startswith(prefix)]:
         _speeds.pop(k, None)
     gate: Gate | None = getattr(state, "_partial_gate", None)

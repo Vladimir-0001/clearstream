@@ -298,11 +298,15 @@ def opening_speeds() -> Iterator[None]:
     with partial._state_lock:
         partial._fast_keys.clear()
         partial._container_rates.clear()
+        partial._heads.clear()
+        partial._granted.clear()
     yield
     partial._speeds.clear()
     with partial._state_lock:
         partial._fast_keys.clear()
         partial._container_rates.clear()
+        partial._heads.clear()
+        partial._granted.clear()
 
 
 @pytest.fixture(autouse=True)

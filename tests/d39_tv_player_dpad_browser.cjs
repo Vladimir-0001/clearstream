@@ -1,15 +1,20 @@
 'use strict';
-// Day 39 P0 (the owner, on the Nebula): "i cannot even get to next episode or any setting ... using remote based
-// controls". The TV app (apps/tv-web/www) runs whole in headless Chrome at 1920x1080 (the projector's page size) and
-// the player's controls are walked with the arrow keys only. A fake DOM can't catch this: the bug was layout. #585
-// pushed Subtitles, Quality and Next episode to the right end of the row (.osd-gap), so the scrub bar above was nearer
-// to Start over than Subtitles was, and Right went up to it; Down came back to Start over. Nothing past the gap could
-// be reached. docs/TV-FINDING-AND-PLAYER.md "P0: the remote couldn't reach the right side".
-// Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d39_tv_player_dpad_browser.cjs. Skipped without Chrome or Chromium.
-// CS_TV_SHOTS=<dir> also saves a screenshot of the controls with each focus.
+// Day 39 P0 (on a projector): Next episode and the settings could not be reached with a remote. The TV app
+// (apps/tv-web/www) runs whole in headless Chrome at 1920x1080 (the projector's page size) and the player's controls
+// are walked with the arrow keys only. A fake DOM can't catch this: the bug was layout. #585 pushed Subtitles,
+// Quality and Next episode to the right end of the row (.osd-gap), so the scrub bar above was nearer to Start over
+// than Subtitles was, and Right went up to it; Down came back to Start over. Nothing past the gap could be reached.
+// docs/TV-FINDING-AND-PLAYER.md "P0: the remote couldn't reach the right side". Run: LANG=en_US.UTF-8 TZ=UTC node
+// --test tests/d39_tv_player_dpad_browser.cjs. Skipped without Chrome or Chromium. CS_TV_SHOTS=<dir> also saves a
+// screenshot of the controls with each focus.
 // D1  Right walks every control in order, Pause to Next episode, each one visibly focused, and stops at the end.
 // D2  Left walks back the same way; Up from any control reaches the scrub bar, Down from it returns to that control.
 // D3  Next episode opens the next episode; Subtitles opens its menu; Back closes the menu, then the player.
+// D4  Skip Intro: Up, Up reaches the pill and the focused pill stays where it showed, on screen and ringed. The
+//     shared focus rule (.f.is-focus, position: relative) once beat the pill's own position: absolute and threw the
+//     focused pill off screen, top left (docs/SKIP-INTRO.md).
+// D5  Skip Intro, one OK: controls hidden (Info), the pill is drawn selected on screen once its first second is over,
+//     and one Enter skips to the opening's end; the D-pad focus never moved (docs/SKIP-INTRO.md "Remote").
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -73,6 +78,7 @@ async function tvPlayer(scenario) {
     ] },
     '/api/playback': [], '/api/entertainment/watchlist': [], '/api/entertainment/recommendations': { rows: [] },
   };
+  if (scenario === 'intro') answers['/api/media/11/intro'] = { start: 0, end: 50 };
   for (const ep of SHOW.files) {
     const id = ep.media.id;
     answers[`/api/media/${id}/playback-info`] = exits ? { ...INFO, downloading: { playable_seconds: 30 } } : INFO;
@@ -207,6 +213,64 @@ test('D3: OK on Next episode and Subtitles works; Back closes the menu, then the
   } finally {
     await b.close();
   }
+});
+
+test('D4: the focused Skip Intro pill stays on screen, where it showed', { skip, timeout: 60000 }, async () => {
+  const b = await tvPlayer('intro');
+  try {
+    // The fixture's video never plays, so the page's own timeupdate is sent by hand (the playhead is 0, inside 0-50).
+    await b.waitFor(() => {
+      document.querySelector('.player video').dispatchEvent(new Event('timeupdate'));
+      const p = document.querySelector('.player .skip-intro');
+      return p && !p.classList.contains('hidden');
+    }, { what: 'the Skip Intro pill' });
+    await frames(b);
+    const box = () => {
+      const r = document.querySelector('.player .skip-intro').getBoundingClientRect();
+      return [r.left, r.top, r.width, r.height].map(Math.round);
+    };
+    const before = await b.evaluate(box);
+    assert.equal((await press(b, 'ArrowUp')).name, 'Playback position', 'the first Up goes to the scrub bar');
+    const f = await press(b, 'ArrowUp');
+    await shot(b, 'd4-skip-intro-focused');
+    assert.equal(f && f.name, 'Skip Intro', 'the second Up reaches the pill');
+    assert.ok(f.inView && !f.hidden && f.ring, `the focused pill shows on screen: ${JSON.stringify(f)}`);
+    assert.deepEqual(await b.evaluate(box), before, 'the focus neither moves nor stretches the pill');
+    assert.deepEqual(await b.errors(), [], 'no page errors');
+  } finally { await b.close(); }
+});
+
+test('D5: controls hidden, one OK on the selected Skip Intro pill skips', { skip, timeout: 60000 }, async () => {
+  const b = await tvPlayer('intro');
+  try {
+    // (each page function names the pill itself: it runs in the page, not here)
+    await b.waitFor(() => {
+      document.querySelector('.player video').dispatchEvent(new Event('timeupdate'));
+      return !document.querySelector('.player .skip-intro').classList.contains('hidden');
+    }, { what: 'the Skip Intro pill' });
+    const info = async () => { // the remote's Info key (457) puts the controls away
+      for (const type of ['rawKeyDown', 'keyUp']) await b.send('Input.dispatchKeyEvent', { type, windowsVirtualKeyCode: 457, nativeVirtualKeyCode: 457 });
+      await frames(b);
+    };
+    if (await b.evaluate(() => document.querySelector('.player').classList.contains('osd-on'))) await info();
+    assert.equal(await b.evaluate(() => document.querySelector('.player').classList.contains('osd-on')), false, 'controls hidden');
+    await b.waitFor(() => document.querySelector('.player .skip-intro').classList.contains('armed'), { what: 'the pill drawn selected after its first second' });
+    await frames(b);
+    const look = await b.evaluate(() => {
+      const el = document.querySelector('.player .skip-intro'), r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+      return { inView: r.width > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+        bg: cs.backgroundColor, ring: cs.boxShadow !== 'none', focused: el.classList.contains('is-focus') };
+    });
+    await shot(b, 'd5-skip-intro-selected');
+    assert.ok(look.inView && look.ring && look.bg !== 'rgba(22, 22, 29, 0.86)', `drawn selected, on screen: ${JSON.stringify(look)}`);
+    assert.equal(look.focused, false, 'selected, not the D-pad focus');
+    await b.key('Enter');
+    await frames(b);
+    assert.equal(await b.evaluate(() => document.querySelector('.player .skip-intro').classList.contains('hidden')), true, 'one OK: the pill goes');
+    const at = await b.evaluate(() => window.__tvHarness.player.now().now());
+    assert.ok(Math.abs(at - 50) < 1, `one OK lands at the opening's end (50): ${at}`);
+    assert.deepEqual(await b.errors(), [], 'no page errors');
+  } finally { await b.close(); }
 });
 
 test('TV retries a pending event playlist with no page errors', { skip, timeout: 60000 }, async () => {

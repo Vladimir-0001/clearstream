@@ -1,10 +1,10 @@
-// Day 5, iphone-seek team (docs/IOS-PLAYBACK.md "Day 5: iPhone seek loop"). The owner's iPhone app never played
-// "Quiet Lodger" (2026-11-21 23:57): after both Apple engines refused the copy, the page forced a re-encode in Apple's own
-// player at the resume point (5:47), and the stall watchdog's seek rule (seeking for 10 s: recover) started a new
-// session every 11–20 s for ever. Over the owner's link the resume spot was buffered only ~8–10 s after the metadata,
-// with Safari asking for the start's fragment and then the two before it. The real openPlayer in the shared harness
-// (tests/player_harness.js), the stall watchdog on. Headless Chrome has no Apple player: `safari()` below plays its part.
-// Run: node --test tests/d5_iphone.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
+// Day 5, iphone-seek team (docs/IOS-PLAYBACK.md "Day 5: iPhone seek loop"). The iPhone app never played one film
+// (2026-11-21): after both Apple engines refused the copy, the page forced a re-encode in Apple's own player at the
+// resume point (5:47), and the stall watchdog's seek rule (seeking for 10 s: recover) started a new session every
+// 11–20 s for ever. Over the owner's link the resume spot was buffered only ~8–10 s after the metadata, with Safari
+// asking for the start's fragment and then the two before it. The real openPlayer in the shared harness
+// (tests/player_harness.js), the stall watchdog on. Headless Chrome has no Apple player: `safari()` below plays its
+// part. Run: node --test tests/d5_iphone.cjs (LANG=en_US.UTF-8 TZ=UTC, as CI).
 // I1  the replay: Apple's player, a forced re-encode resumed at 5:47, the seek landing 9–25 s after the metadata
 //     while fragments arrive: one session, it plays; and a seek that never lands ends on a true card
 // I2  any other seek: 10 s, longer while data still arrives (hls.js's fragment in flight, the element's progress, the

@@ -168,10 +168,11 @@ def test_d30_a_slow_search_for_the_nearest_name_gives_up_at_near_seconds(authed,
     catalog = authed.app.state.cs.entertainment
     original = catalog.browse
 
-    async def browse(kind, query, genre, skip, sort="default", disambiguate=False, respell=True, account=None):
+    async def browse(kind, query, genre, skip, sort="default", disambiguate=False, respell=True, account=None,
+                     preferred=None):
         if query == "Obscurity Diaries":
             await asyncio.Event().wait()  # never answers
-        return await original(kind, query, genre, skip, sort, disambiguate, respell, account)
+        return await original(kind, query, genre, skip, sort, disambiguate, respell, account, preferred)
 
     monkeypatch.setattr(catalog, "browse", browse)
     monkeypatch.setattr(routes, "NEAR_SECONDS", 1.0)
@@ -196,7 +197,7 @@ def test_d30_the_word_respell_skips_a_name_the_other_kind_has(authed, upstream, 
     catalog = authed.app.state.cs.entertainment
     asked: list[tuple[str, str]] = []
 
-    async def respell(kind, query, titles, account=None):
+    async def respell(kind, query, titles, account=None, preferred=None):
         asked.append((kind, query))
 
     monkeypatch.setattr(catalog, "_respell", respell)
@@ -227,7 +228,7 @@ def test_d30_guard_both_kinds_empty_the_word_respell_is_asked(authed, upstream, 
     catalog = authed.app.state.cs.entertainment
     asked: list[tuple[str, str]] = []
 
-    async def respell(kind, query, titles, account=None):
+    async def respell(kind, query, titles, account=None, preferred=None):
         asked.append((kind, query))
 
     monkeypatch.setattr(catalog, "_respell", respell)
@@ -256,3 +257,89 @@ def test_a_typed_year_counts_as_named_like_as_match_reads_it() -> None:
     assert named_like({"bluey"}, "Bluey")
     assert not named_like({"bluey"}, "blue 2018")
     assert not named_like({"2018"}, "bluey 2018")
+
+
+def _slip_routes(upstream, typed, twin=()):
+    for spelling, items in (("cast away", [{"id": "tt0162222", "name": "Cast Away"}]),
+                            ("cast awy", typed), ("cast any", [{"id": "tt0162223", "name": "Cast Any"}])):
+        for kind in ("movie", "series"):
+            metas = items if kind == "movie" else twin if spelling == "cast awy" else []
+            upstream.routes[f"v3-cinemeta.strem.io/catalog/{kind}/top/search={spelling}.json"] = (
+                lambda r, rows=metas: httpx.Response(200, json={"metas": rows}))
+
+
+def test_d47_the_whole_title_beats_a_popular_word_on_enter(authed, upstream):
+    _slip_routes(upstream, [{"id": "tt0162224", "name": "Any Day Now"}])
+    assert _search(authed, "cast away")["items"][0]["title"] == "Cast Away"
+    page = _search(authed, "cast awy")
+    assert page["corrected"] == "cast away"
+    assert page["items"][0]["title"] == "Cast Away"
+
+
+def test_d47_an_empty_suggestion_can_recall_only_this_members_title(authed, upstream):
+    create(authed)
+    a = member(authed)
+    _slip_routes(upstream, [])
+    assert _search(a, "cast away")["items"]
+    page = _search(a, "cast awy", suggest="1")
+    assert [t["title"] for t in page["items"]] == ["Cast Away"]
+    assert page["items"][0]["match"] is None and page["corrected"] is None
+    assert page["total"] == 1
+    assert _search(authed, "cast awy", suggest="1")["items"] == []
+    assert _search(authed, "cast awy")["corrected"] != "cast away"
+
+
+@pytest.mark.parametrize("kind", ["movie", "series"])
+def test_d47_a_real_title_in_either_group_still_blocks_respelling(authed, upstream, kind):
+    exact = [{"id": "tt0162225", "name": "Cast Awy"}]
+    _slip_routes(upstream, exact if kind == "movie" else NOISE, exact if kind == "series" else [])
+    assert _search(authed, "cast away")["items"]
+    assert not _search(authed, "cast awy")["corrected"]
+
+
+def test_d47_recall_requires_one_visible_spelling_and_a_missing_internal_letter():
+    own = titleindex.Own()
+    own.learn([_title("tt0162222", "Cast Away"), _title("tt0162223", "Cast Away", "2010")])
+    assert own.dropped_letter("cast awy", "movie").title == "Cast Away"
+    assert own.dropped_letter("cast awy", "series") is None
+    for query in ("cast awa", "cast wy", "lost awy", "cast away", "awy", "cast awx"):
+        assert own.dropped_letter(query, "movie") is None
+    own.learn([_title("tt0162224", "Cast Awry")])
+    assert own.dropped_letter("cast awy", "movie") is None
+    assert own.dropped_letter("cast awy", "movie", lambda key: key == "tt0162222").title == "Cast Away"
+    assert own.dropped_letter("cast awy", "movie", lambda key: False) is None
+
+
+def test_d47_the_suggestion_precedes_noise_without_replacing_a_real_match(authed, upstream):
+    _slip_routes(upstream, NOISE)
+    assert _search(authed, "cast away")["items"]
+    page = _search(authed, "cast awy", suggest="1")
+    assert [item["title"] for item in page["items"]] == ["Cast Away", *(m["name"] for m in NOISE)]
+    assert page["corrected"] is None
+    assert not _search(authed, "cast awy", suggest="1", skip="24")["items"]
+
+
+def test_d47_an_above_level_result_cannot_supply_a_spelling(authed, upstream):
+    from tests.test_ratings_find_owned import _kid
+    from tests.test_ratings_routes import _rate
+
+    _slip_routes(upstream, NOISE)
+    kid = _kid(authed)
+    _rate(authed.app.state.cs, "tt0162222", "R")
+    assert not _search(kid, "cast away")["items"]
+    assert not _search(kid, "cast awy", suggest="1")["items"]
+    assert not _search(kid, "cast awy").get("corrected")
+
+
+def test_d47_an_obsolete_spelling_cannot_label_unrelated_results(authed, upstream):
+    _slip_routes(upstream, [])
+    authed.get("/api/entertainment/suggest", params={"q": "cast"})
+    state = authed.app.state.cs
+    create(authed, "reader")
+    reader = member(authed, "reader")
+    titleindex.of(state).own("reader").learn([_title("tt0162222", "Cast Away")])
+    for name in ("cast away", "Cast Away"):
+        upstream.routes[f"v3-cinemeta.strem.io/catalog/movie/top/search={name}.json"] = (
+            lambda r: httpx.Response(200, json={"metas": NOISE}))
+    page = _search(reader, "cast awy")
+    assert not page["items"] and not page["corrected"]

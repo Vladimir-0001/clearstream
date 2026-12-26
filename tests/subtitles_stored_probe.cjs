@@ -185,8 +185,8 @@ test('a file still downloading keeps the list for after the first frame, even wi
   assert.ok(!t.asked.includes(LIST), 'not before the first frame');
 });
 
-// Day 30 (owner: "opensub isn't syncing properly"; docs/PLAY-NOW.md "Day 30: found subtitles in time"): the menu's
-// Earlier and Later move the lines half a second at a time, and the nudge is kept with this file's pick on the server.
+// Day 30 (docs/PLAY-NOW.md "Day 30: found subtitles in time"): the menu's Earlier and Later move the lines half a
+// second at a time, and the nudge is kept with this file's pick on the server.
 test('Earlier and Later move the lines half a second at a time and keep the nudge with the pick', async () => {
   const t = setup({ subtitles: english, vtts: ['WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nA line\n'],
     plan: { subtitle_streams: [{ index: 2, codec_type: 'subtitle', codec_name: 'subrip' }] } });
@@ -263,9 +263,9 @@ test('the nudge stays with its track, is saved with the pick and stops at 30 s',
   assert.equal(saved.shift, undefined, 'another track starts on its own time (no nudge kept)');
 });
 
-// Day 38 (owner P0: "put back get subtitles", "that shows nothing"): a file with no text tracks, only pictures,
-// rendered from the list the server gives every account (tests/test_d38_get_subtitles.py checks the list itself
-// for an administrator and a member): the press is an enabled entry, not a greyed line.
+// Day 38: a file with no text tracks, only pictures, rendered from the list the server gives every account
+// (tests/test_d38_get_subtitles.py checks the list itself for an administrator and a member): the press is an enabled
+// entry, not a greyed line.
 const pictureOnly = { id: 'i2', language: 'en', forced: false, default: false, label: 'English – shown as pictures',
   unavailable: 'Picture subtitles can’t be shown' };
 

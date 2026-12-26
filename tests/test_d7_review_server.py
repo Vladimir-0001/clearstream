@@ -132,10 +132,10 @@ def test_setup_whose_password_write_finds_the_database_locked_can_be_done_again(
     client, token = _first_run(make_client, settings)
     db = client.app.state.cs.db  # type: ignore[attr-defined]
 
-    def locked(key: str, value: str) -> None:
+    def locked(key: str, value: str) -> bool:
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(db, "set_setting", locked)
+    monkeypatch.setattr(db, "add_setting", locked)
     resp = client.post("/api/auth/setup", json={"bootstrap_token": token, "password": "new-admin-password!"})
     assert resp.status_code == 503, resp.text
     assert resp.json()["detail"] == DISK_WORDS and resp.headers["Retry-After"] == "5"

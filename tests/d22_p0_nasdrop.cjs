@@ -1,8 +1,7 @@
 'use strict';
-// Day 22 P0, play through a NAS drop (docs/STREAMING.md "Day 22: P0 — play through a NAS drop"). The owner: "I think
-// the player pauses when the NAS disconnects but the player basically has the rest in cache." The real openPlayer in
-// the shared harness on the virtual clock, in a world where the NAS answers nothing (no session, no playback-info, no
-// fetch) while two minutes of film are buffered.
+// Day 22 P0, play through a NAS drop (docs/STREAMING.md "Day 22: P0 — play through a NAS drop"). The real openPlayer
+// in the shared harness on the virtual clock, in a world where the NAS answers nothing (no session, no playback-info,
+// no fetch) while two minutes of film are buffered.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d22_p0_nasdrop.cjs
 // N1  Apple's own player (the iPhone app): its network error with 2 min buffered plays on, no spinner, no words, no new
 //     session until the buffer runs out (before: "Reconnecting…" and a new session 1 s after the error, buffer gone)

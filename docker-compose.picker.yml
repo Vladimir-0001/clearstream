@@ -1,0 +1,48 @@
+# Choose the drive for films on the set-up page. install.sh switches this on, when no drive was chosen in the terminal, by
+# writing this line in .env:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.picker.yml
+#
+# It also installs the small system service the app asks (static-drives.socket; docs/SECURITY.md "The drive helper"). The
+# service removes itself once a drive is connected, or after 24 hours; "sh install.sh --offer-drives" brings it back. Its
+# folder has to stay, or the containers don't start. Until a drive is chosen, films are kept on this computer's own disk, as without this
+# file. After that the containers see the same two folders as with docker-compose.drive.yml:
+#   /srv/static-drives/<drive>  the whole drive, read-only: films already on it show in the library
+#   /srv/static-saves/Static    only its Static folder, where qBittorrent saves
+#
+# With COMPOSE_FILE set, Docker no longer reads docker-compose.override.yml by itself: add ":docker-compose.override.yml"
+# to that line if you have one.
+
+services:
+  app:
+    environment:
+      CLEARSTREAM_DRIVES_DIR: /media-drives
+      CLEARSTREAM_DRIVE_HELPER: /drive-helper/drives.sock
+    volumes:
+      - &drives
+        type: bind
+        source: /srv/static-drives
+        target: /media-drives
+        read_only: true
+        bind:
+          create_host_path: false
+          propagation: rslave  # a drive connected later shows up without a restart
+      - type: bind
+        source: /srv/static-helper  # the folder, not the socket: the socket is made again at every start
+        target: /drive-helper
+        read_only: true
+        bind:
+          create_host_path: false
+
+  qbittorrent:
+    volumes:
+      - type: bind
+        source: /srv/static-saves
+        target: /saves
+        bind:
+          create_host_path: false
+          propagation: rslave
+
+  jellyfin:
+    volumes:
+      - *drives

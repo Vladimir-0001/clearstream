@@ -105,8 +105,8 @@ def test_ordinary_links_start_no_background_selection(show, fake_qbit) -> None: 
 
 
 def test_a_follow_join_selects_its_episode_without_taking_the_viewers_stream(show, fake_qbit, media_root) -> None:  # noqa: F811
-    """Rowan pressed Get & play on episode 3 of a pack. His Follow then wants episode 4 out of the same pack:
-    the join is recorded, the episode-4 file is wanted too, and rowan's Play still streams episode 3."""
+    """Member B pressed Get & play on episode 3 of a pack. His Follow then wants episode 4 out of the same pack: the
+    join is recorded, the episode-4 file is wanted too, and member B's Play still streams episode 3."""
     client = show.client
     create(client)
     rowan = member(client)
@@ -132,7 +132,7 @@ def test_a_follow_join_selects_its_episode_without_taking_the_viewers_stream(sho
     row = rowan.get(AVAILABILITY, params={"hashes": digest}).json()["downloads"][0]
     # A member's stream is named by the catalog, not the release path (round-5 security review).
     assert row["episodes"] == [3] and row["stream"]["media"]["rel_path"] == "Crown of Embers · S2 · E3"
-    # The join never made rowan the owner twice over, nor Follow the owner.
+    # The join never made member B the owner twice over, nor Follow the owner.
     assert torrent_routes.latest_adds(client.app.state.cs, digest)[digest]["username"] == "rowan"
 
 
@@ -223,7 +223,7 @@ THEIRS = "d" * 40
 
 @pytest.fixture
 def paused_family(authed, fake_qbit, upstream):
-    """The administrator's paused download of a film, and a member, rowan."""
+    """The administrator's paused download of a film, and a member."""
     from tests.test_releases import _meta
     from tests.test_watch_member_view import FILM, RELEASE, _put
 

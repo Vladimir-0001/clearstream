@@ -3,11 +3,12 @@
 // install's administrator (the session's `firstrun`) gets the guide from its own file, steps through it (the language,
 // the library folders as the scan saw them, read only; the readings, a health check on the last page) and ends on
 // Search; anyone else, and an
-// install that had its administrator, never downloads it. At a laptop's and a phone's size.
+// install that had its administrator, never downloads it. With the free films on it ends at them, on Home
+// (docs/NEWCOMER-TEST.md, finding 8). At a laptop's and a phone's size.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d31_firstrun.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { launch, chrome } = require('./sheet_browser.js');
+const { launch, chrome, reply } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const ADMIN = { authenticated: true, setup_required: false, username: 'sbx-admin', csrf_token: 'x', admin: true, language: 'en',
@@ -73,6 +74,86 @@ for (const [size, viewport, mobile] of [['a laptop', { width: 1280, height: 800 
     }
   });
 }
+
+test('with the free films on, the last page leads to them on Home', { skip }, async () => {
+  const b = await launch({ answers: { ...answers(ADMIN), '/api/firstrun': { ...VIEW(), free: true } }, viewport: { width: 390, height: 844 }, mobile: true });
+  try {
+    await b.open('#/search');
+    await b.waitFor(page, { what: 'the guide' });
+    for (let i = 0; i < 6; i++) await press(b, 'Next');
+    await b.waitFor((f) => (0, eval)(f)()?.step === 'Step 7 of 7', { what: 'the last page' }, `(${page})`);
+    await press(b, 'Watch a free film');
+    await b.waitFor(() => !document.querySelector('dialog.firstrun-modal') && ['#/', '#/home'].includes(location.hash), { what: 'Home, the guide closed' });
+    assert.ok(b.requests.some((r) => r.method === 'POST' && r.path === '/api/firstrun/done'), 'done: not again by itself');
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+// Day 44: another drive for the films, before the first download (app/routers/drives.py, tests/test_d44_drives.py).
+for (const [size, viewport, mobile] of [['a laptop', { width: 1280, height: 800 }, false], ['a phone', { width: 390, height: 844 }, true]]) {
+  test(`on ${size}: the library page connects another drive and waits for Static to start again`, { skip }, async () => {
+    const asked = [];
+    let full = true, starting = 0, moved = false;
+    const LIST = { offered: true, connected: null, because: null, drives: [{ name: 'Films', id: '1A2B-3C4D', words: '1.5 TB free of 2.0 TB (ext4)' },
+      { name: '<b>Old</b>', id: '7-7', words: '500 GB in all (exfat)' }], others: [{ name: 'Safe', words: '1.0 TB: it is locked with encryption.' }] };
+    const b = await launch({ viewport, mobile, answers: { ...answers(ADMIN),
+      '/api/firstrun': () => (starting-- > 0 ? reply(502, { detail: 'starting' }) : { ...VIEW(), drives: !moved, ...(moved ? { libraries: [{ name: 'Films', state: 'ready', words: 'Ready: 3 files in your library.' }] } : {}) }),
+      '/api/admin/drives': (req) => {
+        if (req.method === 'GET') return LIST;
+        asked.push(req.body);
+        if (full) { full = false; return reply(409, { detail: 'Another drive called Films is plugged in too. Unplug one of them.' }); }
+        moved = true; starting = 1;
+        return { name: 'Films' };
+      } } });
+    const words = () => document.querySelector('dialog.firstrun-modal[open]').innerText;
+    try {
+      await b.open('#/home');
+      await b.waitFor(page, { what: 'the guide' });
+      assert.ok(!b.requests.some((r) => r.path === '/api/admin/drives'), 'no drive is woken before its page');
+      await press(b, 'Next');
+      await b.waitFor(() => document.querySelector('button[aria-label="Use the drive Films"]:not(:disabled)'), { what: 'the drives' });
+      assert.match(await b.evaluate(words), /own disk[\s\S]*Films\n+1\.5 TB free[\s\S]*<b>Old<\/b>[\s\S]*Safe\n+1\.0 TB: it is locked/);
+      assert.equal(await b.evaluate(() => [...document.querySelectorAll('dialog.firstrun-modal button')].filter((x) => x.textContent === 'Use this drive').length), 2, 'none for the locked one');
+      assert.ok(await b.evaluate(() => { const d = document.querySelector('dialog.firstrun-modal'); return d.scrollWidth <= d.clientWidth && document.documentElement.scrollWidth <= innerWidth; }), 'fits');
+      const use = () => b.evaluate(() => document.querySelector('button[aria-label="Use the drive Films"]').click());
+      await use();
+      await b.waitFor(() => /Unplug one of them/.test(document.querySelector('dialog.firstrun-modal[open] [role=status]').textContent)
+        && document.querySelector('button[aria-label="Use the drive Films"]:not(:disabled)'), { what: "the helper's words, and the button again" });
+      await use();
+      await b.waitFor(() => /3 files in your library/.test(document.querySelector('dialog.firstrun-modal[open]').innerText), { what: 'the page after the start' });
+      assert.doesNotMatch(await b.evaluate(words), /Use this drive|own disk/);
+      assert.equal((await b.evaluate(page)).step, 'Step 2 of 7', 'still on its page');
+      assert.match(await b.evaluate(() => document.body.innerText + [...document.querySelectorAll('.toast')].map((t) => t.textContent)), /New films go to the drive Films\./);
+      assert.deepEqual(asked, [{ id: '1A2B-3C4D' }, { id: '1A2B-3C4D' }]);
+    } finally {
+      await b.close();
+    }
+  });
+}
+
+test('no drive, a reason, a helper that has ended or is silent: said in words, and Look again asks again', { skip }, async () => {
+  const says = [{ offered: true, connected: null, because: null, drives: [], others: [] },
+    { offered: true, connected: null, because: 'this system starts without systemd', drives: [], others: [] },
+    { offered: true, connected: null, because: null, drives: [], others: [], ended: 'The list of drives has turned itself off: run sh install.sh --offer-drives' },
+    reply(409, { detail: "The computer's drive service doesn't answer." }), { offered: true, connected: 'Films', because: null, drives: [], others: [] }];
+  const b = await launch({ answers: { ...answers(ADMIN), '/api/firstrun': { ...VIEW(), drives: true }, '/api/admin/drives': () => says.shift() } });
+  const said = (re) => b.waitFor((r) => new RegExp(r).test(document.querySelector('dialog.firstrun-modal[open]')?.innerText)
+    && [...document.querySelectorAll('dialog.firstrun-modal button')].some((x) => x.textContent === 'Look again' && !x.disabled), { what: re }, re);
+  try {
+    await b.open('#/home');
+    await b.waitFor(page, { what: 'the guide' });
+    await press(b, 'Next');
+    for (const re of ['Plug one in, then press Look again', 'here: this system starts without systemd\\.', 'has turned itself off: run sh install.sh --offer-drives', "service doesn't answer", 'Connected, but Static']) {
+      await said(re);
+      if (says.length) await press(b, 'Look again');
+    }
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
 
 test('Skip setup ends it; closing it (Esc) leaves it for the next start', { skip }, async () => {
   const b = await launch({ answers: answers(ADMIN) });

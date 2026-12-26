@@ -44,6 +44,7 @@ RUN groupadd --system --gid 10001 clearstream \
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /srv
 COPY app ./app
+COPY scripts/intro_worker.py scripts/intro_match.py scripts/intro_chapters.py ./scripts/
 # Jail shims, plus bytecode for the few stdlib modules the jail imports (the slim image ships none, and compiling
 # them on every launch would add ~12 ms to each ffmpeg start).
 RUN mkdir -p /usr/local/lib/clearstream/ffjail \

@@ -245,7 +245,7 @@ async def test_the_account_holding_most_gives_up_a_run_first(anyio_backend, tmp_
     try:
         for s in (phone, tv, tablet):
             await vod._start_run(s, 0)
-        _used(tv, phone, tablet)  # mallory's two screens ask more often: ellis's run is the least recently used
+        _used(tv, phone, tablet)  # mallory's two screens ask more often: member M's run is the least recently used
         await vod._start_run(dad, 0)
         assert _live(phone, tv, tablet, dad) == [tv.id, tablet.id, dad.id], \
             "mallory holds two: her least recently used run goes (17f19d3: ellis's, the least recently used of all)"
@@ -404,7 +404,7 @@ async def test_a_progressive_gpu_conversion_counts_in_its_account_s_share(anyio_
         assert seat.encoder == encoder
         assert transcode._encodes_by_account() == {"mallory": 2 + counted, "dad": 2}, "17f19d3: 2 and 2"
         victim = transcode._room_victim(encode=True, account="ellis", signin="tv") if counted else None
-        if counted:  # mallory is over her share: ellis's TV takes one of her re-encodes (17f19d3: 503)
+        if counted:  # mallory is over her share: member M's TV takes one of her re-encodes (17f19d3: 503)
             assert victim is not None and victim[0].id in {"mallory-tv", "mallory-laptop"} and victim[1]
         else:
             with pytest.raises(transcode.TranscodeBusy):

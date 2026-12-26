@@ -35,7 +35,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from app import jobs, legalhold
 from app.security import display_client
@@ -66,6 +66,7 @@ WATCHING_SECONDS = 60.0  # the player saves progress every 15 s
 SETTLE_SECONDS = 300.0  # a file written this recently may still be changing
 RETRY_DOWNLOADING = 300.0
 RETRY_FAILED = 6 * 3600.0
+RECHECK_AGAIN = 180.0  # day 41 (subtitle_recheck): the next sweep while version-3 checks are left
 # Not downloaded yet (day 31, the merge desk's caretaker fix): qBittorrent creates every file of a download at its full
 # size and writes pieces as they come, so a file of a season pack nobody asked for (Get & play fetches one episode), or
 # of a download that stopped, is sparse: gigabytes long with little or nothing on disk. Production had 18 (Kinfall:
@@ -177,6 +178,19 @@ def _last_packet(path: Path, index: int, origin: float, before: float, points: l
         lo, hi = (mid, hi) if present(mid) else (lo, mid)
     ends = _packets(path, origin + lo, hi - lo + window)
     return max(lo, ends.get(index, origin + lo) - origin)
+
+
+# Day 45 (docs/PICTURE.md "Dolby Vision without HDR10"): a picture that is Dolby Vision only (profile 5, no HDR10
+# base layer) shows green and purple on every screen we serve, so it counts as no picture: Play refuses it and the
+# caretaker replaces it (caretaker.LOST). VERSION stays: files checked before are judged again by "Check again" (or
+# when they change); Play itself refuses them anyway (transcode.wrong_colours).
+WRONG_COLOURS_WORDS = "The colours would look wrong: Dolby Vision only, with no HDR10 picture to show"
+
+
+def _wrong_colours(stream: dict[str, Any]) -> bool:
+    from app import transcode
+
+    return transcode.raw_wrong_colours({"streams": [stream]})
 
 
 def _issue(code: str, severity: str, message: str, at: float | None = None) -> dict[str, Any]:
@@ -330,6 +344,8 @@ def _check(path: Path, kind: str | None, media_root: Path | None) -> dict[str, A
     issues: list[dict[str, Any]] = []
     if kind == "video" and not videos:
         issues.append(_issue("no_video", "bad", "There is no picture in this video file"))
+    elif kind == "video" and _wrong_colours(videos[0]):
+        issues.append(_issue("wrong_colours", "bad", WRONG_COLOURS_WORDS))
     if not audios and (kind == "audio" or not videos):
         issues.append(_issue("no_audio", "bad", "There is no sound in this file"))
     elif not audios:
@@ -683,11 +699,11 @@ def with_played(result: dict[str, Any], spots: list[tuple[int, bool]] | list[int
 
 
 # ----- copies that can't start (docs/PLAY-NOW.md "Day 31: a copy that can't play")
-# Owner P0, day 31: "i pressed play therefore we get and play". Play on a copy the server already knows can't start
-# goes straight to Get & play for that episode or film: no player opens on it, nothing waits for its failure.
+# P0, day 31. Play on a copy the server already knows can't start goes straight to Get & play for that episode or
+# film: no player opens on it, nothing waits for its failure.
 
 START_SECONDS = 30  # damage this close to the start: the copy can't start (a spot within PLAYED_MERGE_SECONDS of 0)
-WONT_START = ("empty", "unreadable", "no_video", "not_downloaded")  # the check's issues that leave nothing to play
+WONT_START = ("empty", "unreadable", "no_video", "not_downloaded", "wrong_colours")  # nothing to play (right)
 
 
 # Day 42 follow-up (docs/STREAMING.md "Day 42: Play from the Library card"): the narrower rule playback-info refuses by.
@@ -695,7 +711,7 @@ WONT_START = ("empty", "unreadable", "no_video", "not_downloaded")  # the check'
 # stopping within SCAN_START_SECONDS (beta's never-fetched episode: truncated at 0.6 s). Never a player's report (one
 # account's unconfirmed "couldn't start" is kept 90 days) and never a generic bad spot further in (wont_start's 30 s).
 SCAN_START_SECONDS = 2.0
-SCAN_CANT_START = ("empty", "unreadable", "no_video")
+SCAN_CANT_START = ("empty", "unreadable", "no_video", "wrong_colours")  # day 45: never shown with wrong colours
 # playback-info's row lookup joins this (no extra connection): the current scan's verdict, only when it is bad
 SCAN_JOIN = (f"LEFT JOIN media_health h ON h.media_id = m.id AND {_CURRENT} AND h.status IN ('unreadable', 'bad')")
 
@@ -1060,13 +1076,13 @@ def player_reports(db: Any, limit: int = REPORTS_SHOWN, per_account: int = 5) ->
 # ----- Day 14 (docs/STREAMING.md "Day 14: server", item 4): the players' start timings, per device
 #
 # Day 13 gave the web player's "start" report its timings as fields (routers/media.py PlaybackDiagnostic: ask ->
-# answer, answer -> first fragment, first -> second, ask -> first frame), to the log only, so reading the owner's
-# iPhone start meant reading logs. Each report with a timing is now kept for START_DAYS, and the administrator's health
-# page gets per account and device (the sign-in's name, "Safari on iPhone", as ``player_reports``) the median of each
-# over those days, with how many starts it is of. A row is a convenience, as a count is: its write waits
-# REPORT_WRITE_WAIT_MS for the lock and is dropped in a disk stall (the log line has it all the same). Each write
-# removes rows past START_DAYS and an account's rows past START_ROWS_PER_ACCOUNT (a member's made-up browsers can't grow
-# it: PT-27). Day 14 follow-up: the table (``player_starts``) is in app/db.py's schema with the others, so
+# answer, answer -> first fragment, first -> second, ask -> first frame), to the log only, so reading an iPhone start
+# meant reading logs. Each report with a timing is now kept for START_DAYS, and the administrator's health page gets
+# per account and device (the sign-in's name, "Safari on iPhone", as ``player_reports``) the median of each over those
+# days, with how many starts it is of. A row is a convenience, as a count is: its write waits REPORT_WRITE_WAIT_MS for
+# the lock and is dropped in a disk stall (the log line has it all the same). Each write removes rows past START_DAYS
+# and an account's rows past START_ROWS_PER_ACCOUNT (a member's made-up browsers can't grow it: PT-27). Day 14
+# follow-up: the table (``player_starts``) is in app/db.py's schema with the others, so
 # ``security.delete_user`` and the sandbox scrub clear its account and device names; it was made here on first use.
 # Day 24 (docs/STREAMING.md "Day 24: adaptive quality, first step"): and the link the start measured, in kbit/s
 # (``start_kbps``), with its median; each row also names its film (``media_id``), for the administrator's own reading.
@@ -1135,14 +1151,28 @@ def start_medians(db: Any, limit: int = REPORTS_SHOWN, per_account: int = 5,
 
 
 
+class EpisodeCaptions(NamedTuple):
+    """Optional background work wired at startup, as for the idle recheck pass."""
+    offer: Callable[..., None]
+    foreground: Callable[[], None]
+    status: Callable[..., Awaitable[dict[int, Any]]]
+    availability: Callable[[str, dict[int, dict[str, Any]], str, set[str]], Awaitable[dict[int, Any]]]
+    find_ahead: Callable[[int, str, int, str], Awaitable[list[str]]]
+
+
 class HealthMonitor:
     def __init__(self, state: Any) -> None:
         self.state = state
         self._lock = asyncio.Lock()  # one check at a time, background or requested
+        self.fit_lock = asyncio.Lock()  # one background soundtrack read, including a warm next episode
         self._poke = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._retry: dict[int, float] = {}  # media id -> monotonic time before which it is skipped
         self.recheck_pass: Callable[[], Awaitable[int]] | None = None
+        self.recheck_again = False  # day 41: a recheck batch was cut short; sweep again in RECHECK_AGAIN
+        self.captions: EpisodeCaptions | None = None
+        self.intros: Any = None
+        self.warm_fit: Callable[[int, Path, tuple[int, int, int], Callable[[], bool]], bool | None] | None = None
         self._fit_retry: dict[Path, tuple[float, tuple[int, int, int] | None]] = {}
         self.current: int | None = None
         self.cleared: int | None = None  # results of unfinished files removed at this start (None: not run yet)
@@ -1237,8 +1267,12 @@ class HealthMonitor:
                 log.debug("health check waiting", extra={"reason": reason})
                 await asyncio.sleep(BUSY_WAIT)
             try:
-                await self.check_media(media_id)
+                result = await self.check_media(media_id)
                 checked += 1
+                # Only fresh completed downloads. Never turn the health backlog into an opening sweep.
+                if (self.intros and row["root_index"] == 0 and row["kind"] == "video"
+                        and 0 <= time.time() - row["mtime"] < 86400 and result["status"] == "ok"):
+                    self.intros.offer(media_id)
             except (LookupError, CheckFailed) as exc:
                 log.info("health check skipped", extra={"media_id": media_id, "reason": str(exc)})
                 self._retry[media_id] = time.monotonic() + RETRY_FAILED
@@ -1270,8 +1304,9 @@ class HealthMonitor:
                 self._retry[int(row["id"])] = now + RETRY_FAILED
             await asyncio.sleep(PAUSE_SECONDS)
         await self.find_pass()
-        if not await self.fit_pass() and self.recheck_pass is not None:
-            await self.recheck_pass()
+        async with self.fit_lock:
+            if not await self.fit_pass() and self.recheck_pass is not None:
+                await self.recheck_pass()
         return done
 
     async def fit_pass(self) -> int:
@@ -1387,7 +1422,8 @@ class HealthMonitor:
             except Exception:  # keep the background loop alive
                 log.exception("library health pass failed")
             now = time.monotonic()
-            wait = min([SWEEP_INTERVAL, *(until - now for until in self._retry.values())])
+            wait = min([SWEEP_INTERVAL, *(until - now for until in self._retry.values()),
+                        *([RECHECK_AGAIN] if self.recheck_again else [])])
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._poke.wait(), max(30.0, wait))
             await asyncio.sleep(PAUSE_SECONDS)
@@ -1409,7 +1445,9 @@ def member_languages(state: Any) -> set[str]:
     return language.members(state.db, [state.settings.admin_username, *names], state.settings.household_language)
 
 
-async def find_for(state: Any, media_id: int, provider: Any | None = None, reserve: int = 0) -> list[str]:
+async def find_for(state: Any, media_id: int, provider: Any | None = None, reserve: int = 0, *,
+                   only: str | None = None, episode: tuple[int, int] | None = None,
+                   authorized: Callable[[], bool] | None = None) -> list[str]:
     """Day 28: fetch the subtitles this file lacks in the members' languages (app/subfinder.py), store them beside it
     (the app's own folder), and drop its cached track list so the players see them. Returns the languages kept.
     ``reserve``: today's downloads it leaves alone (the sweep's ``subfinder.PRESS_RESERVE``; a press uses them all)."""
@@ -1421,26 +1459,34 @@ async def find_for(state: Any, media_id: int, provider: Any | None = None, reser
     provider = provider or subfinder.provider_from(state.settings, connectors.peek(state))
     if provider is None:
         raise subfinder.NotConfigured("Finding subtitles isn’t set up yet")
-    facts = await asyncio.to_thread(add_subtitles, state.db, row, path, _root_of(state, row))
-    wanted = sorted(member_languages(state) - set(facts["languages"]))
+    if authorized and not await jobs.run(authorized):
+        return []
+    # An ahead job never occupies the request or foreground probe pools.
+    run = jobs.run if authorized else asyncio.to_thread
+    facts = await run(add_subtitles, state.db, row, path, _root_of(state, row))
+    wanted = sorted(({only} if only else member_languages(state)) - set(facts["languages"]))
     if not wanted:
         return []
     name = await display.describe(state, row, await asyncio.to_thread(cached_titles, state))
+    if episode is not None and (name.get("season"), name.get("episode")) != episode:
+        return []  # the actual provider request must describe the exact Next target
     size = int((await asyncio.to_thread(path.stat)).st_size)
     # Day 30: the file's frame rate and length choose among the answers (subfinder.rank); never sent
     try:
-        timing = await jobs.probe(subsync.probe, path)
+        if authorized and not await jobs.run(authorized):
+            return []
+        timing = await (jobs.run if authorized else jobs.probe)(subsync.probe, path)
     except CheckFailed:
         timing = {}
     ask = subfinder.Wanted(moviehash=await jobs.run(subfinder.moviehash, path), size=size,
                            imdb_id=name.get("title_id") if str(name.get("title_id") or "").startswith("tt") else None,
                            season=name.get("season"), episode=name.get("episode"), languages=tuple(wanted),
                            fps=timing.get("fps"), duration=timing.get("duration"), name=path.name)
-    kept = await subfinder.find(state.db, provider, path, ask, reserve)
+    kept = await subfinder.find(state.db, provider, path, ask, reserve, authorized=authorized)
     if kept:
         await asyncio.to_thread(_mark_folder, path, media_id)
         media._subtitle_tracks.clear()  # the players' track lists, cached 10 min
-        await asyncio.to_thread(add_subtitles, state.db, row, path, _root_of(state, row))
+        await run(add_subtitles, state.db, row, path, _root_of(state, row))
         service(state).poke()  # day 30: one found for another copy is fitted to the speech by the sweep (fit_pass)
     return kept
 

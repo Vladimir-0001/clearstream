@@ -87,7 +87,7 @@ def test_many_addresses_meet_a_progressive_delay_then_the_ceiling(clock: list[fl
 
 def test_familiar_addresses_are_never_slowed(clock: list[float]) -> None:
     guard = LoginGuard(per_client=5, per_account=4, window_seconds=900, delay_after=2)
-    guard.succeeded("admin", "2001:db8:aa:1::5")  # the owner's phone, signed in before
+    guard.succeeded("admin", "2001:db8:aa:1::5")  # a phone, signed in before
     for i in range(6):
         guard.failed("admin", f"203.0.113.{i}")
     assert guard.check("admin", "203.0.113.200").reason == "account"

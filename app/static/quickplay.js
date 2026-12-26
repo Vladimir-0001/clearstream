@@ -47,7 +47,7 @@ let dialog = null;
 
 export function openQuickPlay(app) {
   ensureStyles();
-  const { h, icon, cachedApi, openPlayer, openTitle, collectionOpen, libraryPlayFile, epShort, fmtClock, kindName, state, submitSearch } = app;
+  const { h, icon, cachedApi, openPlayer, openTitle, collectionOpen, libraryTarget, epShort, fmtClock, kindName, state, submitSearch } = app;
   if (!state.csrf || !state.username) return;
   if (dialog?.open) {
     dialog.querySelector(".qp-input")?.focus();
@@ -88,7 +88,10 @@ export function openQuickPlay(app) {
 
 
   const playReady = (group, opener) => {
-    const file = (group.kind === "series" && libraryPlayFile(group)) || group.resume || group.files?.find((m) => m.season > 0) || group.files?.[0];
+    // Bug #61: the show's Play episode as its page has it; not on disk (or not aired), its page decides.
+    const pick = group.kind === "series" ? libraryTarget(group) : null;
+    if (pick?.ahead || (pick?.at && !pick.file && group.title)) return collectionOpen(group, opener);
+    const file = pick?.file || group.resume || group.files?.find((m) => m.season > 0) || group.files?.[0];
     if (!file?.media) return collectionOpen(group, opener);
     const known = group.title ? {
       title: group.title.title || group.name,
@@ -149,10 +152,11 @@ export function openQuickPlay(app) {
         const idx = entries.length;
         const entry = { type: "library", group };
         entries.push(entry);
-        const file = (group.kind === "series" && libraryPlayFile(group)) || group.resume || group.files?.[0];
+        const pick = group.kind === "series" ? libraryTarget(group) : null; // bug #61: the episode its page plays
+        const file = pick?.file || group.resume || group.files?.[0];
         const resume = group.resume && group.resume.position > 0 && group.resume.duration > 0;
         const left = resume ? `${Math.max(1, Math.ceil((group.resume.duration - group.resume.position) / 60))}m left` : null;
-        const ep = file?.season ? epShort(file.season, file.episodes?.[0] ?? 1) : null;
+        const ep = pick?.ahead ? null : pick?.at ? epShort(pick.at.season, pick.at.episode) : file?.season ? epShort(file.season, file.episodes?.[0] ?? 1) : null;
         const meta = [kindName(group.kind), String(group.year || "").slice(0, 4), ep, left || (resume ? fmtClock(group.resume.position) : null)].filter(Boolean).join(" · ");
         const rawPoster = group.title?.poster || (group.files?.[0]?.media?.has_poster ? `/api/media/${group.files[0].media.id}/poster` : null);
         const poster = posterBox(rawPoster, group.kind);

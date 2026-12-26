@@ -1,15 +1,15 @@
 'use strict';
 // Day 27 P0, Get & play opened paused (docs/PLAY-NOW.md "Day 27: Get & play starts playing").
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d27_autoplay.cjs
-// The owner: "should start playing immediately when ready for first picture; currently it begins in a paused state".
-// Their iPhone (Safari, Apple's own HLS) showed the first picture 3.2 s after the ask and played 5.8 s later, at their
-// tap. Safari lets a <video> start with sound only in the seconds after a press, or once it played inside one; Get &
-// play's player came 9.7 s and 32.4 s after the press. The browser's rule is modelled here as WebKit applies it
-// (probe in docs/PLAY-NOW.md): an unmuted play() outside a press is refused with NotAllowedError, unless that element
-// played inside a press before. These run app.js's real openPlayer and primeVideo (tests/player_harness.js):
-// U1 the element Play's press primed is the one the player plays, so a copy ready 30 s later starts with sound;
-// U2 a start the browser still refuses is said in the NAS's log (autoplay_refused) and the big Play takes focus;
-// U3 an AbortError (a pause before the start played) is not a refusal: nothing is reported.
+// A film should start by itself when its first picture is ready. An iPhone (Safari, Apple's own HLS) showed the first
+// picture 3.2 s after the ask and played 5.8 s later, at a tap. Safari lets a <video> start with sound only in the
+// seconds after a press, or once it played inside one; Get & play's player came 9.7 s and 32.4 s after the press. The
+// browser's rule is modelled here as WebKit applies it (probe in docs/PLAY-NOW.md): an unmuted play() outside a press
+// is refused with NotAllowedError, unless that element played inside a press before. These run app.js's real
+// openPlayer and primeVideo (tests/player_harness.js): U1 the element Play's press primed is the one the player
+// plays, so a copy ready 30 s later starts with sound; U2 a start the browser still refuses is said in the NAS's log
+// (autoplay_refused) and the big Play takes focus; U3 an AbortError (a pause before the start played) is not a
+// refusal: nothing is reported.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');

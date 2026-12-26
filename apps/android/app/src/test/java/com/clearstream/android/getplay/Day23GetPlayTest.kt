@@ -45,6 +45,14 @@ class Day23GetPlayTest {
 
     // ----- Which copy (playCandidates)
 
+    @Test fun labelledDubsAndHardSubsNeverBecomeBackups() {
+        val dub = json.decodeFromString<Release>("""{"title":"dub","torrent_url":"x","manual_only":"Polish audio"}""")
+        val hard = rel("hc").copy(manualOnly = "Subtitles can’t be turned off")
+        val data = Releases(choices = listOf(Choice(dub, alternates = listOf(rel("plain"), hard))))
+        assertEquals(listOf("plain"), GetPlay.candidates(data).map { it.title })
+        assertTrue(GetPlay.candidates(data, setOf("plain")).isEmpty())
+    }
+
     @Test fun theRecommendedCopyFirstThenTheQuickestToStart() {
         val data = Releases(choices = listOf(
             Choice(rel("big4k", res = 2160, size = 10), alternates = listOf(rel("conv", external = true, size = 5), rel("small", size = 2_000))),
@@ -320,5 +328,149 @@ class Day23GetPlayTest {
         job.cancel()
         testScheduler.advanceUntilIdle()
         assertEquals("a copy with data is kept for a later press, never left downloading", listOf("keep 1"), nas.calls)
+    }
+
+    // ----- The server's order (play_rank) and copies only the web app's chooser offers (manual_only)
+    // Real answers: releases.group at ee5782b1 (#760) for "Harbor Signal 2026" (US) with the names and sizes below, for an
+    // English household (no language) and a Polish one (language "Polish"); `play` lists entertainment.play_order's titles.
+
+    private val en = "Harbor.Signal.2026.1080p.AMZN.WEB-DL.H264.AC3"
+    private val pl = "Harbor.Signal.2026.PL.1080p.AMZN.WEB-DL.H264.AC3"
+    private val plEng = "[PL] [ENG] Harbor Signal 2026 1080p AMZN WEB-DL H264 AC3"
+    private val plDotEng = "Harbor.Signal.2026.PL.ENG.1080p.AMZN.WEB-DL.H264.AC3"
+    private val korsub = "Harbor.Signal.2026.KORSUB.1080p.AMZN.WEB-DL.H264.AC3"
+    private val hc = "Harbor.Signal.2026.HC.1080p.AMZN.WEB-DL.H264.AC3"
+    private val plHc = "Harbor.Signal.2026.PL.HC.1080p.AMZN.WEB-DL.H264.AC3"
+    private val dub = "Polish audio"
+    private val burned = "Subtitles can’t be turned off"
+    private val gib = 1L shl 30
+    private val sizes = mapOf(en to gib, pl to 2 * gib, plEng to 3 * gib, plDotEng to 4 * gib, korsub to gib / 2, hc to gib / 3, plHc to gib / 4)
+
+    private class Listed(val title: String, val rank: Int?, val manual: String? = null, val rankKey: Boolean = true)
+
+    /** One tier's choice as the server sends it: [copies] first is the choice's release, the rest its alternates. */
+    private fun answer(recommended: Boolean, vararg copies: Listed, sources: Int = 1): String {
+        fun one(c: Listed) = buildString {
+            append("""{"title":"${c.title}","provider":"test","torrent_url":"https://x/${c.title.replace(' ', '_')}","size_bytes":${sizes[c.title]},""")
+            append(""""tier_label":"Full HD 1080p","availability":{"level":"fast"},"compat":{"level":"likely"},""")
+            append(""""confidence":{"year_differs":false},"quality":{"resolution":1080},"manual_only":${c.manual?.let { "\"$it\"" } ?: "null"}""")
+            if (c.rankKey) append(""","play_rank":${c.rank}""")
+            append("}")
+        }
+        return """{"choices":[{"tier":"1080p","recommended":$recommended,"release":${one(copies[0])},"alternates":[${copies.drop(1).joinToString(",") { one(it) }}]}],
+            "packs":[],"errors":[],"sources":$sources,"complete":true}"""
+    }
+
+    private val englishHome = listOf(Listed(en, 0), Listed(plEng, 1), Listed(plDotEng, 2), Listed(plHc, 3, "$dub · $burned"),
+        Listed(hc, 4, burned), Listed(korsub, 5, burned), Listed(pl, 6, dub))
+    private val polishHome = listOf(Listed(pl, 0), Listed(plEng, 1), Listed(plDotEng, 2), Listed(en, 3), Listed(plHc, 4, "$dub · $burned"),
+        Listed(hc, 5, burned), Listed(korsub, 6, burned))
+
+    private fun decode(text: String) = json.decodeFromString(Releases.serializer(), text)
+    private fun home(copies: List<Listed>) = decode(answer(true, *copies.toTypedArray()))
+
+    @Test fun eachHouseholdsBackupsFollowTheServersOrder() {
+        assertEquals("the server's play_order for an English household", listOf(en, plEng, plDotEng),
+            GetPlay.candidates(home(englishHome)).map { it.title })
+        assertEquals("a Polish household: its dub, then the bilingual copies, then plain English (server play_order)",
+            listOf(pl, plEng, plDotEng, en), GetPlay.candidates(home(polishHome)).map { it.title })
+        assertEquals("a tried copy is never tried again", listOf(plDotEng, en), GetPlay.candidates(home(polishHome), setOf(pl, plEng)).map { it.title })
+        for (h in listOf(englishHome, polishHome)) {
+            val picked = GetPlay.candidates(home(h)).map { it.title }
+            assertTrue("KORSUB, HC and labelled dubs only ever come from the web app's chooser: $picked",
+                picked.none { it in setOf(korsub, hc, plHc) } && (h === polishHome || pl !in picked))
+        }
+    }
+
+    @Test fun theRankIsFollowedAcrossTiersAndTheRecommendationStaysFirst() {
+        val data = Releases(choices = listOf(
+            Choice(rel("big4k", res = 2160, size = 10).copy(playRank = 1), alternates = listOf(rel("conv", external = true, size = 5).copy(playRank = 4))),
+            Choice(rel("rec", size = 9_000).copy(playRank = 0), recommended = true, alternates = listOf(rel("hc").copy(playRank = 2, manualOnly = burned))),
+            Choice(rel("small", size = 2_000).copy(playRank = 3), alternates = listOf(rel("nobody", level = "none").copy(playRank = 5))),
+        ))
+        assertEquals(listOf("rec", "big4k", "small", "conv"), GetPlay.candidates(data).map { it.title })
+        val oddLead = data.copy(choices = data.choices.map { c -> if (c.recommended) c.copy(release = c.release.copy(playRank = 9)) else c })
+        assertEquals("the server's recommendation leads even if its rank says otherwise", "rec", GetPlay.candidates(oddLead).first().title)
+        assertEquals(listOf("big4k", "small", "conv"), GetPlay.candidates(data, setOf("rec")).map { it.title })
+    }
+
+    @Test fun anAnswerWithoutEveryRankKeepsTheOldOrder() {
+        // An older server (before day 27b) or an answer held from one: no play_rank at all, or not on every copy.
+        // No language is guessed from the names: the order is the old one (start cost, then size).
+        val absent = decode(answer(true, *polishHome.map { Listed(it.title, null, it.manual, rankKey = false) }.toTypedArray()))
+        val nulls = decode(answer(true, *polishHome.map { Listed(it.title, null, it.manual) }.toTypedArray()))
+        val partly = decode(answer(true, *polishHome.mapIndexed { i, it -> Listed(it.title, it.rank.takeIf { i != 2 }, it.manual) }.toTypedArray()))
+        for (d in listOf(absent, nulls, partly)) assertEquals(listOf(pl, en, plEng, plDotEng), GetPlay.candidates(d).map { it.title })
+    }
+
+    /** Every add refused (409): the press shows which copies it tried, in its order, without ever starting one. */
+    private inner class Refusing(val tried: MutableList<String>, val base: FakeNas = FakeNas(rights = true)) : GetPlayRun.Port by base {
+        override suspend fun add(r: Release): Submitted { tried += r.title; throw ApiException(409, "in use") }
+    }
+
+    @Test fun aPressTriesTheServersFirstThreeCopies() {
+        val tried = ArrayList<String>()
+        val nas = Refusing(tried)
+        nas.base.releases = home(polishHome)
+        val out = press(nas)
+        assertEquals("the dub, then the two bilingual copies; the 3-copy limit leaves plain English", listOf(pl, plEng, plDotEng), tried)
+        assertEquals(GetPlayRun.Outcome.Fail("All 3 copies’ names are already in use: files with those names are already in the downloads folder. Only an administrator can add them.", retry = false), out)
+        val prepared = ArrayList<String>()
+        var o: GetPlayRun.Outcome? = null
+        runTest { o = GetPlayRun(Refusing(prepared), null, isAdmin = false) {}.run(Availability(), prepared = home(polishHome)) }
+        assertEquals("a prepared (in-memory) answer is tried in the same order", listOf(pl, plEng, plDotEng), prepared)
+        assertTrue(o is GetPlayRun.Outcome.Fail)
+    }
+
+    @Test fun aPressOnlyManualCopiesSaysChooseOneInTheWebApp() {
+        // releases.group's answer when the only copies are a dub, KORSUB and hard subs: nothing recommended, all manual_only.
+        val onlyManual = decode(answer(false, Listed(plHc, 0, "$dub · $burned"), Listed(hc, 1, burned), Listed(korsub, 2, burned), Listed(pl, 3, dub)))
+        val button = GetPlay.button(Availability(), onlyManual, null)
+        assertFalse(button.enabled)
+        val nas = FakeNas(rights = true)
+        nas.releases = onlyManual
+        val out = press(nas)
+        assertEquals("the press says what the disabled button says", GetPlayRun.Outcome.Fail(button.hint!!, retry = false), out)
+        assertTrue("the web app's chooser, not a source outage", button.hint!!.contains("Choose a version in the web app"))
+        assertTrue("nothing added", nas.adds.isEmpty())
+        // A Polish household's answer for the same copies recommends its dub: that one is pressed.
+        nas.releases = decode(answer(true, Listed(pl, 0), Listed(plHc, 1, "$dub · $burned"), Listed(hc, 2, burned), Listed(korsub, 3, burned)))
+        nas.rows = { h, _ -> row(ready = true, fraction = 0.3, speed = 1, hash = h) }
+        press(nas)
+        assertEquals(listOf(pl), nas.adds)
+    }
+
+    @Test fun aRealEmptyOrBrokenLookupStillSaysSo() {
+        val nas = FakeNas(rights = true)
+        nas.releases = decode("""{"choices":[],"packs":[],"errors":[],"sources":1,"complete":true}""")
+        assertEquals(GetPlayRun.Outcome.Fail("None of your sources can supply this one right now. Try again later.", retry = false), press(nas))
+        nas.releases = decode("""{"choices":[],"packs":[],"errors":[{"provider":"Public"}],"sources":2,"complete":true}""")
+        assertEquals(GetPlayRun.Outcome.Fail("Some of your sources aren’t answering, and the others don’t have this one.", retry = true), press(nas))
+        assertTrue(nas.adds.isEmpty())
+    }
+
+    @Test fun listedCopiesAreEvidenceBeforeAZeroSourceCount() {
+        // A real search can answer from the local index before source discovery finishes: complete, no errors,
+        // sources 0, and three ranked manual_only copies. The listed copies win: the web app's chooser, nothing added.
+        val early = decode(answer(false, Listed(plHc, 0, "$dub · $burned"), Listed(hc, 1, burned), Listed(korsub, 2, burned), sources = 0))
+        assertEquals("the button", GetPlay.Offer("Not available right now", GetPlay.CHOOSE_IN_WEB, enabled = false),
+            GetPlay.button(Availability(), early, null))
+        val nas = FakeNas(rights = true)
+        nas.releases = early
+        assertEquals("the press", GetPlayRun.Outcome.Fail(GetPlay.CHOOSE_IN_WEB, retry = false), press(nas))
+        assertTrue("nothing added", nas.adds.isEmpty())
+        // Control: a truly empty answer with no sources still says none are connected, on the button and the press.
+        val empty = decode("""{"choices":[],"packs":[],"errors":[],"sources":0,"complete":true}""")
+        assertEquals(GetPlay.Offer("Not available right now", "No sources are connected yet.", enabled = false), GetPlay.button(Availability(), empty, null))
+        nas.releases = empty
+        assertEquals(GetPlayRun.Outcome.Fail("No sources are connected yet.", retry = false), press(nas))
+        assertTrue(nas.adds.isEmpty())
+        // Control: an eligible listed copy with sources 0 is still offered and pressed, in the server's order.
+        val playable = decode(answer(true, Listed(en, 0), Listed(hc, 1, burned), sources = 0))
+        assertEquals("Get & play", GetPlay.button(Availability(), playable, null).label)
+        nas.releases = playable
+        nas.rows = { h, _ -> row(ready = true, fraction = 0.3, speed = 1, hash = h) }
+        press(nas)
+        assertEquals(listOf(en), nas.adds)
     }
 }

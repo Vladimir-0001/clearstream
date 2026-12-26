@@ -74,7 +74,7 @@ fun CatalogScreen(model: AppModel, start: Title) {
         while (true) {
             runCatching { model.api.availability(start.kind, start.id) }.getOrNull()?.let { avail = it }
             val a = avail
-            if (start.kind == "movie" && prepared == null && a != null && GetPlay.localFor(a, null) == null && GetPlay.downloadFor(a, null) == null)
+            if (start.kind == "movie" && prepared == null && a != null && a.noVpn == null && GetPlay.localFor(a, null) == null && GetPlay.downloadFor(a, null) == null)
                 prepared = prepare(model, start)
             if (a == null || a.downloads.none { it.phase != "ready" }) break
             delay(4_000)
@@ -117,6 +117,8 @@ fun CatalogScreen(model: AppModel, start: Title) {
                     if (start.kind == "movie") {
                         val hint = if (avail == null) "Checking your library…" else GetPlay.button(avail, prepared, null).hint
                         if (hint != null) Text(hint, color = Brand.Muted, fontSize = if (tv) 16.sp else 14.sp)
+                    } else avail?.noVpn?.let { // said once here, not on every episode
+                        Text(it.words, color = Brand.Muted, fontSize = if (tv) 16.sp else 14.sp)
                     }
                     if (title.description.isNotBlank()) Text(title.description, color = Brand.Text, fontSize = if (tv) 18.sp else 15.sp,
                         modifier = Modifier.widthIn(max = 900.dp))
@@ -142,7 +144,7 @@ fun CatalogScreen(model: AppModel, start: Title) {
                         Column(Modifier.weight(1f)) {
                             Text("${ep.episode}. ${ep.title.ifBlank { "Episode ${ep.episode}" }}", color = Brand.Text, fontWeight = FontWeight.SemiBold,
                                 fontSize = if (tv) 18.sp else 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val line = if (!out) "Airs ${ep.released.take(10)}" else offer.hint
+                            val line = if (!out) "Airs ${ep.released.take(10)}" else offer.hint.takeIf { avail?.noVpn == null }
                             if (line != null) Text(line, color = Brand.Muted, fontSize = 13.sp, maxLines = 2)
                         }
                         if (out) CsButton(offer.label, { press(target) }, icon = Icons.Filled.PlayArrow, enabled = offer.enabled && avail != null)

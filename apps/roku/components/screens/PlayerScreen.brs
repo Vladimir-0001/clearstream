@@ -200,7 +200,7 @@ sub onApiResponse(event as object)
         end if
         maybeAttach()
     else if r.id = "subs" then
-        if r.ok and type(r.data) = "roArray" then m.subtitles = r.data
+        if r.ok and type(r.data) = "roArray" then m.subtitles = csOfferedSubtitles(r.data)
         m.waiting = m.waiting - 1
         maybeAttach()
     else if r.id = "saved" then
@@ -1147,4 +1147,15 @@ function onKeyEvent(key as string, press as boolean) as boolean
         return true
     end if
     return false
+end function
+
+' Bug #26 (apps/roku/README.md "Bug #26: Get English subtitles"): the tracks this player offers. An `action` entry
+' ("Get English subtitles") is a press the server runs only with the viewer's `at` (a 409 without it); this player has
+' no press, so it is never offered as a track.
+function csOfferedSubtitles(list as object) as object
+    out = []
+    for each s in list
+        if type(s) = "roAssociativeArray" and s.action = invalid then out.Push(s)
+    end for
+    return out
 end function

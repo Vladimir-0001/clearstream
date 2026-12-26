@@ -60,7 +60,8 @@ const icon = (name) => h('svg', { class: 'icon', href: `#i-${name}` });
 
 test('K. Home has category chips under the header; each opens a page the app already has', () => {
   const home = html.slice(html.indexOf('id="view-home"'), html.indexOf('id="home-hero"'));
-  // Day 30 (area 6): genres only; TV Shows / Movies / My List are the phone's tab bar's (tests/d30_search_clarity.cjs).
+  // Day 30 (area 6): genres only; TV Shows / Movies / My List belong to the phone's tab bar
+  // (tests/d30_search_clarity.cjs).
   const nav = /<nav class="chips home-chips" aria-label="Genres">([\s\S]*?)<\/nav>/.exec(home);
   assert.ok(nav, 'before: no chips, only the hero under the header');
   const links = [...nav[1].matchAll(/<a class="chip" href="([^"]+)">([^<]+)<\/a>/g)].map((m) => [m[1], m[2]]);
@@ -143,7 +144,7 @@ test('W. on phones the hero\'s art glows around the card from the file already s
 });
 
 test('W2. the title page glows with its own art down the sheet, never the last title\'s; Get & play\'s wait is a wash', () => {
-  // The owner on round 6c: "the modern splash spillover gradients add depth". The same helper as Home's hero.
+  // The colour that spills from a picture. The same helper as Home's hero.
   const at = source.indexOf('const previous = content.querySelector(".title-art");');
   assert.ok(at > 0);
   const render = source.slice(at, source.indexOf('content.replaceChildren(', at));

@@ -61,7 +61,7 @@ async def test_a_third_screen_that_cant_convert_stops_none_of_its_account(tmp_pa
         s.last_fragment = s.last_access = now  # everyone watching; the phone started first
     with pytest.raises(transcode.TranscodeBusy, match="busy converting other films"):  # 503
         await _start(tmp_path, "rowan", "laptop")
-    # Before: the phone (rowan's first) was stopped for the laptop, which then got 503 anyway.
+    # Before: the phone (member B's first) was stopped for the laptop, which then got 503 anyway.
     assert set(transcode._hls) == {phone.id, tv.id, other.id}
     assert not transcode._stopped and not transcode._replaced
     # Where there is room it still replaces as before (a copied third screen: no re-encode slot needed).
@@ -83,8 +83,8 @@ def test_the_dry_run_raises_what_the_real_run_would_and_changes_nothing(monkeypa
     try:
         with pytest.raises(transcode.TranscodeBusy):
             transcode._room_check("ellis", "laptop", encode=True)
-        transcode._room_check("ellis", "laptop", encode=False)  # a copy fits (ellis's phone would go)
-        made[1].last_access = now - transcode.HLS_ACTIVE_SECONDS - 1  # ellis's TV left idle: its slot frees
+        transcode._room_check("ellis", "laptop", encode=False)  # a copy fits (member M's phone would go)
+        made[1].last_access = now - transcode.HLS_ACTIVE_SECONDS - 1  # member M's TV left idle: its slot frees
         transcode._room_check("ellis", "laptop", encode=True)
         assert set(transcode._hls) == {"p", "t", "o"} and not transcode._stopped and not transcode._replaced
     finally:

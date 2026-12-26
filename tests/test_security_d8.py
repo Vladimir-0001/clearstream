@@ -249,9 +249,9 @@ def _replace_and_tap(signin: str, by: str) -> None:
 def test_pt23_another_accounts_many_sign_ins_cannot_push_out_this_ones_tap_or_mark() -> None:
     for signin, account in (("a1", "ellis"), ("a2", "ellis"), ("b-main", "rowan")):
         _signed_in(signin, account)
-    _replace_and_tap("a1", "a2")  # ellis's TV was replaced by her laptop, and she pressed "Play here instead"
+    _replace_and_tap("a1", "a2")  # member M's TV was replaced by her laptop, and she pressed "Play here instead"
     since = transcode._replaced[("hls", "a1")]
-    for i in range(300):  # rowan's 300 sign-ins, each replaced and tapped (PT-23: 256 were enough)
+    for i in range(300):  # member B's 300 sign-ins, each replaced and tapped (PT-23: 256 were enough)
         _signed_in(f"b{i}", "rowan")
         _replace_and_tap(f"b{i}", "b-main")
     assert transcode._taker("hls", "a1", since) == "a2", "before: ellis's tap was gone (her start got the card again)"
