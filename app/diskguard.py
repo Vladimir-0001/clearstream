@@ -16,6 +16,9 @@ Now, once a minute, one read of qBittorrent's list (the shared one) and of the f
   starts again within WAKE_SECONDS (``wake``); with room again they all start again.
 - **Stopped by the full disk:** a download in ``error`` now that was fetching at the last look (a forced Play copy
   too, #390 re-review S5) while the disk is low. Never one stopped by an error of its own before (S4).
+- **A copy someone plays that the full disk stopped** (#150 C, ``heal``): starts again as soon as ``min_free_bytes``
+  is free, looked at every WAKE_SECONDS, not at the next minute's look with RESUME_MARGIN to spare. The guard never
+  pauses a played copy, so it may fetch at the floor; the viewer's player carries on by itself.
 - **Once ``min_free_bytes`` + RESUME_MARGIN is free again,** exactly those start again: what the guard paused and what
   the full disk stopped, a forced copy force-started again. The others stay as they were. Kept in the settings table,
   so a restart remembers them.
@@ -39,7 +42,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 CHECK_SECONDS = 60.0
-WAKE_SECONDS = 2.0  # while an engine copy is paused: how soon a press on it starts it again (``wake``)
+WAKE_SECONDS = 2.0  # while an engine copy is paused or a played copy stopped (``wake``, ``heal``): how soon it starts
 ENGINE_AWAY_SAY = 600.0  # #404 review N1: an engine that doesn't answer is logged at most this often
 FORCED_TAG = "cs-forced"  # watch.FORCED_TAG: a copy Play force-started (S3)
 RESUME_MARGIN = 2 * 1024**3  # resume only this far above the floor, so it doesn't pause and resume every minute
@@ -49,6 +52,7 @@ FETCHING = {"downloading", "stalledDL", "metaDL", "queuedDL", "checkingDL", "all
 FORCED_STATES = {"forcedDL", "forcedMetaDL"}
 STOPPED = {"error", "missingFiles"}  # unfinished downloads qBittorrent stopped on a fault
 NEAR = 2  # within the floor + NEAR x RESUME_MARGIN, qBittorrent's own free space is asked too
+FULL_NOW_SECONDS = 2.0  # error-ends-press: drive_full's own free-space reading is reused this long
 RECENT_LOW = 300.0  # #399 N1: a low reading this recent still makes a download that just errored the disk's
 
 
@@ -89,6 +93,12 @@ class DiskGuard:
         self.forced: set[str] = set()  # of paused and full, the forced Play copies: force-started again (S5)
         self.engine_paused: set[str] = set()  # the opening engine's Play copies paused here (safe updates, day 31)
         self.engine_away_said = float("-inf")  # loop time the engine's silence was last logged (#404 review N1)
+        self.now_free: int | None = None  # full_now's last reading (error-ends-press)
+        self.now_at = float("-inf")  # and its monotonic time
+        self.now_low_at: float | None = None  # a full_now reading under the floor the next look hasn't taken yet
+        # #1064 r1 (the desk): ``heal``'s resume and a person's pause (``pausing``) take turns, so a pause sent while a
+        # resume is on its way is never undone by it
+        self.turn = asyncio.Lock()
         raw = None
         with contextlib.suppress(Exception):  # a fresh database, or a locked one: start with nothing kept
             raw = state.db.get_setting(KEY)
@@ -181,6 +191,44 @@ class DiskGuard:
         await asyncio.to_thread(self._save)
         return again
 
+    def _stopped_played(self) -> set[str]:
+        """The copies the full disk stopped that someone plays now (``heal``'s to start again)."""
+        return self.full & self._playing() if self.full else set()
+
+    async def heal(self) -> list[str]:
+        """#150 C (docs/OPENING-ENGINE.md "A full drive ends the press"): a copy the full disk stopped that someone
+        plays starts again as soon as the floor is free, low or not; a forced one is force-started again. Before, it
+        waited for RESUME_MARGIN above the floor and the next minute's look: drill C's viewer stood still for minutes
+        with room enough. Called every WAKE_SECONDS while there is one; the others still wait for the margin."""
+        if not self._stopped_played():
+            return []
+        floor = int(self.state.settings.min_free_bytes)
+        free = await self._free(floor, False)
+        if free is None or free < floor:
+            return []
+        async with self.turn:
+            # #1064 r1 (the desk): looked at again after the wait for the free space: a copy a person paused
+            # meanwhile (``released``) is theirs now, and one paused while this resume is on its way waits its turn
+            again = sorted(self._stopped_played())
+            if not again:
+                return []
+            forced = sorted(self.forced & set(again))
+            qbit = self._qbittorrent()
+            try:
+                await qbit.resume(again)
+                if forced:
+                    await qbit.force_start(forced)  # S5: a Play copy goes back to the front of the queue
+            except Exception:  # noqa: BLE001 - qBittorrent away: tried again WAKE_SECONDS later
+                return []
+            self.full -= set(again)
+            self.paused -= set(again)
+            self.forced -= set(forced)
+            self.stopped_full = max(0, self.stopped_full - len(again))
+        log.info("a Play copy the full disk stopped is being played; room again, started again",
+                 extra={"free": free, "floor": floor, "copies": len(again), "forced": len(forced)})
+        await asyncio.to_thread(self._save)
+        return again
+
     async def _free(self, floor: int, new_errors: bool) -> int | None:
         """The least free space of the two: the app's downloads folder, and qBittorrent's own when it may matter."""
         local: int | None = None
@@ -218,8 +266,13 @@ class DiskGuard:
         # stopped it. qBittorrent stops writing once it's full, so the disk is still low at the next look.
         newly = {_hash(t) for t in torrents if _unfinished(t) and t.get("state") == "error"} & self.fetching_seen
         now = time.monotonic()
+        taken, self.now_low_at = self.now_low_at, None
         if free < floor:
             self.low_at = now
+        elif taken is not None and (newly or self.full & errored) and now - taken <= RECENT_LOW:
+            # error-ends-press: the drive filled and freed between two looks, but a press read it under the floor
+            # (full_now): that reading is the guard's low reading, so the copies it stopped resume below (#399 N1)
+            self.low, self.low_at = True, max(self.low_at or taken, taken)
         # #399 N1: a disk that filled and freed within the minute still stopped them: a low reading a few minutes old
         # counts, so they're resumed, never left as "stopped on an error"
         # the desk's re-check (N1): only while still low, so an error of its own after the resume isn't "disk full"
@@ -291,12 +344,53 @@ class DiskGuard:
             await asyncio.to_thread(self._save)
         return "low" if self.low else "ok"
 
+    def full_now(self) -> bool:
+        """Error-ends-press: the downloads folder is under the floor now. A press on a qBittorrent copy that just
+        stopped in "error" can't wait for the next look (up to CHECK_SECONDS); one ``disk_usage`` of the app's folder,
+        reused for FULL_NOW_SECONDS. Can't tell: False (the minute's look still decides)."""
+        now = time.monotonic()
+        if now - self.now_at >= FULL_NOW_SECONDS:
+            self.now_at, self.now_free = now, None
+            with contextlib.suppress(Exception):  # no settings or folder: can't tell
+                self.now_free = shutil.disk_usage(self.state.settings.downloads_dir).free
+        low = False
+        with contextlib.suppress(Exception):
+            low = self.now_free is not None and self.now_free < int(self.state.settings.min_free_bytes)
+        if low:
+            self.now_low_at = self.now_at  # the next look counts it as its own low reading (check)
+        return low
+
+    def low_unseen(self) -> bool:
+        """A full_now reading under the floor that the next look hasn't taken yet: room may be back, but the copies
+        that stopped then are resumed at that look, so a press keeps them meanwhile."""
+        return self.now_low_at is not None and time.monotonic() - self.now_low_at <= RECENT_LOW
+
     def _held(self) -> bool:
         """What the words go by (#404 re-check item 1): downloads held now (qBittorrent's paused or stopped by the
         full disk), or the disk under the floor now; not ``low``, which stays on while an engine that doesn't answer
         keeps its copies' resume for the next minute, after room came back."""
         floor = int(self.state.settings.min_free_bytes)
         return bool(self.paused or self.full) or (self.free is not None and self.free < floor)
+
+    @contextlib.asynccontextmanager
+    async def pausing(self, info_hash: str) -> Any:
+        """#1064 r1 (the desk): a person's pause of this copy, in turn with ``heal``'s resume: sent after a resume on
+        its way, never before it; once it is sent the copy is theirs (``released``)."""
+        async with self.turn:
+            yield
+            self.released(info_hash)
+
+    def stopped_play(self, raw: dict[str, Any]) -> None:
+        """#1064 r1 (the desk): a Play copy Play read as stopped by the full drive (``drive_full``) is the guard's to
+        start again, even one that started and stopped between two looks (never in ``fetching_seen``). Never one
+        already stopped at the last look: that one's stop is the look's to judge (S4)."""
+        h = _hash(raw)
+        if not h or h in self.full or h in self.errored_seen:
+            return
+        self.full.add(h)
+        if _play_held(raw):
+            self.forced.add(h)
+        self.unsaved = True
 
     def released(self, info_hash: str) -> None:
         """#399 S1: someone paused or let go of this copy after the full disk stopped it (the race putting a copy to
@@ -349,11 +443,35 @@ class DiskGuard:
                 if last is None or now - last >= CHECK_SECONDS:
                     last = now
                     await self.check()
-                elif self.engine_paused:
-                    await self.wake()
+                else:
+                    if self.engine_paused:
+                        await self.wake()
+                    if self.full:
+                        await self.heal()
             except Exception:  # keep the loop alive (a locked database)
                 log.exception("disk guard check failed")
-            await asyncio.sleep(WAKE_SECONDS if self.engine_paused else CHECK_SECONDS)
+            quick = False
+            with contextlib.suppress(Exception):  # #150 C: a played copy the full disk stopped is looked at often too
+                quick = bool(self.engine_paused or self._stopped_played())
+            await asyncio.sleep(WAKE_SECONDS if quick else CHECK_SECONDS)
+
+
+def drive_full(state: Any, raw: dict[str, Any]) -> bool:
+    """Error-ends-press (docs/OPENING-ENGINE.md "A full drive ends the press"): a stopped download stopped by a full
+    drive, not by a fault of its own. The opening engine says so itself (``error_reason``, after its 2 s hold);
+    qBittorrent only says "error", so its row counts when this guard reads the drive low or stopped that one, or the
+    drive reads under the floor now (``full_now``: the guard looks once a minute) or did since the last look."""
+    if raw.get("error_reason"):
+        return raw["error_reason"] == "disk_full"
+    if str(raw.get("state", "")) != "error":
+        return False
+    guard = service(state)
+    if _hash(raw) in guard.full:
+        return True
+    if guard.low or guard.full_now() or guard.low_unseen():
+        guard.stopped_play(raw)  # #1064 r1: tracked, so the guard starts it again when room comes back
+        return True
+    return False
 
 
 def service(state: Any) -> DiskGuard:

@@ -91,7 +91,7 @@ NAME_STILL_IN_USE = "That name's removed account is still finishing a request. T
 _PERSONAL_TABLES = ("sessions", "user_watchlist", "user_playback", "recommendation_feedback", "recommendation_slates",
                     "account_activity", "user_ready_ahead", "user_language", "user_avatar", "user_ratings",
                     "user_tracks", "user_follows", "user_smart", "smart_accounts", "smart_grabs", "device_codes",
-                    "player_reports", "player_starts")
+                    "player_reports", "player_starts", "user_awake")
 
 
 class LeaseExecutor(ThreadPoolExecutor):
@@ -320,6 +320,18 @@ def _remember(memory: OrderedDict, key: str, value: object) -> None:
 
 
 _GENERATION_KEY = "account_generation"  # day 41: the last account generation given (create_user)
+_DEMO_GUEST_KEY = "demo_guest"  # "GENERATION NAME": the account the demo's set-up made (create_demo_guest alone writes)
+# What a demo visitor's own throwaway account has where a password's hash goes. It marks the account as a visitor's in
+# the same row that makes it, and no password ever matches it (``verify_password`` takes "scrypt$…" only).
+_VISITOR_HASH = "demo-visitor"
+VISITOR_MAX = 200  # at once (docs/APP-STORE-DEMO.md "Everybody gets their own")
+VISITOR_PER_ADDRESS = 20  # of them, so one person or a script never takes every place
+VISITOR_SECONDS = 2 * 3600.0  # after their last request
+VISITOR_IDLE_SECONDS = 600.0  # when the demo is full, whoever has been away this long makes room
+
+
+class DemoFull(Exception):
+    """Every place at the public demo, or every place one address may have, is taken by somebody who is there."""
 
 
 @dataclass(frozen=True)
@@ -481,6 +493,8 @@ class AuthService:
         self._held: dict[str, dict[RequestLease, int]] = {}
         self._removed: dict[str, int] = {}
         self._creating: set[str] = set()
+        self._visitors = threading.Lock()  # the public demo's visitors come and go one at a time
+        self._visitor_from: dict[str, str] = {}  # visitor -> the address (the door's made-up one) they came from
         self._deleting: dict[str, int] = {}  # name -> removals of it under way (made again only after they finish)
         self.endings = 0
         # Session token digest -> the stale stamps a request is replacing. Opening a title sends ~8 requests at once;
@@ -700,7 +714,9 @@ class AuthService:
         if username == self.settings.admin_username:
             raise ValueError("The administrator username is reserved")
         _check_password(password)
-        hashed = hash_password(password)  # before the transaction: it takes a moment
+        self._create(username, hash_password(password), forget)  # hashed before the transaction: it takes a moment
+
+    def _create(self, username: str, hashed: str, forget: Callable[[str], None] | None) -> None:
         with self.db.connect() as conn:
             if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
                 raise ValueError("That username is already taken")
@@ -779,6 +795,76 @@ class AuthService:
         """Day 22, PT-76: False for the administrator's account while this request acts for it as a member
         (``MEMBER_VIEW``: a TV's session, or the LAN port), so every view and right follows ``deps.administers``."""
         return username == self.settings.admin_username and MEMBER_VIEW.get() != username
+
+    def create_demo_guest(self, username: str, password: str) -> None:
+        """The account Apple's reviewer signs in to at the public demo, in a database that holds no account yet. Its
+        mark is also what lets "Look around" open there. Only the demo's own set-up calls this
+        (scripts/demo/accounts.py), from the command line: no route does."""
+        if username == self.settings.admin_username:
+            raise ValueError("The demo guest must not be the administrator")
+        with self.db.connect() as conn:
+            if conn.execute("SELECT 1 FROM users").fetchone():
+                raise ValueError("The demo guest goes into a database without accounts")
+        self.create_user(username, password)
+        with self.db.connect() as conn:
+            generation = conn.execute("SELECT generation FROM users WHERE username = ?", (username,)).fetchone()[0]
+        self.db.set_setting(_DEMO_GUEST_KEY, f"{generation} {username}")
+
+    def demo_guest(self) -> str | None:
+        """The set-up's guest while "Look around" may open, or None. It takes both keys: a server started as a demo,
+        and a database the demo's set-up made. So the demo setting on a server with real accounts opens nothing: they
+        carry no mark, and one account beside the guest and its visitors, even a disabled one, closes the door."""
+        if not self.settings.demo:
+            return None
+        mark = self.db.get_setting(_DEMO_GUEST_KEY)
+        with self.db.connect() as conn:
+            people = conn.execute("SELECT username, generation, disabled FROM users WHERE password_hash IS NOT ?",
+                                  (_VISITOR_HASH,)).fetchall()
+        if mark is None or len(people) != 1 or people[0]["disabled"]:
+            return None
+        name = str(people[0]["username"])
+        return name if name != self.settings.admin_username and mark == f"{people[0]['generation']} {name}" else None
+
+    def new_demo_visitor(self, forget: Callable[[str], None], address: str = "") -> str | None:
+        """A member account for one visitor of the public demo; "Look around" signs in to it without one. None
+        anywhere but at the demo (``demo_guest``). ``DemoFull`` when nobody can make room: at ``VISITOR_PER_ADDRESS``
+        only another visitor from the same address can, at ``VISITOR_MAX`` anybody. The reviewer's account is neither
+        counted nor removed."""
+        with self._visitors:
+            if self.demo_guest() is None:
+                return None
+            here = self._end_demo_visitors(forget)
+            names = {name for _seen, name in here}
+            self._visitor_from = {name: at for name, at in self._visitor_from.items() if name in names}
+            same = [one for one in here if address and self._visitor_from.get(one[1]) == address]
+            if (makes_room := same if len(same) >= VISITOR_PER_ADDRESS else here if len(here) >= VISITOR_MAX else None):
+                seen, oldest = makes_room[0]
+                if seen > time.time() - VISITOR_IDLE_SECONDS:
+                    raise DemoFull
+                self.delete_user(oldest, forget=forget)
+            while (name := f"Guest {1000 + secrets.randbelow(9000)}") in names or name == self.settings.admin_username:
+                pass
+            self._create(name, _VISITOR_HASH, forget)
+            if address:
+                self._visitor_from[name] = address
+            return name
+
+    def end_demo_visitors(self, forget: Callable[[str], None]) -> int:
+        """Remove every visitor's account not used for ``VISITOR_SECONDS``; how many are left."""
+        with self._visitors:
+            return len(self._end_demo_visitors(forget)) if self.demo_guest() is not None else 0
+
+    def _end_demo_visitors(self, forget: Callable[[str], None]) -> list[tuple[float, str]]:
+        with self.db.connect() as conn:
+            here = [(float(row[1] or 0), str(row[0])) for row in conn.execute(
+                "SELECT u.username, MAX(COALESCE(a.last_seen_at, 0), COALESCE(a.created_at, 0)) AS seen FROM users u "
+                "LEFT JOIN account_activity a ON a.username = u.username WHERE u.password_hash = ? ORDER BY seen",
+                (_VISITOR_HASH,))]
+        gone = time.time() - VISITOR_SECONDS
+        for seen, name in here:
+            if seen < gone:
+                self.delete_user(name, forget=forget)
+        return [(seen, name) for seen, name in here if seen >= gone]
 
     def account_exists(self, username: str) -> bool:
         """For the administrator's alerts only; never let it change what a sign-in answers."""

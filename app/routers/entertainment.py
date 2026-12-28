@@ -12,6 +12,7 @@ import logging
 import sqlite3
 import time
 from collections import OrderedDict
+from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
@@ -26,6 +27,7 @@ from app import (
     grab,
     greedy,
     idle,
+    playeronly,
     race,
     ratings,
     readyahead,
@@ -39,10 +41,11 @@ from app.providers.base import ProviderError
 from app.providers.catalog import LOCAL_INDEX_ID, LocalIndexProvider
 from app.qbit import QbitError
 from app.ratelimit import RateLimiter
+from app.releases import normalize as release_name
 from app.releases import preferences, start_cost
 from app.routers import library
 from app.watch import availability as title_availability
-from app.watch import finished_files, local_matches, target_for, unfinished_local
+from app.watch import finished_files, owned_copies, target_for, unfinished_local
 
 router = APIRouter(prefix="/api/entertainment", tags=["entertainment"])
 log = logging.getLogger(__name__)
@@ -230,11 +233,10 @@ async def recommendations(state: StateDep, session: SessionDep) -> dict[str, obj
     result: dict[str, Any] = state.entertainment.scrub(await recommend.recommendations(state, session.username))
     result = await _hero_not_watching(state, session.username, result)
     free = await _free_shelf(state, session.username)
-    if setup := grab.hero(state, state.auth.is_admin(session.username)):
+    if not playeronly.asked() and (setup := grab.hero(state, state.auth.is_admin(session.username))):
         # Day 32 (docs/SOURCES.md): an install that can't grab yet never features a title it couldn't fetch.
         empty = await freefilms.library_empty(state)
-        result = {**result, "hero": None, "setup": freefilms.setup_hero(setup, free, empty,
-                                                                                   demo=state.settings.demo)}
+        result = {**result, "hero": None, "setup": freefilms.setup_hero(setup, free, empty)}
     if free:
         # Day 32 (docs/FREE-FILMS.md): a fresh install, no films of its own: Home leads with what plays right now.
         result = {**result, "free": free}
@@ -466,10 +468,18 @@ async def mark_artwork(identity: TitleId, mark: ArtworkMark, state: StateDep, se
     return result
 
 
-def _in_library(state: Any, title: Any, season: int | None, episode: int | None, username: str) -> bool:
-    """Day 28 round 3: this film, or this episode, is already in the library (``local_matches``, the availability's own
-    rule): a worker thread, asked only with the greedy layer on."""
-    found = local_matches(state.db, title, target_for(title, season, episode), username)
+async def _in_library(state: Any, title: Any, season: int | None, episode: int | None, username: str) -> bool:
+    """Day 28 round 3: this film, or this episode, is already in the library (``owned_copies``, the availability's own
+    rule), asked only with the greedy layer on. Round 3 of #1053: with qBittorrent's word, so an episode complete in a
+    pack still fetching others counts; within the quick answer's wait (late: no word, as the quick answer)."""
+    started = time.monotonic()
+    try:
+        torrents = await asyncio.wait_for(state.qbit.torrents(), LIBRARY_QBIT_WAIT)
+    except (QbitError, asyncio.TimeoutError):
+        torrents = []
+    found, _unfinished, _hidden = await owned_copies(
+        state, title, target_for(title, season, episode), username, torrents,
+        wait=max(0.05, LIBRARY_QBIT_WAIT - (time.monotonic() - started)))
     return any(episode is None or episode in (m.get("episodes") or []) for m in found)
 
 
@@ -488,8 +498,13 @@ async def releases(
     play: bool = False,
     order: bool = False,
     early: bool = False,
+    skip: Annotated[list[str] | None, Query()] = None,
 ) -> dict[str, object]:
     """Verified releases of this movie or episode, grouped into quality choices. Never downloads.
+
+    ``skip`` (bugfinder #280, "Get another copy"): library paths of copies that couldn't play. A release named like one
+    of them (its file or a folder above it) is left out, so the press never hands back the same broken copy;
+    ``skipped`` counts what was left out.
 
     ``order`` (the TV app's Get & play, day 27): the answer also carries ``play_order``, the copies Play tries in its
     order, and ``play_now``, whether the first one may be taken before every source has answered (``play_order``).
@@ -545,15 +560,16 @@ async def releases(
         # PT-91 (day 27): when the lookup started and answered timed its namesake check, a catalog search through
         # Cinemeta's CDN, which answers a name anyone asked in the last day from its cache. No client reads them.
         found = {k: v for k, v in found.items() if k not in {"started_at", "searched_at"}}
+    found = without_copies(found, skip)  # #280: before the warm below, so it never warms the broken copy either
     if (layer is not None and (play or order) and not prefetch
-            and not await asyncio.to_thread(_in_library, state, title, season, episode, session.username)):
+            and not await _in_library(state, title, season, episode, session.username)):
         # Day 27 (docs/GET-AND-PLAY.md "Day 27: the greedy layer"): the copy Play would take first, warmed now. Day 28
         # round 3: never for a film or episode already in the library, which Play plays from there (the web sheet asks
         # this before its library answer is in). ``browse`` above still ran: any Play lookup removes other accounts'
         # warms, whatever it is for, so whether a warm survived never says what someone opened.
         offer_key = (kind, identity, season, episode)
         layer.offer(session.username, offer_key, found)
-        if not found.get("complete"):
+        if not found.get("complete") and not skip:  # #280: a late answer could warm the copy left out
             layer.offer_inflight(
                 session.username, offer_key,
                 state.releases.inflight(session.username, kind, identity, season, episode),
@@ -562,9 +578,42 @@ async def releases(
     if not order:
         return found
     copies = play_order(found)[:PLAY_COPIES]
+    # docs/GET-AND-PLAY.md "Still only in cinemas": when every copy was pushed down by that rule, Get & play takes
+    # none by itself; the TV asks once ("Get & play anyway") and then tries these.
+    anyway = play_order(found, anyway=True)[:PLAY_COPIES] if not copies and found.get("cinema") else []
     # Review m-B: a provisional answer (judged without the catalog's title) is never taken before every source has
     # answered: the TV would take the copy the stripped title picked at once.
-    return {**found, "play_order": copies, "play_now": _play_now(found, copies)}
+    return {**found, "play_order": copies, "play_now": _play_now(found, copies),
+            **({"play_anyway": anyway} if anyway else {})}
+
+
+SKIP_COPIES = 4  # #280: paths one ask may leave out (a press names the copy that failed; a page, a few at most)
+
+
+def without_copies(found: dict[str, Any], paths: list[str] | None) -> dict[str, Any]:
+    """Bugfinder #280: ``found`` without the releases named like these library copies (each copy's file name, or a
+    folder above it: a pack's or a film's folder), the caretaker's own "not the same release" rule (``replace``). A
+    choice whose every copy is left out goes; one whose first copy is left out offers its next. A new answer: the
+    finder's cached one is shared and never changed. The names come from the asker, so nothing hidden is looked up."""
+    names = {release_name(part) for p in (paths or [])[:SKIP_COPIES] if len(p) <= 1024
+             for part in (*PurePosixPath(p).parent.parts, PurePosixPath(p).stem)} - {""}
+    if not names:
+        return found
+    skipped = 0
+
+    def keep(groups: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        nonlocal skipped
+        out = []
+        for c in groups or []:
+            copies = [c["release"], *(c.get("alternates") or [])]
+            kept = [r for r in copies if release_name(str(r.get("title") or "")) not in names]
+            skipped += len(copies) - len(kept)
+            if kept:
+                out.append(c if len(kept) == len(copies) else {**c, "release": kept[0], "alternates": kept[1:]})
+        return out
+
+    choices, packs = keep(found.get("choices")), keep(found.get("packs"))
+    return {**found, "choices": choices, "packs": packs, "skipped": skipped} if skipped else found
 
 
 def _play_now(found: dict[str, Any], copies: list[dict[str, Any]]) -> bool:
@@ -594,13 +643,15 @@ async def cancel_warm(state: StateDep, session: SessionDep, _: CsrfDep) -> Respo
     return Response(status_code=204)
 
 
-def play_order(found: dict[str, Any]) -> list[dict[str, Any]]:
+def play_order(found: dict[str, Any], anyway: bool = False) -> list[dict[str, Any]]:
     """The copies Get & play tries, best first: the web's ``playCandidates`` (app/static/app.js), for the TV app
     (docs/GET-AND-PLAY.md "Day 27: Get & play on the TV"), so the TV doesn't carry its own copy of the rule. The
     order is each copy's ``play_rank`` (``releases.group``, day 27b): the Recommended copy first, then well shared
     before weak, then the one that starts soonest, smaller first (``releases._play_key``). Never a copy without a
     link, one nobody shares, one naming another year (maybe a remake: only the phone's chooser picks those), or a
-    second listing of a name already in the list. Only this member's own answer goes in."""
+    second listing of a name already in the list. Only this member's own answer goes in. ``anyway``: also the
+    copies held back only because the film is still only in cinemas (``releases.group``'s ``anyway``), for the one
+    "Get & play anyway" press; never for Auto-get, warms or races, which call this without it."""
     copies = sorted([r for c in found.get("choices") or [] for r in (c["release"], *(c.get("alternates") or []))],
                     key=lambda r: r.get("play_rank", float("inf")))
     out: list[dict[str, Any]] = []
@@ -608,7 +659,7 @@ def play_order(found: dict[str, Any]) -> list[dict[str, Any]]:
     for r in copies:
         if ((r.get("torrent_url") or r.get("magnet_url")) and (r.get("availability") or {}).get("level") != "none"
                 and not (r.get("confidence") or {}).get("year_differs")
-                and not r.get("manual_only") and r.get("title") not in seen):
+                and (not r.get("manual_only") or (anyway and r.get("anyway"))) and r.get("title") not in seen):
             out.append(r)
         seen.add(r.get("title"))
     return out
@@ -739,7 +790,10 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
         torrents = []
     deleting = deleting_snapshot(state)
     save = state.settings.qbit_save_path
-    matches = await asyncio.to_thread(local_matches, state.db, title, target_for(title), username)
+    # day 47 PR B: the full answer's words, in the quick one too, within the same wait
+    matches, unfinished, _hidden = await owned_copies(
+        state, title, target_for(title), username, torrents,
+        wait=max(0.05, LIBRARY_QBIT_WAIT - (time.monotonic() - started)))
     done: set[str] = set()
     with contextlib.suppress(asyncio.TimeoutError):
         # An episode already complete in a pack that fetches another stays (round 5). Within the same wait: the
@@ -771,6 +825,7 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
             item["subtitle_ready"] = False  # the partial answer never checks the download
     return {
         "local": local,
+        **({"unfinished": unfinished} if unfinished else {}),
         "downloads": [],
         "downloads_error": None,
         "indexing": state.indexer.running,
@@ -782,6 +837,9 @@ async def library_answer(state: Any, title: Title, username: str) -> dict[str, o
 async def _free_shelf(state: Any, username: str) -> dict[str, Any] | None:
     """Home's shelf of free films as this account sees it (day 36: within the person's level), or None."""
     free = await freefilms.shelf(state)
+    if free and playeronly.asked():  # it fetches nothing: the ones already here
+        here = [f for f in free["films"] if f["state"] == "ready"]
+        free = {**free, "films": here} if here else None
     if free and ratings.restricted(state, username):
         films = ratings.only(state, username, free["films"])
         free = {**free, "films": films} if films else None
@@ -796,9 +854,16 @@ async def _with_free(state: Any, title: Title, result: dict[str, Any], username:
     While no VPN has ever been set up, the answer also says so (``no_vpn``): Get & play can't fetch anything, so the
     title sheet says what is missing in place of a button that would end in a refusal (docs/NEWCOMER-TEST.md, finding
     3). An install that ever had a VPN never gets the key (``grab.never_set_up``), an outage of it or its
-    container being recreated included."""
+    container being recreated included.
+
+    The store app and the demo (app/playeronly.py) are told what's in the library and nothing else: no downloads, and
+    ``no_vpn`` in its own words."""
+    if playeronly.asked():
+        result = library.player_answer(result)
     if title.kind == "movie" and (offer := await freefilms.offer(state, title.id, result)) is not None:
         result = {**result, "free": offer}
+    if playeronly.asked():
+        return {**result, "no_vpn": {"words": grab.off_words(), "admin": False, "free": False}}
     if await grab.cannot_fetch(state):
         admin = state.auth.is_admin(username)
         result = {**result, "no_vpn": {"words": grab.VPN_OFF if admin else grab.VPN_MEMBER, "admin": admin,
@@ -840,7 +905,8 @@ async def availability(
     title = ((await title_soon(state, kind, identity, session.username))[0] if library or kind == "movie"
              else await state.entertainment.detail(kind, identity, account=session.username))
     if library:
-        return await _with_free(state, title, await library_answer(state, title, session.username), session.username)
+        answer = await library_answer(state, title, session.username)
+        return _offer_copy(state, await _with_free(state, title, answer, session.username))
     tracked = {h.lower() for h in hashes.split(",") if len(h) in (40, 64)}
     # Filtered once here (PT-5), for the answer and for the held ask's piece maps alike: a member's held ask no longer
     # makes the NAS read the piece map of a download that isn't theirs, or of a hash qBittorrent doesn't list.
@@ -865,7 +931,14 @@ async def availability(
         note_play_wait(state, session.username, result)  # Play's queued rescue by opaque id (PT-12, ``front``)
     if plan:
         result["plans"] = await handoff_plans(request=request, state=state, session=session, result=result, hevc=hevc)
-    return await _with_free(state, title, result, session.username)
+    return _offer_copy(state, await _with_free(state, title, result, session.username))
+
+
+def _offer_copy(state: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """Bugfinder #87 (docs/ANOTHER-COPY.md): whether the title page offers another copy (CLEARSTREAM_ANOTHER_COPY)."""
+    from app.watch import another_copy_on
+
+    return {**result, "another_copy": another_copy_on(state) and not playeronly.asked()}
 
 
 async def handoff_plans(*, request: Request, state: Any, session: Any, result: dict[str, Any],

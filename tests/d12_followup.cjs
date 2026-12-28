@@ -193,7 +193,7 @@ const copy = (id, s, e, position, played_at, duration = 180) => ({ media: { id, 
 
 function hover(local) {
   const calls = [], timers = [];
-  const ctx = vm.createContext({ URLSearchParams, Promise, Map, Set, Date, document: { hidden: false }, navigator: {},
+  const ctx = vm.createContext({ URLSearchParams, Promise, Map, Set, Date, state: {}, document: { hidden: false }, navigator: {},
     setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
     api: async (url) => {
       calls.push(url);

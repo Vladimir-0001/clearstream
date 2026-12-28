@@ -12,9 +12,9 @@ from app.assets import Assets
 from app.main import STATIC_DIR
 
 # #394: the first-run guide too; day 37: Settings' page (system.js), which now imports Connectors, and Get missing
-# episodes' dialog (completion.js)
+# episodes' dialog (completion.js); day 47: Downloads' rows and magnet form (downloads.js)
 LAZY = ("sources.js", "link.js", "accounts.js", "connectors.js", "firstrun.js", "system.js", "completion.js",
-        "episodes.js", "player-stats.js")
+        "episodes.js", "player-stats.js", "downloads.js")
 IMPORTER = {"connectors.js": "system.js"}
 
 
@@ -39,3 +39,23 @@ def test_connect_your_phone_is_versioned_compressed_and_stripped_like_the_other_
     assert response.headers.get("content-encoding") == "gzip"
     assert "immutable" in response.headers["cache-control"]
     assert len(response.content) < len((STATIC_DIR / "phone.js").read_bytes()), "comments and indentation gone"
+
+
+def test_downloads_js_is_a_best_effort_worker_file_and_its_retry_address_keeps_its_version(client: TestClient) -> None:
+    """#818 R1 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): app code never imports downloads.js on a start,
+    Home or the player, but a fresh worker install fetches it once (about 4.3 KB Brotli; an older cache's unchanged copy
+    is reused), as every versioned file: in ASSETS (best effort), never PRECACHE (a failed fetch never fails an install).
+    A failed import's retry ("?v=…&r=…") is not the worker's (the network answers it) and stays this build's file."""
+    import json
+    import re
+
+    body = client.get("/sw.js").text
+    lists = {k: json.loads(re.search(rf"^const {k} ?= ?(\[.*\]);$", body, re.M)[1]) for k in ("PRECACHE", "ASSETS")}
+    url = Assets(STATIC_DIR).url("downloads.js")
+    assert url in lists["ASSETS"] and url not in lists["PRECACHE"]
+    assert "catch { /* fetched when first used */ }" in (STATIC_DIR / "sw.js").read_text(), "the install's best effort"
+    retry = f"{url}&r=1700000000000"
+    assert retry not in lists["ASSETS"]
+    answer, exact = client.get(retry), client.get(url)
+    assert answer.status_code == 200 and answer.content == exact.content
+    assert "immutable" in answer.headers["cache-control"], "the version still names the file"

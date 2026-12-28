@@ -4,7 +4,7 @@
 // harness on the virtual clock.
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d32_player_resilience.cjs
 // R1  the library out for a minute with a short buffer: one calm neutral sentence ("Taking a while — it'll keep going
-//     in a moment.": 25 s without the info refresh is a Wi-Fi hold too, so no side is blamed), the numbers behind Details
+//     in a moment.": 25 s without the info refresh is a Wi-Fi hold too, so no side is blamed), the numbers in Playback stats
 //     (before: "Can't reach your NAS right now · waiting for it" in one line)
 // R1b the device itself offline: only then "Lost the connection — it'll pick up where you were."
 // R2  the same outage: when the link is back the film resumes from where it got to, not from the start
@@ -67,14 +67,14 @@ const outage = async (w, seconds) => {
 const JARGON = /NAS|server|\d+ ?s\b|kbit|Mbit/i;
 const parts = (t) => t.noteParts();
 
-test('R1. the library out with a short buffer: one calm neutral sentence (no side blamed: 25 s without the info refresh is a Wi-Fi hold too), the numbers behind Details (before: "Can’t reach your library right now · waiting for it" in one line)', async () => {
+test('R1. the library out with a short buffer: one calm neutral sentence (no side blamed: 25 s without the info refresh is a Wi-Fi hold too), the numbers in Playback stats (before: "Can’t reach your library right now · waiting for it" in one line)', async () => {
   const w = await world({ downloading: true, ahead: 40 });
   await outage(w, 40);
   assert.ok(stage(w.t).includes('is-loading'), `held at the end of what it has (${stage(w.t)})`);
   const p = parts(w.t);
   assert.equal(p.sentence, 'Taking a while — it’ll keep going in a moment.', JSON.stringify(p)); // neutral: a Wi-Fi hold stales the info too (round 3)
-  assert.equal(p.summary, 'Details');
-  assert.ok(p.more.length > 10, `the facts are behind Details (${p.more})`);
+  assert.equal(p.quiet, false, 'something is wrong: the line shows');
+  assert.ok(p.factsHidden && p.more.length > 10, `the facts are kept out of sight for Playback stats (${p.more})`);
   assert.ok(!JARGON.test(p.sentence) && !/connection/i.test(p.sentence), p.sentence);
 });
 
@@ -100,10 +100,11 @@ test('R2. the same outage and the link back: the new session starts at the film 
   assert.ok(start >= 100 && start <= 135, `the new session starts where the film got to (it began at 100 with 20 s buffered), not 0 (${start}; element ${v.currentTime})`);
 });
 
-// A converted film on a 350 kbit/s link: the player says so with the calm sentence, the numbers behind Details.
-test('R3. a slow link: the calm sentence on top, the measured numbers behind Details (before: "Your connection is slower than this film needs (350 kbit/s of 1.1 Mbit/s)…" as the line)', async () => {
+// A converted film on a 350 kbit/s link: the player says so with the calm sentence, the numbers in Playback stats (docs/CALM.md).
+test('R3. a slow link: the calm sentence on top, the measured numbers in Playback stats (before: "Your connection is slower than this film needs (350 kbit/s of 1.1 Mbit/s)…" as the line)', async () => {
   const low = (r) => /[?&]quality=low(&|$)/.test(r.path);
-  const t = harness.player({ watchdog: true, mediaEvents: true, position: 600, info: { mode: 'transcode', convertible: false }, limit: 7200,
+  // recordClasses: the stage's classes are kept, so `quiet` reads the note's is-quiet (without it, quiet can't fail).
+  const t = harness.player({ watchdog: true, mediaEvents: true, recordClasses: true, position: 600, info: { mode: 'transcode', convertible: false }, limit: 7200,
     session: (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`, start: +/start=([\d.]+)/.exec(r.path)[1], timeline: 'event', quality: low(r) ? 'low' : 'auto' }) });
   await t.open(); await t.answer();
   const v = t.video();
@@ -111,8 +112,9 @@ test('R3. a slow link: the calm sentence on top, the measured numbers behind Det
   let seen = null;
   await t.slowLink({ kbps: 350, bytes: 275_000, seconds: 60, onTick: (u) => { if (!seen && /slower than this film needs/.test(u.note())) seen = u.noteParts(); } });
   assert.ok(seen, 'the slow-link words showed');
-  assert.equal(seen.sentence, 'Slow connection — it’ll keep going in a moment. Pause to let it load ahead.', 'the actionable line stays visible, not behind Details');
-  assert.equal(seen.summary, 'Details');
+  assert.equal(seen.sentence, 'Slow connection — it’ll keep going in a moment. Pause to let it load ahead.', 'the actionable line stays visible');
+  assert.equal(seen.quiet, false);
+  assert.ok(seen.factsHidden, 'the numbers go to Playback stats, not the line');
   assert.match(seen.more, /^Your connection is slower than this film needs \(\d+.kbit\/.s of 1\.1.Mbit\/.s\)/);
   assert.ok(!JARGON.test(seen.sentence), seen.sentence);
 });

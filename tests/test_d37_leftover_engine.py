@@ -261,6 +261,121 @@ def test_a_folder_with_anything_else_is_left_and_a_reader_past_give_up_too(tmp_p
     assert lo.pending() == 0
 
 
+# ---- something vanishes while it is looked at (bugfinder #76)
+
+
+def _meddle(monkeypatch, folder: Path, *, listed=None, statted=None, stat_raises=None, list_raises=None) -> None:
+    """What a reader or another process does between ``look``'s steps. ``listed()`` runs right after ``folder`` is
+    listed; ``statted[name]()`` right after that entry's stat; ``stat_raises[name]`` is the error that entry's stat
+    raises; ``list_raises[path]`` the error listing that folder raises. Only for ``folder`` and below; until
+    ``monkeypatch.undo()``."""
+    real = os.scandir
+    top = str(folder)
+
+    class Entry:
+        def __init__(self, item: os.DirEntry) -> None:
+            self._item, self.name, self.path = item, item.name, item.path
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            if stat_raises and self.name in stat_raises:
+                raise stat_raises[self.name]
+            got = self._item.stat(follow_symlinks=follow_symlinks)
+            if statted and self.name in statted:
+                statted[self.name]()
+            return got
+
+    class Listing:
+        def __init__(self, items: list[Entry]) -> None:
+            self._items = items
+
+        def __enter__(self) -> Listing:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def __iter__(self):
+            return iter(self._items)
+
+    def scandir(path=None):
+        where = os.fspath(path)
+        if where != top and not where.startswith(top + os.sep):
+            return real(path)
+        if list_raises and where in list_raises:
+            raise list_raises[where]
+        with real(path) as listing:
+            items = [Entry(item) for item in listing]
+        if where == top and listed:
+            listed()
+        return Listing(items)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def _waiting(tmp_path: Path, pack: Path) -> leftover.Leftovers:
+    lo = leftover.Leftovers(str(tmp_path))
+    lo.noted("k" * 40, str(pack), 0.0)
+    lo.failed(["k" * 40], 0.0)
+    return lo
+
+
+def test_a_hidden_file_let_go_of_mid_look_waits_for_the_next_look(tmp_path: Path, monkeypatch) -> None:
+    """Bugfinder #76: the reader let go of its ``.fuse_hidden`` file after the folder was listed and before the file's
+    stat. Before, the stat's FileNotFoundError made the folder "left" for good (the engine test then waited 30 s for
+    a removal that never came). Now that look decides nothing: nothing is removed, and the next look does."""
+    pack = _tree(tmp_path / "Pack", "Extras")
+    hidden = pack / HIDDEN
+    hidden.write_bytes(b"\0")
+    lo = _waiting(tmp_path, pack)
+    assert lo.sweep(0.0, lambda k, f: False) == [], "a reader holds it"
+    _meddle(monkeypatch, pack, listed=hidden.unlink)
+    assert lo.sweep(leftover.RETRY_EVERY, lambda k, f: False) == [], "vanished mid-look: waits, not left"
+    assert pack.is_dir() and (pack / "Extras").is_dir() and lo.pending() == 1, "nothing removed on that look"
+    monkeypatch.undo()
+    assert lo.sweep(2 * leftover.RETRY_EVERY, lambda k, f: False) == [("k" * 40, "removed")]
+    assert not pack.exists() and lo.pending() == 0
+
+
+def test_a_subfolder_gone_before_its_listing_waits_for_the_next_look(tmp_path: Path, monkeypatch) -> None:
+    """A subfolder seen as a folder and removed before it was listed: its listing's FileNotFoundError is not
+    "something else" either."""
+    pack = _tree(tmp_path / "Pack", "Extras", "Season 01")
+    lo = _waiting(tmp_path, pack)
+    _meddle(monkeypatch, pack, statted={"Extras": (pack / "Extras").rmdir})
+    assert lo.sweep(0.0, lambda k, f: False) == [], "vanished mid-look: waits, not left"
+    assert pack.is_dir() and (pack / "Season 01").is_dir() and lo.pending() == 1, "nothing removed on that look"
+    monkeypatch.undo()
+    assert lo.sweep(leftover.RETRY_EVERY, lambda k, f: False) == [("k" * 40, "removed")]
+    assert not pack.exists()
+
+
+def test_guard_a_real_file_still_there_is_left_even_when_something_vanished(tmp_path: Path, monkeypatch) -> None:
+    pack = _tree(tmp_path / "Pack", "Extras")
+    hidden = pack / HIDDEN
+    hidden.write_bytes(b"\0")
+    (pack / "Extras" / "e01.mkv").write_bytes(b"real")
+    lo = _waiting(tmp_path, pack)
+    _meddle(monkeypatch, pack, listed=hidden.unlink)
+    assert lo.sweep(0.0, lambda k, f: False) == [("k" * 40, "left")]
+    assert (pack / "Extras" / "e01.mkv").read_bytes() == b"real" and lo.pending() == 0
+
+
+@pytest.mark.parametrize("where", ["stat", "listing"])
+def test_guard_any_other_error_mid_look_is_still_left(tmp_path: Path, monkeypatch, where: str) -> None:
+    """Only FileNotFoundError means "it vanished". A folder or entry it may not read (PermissionError: made up here,
+    because CI runs as root) still can't be told, so the folder is left, as before."""
+    pack = _tree(tmp_path / "Pack", "Extras")
+    (pack / HIDDEN).write_bytes(b"\0")
+    lo = _waiting(tmp_path, pack)
+    denied = PermissionError(13, "Permission denied")
+    if where == "stat":
+        _meddle(monkeypatch, pack, stat_raises={HIDDEN: denied})
+    else:
+        _meddle(monkeypatch, pack, list_raises={str(pack / "Extras"): denied})
+    assert lo.sweep(0.0, lambda k, f: False) == [("k" * 40, "left")]
+    assert pack.is_dir() and (pack / HIDDEN).exists() and (pack / "Extras").is_dir() and lo.pending() == 0
+
+
 # ---- the real engine
 
 

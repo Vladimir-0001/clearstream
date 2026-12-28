@@ -85,12 +85,20 @@ def test_a_dead_first_copy_wakes_the_race_after_lazy_bytes_at(net, fake_qbit, ca
     """The press's own copy gets nothing (nobody sharing it). For LAZY_BYTES_AT nothing else is added; then its two
     partners start, and the 720p copy, steady, wins. Before: the partners were added at the press."""
     caplog.set_level(logging.INFO, logger="app.race")
+    # The December 26 flake (docs/CI.md, CI 6218): the rule's clock starts at the press, inside ``_start``, so the window is
+    # anchored there. Before: it began after ``_start`` returned, and on a loaded runner (CI 6218, 1202 s) an ask
+    # ending 1.67 s after the press saw the partners the rule had rightly added at 1.5 s.
+    t0 = time.monotonic()  # at or before the press
     own, tier = _start(net.client, fake_qbit, {"1080": (0.0, 0), "720": (3 * MB, 3), "2160": (0.2 * MB, 3)})
-    _asks_for(net.client, own, BYTES_AT - 0.5)
-    assert len(fake_qbit.added_links) == 1, "nothing but the press's own copy before LAZY_BYTES_AT"
+    while time.monotonic() < t0 + BYTES_AT - 0.5:
+        _ask(net.client, own)
+        added, seen_at = len(fake_qbit.added_links), time.monotonic()
+        if seen_at < t0 + BYTES_AT:  # seen before LAZY_BYTES_AT after the press: no wake can have happened yet
+            assert added == 1, "nothing but the press's own copy before LAZY_BYTES_AT"
     assert _until(lambda: len(fake_qbit.added_links) == 3, then=lambda: _ask(net.client, own)), "then the partners"
     woke = [r for r in caplog.records if r.getMessage() == "race woken"]
     assert woke and woke[0].why == "no bytes"
+    assert woke[0].after_s >= BYTES_AT, "not before LAZY_BYTES_AT, by the engine's own clock"
     row = _until(lambda: _offered(net.client, own))
     assert row and row["stream"]["media"]["rel_path"].endswith(f"{tier['720']}.mkv"), "the steady partner wins"
 

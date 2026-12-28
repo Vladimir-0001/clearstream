@@ -11,7 +11,7 @@ import Svg, { Path, Rect } from "react-native-svg";
 import { GlassView } from "expo-glass-effect";
 import { Route } from "./navigation";
 import { useSurface } from "./Glass";
-import { DOCK, PLUG, Prim, selectedTab, TABS } from "./tabs";
+import { DOCK, PILL_HEIGHT, PLUG, Prim, selectedTab, TABS } from "./tabs";
 
 // The site's mobile dock (src/tabs.ts has its measurements), floating over the page, in the real iOS Liquid Glass
 // material on iOS 26 and up and the web's own solid dock elsewhere. The page scrolls under it: the shell lets the
@@ -59,13 +59,11 @@ function Icon({
 export function ServersPill({
   visible,
   bottomInset,
-  topInset,
   label,
   onPress,
 }: {
   visible: boolean;
   bottomInset: number;
-  topInset?: number;
   label: string;
   onPress: () => void;
 }) {
@@ -91,12 +89,7 @@ export function ServersPill({
   return (
     <View
       pointerEvents="box-none"
-      style={[
-        s.pillWrap,
-        topInset === undefined
-          ? { bottom: DOCK.float + bottomInset }
-          : { top: DOCK.float + topInset },
-      ]}
+      style={[s.pillWrap, { bottom: DOCK.float + bottomInset }]}
     >
       {surface.glass ? (
         <GlassView
@@ -129,11 +122,13 @@ export function TabBar({
   route,
   visible,
   bottomInset,
+  sides,
   onSelect,
 }: {
   route: Route;
   visible: boolean;
   bottomInset: number;
+  sides: { left: number; right: number };
   onSelect: (route: Route) => void;
 }) {
   const surface = useSurface();
@@ -220,7 +215,7 @@ export function TabBar({
       pointerEvents={visible ? "box-none" : "none"}
       style={[
         s.dock,
-        { bottom: DOCK.float + bottomInset, opacity: presence },
+        { bottom: DOCK.float + bottomInset, ...sides, opacity: presence },
         // The glass draws its own edge and shadow; the solid dock has the web's.
         surface.glass
           ? undefined
@@ -249,8 +244,6 @@ export function TabBar({
 const s = StyleSheet.create({
   dock: {
     position: "absolute",
-    left: DOCK.side,
-    right: DOCK.side,
     height: DOCK.height,
     borderRadius: DOCK.radius,
   },
@@ -285,7 +278,7 @@ const s = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    minHeight: 44,
+    minHeight: PILL_HEIGHT,
     paddingHorizontal: 18,
   },
   pillLabel: { fontSize: 14, fontWeight: "600" },

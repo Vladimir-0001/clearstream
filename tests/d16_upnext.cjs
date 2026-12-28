@@ -67,6 +67,7 @@ const ctx = vm.createContext({
   WIDE_CARD_SIZES: '340px',
   HOME_TTL: 60000,
   hintContinue: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
+  whenFree: (draw) => draw(), // day 48: no press is down here (tests/d48_home_keep_tap_browser.cjs)
   keepHomeSnapshot: () => {}, SNAPSHOT_CARDS: 12, // day 17 (tests/d17_relaunch.cjs)
   routeSignal: () => undefined,
   isAbort: (ex) => ex?.name === 'AbortError',

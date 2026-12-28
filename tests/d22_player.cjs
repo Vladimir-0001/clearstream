@@ -287,6 +287,8 @@ test('N1. Apple\'s own player\'s start report splits its wait: playlist read (m)
   t.video().emit('loadeddata');
   await t.advance(3000);
   await t.plays(0);
+  t.video().currentTime = 0.3; // #252: the start time is the clock's first move (CLOCK_MOVED), here at once
+  t.video().emit('timeupdate');
   await t.advance(6100);
   const start = posted.find((d) => d.event === 'start');
   assert.ok(start, `a start report (${posted.map((d) => d.event).join(', ')})`);
@@ -304,6 +306,8 @@ test('N1. Apple\'s own player\'s start report splits its wait: playlist read (m)
   await late.open(); await late.answer();
   await late.advance(500);
   await late.plays(54);
+  late.video().currentTime = 54.3;
+  late.video().emit('timeupdate');
   await late.advance(6100);
   assert.match(got.find((d) => d.event === 'start')?.reason ?? '', / j54$/);
 });

@@ -210,6 +210,35 @@ def test_off_picked_while_finding_stays_off(authed: TestClient, media_root: Path
     _never_kept_the_press(done)
 
 
+def test_off_picked_while_the_press_waits_in_line_stays_off(authed: TestClient, media_root: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch 7 (seen once at load 23 in the test above: 'fen' kept after Off). The press's find.vtt reaches the server
+    only after the Off picked later has been kept: a busy server serving it late, made on demand here. Fail-before:
+    Find stamped its start after that Off and wrote the found track over it."""
+    from app.routers import playback
+
+    gate, off_kept = threading.Event(), threading.Event()
+    _state, media_id = _film(authed, media_root, monkeypatch, HeldProvider(gate))
+    original = playback.keep_tracks
+
+    def keep(*args: Any, **kwargs: Any) -> Any:
+        written = original(*args, **kwargs)
+        if args[4] == "off":
+            off_kept.set()
+        return written
+
+    monkeypatch.setattr(playback, "keep_tracks", keep)
+    waited: list[bool] = []
+    done = _play(authed, "off-while-finding", media_id, gate, on_press=lambda: waited.append(off_kept.wait(30)))
+    assert waited == [True], "the TV never kept Off while its press waited"
+    presses = _presses(done)
+    assert presses and presses[-1]["status"] == 200 and "pick=" in presses[-1]["query"], presses
+    assert _kept(authed, media_id) == "off", "the found track overrode the later Off"
+    assert not done["subs"].strip(), done["subs"]
+    assert [r["label"] for r in done["menu"] if r["on"]] == ["Off"], done["menu"]
+    _never_kept_the_press(done)
+
+
 def test_a_kept_press_turns_on_the_english_file_by_itself(authed: TestClient, media_root: Path,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail-before: a pick base TV apps saved ({"id": "find"}) matched nothing once the English file existed, so the

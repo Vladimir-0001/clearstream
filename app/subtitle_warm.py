@@ -14,7 +14,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app import diskguard, health, jobs, language, ratings, readyahead, subfinder, subsync, subtitles, transcode, vod
+from app import (
+    diskguard,
+    health,
+    jobs,
+    language,
+    ratings,
+    readyahead,
+    subfinder,
+    subsync,
+    subtitles,
+    titlepick,
+    transcode,
+    vod,
+)
 from app.paths import safe_join
 
 log = logging.getLogger(__name__)
@@ -341,9 +354,9 @@ async def _warm(state: Any, mid: int, username: str, previous: int | None, hint:
         return
     try:
         async with monitor.fit_lock:
-            # Cancelling the await never stops the job thread. Keep the slot until
+            # Cancelling the await never stops the fit thread. Keep the slot until
             # the decoder observes stop() and the publication guard has returned.
-            fit = asyncio.create_task(jobs.run(warm_fit, mid, srt, identity, stop))
+            fit = asyncio.create_task(jobs.fit(warm_fit, mid, srt, identity, stop))
             try:
                 changed = await asyncio.shield(fit)
             except asyncio.CancelledError:
@@ -494,6 +507,7 @@ async def find_ahead(state: Any, media_id: int, username: str, generation: int, 
         if await jobs.run(subfinder.searched_lately, db, search_key) or queue(state).searching:
             return []  # only one background provider lookup at a time
         queue(state).searching = True
+        titles = titlepick.generation()
         try:
             with health.watch_play() as event:
                 def current() -> bool:
@@ -510,11 +524,12 @@ async def find_ahead(state: Any, media_id: int, username: str, generation: int, 
                         episode=target, authorized=authorized), 30)
                 finally:
                     event.set()  # a timed-out worker thread must not publish later
-            if kept:
+            if kept and titlepick.generation() == titles:
                 await jobs.run(subfinder.mark_searched, db, search_key)
         except subfinder.NothingFound:
             # Only a completed search with no usable match earns the negative cache.
-            await jobs.run(subfinder.mark_searched, db, search_key)
+            if titlepick.generation() == titles:
+                await jobs.run(subfinder.mark_searched, db, search_key)
             return []
         except subfinder.ProviderError as exc:
             await jobs.run(subfinder.pause, db, exc)

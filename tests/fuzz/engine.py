@@ -361,37 +361,61 @@ def _signature(exc: BaseException) -> tuple[str, str]:
 
 
 @contextmanager
-def _watchdog(seconds: float) -> Iterator[None]:
-    """Raise Hang in this (main) thread when a run outlasts ``seconds``; elsewhere, nothing (measured after)."""
+def _watchdog(seconds: float) -> Iterator[list[bool]]:
+    """Raise Hang in this (main) thread when a run outlasts ``seconds``; elsewhere, nothing (measured after). Yields a
+    flag set once it fired: a harness may swallow the Hang (Starlette's TestClient with
+    ``raise_server_exceptions=False`` catches BaseException and makes up a 500 with an empty body, 2026-12-25), so
+    ``run_one`` reports a Hang whatever the run raised after it.
+
+    CI 6324 (docs/FUZZING.md "A Hang Python swallowed"): the signal can land while the main thread runs a weakref
+    callback or a ``__del__``; Python reports an exception from there as "unraisable" and carries on, so a one-shot
+    timer left a 30 s sleep running. Our own unraisable Hang is taken off ``sys.unraisablehook`` (it is no test's
+    warning) and fires again at once, until one lands where it stops the run."""
+    fired = [False]
     if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "setitimer"):
-        yield
+        yield fired
         return
 
     def fire(signum: int, frame: Any) -> None:
+        fired[0] = True
         raise Hang(f"one run took over {seconds:g} s")
 
-    old = signal.signal(signal.SIGALRM, fire)
+    def swallowed(unraisable: Any) -> None:
+        if isinstance(unraisable.exc_value, Hang):
+            signal.setitimer(signal.ITIMER_REAL, 0.01)  # again, from the next place the run reaches
+            return
+        hook(unraisable)
+
+    old, hook = signal.signal(signal.SIGALRM, fire), sys.unraisablehook
+    sys.unraisablehook = swallowed
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        yield
+        yield fired
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+        sys.unraisablehook = hook
         signal.signal(signal.SIGALRM, old)
 
 
 def run_one(h: Harness, data: bytes) -> BaseException | None:
-    """The exception ``data`` raises out of the harness (Reject is none)."""
+    """The exception ``data`` raises out of the harness (Reject is none). A run the watchdog stopped is a Hang, even
+    when the harness turned the Hang into something else (a made-up 500) or swallowed it."""
     t0 = time.monotonic()
+    fired = [False]
     try:
-        with _watchdog(h.deadline):
+        with _watchdog(h.deadline) as fired:
             h.func(data)
     except Reject:
-        return None
+        return None if not fired[0] else Hang(f"one run took over {h.deadline:g} s")
     except (Hang, Exception) as exc:
+        if fired[0] and not isinstance(exc, Hang):
+            hang = Hang(f"one run took over {h.deadline:g} s (the harness then raised {type(exc).__name__})")
+            hang.__cause__ = exc  # as ``raise ... from exc``: the report keeps what the harness raised
+            return hang
         return exc
     except RecursionError as exc:  # pragma: no cover - RecursionError is an Exception; kept explicit
         return exc
-    if time.monotonic() - t0 > h.deadline:
+    if fired[0] or time.monotonic() - t0 > h.deadline:
         return Hang(f"one run took over {h.deadline:g} s")
     return None
 

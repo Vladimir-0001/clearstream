@@ -173,6 +173,10 @@ def host_helper(data: bytes) -> None:
         mod.peer_uid = real_peer
         a.close()
         b.close()
+        # CI 6324: a quick status starts the slow readings in a thread that saves into store_dir; the next case
+        # removes that folder first, so the save failed (FileNotFoundError) in a thread that outlived its case.
+        if (slow := host._slow_thread) is not None:
+            slow.join(10)
     lines = answer.split(b"\n")
     if answer and (len(lines) != 2 or lines[1]):
         raise Violation("framing", f"helper: {len(lines) - 1} answer lines")

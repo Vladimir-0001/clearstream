@@ -18,6 +18,7 @@ SPOKEN = [(a + shift, b + shift) for a, b in SOURCE for shift in [1 if a < 780 e
 EXACT = {"status": "exact", "exact": True, "fps": FPS}
 OLD = {"status": "aligned", "a": 1, "b": 2.3, "fitted_at": 1, "exact": False}
 DECLINED = {"status": "unverified", "fitted_at": 1, "fit_version": 2, "exact": False}
+UNDONE = DECLINED | {"chosen_at": 1}  # put back with Undo (#910): not verify-only, so a refit installs
 
 
 @pytest.fixture
@@ -70,8 +71,10 @@ def snapshot(srt):
     return {f.name: f.read_bytes() for f in srt.parent.iterdir()}
 
 
-@pytest.mark.parametrize("record", [EXACT, OLD, DECLINED])
+@pytest.mark.parametrize("record", [EXACT, OLD, DECLINED, UNDONE], ids=["exact", "old", "declined", "undone"])
 def test_only_the_v2_playable_is_installed(library, record):
+    """#853 R2: the installed refit keeps the Undo marker ("chosen_at"), so a later "wrong" never withholds the
+    subtitle the person chose."""
     monitor, add, calls = library
     srt = add(record)
     original = srt.with_suffix(".orig.srt")
@@ -85,6 +88,7 @@ def test_only_the_v2_playable_is_installed(library, record):
     saved = subsync.record(srt)
     assert saved["status"] == "aligned" and saved["fit_version"] == subsync.version()
     assert saved["exact"] == record["exact"]
+    assert saved.get("chosen_at") == record.get("chosen_at")
     assert saved["b"] == 1 and saved["after"] == 2.4 and saved["cut"]
     assert srt.read_bytes() == _srt(SPOKEN)
     assert asyncio.run(monitor.recheck_pass()) == 0 and len(calls) == 1
@@ -391,8 +395,11 @@ def test_listing_requires_positive_timing_evidence_for_the_current_copy(library,
         assert (media.subtitles.OUT_OF_SYNC in track["label"]) == warning
         return warning
 
-    def detect(path, audio, stop=None):
+    holds = []
+
+    def detect(path, audio, stop=None, hold=None):
         calls.append(path)
+        holds.append(hold)
         return subsync._bits({"cut": SPOKEN, "in_time": SOURCE, "absent": []}[speech]), 1.0
 
     monkeypatch.setattr(subsync, "speech", detect)
@@ -418,6 +425,7 @@ def test_listing_requires_positive_timing_evidence_for_the_current_copy(library,
         assert not warned()
     subfinder._keep(srt, RAW, 5, EXACT)
     assert warned() and len(calls) == 1
+    assert holds == [None], "the recheck reads while nobody watches: never paced"
 
 
 @pytest.mark.parametrize(("codec", "language", "forced", "eligible"), [
@@ -484,8 +492,12 @@ def test_inconclusive_normal_migration_never_confirms_prior_alignment(library, m
     path = monitor.state.settings.media_roots[0] / "1.mkv"
     if not soundtrack:
         monkeypatch.setattr(subsync, "probe", lambda path: {"fps": FPS, "audio": []})
-    monkeypatch.setattr(subsync, "speech", lambda path, audio, stop=None: (0, 1.0))
+    reads = []
+    monkeypatch.setattr(subsync, "speech",
+                        lambda path, audio, stop=None, hold=None: (reads.append((stop, hold)), (0, 1.0))[1])
     assert asyncio.run(monitor.fit_pass()) == 1
+    # The sweep's read is stopped when someone starts watching, never paced (``hold`` is fit_soon's alone)
+    assert [(callable(stop), hold) for stop, hold in reads] == ([(True, None)] if soundtrack else [])
     assert subsync.record(srt)["status"] == "aligned"
     for _ in range(2):
         track, = subtitles.tracks(path, stored=[], stamp=(5, path.stat().st_mtime), db=monitor.state.db, media_id=1)

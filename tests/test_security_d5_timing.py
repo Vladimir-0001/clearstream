@@ -9,12 +9,20 @@ a file in the first download still coming.
 Timing a request is noise on a loaded host, so the test compares what the check *does*: every database statement it
 runs (with the bound values taken out), every qBittorrent read, and the hand-out and finished-files lookups, in order.
 The sandbox measurement of the medians is in SECURITY.md.
+
+Only the checked request's own steps count: under load another task's statements ran on the traced connections
+during the check (a "missing" trace that began with someone's BEGIN IMMEDIATE, red twice on 2026-12-27). The
+request marks its own context, which asyncio.to_thread and the tasks it starts inherit, and a writer from another
+thread runs inside every check to prove nobody else's work is counted.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,6 +34,9 @@ from app.routers import media
 from tests.helpers import on_app_loop
 from tests.test_security_d4_media import MISSING, theirs  # noqa: F401 - fixture
 from tests.test_watch_member_view import RELEASE, THEIRS, family  # noqa: F401 - fixture
+
+# Set inside the checked request only: its database thread and the tasks it starts inherit it, other work does not.
+_THE_REQUEST: ContextVar[bool] = ContextVar("d5_the_request", default=False)
 
 
 def _shape(sql: str) -> str:
@@ -42,6 +53,9 @@ def steps(authed, monkeypatch) -> list[str]:
     @contextmanager
     def traced() -> Any:
         with connect() as conn:
+            if not _THE_REQUEST.get():  # someone else's borrow: not part of the check
+                yield conn
+                return
             conn.set_trace_callback(lambda sql: seen.append(f"sql {_shape(sql)}"))
             try:
                 yield conn
@@ -52,19 +66,23 @@ def steps(authed, monkeypatch) -> list[str]:
     torrents, handed, finished = state.qbit.torrents, media._handed, watch.finished_files
 
     async def read(*a: Any, **kw: Any) -> Any:
-        seen.append("qbit torrents")
+        if _THE_REQUEST.get():
+            seen.append("qbit torrents")
         return await torrents(*a, **kw)
 
     def hand(*a: Any) -> bool:
-        seen.append("handed")
+        if _THE_REQUEST.get():
+            seen.append("handed")
         return handed(*a)
 
     async def done(*a: Any) -> set[str]:
-        seen.append("finished files")
+        if _THE_REQUEST.get():
+            seen.append("finished files")
         return await finished(*a)
 
     async def files(info_hash: str) -> list[dict[str, Any]]:  # as qBittorrent answers (the conftest fake has none)
-        seen.append(f"qbit files {info_hash}")
+        if _THE_REQUEST.get():
+            seen.append(f"qbit files {info_hash}")
         return [{"name": f"{RELEASE}/{RELEASE}.mkv", "progress": 0.4}]
 
     monkeypatch.setattr(state.qbit, "torrents", read)
@@ -77,25 +95,72 @@ def steps(authed, monkeypatch) -> list[str]:
 def _check(client, media_id: int, username: str = "rowan") -> int:
     """Run the per-id check as the routes do (on the app's loop); the status it answers, 200 when it lets through."""
     async def scenario(_: Any) -> int:
+        _THE_REQUEST.set(True)
         try:
             await media.media_access(media_id, client.app.state.cs, SimpleNamespace(username=username))
         except HTTPException as refused:
             return refused.status_code
+        finally:
+            # CI 6324: the warm-up's check of the hidden download (progress 0.4) queued a drop of its finished mark;
+            # under load that background DELETE landed inside the next measured run's steps. Each check waits for
+            # the writer it started, so its SQL is counted in its own run.
+            state = client.app.state.cs
+            while (writer := getattr(state, "_finished_writer", None)) is not None and not writer.done():
+                await writer
         return 200
     return on_app_loop(client, scenario)
 
 
+def _settle(client) -> None:
+    """Wait out the background finished-marks writer (``media._kick_writer``: a thread that re-queues itself while
+    drops are pending). The warm-up's "still downloading" answer queues one, and on a loaded host (#1108 preflight,
+    load 23) it ran during the next check, so its ``DELETE FROM media_finished`` was traced as that check's step."""
+    state = client.app.state.cs
+
+    async def scenario(_: Any) -> None:
+        while (writer := getattr(state, "_finished_writer", None)) is not None and not writer.done():
+            await writer
+            await asyncio.sleep(0)  # its done callback may start the next one
+
+    on_app_loop(client, scenario)
+    writer = getattr(state, "_finished_writer", None)
+    assert writer is None or writer.done(), "the finished-marks writer is still running"
+
+
+def _another_writer(state: Any, wrote: list[int]) -> None:
+    """Someone else's write, from another thread, through the same (traced) connect the check uses."""
+    with state.db.connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS d5_someone_else (n INTEGER)")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO d5_someone_else VALUES (?)", (len(wrote),))
+        conn.execute("COMMIT")
+    wrote.append(1)
+
+
 def test_a_missing_id_takes_the_same_steps_as_someone_elses_download_in_progress(authed, family, theirs,  # noqa: F811
-                                                                                  steps) -> None:
+                                                                                  steps, monkeypatch) -> None:
     _check(authed, MISSING)  # warm: the qBittorrent read cache and the connection pool, as in the pentest
     _check(authed, theirs)
     state = authed.app.state.cs
+    # Under load other work writes while the check runs: here, in the middle of every check, every time.
+    wrote: list[int] = []
+    torrents = state.qbit.torrents
+
+    async def busy(*a: Any, **kw: Any) -> Any:
+        other = threading.Thread(target=_another_writer, args=(state, wrote))
+        other.start()
+        other.join()
+        return await torrents(*a, **kw)
+
+    monkeypatch.setattr(state.qbit, "torrents", busy)
     runs = {}
     for name, media_id in (("missing", MISSING), ("hidden", theirs), ("missing again", MISSING)):
+        _settle(authed)  # the background writer's statements belong to no check
         steps.clear()
         state._finished_cache.clear()  # the download's file list, kept while its progress reads the same: ask anew
         assert _check(authed, media_id) == 404
         runs[name] = list(steps)
+    assert len(wrote) == 3, "the other writer ran inside each check"
     assert runs["hidden"] == runs["missing"] == runs["missing again"], runs
     # It is the whole of the hidden download's path, not two short ones.
     assert runs["missing"].count("qbit torrents") == 1 and "handed" in runs["missing"]

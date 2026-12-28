@@ -66,10 +66,10 @@ def main() -> None:
             assert box
             center = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
             assert page.evaluate(iosshot.HIT_JS, center)["tag"] in ("button", "span")
+            # Phone widths keep the dock's space under it; signed out, the whole web view also ends above the Servers
+            # pill at every width (src/tabs.ts pillRoom), which test/webkit_pill.py measures.
             if width < 768:
                 assert box["y"] + box["height"] <= height - iosshell.NATIVE_BOTTOM_INSET - 12 - 46
-            else:
-                assert box["y"] > 12 + 46
             retry.evaluate("el => el.addEventListener('click', () => window.onlineAgain = true, true)")
             retry.tap()
             page.locator("#view-search").wait_for()

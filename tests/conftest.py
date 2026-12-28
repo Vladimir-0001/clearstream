@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import os
+import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator
 from functools import partial
@@ -64,6 +66,23 @@ leakguard.install()
 def pytest_runtest_teardown(item: pytest.Item) -> Iterator[None]:
     yield
     leakguard.report(item.nodeid)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
+    """CI 6324 (docs/CI.md "the host helper's slow readings outlived their test"): the helper's "slow-readings"
+    thread saves into the test's tmp_path, which a passed test's teardown deletes (retention "failed"); a save still
+    running then failed in the background. Here, before any fixture teardown, the test waits for those threads, and
+    one still running after PATIENT fails the test that started it."""
+    try:
+        return (yield)
+    finally:
+        from tests.helpers import PATIENT
+
+        deadline = time.monotonic() + PATIENT
+        for thread in [t for t in threading.enumerate() if t.name == "slow-readings"]:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            assert not thread.is_alive(), f"the helper's slow readings still ran {PATIENT:g} s after the test"
 
 ADMIN_PASSWORD = "correct-horse-battery-staple"
 # CI Turbo Slice 1: hash the test admin password once per worker instead of running scrypt(2**12) in every test.
@@ -261,6 +280,16 @@ def reset_root_log_level() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def subsync_open() -> Iterator[None]:
+    """Bug #3: an app that stopped (``subsync.close``) never leaves the next test's soundtrack reads Deferred."""
+    from app import subsync
+
+    subsync.closing.clear()
+    yield
+    subsync.closing.clear()
+
+
+@pytest.fixture(autouse=True)
 def close_screens() -> Iterator[None]:
     """Exit every ``tests.helpers.Screen`` a test left entered (``member()`` returns one): its portal thread kept the
     pytest process alive after the summary, locally and in CI's 3.12 (day-22 release run)."""
@@ -319,6 +348,32 @@ def language_choices() -> Iterator[None]:
     language._known.clear()
     yield
     language._known.clear()
+
+
+@pytest.fixture(autouse=True)
+def display_names() -> Iterator[None]:
+    """``display._cache`` (a file's title, kept 10 minutes) never carries from one test into the next: it is keyed by
+    media id and path, which every test's new database gives out again, so a test without the catalog left "no
+    match" for the next one (test_security_d4_media before test_display). As cpu_encoding: without monkeypatch."""
+    from app import display
+
+    display._cache.clear()
+    yield
+    display._cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_production_moved_marker(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Server move (12-25): promote.sh and app-update.sh refuse on the machine production left, keyed on a marker file
+    under $HOME. Never the host's real one: on that machine every deploy-form test would be refused. Tests that check
+    the refusal set their own. Not via monkeypatch (see boot_heal_verdict)."""
+    key, before = "STATIC_PRODUCTION_MOVED", os.environ.get("STATIC_PRODUCTION_MOVED")
+    os.environ[key] = str(tmp_path_factory.getbasetemp() / "no-production-moved")
+    yield
+    if before is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = before
 
 
 @pytest.fixture(autouse=True)

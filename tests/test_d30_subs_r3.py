@@ -118,7 +118,8 @@ def test_a_subtitle_longer_than_the_film_is_passed_over_for_the_next(authed: Tes
     assert [f.ref for f in provider.downloads] == ["long", "fits"]
     srt = subfinder.fetched(video)[0]
     assert b"6900" not in srt.read_bytes() and subsync.record(srt) == {"exact": False, "fps": FPS, "fps_fit": 3,
-                                                                       "ref": "fits", "status": "unverified"}
+                                                                       "status": "unverified", "ref": "fits",
+                                                                       "tried": ["fits", "long"], "releases": []}
 
 
 # ----- the fit (app/subsync.py)
@@ -267,7 +268,8 @@ def test_the_administrator_s_menu_finds_subtitles_and_plays_them(authed: TestCli
     assert answer.status_code == 200 and b"A found line." in answer.content, answer.text
     assert served == ["fen"] and answer.headers["cache-control"] == "no-store"
     after = authed.get(f"/api/media/{media_id}/subtitles").json()
-    assert [t["id"] for t in after if not t.get("unavailable")] == ["fen"], "found: the entry is gone"
+    # #50: a found subtitle that is not an exact match also offers "Try another subtitle" (an action, never picked)
+    assert [t["id"] for t in after if not t.get("unavailable")] == ["fen", "another"], "found: the entry is gone"
     # round 4: the found track is the account's pick for the file, so the next open picks it by its id
     assert authed.get(f"/api/playback/{media_id}").json()["tracks"]["subtitle"] == {"id": "fen", "language": "en",
                                                                                    "forced": False}
@@ -318,7 +320,9 @@ def test_the_kept_record_never_names_the_account(authed: TestClient, tmp_path: P
     provider = Downloads([subfinder.Found("en", "a", False, fps=FPS)], {"a": _srt([(10, 12)])})
     asyncio.run(subfinder.find(db, provider, video, _wanted()))
     kept = json.loads(subsync.record_path(subfinder.fetched(video)[0]).read_text())
-    assert set(kept) == {"exact", "fps", "fps_fit", "ref", "status"}  # day 41: the provider's file id, not the account
+    # #50: ``ref``/``tried`` are the provider's file ids and ``releases`` hashed release names (subfinder.release_key)
+    assert set(kept) == {"exact", "fps", "fps_fit", "status", "ref", "tried", "releases"}
+    assert kept["ref"] == "a" and kept["tried"] == ["a"]
 
 
 def test_the_nudge_is_kept_for_this_file_and_this_account_only(make_client: Any, settings: Any,
@@ -345,13 +349,16 @@ def test_the_nudge_is_kept_for_this_file_and_this_account_only(make_client: Any,
 def test_a_subtitle_already_in_time_is_left_as_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """78753's right copy fitted at 1.0 and -0.1 s: inside IN_TIME, the file is never rewritten by the fit's noise."""
     film = _cues(5, 7000)
-    monkeypatch.setattr(subsync, "speech", lambda path, audio, stop=None: (_speech(film), 1.0))
+    holds: list[Any] = []
+    monkeypatch.setattr(subsync, "speech",
+                        lambda path, audio, stop=None, hold=None: (holds.append(hold), (_speech(film), 1.0))[1])
     srt = tmp_path / "en.srt"
     srt.write_bytes(_srt(film))
     before = srt.read_bytes()
     kept = subsync.align(tmp_path / "film.mkv", srt, {"fps": FPS, "audio": [{"index": 0, "channels": 6,
                                                                             "language": "eng"}]})
     assert kept["status"] == "aligned" and kept["in_time"] and srt.read_bytes() == before
+    assert holds == [None], "the soundtrack was read once, unpaced: align without hold is the sweep's read"
     assert not srt.with_name("en.orig.srt").exists()
 
 
@@ -431,22 +438,30 @@ def test_a_failing_fit_is_recorded_and_the_pass_goes_on(authed: TestClient, medi
     assert all(not subsync.needs_fit(where / "en.srt") for where in folders), "both recorded"
 
 
-def test_a_file_replaced_during_its_fit_is_never_overwritten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """MINOR 2: a new Find mid-fit must not be replaced by a fit of the file it replaced."""
+@pytest.mark.parametrize("paced", [False, True])
+def test_a_file_replaced_during_its_fit_is_never_overwritten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              paced: bool) -> None:
+    """MINOR 2: a new Find mid-fit must not be replaced by a fit of the file it replaced. Bug #3: nor by a paced read
+    made while someone watches (``hold``), which lasts longer and so is likelier to see a Find land."""
     film = _cues(9, 3000)
     a, b = 25 / FPS, 10.0
     srt = tmp_path / "en.srt"
     srt.write_bytes(_srt([((s - b) / a, (e - b) / a) for s, e in film]))
     fresh = b"1\n00:00:01,000 --> 00:00:02,000\nFresh find.\n"
 
-    def speech(path: Path, audio: Any, stop: Any = None) -> tuple[int, float]:
+    hold = (lambda: False) if paced else None
+    holds: list[Any] = []
+
+    def speech(path: Path, audio: Any, stop: Any = None, hold: Any = None) -> tuple[int, float]:
+        holds.append(hold)
         srt.write_bytes(fresh)  # the Find lands while the soundtrack is read
         return _speech(film), 1.0
 
     monkeypatch.setattr(subsync, "speech", speech)
     with pytest.raises(subsync.Changed):
         subsync.align(tmp_path / "film.mkv", srt, {"fps": FPS, "audio": [{"index": 0, "channels": 6,
-                                                                         "language": "eng"}]})
+                                                                         "language": "eng"}]}, hold=hold)
+    assert holds == [hold], "the read was made, paced exactly when align was given a hold"
     assert srt.read_bytes() == fresh and not srt.with_name("en.orig.srt").exists()
 
 

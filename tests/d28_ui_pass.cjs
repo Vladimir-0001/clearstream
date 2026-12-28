@@ -16,6 +16,18 @@ const harness = require('./player_harness.js');
 
 const source = fs.readFileSync(process.env.D28_APP || 'app/static/app.js', 'utf8');
 const html = fs.readFileSync(process.env.D28_HTML || 'app/static/index.html', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = (process.env.D28_APP || 'app/static/app.js').replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync((process.env.D28_APP || 'app/static/app.js'), 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
+// updateDownloads asks downloads.js beside the list (downloadsView): here, the functions already run in the context.
+const DL_VIEW = 'var downloadsJs = null; var downloadsView = async () => ({ showRemoved: (l, r) => showRemoved(l, r), '
+  + 'renderTorrents: (l, t) => renderTorrents(l, t) });';
 const between = (from, to) => {
   const at = source.indexOf(from);
   assert.ok(at >= 0, `app.js has ${from}`);
@@ -75,7 +87,7 @@ test('C. a series card has no "Series" badge on its poster; its name is still th
 
 function hero(title, opts) {
   const node = h('section', { id: 'home-hero' });
-  const ctx = vm.createContext({ h, icon: (name) => h('svg', { class: `icon-${name}` }), $: () => node, openTitle() {},
+  const ctx = vm.createContext({ h, state: {}, icon: (name) => h('svg', { class: `icon-${name}` }), $: () => node, openTitle() {},
     ownedTitles: async () => new Set(), savedKey: (t) => `${t.kind}/${t.id}`,
     artAttrs: (src) => ({ src }), dismissPick() {}, toast() {}, watchButton: () => h('button', { class: 'btn', 'aria-label': 'Add to My List' }, 'My List') });
   vm.runInContext(`${between('function rating(', '\n}\n')}${between('function runLength(', '\n}\n')}${between('function metaLine(', '\n}\n')}
@@ -116,7 +128,7 @@ function device(storage = {}) {
 }
 
 test('R4. Switch account: B sees A\'s name and nothing else of A; a tap switches (the NAS keeps A signed in)', async () => {
-  assert.match(html, /<div id="menu-switch"><\/div>\s*<a href="#\/downloads"/, 'the sheet has its place, above Downloads');
+  assert.match(html, /<div id="menu-switch"><\/div>\s*(?:<!--get-->)?<a href="#\/downloads"/, 'the sheet has its place, above Downloads');
   const a = device();
   a.ctx.setIdentity({ username: 'ana', csrf_token: 'x', admin: false, accounts: [] });
   assert.deepEqual(a.el['#menu-switch'].all((e) => e.tag === 'button').map((r) => r.textContent), ['Someone else…'],
@@ -163,6 +175,8 @@ function downloads(admin) {
   });
   const body = between('async function updateDownloads(', '\nfunction ').slice(0, -'\nfunction '.length);
   vm.runInContext(`let downloadsRequest = null, downloadsDelay = 0;\n${body}
+    ${dlBetween('// Day 21 (PT-71', '// Rows are keyed by hash')}
+    ${DL_VIEW}
     globalThis.run = (request) => { downloadsRequest = request; return updateDownloads(false, request); };`, ctx);
   return { ctx, el, empty };
 }

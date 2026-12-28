@@ -33,7 +33,9 @@ const row = (t) => playerEl(t).querySelector(".osd-buttons");
 
 // ----- 1. the player's row
 
-test("the row: transport left, then a gap, then Episodes, Audio, Subtitles, Quality as named icons and Next episode last", async () => {
+// Subtitles first (December 26, docs/TV-FINDING-AND-PLAYER.md): Subtitles and Audio sit right after Play; Start over ends
+// the left group, clear of Audio.
+test("the row: Play, Subtitles, Audio, the 10 s steps, Start over, then a gap, then Episodes, Quality as named icons and Next episode last", async () => {
   const t = await app({ library: [series(11, 3)], info: { duration: 1300, mode: "remux", audio: [{ language: "eng" }, { language: "spa" }] } });
   await t.open(11, { startAt: 0 });
   await t.answer();
@@ -43,23 +45,23 @@ test("the row: transport left, then a gap, then Episodes, Audio, Subtitles, Qual
   const gap = kids.findIndex((k) => k.classList.contains("osd-gap"));
   assert.ok(gap > 0, "a spacer splits the row");
   const left = kids.slice(0, gap), right = kids.slice(gap + 1);
-  assert.equal(left.length, 4, "play, back 10, forward 10, Start over");
-  assert.equal(left[3].getAttribute("aria-label"), "Start over");
-  assert.deepEqual(right.map((k) => k.getAttribute("aria-label") || k.textContent), ["Episodes", "Audio", "Subtitles", "Quality", "Next episode"]);
-  for (const b of [left[3]].concat(right.slice(0, 4))) {
+  assert.deepEqual(left.map((k) => k.getAttribute("aria-label")), ["Pause", "Subtitles", "Audio", "Back 10 seconds", "Forward 10 seconds", "Start over"]);
+  assert.deepEqual(right.map((k) => k.getAttribute("aria-label") || k.textContent), ["Episodes", "Quality", "Next episode"]);
+  for (const b of [left[1], left[2], left[5]].concat(right.slice(0, 2))) {
     assert.ok(b.classList.contains("round"), b.getAttribute("aria-label") + " is a round icon");
     const cap = b.querySelector(".cap");
     assert.ok(cap, "with its name kept as a caption");
     assert.equal(cap.textContent, b.getAttribute("aria-label"), "the caption says what the label reads aloud");
     assert.ok(b.querySelector(".ico"), "and an icon");
   }
-  const next = right[4];
+  const next = right[2];
   assert.ok(next.classList.contains("next") && !next.classList.contains("round"), "Next episode keeps its words");
   assert.match(next.textContent, /Next episode/);
-  // The download's words and the clock share one line above the bar; the row holds buttons only.
+  // The clock has its line above the bar; the row holds buttons only. Since 12-25 the download's words beside the
+  // clock are gone: how much is held ahead is not the viewer's business unless it runs out.
   const metaLine = playerEl(t).querySelector(".osd-meta");
-  assert.ok(metaLine && metaLine.querySelector(".osd-status") && metaLine.querySelector(".times"), "status beside the clock");
-  assert.equal(row(t).querySelector(".osd-status"), null, "not in the row");
+  assert.ok(metaLine && metaLine.querySelector(".times"), "the clock's line");
+  assert.ok(playerEl(t).querySelector(".osd-status") === null, "no download words, beside the clock or in the row");
   assert.deepEqual(t.said, [], "no console error");
 });
 
@@ -304,6 +306,63 @@ test("Web Episodes marks the playing row, changes season and sends a ready file 
   menu.close();
   await t.flush();
   assert.equal(menu.textContent, "Loading");
+  assert.deepEqual(t.said, []);
+});
+
+// #109 (docs/EPISODES.md): back after two months, the player's list shows where this viewer is, as the show page does:
+// Watched past 95 %, the minutes left and a bar once started, and nothing for a peek. No summary on TV (fixed rows).
+test("TV Episodes shows the show page's watch marks and progress, without summaries", async () => {
+  const show = series(11, 4), route = "/api/library/series/tt0000002/episodes";
+  const episodes = [
+    { season: 1, episode: 1, status: "ready", media_ids: [11], position: 1400, duration: 1440, overview: "Seen" },
+    { season: 1, episode: 2, status: "ready", media_ids: [12], position: 600, duration: 1440, overview: "Half" },
+    { season: 1, episode: 3, status: "ready", media_ids: [13], position: 30, duration: 1440, overview: "Peek" },
+    { season: 1, episode: 4, status: "ready", media_ids: [14], overview: "Unwatched" },
+  ];
+  const t = await app({ library: [show, film()], answers: { [route]: { title: show.title, episodes } } });
+  await t.open(11);
+  await t.answer();
+  await t.manifest();
+  await t.plays(10);
+  await openEpisodes(t);
+  const items = playerEl(t).querySelector(".menu").querySelectorAll(".menu-item");
+  assert.deepEqual(items.map(i => i.textContent), ["✓S1 E1Now playing", "S1 E214 min left", "S1 E3Ready", "S1 E4Ready"]);
+  const bars = items.map(i => i.querySelector(".episode-bar"));
+  assert.deepEqual(bars.map(b => !!b), [false, true, false, false], "a bar only on the started episode, not the playing one");
+  assert.equal(bars[1].firstChild.style.width, "41.7%");
+  assert.equal(items[1].children[1].style.flex, "1 1 auto");
+  assert.ok(items.every(i => !i.querySelector(".episode-summary")), "no summary on TV");
+  assert.deepEqual(t.said, []);
+});
+
+test("Web Episodes marks watched and started episodes and shows only their summaries", async () => {
+  const t = await app({ library: [] });
+  const source = fs.readFileSync(path.join(__dirname, "../../../app/static/episodes.js"), "utf8");
+  require("node:vm").runInContext(source, t.ctx);
+  const menu = t.document.createElement("dialog");
+  menu.open = true;
+  menu.close = () => { menu.open = false; };
+  menu.textContent = "Loading";
+  const title = { title: "Example", id: "tt0000002" };
+  const episodes = [
+    { season: 1, episode: 1, media_ids: [11], position: 2580, duration: 2600, overview: "First summary" },
+    { season: 1, episode: 2, media_ids: [12], position: 1300, duration: 2600, overview: "Second summary" },
+    { season: 1, episode: 3, media_ids: [13], position: 300, duration: 2600, overview: "Third summary" },
+    { season: 1, episode: 4, media_ids: [14], position: 2570, duration: 2600 },
+    { season: 1, episode: 5, media_ids: [15], overview: "Fifth summary" },
+    { season: 1, episode: 6, status: "missing", overview: "Sixth summary" },
+  ];
+  t.ctx.playerEpisodes({ menu, current: { title, season: 1, episode: 3 },
+    api: async () => ({ title, episodes }), epShort: (s, e) => "S" + s + " E" + e, playNext: () => {} });
+  await t.flush();
+  const rows = menu.querySelectorAll("button");
+  assert.deepEqual(rows.map(r => r.textContent), ["S1 E1WatchedFirst summary", "S1 E222 min leftSecond summary",
+    "S1 E3Now playingThird summary", "S1 E4Watched", "S1 E5Ready", "S1 E6Get & play"]);
+  assert.equal(rows[1].querySelector(".episode-bar").firstChild.style.width, "50%");
+  assert.equal(rows[0].querySelector(".episode-bar"), null, "a watched episode has its word, no bar");
+  assert.equal(rows[2].querySelector(".episode-bar"), null, "the playing row says Now playing");
+  assert.deepEqual(rows.map(r => r.children[0].className), ["player-episode", "player-episode", "player-episode", "", "", ""]);
+  assert.ok(!/Fifth|Sixth/.test(menu.textContent), "an unwatched episode's summary never shows");
   assert.deepEqual(t.said, []);
 });
 

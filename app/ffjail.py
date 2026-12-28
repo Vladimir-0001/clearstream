@@ -37,6 +37,12 @@ KEEP_ENV = ("PATH", "LANG", "LANGUAGE", "TZ", "LD_LIBRARY_PATH", "CUDA_CACHE_PAT
 KEEP_PREFIXES = ("LC_", "NVIDIA_", "LIBVA_", "VDPAU_")
 CARETAKER_TEMP = ".clearstream.caretaker."  # caretaker._new_remux_temp: the one file ffmpeg writes beside media
 GATE = "http://127.0.0.1:"  # transcode.input_protocols: the partial-file gate's loopback URL
+# The /dev nodes every run may open (read/write, no ioctl). GPU nodes are given only to a run that asks for the GPU in
+# its own arguments (``gpu_devices``): a crafted file parsed by ffprobe or a CPU ffmpeg never reaches a GPU driver.
+DEV_PLAIN = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
+RENDER = "/dev/dri/renderD"  # a VA-API render node, named by the run: ``-init_hw_device vaapi=va:/dev/dri/renderD129``
+NVIDIA_CODECS = ("_nvenc", "_cuvid")
+NVIDIA_HWACCELS = ("cuda", "cuvid", "nvdec")
 
 # Landlock (linux/landlock.h)
 FS_EXECUTE, FS_WRITE_FILE, FS_READ_FILE, FS_READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
@@ -122,6 +128,36 @@ def caretaker_output(argv: list[str]) -> str | None:
     return None
 
 
+def _render_node(value: str) -> str | None:
+    """The render node in ``vaapi=va:/dev/dri/renderD128``, ``qsv=hw:/dev/dri/renderD128`` or a bare path."""
+    path = value.rpartition(":")[2] if not value.startswith("/") else value
+    number = path[len(RENDER):]
+    return path if path.startswith(RENDER) and number.isdigit() and len(number) <= 4 else None
+
+
+def gpu_devices(tool: str, argv: list[str]) -> list[str]:
+    """The GPU device nodes this run asks for in its own arguments (the app builds them; a media file can't add an
+    argument). NVIDIA: every ``/dev/nvidia*`` node, for ``-hwaccel cuda``, ``-init_hw_device cuda`` or an ``*_nvenc``/
+    ``*_cuvid`` codec. VA-API/QSV: only the render node the run names. ffprobe and CPU runs get none."""
+    if tool != "ffmpeg":
+        return []
+    nvidia, nodes = False, []
+    for i in range(len(argv) - 1):  # no itertools: the jail imports only ctypes/os/struct/sys
+        option, value = argv[i], argv[i + 1]
+        codec = option in ("-c", "-codec", "-vcodec") or option.startswith(("-c:", "-codec:"))
+        if (option == "-hwaccel" and value in NVIDIA_HWACCELS) or (codec and value.endswith(NVIDIA_CODECS)) \
+                or (option == "-init_hw_device" and value.startswith("cuda")):
+            nvidia = True
+        elif option in ("-init_hw_device", "-vaapi_device", "-qsv_device", "-hwaccel_device"):
+            node = _render_node(value)
+            if node:
+                nodes.append(node)
+    if nvidia:
+        names = os.listdir("/dev") if os.path.isdir("/dev") else []
+        nodes += sorted(f"/dev/{name}" for name in names if name.startswith("nvidia"))
+    return list(dict.fromkeys(nodes))
+
+
 def _split(value: str | None) -> list[str]:
     return [p for p in (value or "").split(os.pathsep) if p]
 
@@ -130,8 +166,10 @@ class _Ruleset(ctypes.Structure):
     _fields_ = (("fs", ctypes.c_uint64), ("net", ctypes.c_uint64), ("scoped", ctypes.c_uint64))
 
 
-def landlock(read: list[str], write: list[str], files: list[str], ports: set[int], version: int) -> None:
-    """Restrict this process (and the ffmpeg it becomes) to the given folders and loopback ports."""
+def landlock(read: list[str], write: list[str], files: list[str], ports: set[int], version: int,
+             devices: tuple[str, ...] | list[str] = ()) -> None:
+    """Restrict this process (and the ffmpeg it becomes) to the given folders and loopback ports. Of ``/dev`` it may
+    open only ``DEV_PLAIN`` (and ``/dev/shm``, written) and the GPU ``devices`` its own arguments asked for."""
     create, add, restrict = SYS[os.uname().machine]
     handled = FS_BY_ABI.get(version, FS_BY_ABI[5])
     attr = _Ruleset(handled, (NET_BIND_TCP | NET_CONNECT_TCP) if version >= 4 else 0,
@@ -142,7 +180,10 @@ def landlock(read: list[str], write: list[str], files: list[str], ports: set[int
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
     try:
         rules = [(p, handled & READ) for p in read] + [(p, handled) for p in write]
-        rules.append(("/dev", handled & (READ | FS_WRITE_FILE | FS_IOCTL_DEV)))  # GPU nodes, /dev/null
+        rules += [(p, handled & (FS_READ_FILE | FS_WRITE_FILE)) for p in DEV_PLAIN]
+        rules += [(p, handled & (READ | FS_WRITE_FILE | FS_IOCTL_DEV)) for p in devices]  # /dev/nvidia-caps: a folder
+        if any(p.startswith(RENDER) for p in devices):
+            rules.append(("/dev/dri", handled & FS_READ_DIR))  # libva/OpenCL list the folder; opening needs a rule
         # Its own threads' names: CUDA's cuInit writes /proc/self/task/TID/comm and fails without it (NVENC broke).
         rules.append((f"/proc/{os.getpid()}/task", handled & (READ | FS_WRITE_FILE | FS_TRUNCATE)))
         rules += [(p, handled & FILE_ONLY & (READ | FS_WRITE_FILE | FS_TRUNCATE)) for p in files]
@@ -242,8 +283,9 @@ def main(argv: list[str]) -> None:
         output = caretaker_output(argv)
         # Without the app's policy (a bare `docker run`), media is wherever the caller says: allow reading it all.
         try:
+            # A bare `docker run` reads "/" (all of /dev too), so /dev is narrowed only under the app's policy.
             landlock([*SYSTEM_READ, *read] if read or write else ["/"], [*SYSTEM_WRITE, *write],
-                     [output] if output else [], gate_ports(argv), version)
+                     [output] if output else [], gate_ports(argv), version, gpu_devices(tool, argv))
         except OSError as error:
             sys.stderr.write(f"ffjail: Landlock not applied ({error})\n")
     if machine in ARCH:

@@ -2024,7 +2024,8 @@ class PlaybackController(private val context: Context, private val graph: Graph)
                 now = SystemClock::elapsedRealtime,
             )
             if (!mine()) return@launch
-            // The NAS has no such file (the card's Next stays, as before), or no answer for GIVE_UP_MS (its words stay).
+            // The NAS has no such file (NextFetch.MISSING stays said; the card's Next, Watch again and Close stay), or no answer
+        // for GIVE_UP_MS (its words stay).
             media ?: return@launch
             play(PlayRequest(
                 media, current.title, "S${next.season} E${next.episode}" + if (next.title.isNotBlank()) " · ${next.title}" else "",

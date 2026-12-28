@@ -38,7 +38,7 @@ from typing import Any
 
 import httpx
 
-from app import grab
+from app import grab, playeronly
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ CC_BY_3 = "https://creativecommons.org/licenses/by/3.0/"
 PD = "https://creativecommons.org/licenses/publicdomain/"
 RUNS = "_free_runs"  # state attribute: imdb -> Run (privacy_manifest.py)
 
-PUBLIC_DOMAIN = "Public domain"
+PUBLIC_DOMAIN = "Public domain in the US"  # not everywhere: another country may count from the maker's death
 
 
 @dataclass(frozen=True)
@@ -114,9 +114,9 @@ FILMS: tuple[Film, ...] = (
     Film("tt0017925", "The General", "1927", 79, "The_General_Buster_Keaton", "The_General_512kb.mp4",
          302_790_246, PUBLIC_DOMAIN, PD,
          sha1="997b960772c967ef396a113c11f55aed54ab1182"),
-    Film("tt0037638", "Detour", "1945", 58, "Detour", "Detour_512kb.mp4", 294_622_587, PUBLIC_DOMAIN, PD,
+    Film("tt0037638", "Detour", "1945", 68, "Detour", "Detour_512kb.mp4", 294_622_587, PUBLIC_DOMAIN, PD,
          sha1="8da56977d9edf3276fd6e26f209896ee98933df0"),
-    Film("tt0055830", "Carnival of Souls", "1962", 78, "CarnivalofSouls", "CarnivalOfSouls_512kb.mp4",
+    Film("tt0055830", "Carnival of Souls", "1962", 83, "CarnivalofSouls", "CarnivalOfSouls_512kb.mp4",
          361_757_810, PUBLIC_DOMAIN, PD,
          sha1="b7a12965adf9e0abe8f891ed90ebf714414d9e20"),
     Film("tt0032599", "His Girl Friday", "1940", 92, "his_girl_friday", "his_girl_friday_512kb.mp4",
@@ -132,14 +132,35 @@ FILMS: tuple[Film, ...] = (
 BY_ID = {f.imdb: f for f in FILMS}
 
 
-def named(kind: str, name: str, year: str = "") -> Film | None:
+def listed(settings: Any) -> tuple[Film, ...]:
+    """What this server offers: ``FILMS``, or in the public demo what is licensed worldwide (app/demofilms.py)."""
+    if getattr(settings, "demo", False):
+        from app.demofilms import TITLES  # (demofilms builds on this module)
+
+        return TITLES
+    return FILMS
+
+
+def by_id(settings: Any, imdb: str) -> Film | None:
+    if getattr(settings, "demo", False):
+        return next((f for f in listed(settings) if f.imdb == imdb), None)
+    return BY_ID.get(imdb)
+
+
+def kind_of(film: Film) -> str:
+    """A film, except the demo's one show."""
+    return str(getattr(film, "kind", "movie"))
+
+
+def named(kind: str, name: str, year: str = "", settings: Any = None) -> Film | None:
     """Day 34: the listed film a library file's name says, by its title AND its year, or None. Names compared as the
     Library does (releases.normalize): "Sintel.2010.1080p.mkv" is Sintel. A name without a year is none (review of
-    #473): "Night of the Living Dead.mkv" is as likely the remake, and a wrong pin would be stored for good."""
+    #473): "Night of the Living Dead.mkv" is as likely the remake, and a wrong pin would be stored for good. The demo's
+    one show is the exception: its episodes' names carry no year, and nothing else is in that library."""
     from app.releases import normalize
 
-    found = [f for f in FILMS if kind == "movie" and normalize(f.title) == normalize(name)
-             and bool(year) and f.year.startswith(year)]
+    found = [f for f in listed(settings) if kind == kind_of(f) and normalize(f.title) == normalize(name)
+             and (bool(year) or kind == "series") and f.year.startswith(year)]
     return found[0] if len(found) == 1 else None
 
 SHELF_TITLE = "Free to watch now"
@@ -249,14 +270,17 @@ async def offer(state: Any, imdb: str, answer: dict[str, Any]) -> dict[str, Any]
 
     With no VPN set up yet there is no usual path: Get & play can't fetch anything, so the free copy is the only way to
     this film, in the quick answer too and whatever else the library holds (docs/NEWCOMER-TEST.md, finding 3)."""
-    film = BY_ID.get(imdb)
+    film = by_id(state.settings, imdb)
     if film is None or not enabled(state):
         return None
     no_vpn = await grab.never_set_up(state)
+    ready_only = playeronly.asked()
 
     def now() -> dict[str, Any] | None:
         if path_of(state.settings, film).is_file():
             return status(state, film)
+        if ready_only:
+            return None  # the store app and the demo play what's here and fetch nothing
         # A partial (library-only) answer has no downloads to say: it never offers, or Play would fetch the free copy
         # while the title downloads (round 3). The full answer follows and offers (or not). Without a VPN nothing
         # downloads, so the free copy is the only one there is: offered at once, whatever else the household has.
@@ -287,8 +311,7 @@ async def library_empty(state: Any) -> bool:
     return not await asyncio.to_thread(household_has_films, state, any_root=True)
 
 
-def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool, *,
-               demo: bool = False) -> dict[str, Any]:
+def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool) -> dict[str, Any]:
     """Day 32 (docs/FREE-FILMS.md): Home's setup hero (app/grab.py hero) on a fresh install. With the free films on, it
     says what plays right now and opens the quickest one (a member is told whom to ask for more); an
     empty library never offers "Play your files" (a member met it with nothing to explain it, user team P1-1). That
@@ -297,11 +320,6 @@ def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool, 
     if not free:
         return {**setup, "actions": actions}
     first = free["films"][0]
-    if demo:  # day 39 (docs/APP-STORE-DEMO.md): the public demo says what it is; it has no one to ask, no downloads
-        return {"title": "Welcome to the Static demo",
-                "text": ("Static plays your own films on your own server. This demo server holds a few "
-                         "public-domain and openly licensed films: pick one and press Play."),
-                "actions": [{"label": f"Play {first['title']}", "href": f"#/title/movie/{first['id']}"}]}
     admin = any(a["href"] in ("#/connections", "#/system") for a in actions)
     more = "" if admin else " For more, ask whoever runs Static here to set up downloads."
     return {"title": "Watch something free, right now",
@@ -313,13 +331,19 @@ def setup_hero(setup: dict[str, Any], free: dict[str, Any] | None, empty: bool, 
 def shelf_now(state: Any) -> dict[str, Any]:
     """Home's shelf (blocking: file checks), cards shaped like any title's plus the licence as the card's one line."""
     films = []
-    for film in FILMS:
+    for film in listed(state.settings):
         info = status(state, film)
-        films.append({"id": film.imdb, "kind": "movie", "title": film.title, "year": film.year, "poster": film.poster,
-                      "backdrop": None, "reason": f"{film.licence_line} · {film.year}", "state": info["state"],
+        films.append({"id": film.imdb, "kind": kind_of(film), "title": film.title, "year": film.year,
+                      "poster": film.poster, "backdrop": None,
+                      "reason": f"{film.licence_line} · {film.year}", "state": info["state"],
                       "licence": film.licence_line, "source_url": film.source_url})
-    return {"title": SHELF_TITLE, "text": SHELF_TEXT, "source_url": f"https://{ARCHIVE}/details/feature_films",
-            "films": films}
+    text, name, url = SHELF_TEXT, "Internet Archive", f"https://{ARCHIVE}/details/feature_films"
+    if getattr(state.settings, "demo", False):
+        from app import demofilms
+
+        text, (name, url) = demofilms.SHELF_TEXT, demofilms.SHELF_SOURCE
+    # ``source_name``: the words in ``text`` that link to ``source_url`` (app/static/free.js freeShelf).
+    return {"title": SHELF_TITLE, "text": text, "source_name": name, "source_url": url, "films": films}
 
 
 async def shelf(state: Any) -> dict[str, Any] | None:
@@ -524,7 +548,7 @@ async def start(state: Any, film: Film) -> dict[str, Any]:
     if sum(1 for r in held.values() if r.running) >= MAX_RUNNING:
         raise Refused(429, BUSY)
     if not room:
-        raise Refused(409, NO_ROOM)
+        raise Refused(507, NO_ROOM)
     run = held[film.imdb] = Run(film)
     run.task = asyncio.get_running_loop().create_task(fetch(state, film, run))
     return await astatus(state, film)

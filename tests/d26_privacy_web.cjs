@@ -11,6 +11,8 @@
 // S3  the session expires (a 401, no sign-out): B still lands on Home; A, signing in again, gets the page back
 // S4  the same after a reload of the expired tab (history.state survives it)
 // S5  a link opened in a fresh entry (a shared title) still opens after sign-in
+// S6  day 50 (docs/IOS-PLAYBACK.md "Day 50: two screens"): a watch link in a copy of the page nobody sees (Safari's
+//     own preload) opens no player until the page is shown; a link to a film that's gone says so (#239)
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -296,4 +298,45 @@ test('S5. a title link opened in a fresh entry still opens after sign-in (no reg
   await flush();
   assert.ok(p.seen.some(([who, what, id]) => who === 'sbx-friend' && what === 'title' && id === 'movie/tt0070917'),
     JSON.stringify(p.seen));
+});
+
+// A watch link's page: `hidden` (a copy nobody sees), the film's answer `media` (a status: the api's refusal).
+function watchPage(t, { hidden, media }) {
+  const p = page(t), heard = {}, opened = [], toasts = [];
+  Object.assign(p.ctx.document, { visibilityState: hidden ? 'hidden' : 'visible',
+    addEventListener: (name, fn) => { (heard[name] ??= new Set()).add(fn); },
+    removeEventListener: (name, fn) => { heard[name]?.delete(fn); } });
+  p.ctx.api = async (url) => {
+    if (url !== '/api/media/81') return null;
+    if (typeof media === 'number') throw Object.assign(new Error('Not found'), { status: media });
+    return media;
+  };
+  p.ctx.openPlayer = (item) => opened.push(item.id);
+  p.ctx.toast = (text) => toasts.push(text);
+  const show = async () => { p.ctx.document.visibilityState = 'visible'; for (const fn of [...(heard.visibilitychange ?? [])]) fn(); await flush(); };
+  return { p, opened, toasts, show, heard };
+}
+
+test('S6. day 50: a watch link in a page nobody sees opens no player until it is shown', async () => {
+  const t = tab(), { p, opened, show, heard } = watchPage(t, { hidden: true, media: { id: 81 } });
+  p.signIn('sbx-member');
+  const sync = p.ctx.syncOverlays(new URLSearchParams('watch=81'));
+  await flush();
+  assert.deepEqual(opened, [], 'before: the hidden copy opened the player too (owner log 02:11Z, two loads 91 ms apart)');
+  await show();
+  await sync;
+  assert.deepEqual(opened, [81], 'shown: it opens once');
+  assert.equal(heard.visibilitychange?.size ?? 0, 0, 'nothing left listening');
+});
+
+test('S6. day 50: a shown page opens at once; a link to a film that\'s gone says so (#239)', async () => {
+  const shown = watchPage(tab(), { hidden: false, media: { id: 81 } });
+  shown.p.signIn('sbx-member');
+  await shown.p.ctx.syncOverlays(new URLSearchParams('watch=81'));
+  assert.deepEqual(shown.opened, [81]);
+  const gone = watchPage(tab(), { hidden: false, media: 404 });
+  gone.p.signIn('sbx-member');
+  await gone.p.ctx.syncOverlays(new URLSearchParams('watch=81'));
+  assert.deepEqual(gone.opened, []);
+  assert.deepEqual(gone.toasts, ['Not available any more.'], 'before: nothing at all');
 });

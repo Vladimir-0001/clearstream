@@ -39,6 +39,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import time
 from collections import OrderedDict, deque
@@ -49,7 +50,7 @@ from typing import Any
 
 from app import diskguard, engine, legalhold, saves
 from app.qbit import QbitError
-from app.releases import GIANT_PIECE_BYTES, TIER_ORDER, estimated_piece_bytes, learned_piece_bytes
+from app.releases import GIANT_PIECE_BYTES, TIER_ORDER, estimated_piece_bytes, learned_piece_bytes, picture_rank
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +88,14 @@ SWITCHED = "Another copy took over · Play picks up where you were"  # the row's
 # press but added only once the press's own copy looks slow (``_slow``); until then that copy plays the moment its
 # opening is in. Thresholds from the real re-measure (getplay-d28-riptide, 37 presses; GET-AND-PLAY.md "Round 3"):
 LAZY_BYTES_AT, LAZY_BYTES = 8.0, 1 << 20  # s after the press, bytes: no first MiB by then (4 dead or stalled firsts)
+# Riptide (a), the 4 s peer wake (GET-AND-PLAY.md "The 4 s peer wake"): 0 peers AND 0 bytes this long after the press.
+# The real presses (getplay-d28-riptide, n=38: 4 dead, 34 healthy) had every healthy copy's first peer by 2.55 s; the
+# 8 s "no bytes" rule above stays as the backstop (it still catches a dead copy that has peers)
+PEERLESS_AT = 4.0
+PEERLESS_ENV = "CLEARSTREAM_PEERLESS_WAKE"  # "0": off, the 8 s rule alone (the wake before (a))
+LOOK_MARKS = (3.0, 4.0, 5.0)  # s after the press: the own copy's peers and bytes, one "race first looks" line a press
 GIANT_WAKE_PIECE_BYTES = 32 * 1024 * 1024  # 32 MiB outlier (e.g. mis-estimated giant packs); never standard 16 MiB 4K
+QUICK_WAKE_PIECE_BYTES = 4 * 1024 * 1024  # #297: a 16 MiB 4K copy wakes a same-tier partner this quick
 LAZY_RATE_AT = 12.0  # s after the press: the rate over the last RATE_WINDOW ...
 LAZY_RATE_FLOOR, LAZY_MARGIN = 512 * 1024, 1.0  # ... under max(this, MARGIN x the film's bitrate) (3 slow firsts;
 # round 4, the desk: 1x, the bitrate ``sustainable`` judges by: a copy at its film's rate keeps up and isn't "slow")
@@ -123,6 +131,10 @@ class Copy:
     # as wall time (the removal claim's ``since``; round 4 converted from the monotonic clock)
     unlisted_since: float | None = None
     noted: float = field(default_factory=time.time)
+    # #1065 r1 (the desk): when a listing last named it and its bytes in that listing, unthrottled (``samples`` keeps
+    # one per 0.2 s, so its last entry can be older than the listing being judged)
+    seen_at: float | None = None
+    got_now: float = 0.0
 
 
 @dataclass
@@ -132,6 +144,7 @@ class Race:
     identity: str
     handle: str  # the page's own copy: its row stands for the press
     tier: str = "1080"  # the press's own copy's quality
+    picture: int = 0  # #297: its HDR / Dolby Vision (releases.picture_rank), part of the tier for a quick wake
     copies: dict[str, Copy] = field(default_factory=dict)
     started: float = field(default_factory=time.monotonic)
     asked: float = field(default_factory=time.monotonic)  # the account's last ask naming the press
@@ -151,6 +164,10 @@ class Race:
     chosen: list[dict[str, Any]] = field(default_factory=list)  # round 3: the partners, added once ``woke``
     pressed_at: float = field(default_factory=time.monotonic)  # the press's add (``note_add``)
     woke: float | None = None  # when the press's own copy looked slow and the partners were started
+    woke_why: str | None = None  # ``_slow``'s answer then
+    held_back: list[dict[str, Any]] = field(default_factory=list)  # #1174 r1: a "giant piece" wake's other partners
+    looks: dict[float, tuple[int, int]] = field(default_factory=dict)  # LOOK_MARKS -> the own copy's (peers, bytes)
+    looked: bool = False  # its "race first looks" line is out
 
 
 def _races(state: Any) -> OrderedDict[str, Race]:
@@ -440,6 +457,7 @@ def pressed(state: Any, username: str, kind: str, identity: str, asked: set[str]
         if not chosen:
             continue  # nothing to race it against: no race, and the press is exactly as without one
         race.tier = str(found[1].get("tier")) if found else race.tier
+        race.picture = picture_rank(found[1]) if found else 0
         race.chosen = chosen
         race.copies[digest] = Copy(digest, partner=False)
         races = _races(state)
@@ -564,6 +582,7 @@ def _sample(c: Copy, raw: dict[str, Any], now: float) -> None:
     got = float(got) if got is not None else float(raw.get("progress", 0) or 0) * float(raw.get("size", 0) or 0)
     if not c.samples or now - c.samples[-1][0] >= 0.2:
         c.samples.append((now, got))
+    c.seen_at, c.got_now = now, got
     c.peers = int(raw.get("num_seeds") or 0) + int(raw.get("num_leechs") or 0)
     ps = int(raw.get("piece_size") or 0)
     if ps > 0:
@@ -585,34 +604,47 @@ def _tier_rank(tier: str | None) -> int:
     return RACE_TIERS.index(tier) if tier in RACE_TIERS else len(RACE_TIERS)
 
 
-def _has_smaller_same_tier_partner(race: Race, piece_size: int) -> bool:
-    """True when a chosen partner is at least the press's quality tier and has strictly smaller pieces.
-    Never wakes a lower-quality partner (e.g. 1080p downgrading a healthy 4K press)."""
-    if not race.chosen:
-        return False
+def _smaller_same_tier_partners(race: Race, piece_size: int, picture: int = 0) -> list[dict[str, Any]]:
+    """The chosen partners at least the press's quality tier (and its HDR / Dolby Vision, ``picture``) whose pieces
+    are strictly smaller than ``piece_size``. Never a lower-quality partner (e.g. 1080p downgrading a healthy 4K
+    press)."""
     lead_rank = _tier_rank(race.tier)
+    found = []
     for partner in race.chosen:
-        if _tier_rank(partner.get("tier")) > lead_rank:
+        if _tier_rank(partner.get("tier")) > lead_rank or picture_rank(partner) < picture:
             continue
         est = estimated_piece_bytes(partner)
         if est is not None and est < piece_size:
-            return True
-    return False
+            found.append(partner)
+    return found
+
+
+def _has_smaller_same_tier_partner(race: Race, piece_size: int, picture: int = 0) -> bool:
+    """True when ``_smaller_same_tier_partners`` finds one."""
+    return bool(_smaller_same_tier_partners(race, piece_size, picture))
+
+
+def _giant_partners(race: Race, own: Copy) -> list[dict[str, Any]]:
+    """Slice 2: the partners a giant piece size with 0 verified head bytes wakes early: those at least the press's
+    quality tier with strictly smaller pieces. Standard 16 MiB 4K movies never wake this way (only >= 32 MiB 4K
+    remuxes with a smaller 4K partner, or >= 16 MiB non-4K giant packs with a smaller same-or-better tier partner).
+    #297 (docs/GET-AND-PLAY.md "Day 51"): a 16 MiB 4K copy wakes too, but only a 4K partner whose pieces are
+    QUICK_WAKE_PIECE_BYTES at most (the private swarm at 2.45 MB/s: 23.6 s against 9.0 s to the opening). #1174 r1
+    (the desk): never one with less HDR / Dolby Vision than the press's own copy, on either path, and only these
+    start: the wake leaves the other partners (a 1080p one a tier down) to the ordinary slow rules (``held_back``)."""
+    if own.piece_size < GIANT_PIECE_BYTES or not _head_empty(own):
+        return []
+    if race.tier == "2160" and own.piece_size < GIANT_WAKE_PIECE_BYTES:
+        return _smaller_same_tier_partners(race, QUICK_WAKE_PIECE_BYTES + 1, race.picture)
+    return _smaller_same_tier_partners(race, own.piece_size, race.picture)
 
 
 def _giant_piece_slow(race: Race, own: Copy) -> bool:
-    """Slice 2: wake partners early when metadata reveals a giant piece size with 0 verified head bytes
-    AND a same-or-better quality tier partner has strictly smaller pieces. Standard 16 MiB 4K movies
-    never trigger early wake (only >= 32 MiB 4K remuxes with a smaller 4K partner, or >= 16 MiB non-4K
-    giant packs with a smaller same-or-better tier partner)."""
-    if own.piece_size < GIANT_PIECE_BYTES or not _head_empty(own):
-        return False
-    if race.tier == "2160" and own.piece_size < GIANT_WAKE_PIECE_BYTES:
-        return False
-    return _has_smaller_same_tier_partner(race, own.piece_size)
+    """True when ``_giant_partners`` wakes any partner."""
+    return bool(_giant_partners(race, own))
 
 
-def _slow(race: Race, own: Copy, now: float) -> str | None:
+def _slow(race: Race, own: Copy, now: float, *, giant: bool = True) -> str | None:
     """Round 3: why the press's own copy looks slow enough to start its partners, or None. Never once its opening is
     in. An error or a held opening at once; a giant piece size with 0 head bytes and a strictly smaller same-or-better
     tier partner (Slice 2: lets a 2-4 MiB partner beat a 16-32 MiB pack immediately instead of waiting 8-12 s, without
@@ -629,7 +661,7 @@ def _slow(race: Race, own: Copy, now: float) -> str | None:
         return "error"
     if ((own.row or {}).get("stream") or {}).get("held"):
         return "held"
-    if _giant_piece_slow(race, own):
+    if giant and _giant_piece_slow(race, own):  # (``giant`` False: the held-back partners' ordinary rules)
         return "giant piece"
     age = now - race.pressed_at
     got = own.samples[-1][1] if own.samples else 0.0
@@ -637,10 +669,47 @@ def _slow(race: Race, own: Copy, now: float) -> str | None:
     # rescues it into qBittorrent at PENDING_WAIT): no samples there is no evidence of a dead copy
     if age >= LAZY_BYTES_AT and own.samples and got < LAZY_BYTES:  # (a copy is sampled only once it is listed)
         return "no bytes"
+    # #1065 r1 (the desk): only on the listing being judged (an empty one keeps the last look, no evidence now), and
+    # on that listing's own bytes, not the throttled sample's
+    if (age >= PEERLESS_AT and own.seen_at == now and own.peers == 0 and own.got_now <= 0
+            and peerless_on()):
+        return "no peers"  # (a): nobody sharing it and nothing in, 4 s on
     rate = _rate(own, now)
     if age >= LAZY_RATE_AT and rate is not None and rate < max(LAZY_RATE_FLOOR, LAZY_MARGIN * (own.bitrate or 0)):
         return "slow"
     return None
+
+
+def peerless_on() -> bool:
+    """The 4 s peer wake's own switch (PEERLESS_ENV, on unless "0")."""
+    return os.environ.get(PEERLESS_ENV, "1").strip() != "0"
+
+
+def _mark(race: Race, own: Copy, now: float) -> None:
+    """The own copy's peers and bytes at each LOOK_MARKS mark it reached (its first sample at or after the mark)."""
+    age = now - race.pressed_at
+    got = int(own.samples[-1][1]) if own.samples else 0
+    for at in LOOK_MARKS:
+        if age >= at and at not in race.looks:
+            race.looks[at] = (own.peers, got)
+
+
+def _looked(race: Race, now: float) -> None:
+    """One line a press (no titles): the own copy's peers and bytes at 3, 4 and 5 s (None: not reached, the press
+    decided or ended before), what woke the race, if anything, and when the own copy was ready. The 4 s rule is
+    re-judged from these lines (the lead: at 100 presses or 10 dead copies, whichever is first)."""
+    if race.looked:
+        return
+    race.looked = True
+    own = race.copies.get(race.handle)
+    extra: dict[str, Any] = {"hash": race.handle, "rule": peerless_on(), "woke": race.woke_why,
+                             "after_s": round(now - race.pressed_at, 1),
+                             "own_ready_s": None if own is None or own.ready_at is None
+                             else round(own.ready_at - race.pressed_at, 1)}
+    for at in LOOK_MARKS:
+        peers, got = race.looks.get(at, (None, None))
+        extra[f"peers_{at:.0f}s"], extra[f"bytes_{at:.0f}s"] = peers, got
+    log.info("race first looks", extra=extra)
 
 
 def sustainable(c: Copy, now: float) -> bool:
@@ -774,6 +843,8 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
                 continue
             c.unlisted_since = None
             _sample(c, raw, now)
+            if digest == race.handle:
+                _mark(race, c, now)
             c.bitrate = bitrates.get(digest) or c.bitrate
             if piece_sizes and (ps := int(piece_sizes.get(digest) or 0)) > 0:
                 c.piece_size = ps
@@ -797,14 +868,26 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
                 and own.unlisted_since is None):
             why = _slow(race, own, now)
             if why is not None:  # round 3: the press's own copy looks slow: now its partners start
-                race.woke = now
+                race.woke, race.woke_why = now, why
                 log.info("race woken", extra={"hash": race.handle, "why": why,
                                               "after_s": round(now - race.pressed_at, 1)})
-                _spawn(_start(state, race, race.chosen))
+                # #1174 r1 (the desk): a "giant piece" wake starts only the partners it found; the rest wait
+                first = _giant_partners(race, own) if why == "giant piece" else race.chosen
+                race.held_back = [p for p in race.chosen if p not in first]
+                _spawn(_start(state, race, first))
+        elif (race.held_back and race.filled and race.winner is None and race.orphaned is None and own is not None
+              and own.unlisted_since is None and (why := _slow(race, own, now, giant=False)) is not None):
+            rest, race.held_back = race.held_back, []  # the press is slow by the ordinary rules: now the others too
+            race.filled = False  # (judged as at a first wake: these are still being added)
+            log.info("race woken for the rest", extra={"hash": race.handle, "why": why, "partners": len(rest),
+                                                        "after_s": round(now - race.pressed_at, 1)})
+            _spawn(_start(state, race, rest))
         if race.winner is None and race.orphaned is None and race.copies:
             winner = judge(race, now, current=raws.keys() & rows.keys())
             if winner is not None:
                 _decide(state, race, winner, now)
+        if not race.looked and (len(race.looks) == len(LOOK_MARKS) or race.winner is not None):
+            _looked(race, now)
         rewrite(race, asked, downloads)
 
 
@@ -1006,6 +1089,7 @@ async def _watch(state: Any, race: Race) -> None:
 
 def _end(state: Any, race: Race, drop: bool) -> None:
     race.ended = True
+    _looked(race, time.monotonic())  # a press left before 5 s and before a winner still has its line
     if drop:
         for digest, c in list(race.copies.items()):
             if c.partner and digest != race.winner:

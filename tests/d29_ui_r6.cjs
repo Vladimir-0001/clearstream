@@ -82,7 +82,7 @@ test('K. Home has category chips under the header; each opens a page the app alr
 // `then`: a second feature drawn into the same hero afterwards (Not interested, a new pick).
 function hero(title, then = null) {
   const node = h('section', { id: 'home-hero' });
-  const ctx = vm.createContext({ h, icon, $: () => node, openTitle() {}, URLSearchParams,
+  const ctx = vm.createContext({ h, icon, $: () => node, openTitle() {}, URLSearchParams, state: {},
     // Day 38: logoArt measures the logo on a canvas; this one is a white logo (a dark one is tests/d38_logo_tone_resume_art.cjs).
     document: { createElement: () => ({ getContext: () => ({ drawImage() {}, getImageData: () => ({ data: [255, 255, 255, 255] }) }) }) },
     ownedTitles: async () => new Set(), savedKey: (t) => `${t.kind}/${t.id}`,

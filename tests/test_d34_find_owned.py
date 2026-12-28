@@ -14,9 +14,19 @@ import httpx
 import pytest
 
 from app import freefilms
+from app.routers import library
 from tests.test_accounts import create, member
 
 pytestmark = pytest.mark.usefixtures("fixture_account_cost")
+
+
+@pytest.fixture
+def lookups_answer_the_read(monkeypatch):
+    """The tests below are about WHICH title a film's lookup finds, not about the read's 1 s budget for it (Day 28,
+    ``LIBRARY_TITLE_SECONDS``, test_d28_catalog_wait.py). Within that budget a loaded host left the lookup out and
+    the read showed the file's name (CI 6270, ``title`` None): the read now waits for the fake catalog's answer, which
+    comes in milliseconds, and returns as soon as it is in."""
+    monkeypatch.setattr(library, "LIBRARY_TITLE_SECONDS", 60.0)
 
 SINTEL = {"id": "tt1727587", "name": "Sintel", "year": "2010", "releaseInfo": "2010",
           "poster": "https://images.metahub.space/poster/small/tt1727587/img",
@@ -89,6 +99,7 @@ def test_d34_an_owned_title_is_one_to_every_account_that_may_see_the_library(aut
     assert [i["name"] for i in rowan.get("/api/entertainment/suggest", params={"q": "sintel"}).json()["library"]] == ["Sintel"]
 
 
+@pytest.mark.usefixtures("lookups_answer_the_read")
 def test_d34_a_library_film_of_the_free_list_gets_its_poster_and_plot(authed, media_root, upstream):
     """The free-films list names Sintel (Cinemeta's /meta has it; its search doesn't). Before: ``title`` was None,
     so the card was a grey box with no plot."""
@@ -108,6 +119,7 @@ NOTLD = {"id": "tt0063350", "name": "Night of the Living Dead", "year": "1968", 
          "description": "The 1968 film.", "poster": "https://images.metahub.space/poster/small/tt0063350/img"}
 
 
+@pytest.mark.usefixtures("lookups_answer_the_read")
 def test_d34_a_yearless_namesake_of_a_free_film_is_not_pinned_to_it(authed, media_root, upstream):
     """M1: a file named like a free-list film with no year may be the remake (1990). Before: pinned to the 1968 film
     (its poster, plot and Play target), and stored so. After: no title, its named tile."""

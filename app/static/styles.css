@@ -994,6 +994,7 @@ body[data-auth="out"] #main {
 .card {
   display:flex;
   flex-direction:column;
+  align-items:stretch; /* iPhones start a <button>'s children at the left: the poster had no width, so no height */
   gap:10px;
   min-width:0;
   padding:0;
@@ -1582,13 +1583,6 @@ body[data-auth="out"] #main {
   animation:player-spin 0.9s linear infinite;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .note-live .spinner {
-    animation:none;
-    border-top-color:var(--text-3);
-  }
-}
-
 /* Day 21 (U21-8, layout shift 0.052): the footer waits, unseen, while Settings' panels are placeholders, so it doesn't
    jump down when they come in (app.js loadSystem sets aria-busy). */
 #system-cards[aria-busy="true"] + .system-foot {
@@ -1815,6 +1809,16 @@ dialog::backdrop {
   display:none;
 }
 
+/* Still only in cinemas (docs/GET-AND-PLAY.md): the reason the button says "anyway", right under it and before My
+   List, in the normal text colour; it arrives in the button's own paint. */
+#title-dialog .cinema-note {
+  flex-basis:100%;
+  margin:-4px 0 0;
+  color:var(--text);
+  font-size:var(--fs-base);
+  line-height:1.4;
+}
+
 /* Round 10 area 2 (the audit: "first frame is final"): until the library has answered, Play's own button with its
    likely words (the lead's call over day 17's "never a guess") and a hairline shimmer under them. On a wide screen
    the title page's Play keeps one width, so its words arriving never move the row. */
@@ -1892,11 +1896,30 @@ dialog::backdrop {
   animation:player-spin 0.9s linear infinite;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .btn-spinner,
-  .season-completion.is-checking::before {
-    animation:none;
-    border-top-color:currentColor;
+/* Day 48 (bugfinder #246; docs/IOS-PLAYBACK.md "Day 48: a Play press that does nothing"): a Play press the film hasn't
+   answered yet turns a thin ring on the Play buttons (aria-busy), no words; it fades in so a quick start never shows it. */
+.player-stage .icon-btn[aria-busy="true"] {
+  position:relative;
+  cursor:progress;
+}
+
+.player-stage .icon-btn[aria-busy="true"]::before {
+  content:"";
+  position:absolute;
+  inset:2px;
+  border:2px solid transparent;
+  border-top-color:currentColor;
+  border-radius:50%;
+  pointer-events:none;
+  animation:player-spin 0.9s linear infinite, press-ring 0.1s ease 0.15s both;
+}
+
+@keyframes press-ring {
+  from {
+    opacity:0;
+  }
+  to {
+    opacity:1;
   }
 }
 
@@ -2217,6 +2240,16 @@ dialog::backdrop {
   margin-top:2px;
 }
 
+/* Bugfinder #87 (docs/ANOTHER-COPY.md): "Get another copy", three plain choices under the library copy. */
+.another-copy { display:grid; gap:8px; margin-top:4px; }
+.another-choice {
+  display:block; width:100%; text-align:left; padding:10px 12px; font:inherit; color:var(--text);
+  border:1px solid var(--line); border-radius:var(--radius); background:var(--surface); cursor:pointer;
+}
+.another-choice:disabled { opacity:.55; cursor:default; }
+.another-choice strong { display:block; font-size:var(--fs-sm); font-weight:600; }
+.another-choice small { color:var(--text-3); font-size:var(--fs-xs); }
+
 /* Day 6: the administrator's "Copy again for Apple" under a library copy (app.js copyAgainControl). */
 .copy-again {
   display:flex;
@@ -2277,6 +2310,13 @@ dialog::backdrop {
 
 
 .episode-text { min-width:0; }
+
+/* #298: a season's watched or not-downloaded start, folded into one quiet row above the episode in progress. */
+.episode-fold { border-bottom:1px solid var(--line); }
+.episode-fold > .btn { width:100%; justify-content:flex-start; gap:12px; min-height:52px; padding:8px 0; text-align:left; }
+.episode-fold .episode-fold-code { color:#fffaf1; font-weight:600; }
+.episode-fold .episode-state { margin-top:0; }
+.episode-fold .icon { margin-left:auto; }
 
 .episode-text h4 {
   text-wrap:pretty;
@@ -2424,6 +2464,20 @@ dialog::backdrop {
   background:var(--surface);
 }
 
+/* #163: a row that joined the streamed manual search after the person started using the list. */
+.release-new {
+  padding:1px 6px;
+  border-radius:999px;
+  background:var(--accent-soft);
+  color:var(--accent);
+  font-size:var(--fs-xs);
+  font-weight:600;
+}
+
+.note-live .note-stop {
+  margin:-4px -6px -4px auto;
+}
+
 .release-text {
   display:grid;
   gap:6px;
@@ -2466,6 +2520,10 @@ dialog::backdrop {
 
 .primary-slot {
   display:contents;
+}
+/* Find another copy kept in its place, hidden and inert, while the library answers (app.js spare). */
+.primary-slot [data-row="replace"].is-off {
+  visibility:hidden;
 }
 
 .chooser-title {
@@ -2973,6 +3031,22 @@ dialog::backdrop {
   overflow-wrap:anywhere;
 }
 
+/* #322: the name opens its title's page; it reads as the name, with a full 44 px tap. */
+.torrent-link {
+  display:flex;
+  align-items:center;
+  min-height:44px;
+  margin:-11px 0;
+  padding:0;
+  border:0;
+  background:none;
+  color:inherit;
+  font:inherit;
+  letter-spacing:inherit;
+  text-align:left;
+  cursor:pointer;
+}
+
 .torrent-title {
   flex:1;
   min-width:0;
@@ -3002,6 +3076,12 @@ dialog::backdrop {
 .torrent-actions .icon {
   width:18px;
   height:18px;
+}
+
+/* #322: a running row's Play is a full 44 px tap, like the sheet's episode Play; finished rows keep their size
+   (#1194 r1). */
+.torrent[data-icon-actions="wrap"] .torrent-actions .btn-sm {
+  min-height:44px;
 }
 
 /* Active / Finished headings inside the list (only when both kinds are present). */
@@ -3354,7 +3434,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 /* Screen lock: nothing but the unlock pill responds. */
-.player.is-locked :is(.player-head, .player-controls, .player-center, .player-upnext, .player-skipintro, .player-note) {
+.player.is-locked :is(.player-head, .player-controls, .player-center, .player-upnext, .player-skipintro, .player-pipback, .player-note) {
   display:none;
 }
 
@@ -3366,7 +3446,8 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .player .modal [aria-current] { color:var(--brand-aqua); background:#5eead414; }
 .player .modal::backdrop { background:#0004; }
 
-.player-lock, .player-back {
+/* The compact Episodes button wears the same circle as the lock and back. */
+.player-lock, .player-back, .player-head > .icon-btn {
   flex:none;
   place-items:center;
   width:44px;
@@ -3431,7 +3512,11 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   }
 }
 
-.player-lock .icon, .player-back .icon {
+/* The Episodes button swaps from the word to the icon as the name grows; without this the .icon-btn fade showed the
+   word button's grey, transparent look for 140 ms on every swap. */
+.player-head > .icon-btn { transition:none; }
+
+.player-lock .icon, .player-back .icon, .player-head > .icon-btn .icon {
   width:28px;
   height:28px;
   stroke-width:2.25;
@@ -3461,6 +3546,92 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 
 .player-sub:empty {
   display:none;
+}
+
+/* Bug 234: the picture word after the episode line, "S1 E5 • Flawless" (like a music app's "• Lossless" tag). Accent for
+   Flawless, the episode line's own grey for the others; a dark halo keeps it readable over a bright picture. */
+.player-heading:has(> .quality-word:not([hidden])) {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  column-gap:6px;
+}
+
+.player-heading:has(> .quality-word:not([hidden])) > h2 {
+  flex:1 0 100%;
+}
+
+/* The episode line takes only the room the word leaves: it starts at nothing (so the word always fits on its line) and
+   grows to its own width, then ends in "…". "S1 E5 • Flawless" stays on one line and a long episode name shortens first. */
+.player-heading:has(> .quality-word:not([hidden])) > .player-sub {
+  flex:1 1 0;
+  min-width:0;
+  max-width:max-content;
+}
+
+.quality-word {
+  flex:none;
+  margin:-10px -4px;
+  padding:10px 4px;
+  border:0;
+  background:none;
+  color:rgb(255 255 255 / 0.72);
+  font-family:var(--font);
+  font-weight:500;
+  font-size:clamp(var(--fs-sm), 0.8rem + 0.3vw, 1rem);
+  text-shadow:0 0 8px rgb(0 0 0 / 0.85), 0 1px 2px rgb(0 0 0 / 0.9);
+  cursor:pointer;
+}
+
+.player-sub:not(:empty) + .quality-word::before {
+  content:"\2022\00a0";
+  color:rgb(255 255 255 / 0.72);
+}
+
+.quality-word.is-top {
+  color:#7dd3fc;
+}
+
+.quality-word[hidden] {
+  display:none;
+}
+
+.quality-sheet {
+  position:absolute;
+  z-index:6;
+  top:calc(max(12px, env(safe-area-inset-top)) + 58px);
+  left:max(56px, env(safe-area-inset-left));
+  display:grid;
+  gap:6px;
+  box-sizing:border-box;
+  width:min(320px, calc(100% - 72px));
+  padding:12px 14px;
+  border:1px solid rgb(255 255 255 / 0.1);
+  border-radius:14px;
+  background:rgb(22 22 24 / 0.94);
+  box-shadow:0 12px 32px rgb(0 0 0 / 0.45);
+  font:13px/1.35 var(--font);
+}
+
+.quality-sheet .qs-row {
+  display:flex;
+  justify-content:space-between;
+  gap:14px;
+}
+
+.quality-sheet .qs-who,
+.quality-sheet .qs-why {
+  color:rgb(255 255 255 / 0.62);
+}
+
+.quality-sheet .qs-what {
+  color:#f2f2f2;
+  white-space:nowrap;
+}
+
+.quality-sheet .qs-why {
+  margin:2px 0 0;
+  font-size:12.5px;
 }
 
 .player-stage {
@@ -3712,7 +3883,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
    and above the controls while they show. */
 .player-subs {
   position:absolute;
-  bottom:calc(max(20px, 6vh) + env(safe-area-inset-bottom));
+  bottom:calc(max(20px, 6vh) + env(safe-area-inset-bottom) + var(--subs-lift, 0px));
   left:50%;
   z-index:3; /* over the controls' gradient, which dimmed the words where they met; menus stay above (4) */
   display:flex;
@@ -3734,34 +3905,59 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   pointer-events:none;
 }
 
-.player-stage:is(.is-active, .is-paused:not(.is-dismissed)) .player-subs {
-  bottom:var(--player-controls-h, calc(150px + env(safe-area-inset-bottom)));
+/* #203 (bugfinder; docs/PLAY-NOW.md "#203: words above the controls"): the words stand above the controls whenever the
+   controls show, by the same states as the controls' own show rule (".player-head, .player-controls" above): playing or
+   paused (not put away), loading (not a quiet switch), audio, preparing, an error, or a control with keyboard focus (a
+   closed Subtitles menu leaves its button focused: the controls stayed up, the words stayed down on the buttons). Not
+   under the screen lock, which hides the controls. Keep this condition and that show rule in step. */
+.player:not(.is-locked) :is(.player-stage:is(.is-active, :is(.is-paused, .is-loading:not(.is-switching), .is-audio, .is-preparing, .is-error):not(.is-dismissed)), .player:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible) .player-stage) .player-subs {
+  bottom:calc(var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))) + min(var(--subs-lift, 0px), var(--subs-room, 100vh)));
 }
 
 /* Day 30 (docs/UI.md "Day 30: Settings, one language"): the account's look from Settings, on <html data-sub="l-box">:
-   small or large, and no shadow (a crisp edge only) or a box behind each line. */
+   small or large, and no shadow (a crisp edge only) or a box. */
 [data-sub^=s] { --sub-k:0.8; }
 [data-sub^=l] { --sub-k:1.3; }
+/* #203: how tall two lines of words stand (.player-subs: 2 x 1.2 lines + the 0.08em gap; in the box 2 x 1.25 + its
+   0.4em padding), for the space a short landscape screen holds under the play button. Keep in step with the font-size. */
+:root { --sub-two:calc(2.48 * var(--sub-k, 1) * clamp(15px, min(4.6vh, 3.2vw + 0.5rem), 54px)); }
+[data-sub$=box] { --sub-two:calc(2.9 * var(--sub-k, 1) * clamp(15px, min(4.6vh, 3.2vw + 0.5rem), 54px)); }
 [data-sub$=none] .player-subs { text-shadow:0 0 1px #000, 0 0 2px #000; }
-[data-sub$=box] .player-subs { text-shadow:none; }
-[data-sub$=box] .player-subs > span { padding:0 0.3em; border-radius:4px; background:rgb(0 0 0 / 0.75); }
+/* Box, 12-24 (owner: the black bar; docs/PLAY-NOW.md "12-24: one soft box"): one soft rounded box around all the lines,
+   only as wide as the longest, instead of a hard bar behind each line (two lines were two uneven bars with a gap).
+   A little darker than the old bars (0.78, was 0.75), so a bright picture reads at least as well. Nothing shows
+   between cues (:empty). */
+[data-sub$=box] .player-subs {
+  width:var(--sub-hug, max-content); /* the longest drawn line, set by the player (app.js fitSubs) */
+  max-width:min(88%, 30em);
+  gap:0;
+  padding:0.18em 0.5em 0.22em;
+  border-radius:0.55em;
+  background:rgb(0 0 0 / 0.78);
+  line-height:1.25;
+  text-shadow:none;
+}
+[data-sub$=box] .player-subs:is(:empty, :has(> .player-subs-status)) { background:none; }
+/* Apple's own fullscreen player draws the words itself: the same one box there, with the same colour, corners and
+   padding, on the cue's whole block (::-webkit-media-text-track-display) and none per line. On the real iPhone a ::cue
+   background painted twice (the block and each line: a box in a box), so ::cue only clears the system's per-line bar.
+   The mini player (PiP) ignores the block rule: it keeps iOS's own box, measured the same as live (docs/PLAY-NOW.md).
+   Every look but None (which keeps the system's own style, as before). Plain rules, never !important, so a person's
+   own caption settings (iOS Subtitles & Captioning, Chrome's caption settings) still win. */
+html:not([data-sub$=none]) video::cue {
+  background:transparent;
+  color:#fff;
+}
+html:not([data-sub$=none]) video::-webkit-media-text-track-display {
+  padding:0.18em 0.5em 0.22em;
+  border-radius:0.55em;
+  background:rgb(0 0 0 / 0.78);
+}
 
-/* Owner bug 103 (docs/EPISODES.md): the Up next card now also shows over the story's last 10 s, and on a phone it spans the
-   width where the words sit. While it shows, the words stand above it (--upnext-top: the card's top, set by the
-   player), never lower than they would be. :has() makes these more specific than the plain and portrait rules, so
-   their place in the file doesn't matter. */
-.player-stage:has(> .player-upnext:not([hidden])) .player-subs {
-  bottom:max(calc(max(20px, 6vh) + env(safe-area-inset-bottom)), var(--upnext-top, 0px));
-}
-.player-stage:is(.is-active, .is-paused:not(.is-dismissed)):has(> .player-upnext:not([hidden])) .player-subs {
-  bottom:max(var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))), var(--upnext-top, 0px));
-}
-@media (orientation: portrait) {
-  .player-stage:has(> .player-upnext:not([hidden])) .player-subs,
-  .player-stage:is(.is-active, .is-paused:not(.is-dismissed)):has(> .player-upnext:not([hidden])) .player-subs {
-    bottom:max(50vh - 26.125vw, var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))), var(--upnext-top, 0px));
-  }
-}
+/* Owner bug 103 (docs/EPISODES.md): the Up next card now also shows over the story's last 10 s, and on a phone it spans
+   the width where the words sit. #203 (12-26): the words rise above it by #881's --subs-lift alone (below). Bug 103's
+   own lift (--upnext-top, the card's measured top) stacked on it: twice the rise with the controls up (568x320 put the
+   words' top 8 px off the screen) and, sideways under the screen lock, the words held high over a hidden card. */
 
 /* Round 2 (the desk's review): an open menu or the scrub preview lives in the controls' own layer, under the words;
    the words step aside while one is open. */
@@ -3790,12 +3986,29 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 }
 
 /* Day 28: a portrait phone shows the picture as a strip in the middle (16:9 is 56.25vw tall); the words sat at the
-   foot of the screen, on the controls, far from it. Now at the strip's foot, controls showing or not. */
+   foot of the screen, on the controls, far from it. Now at the strip's foot, controls showing or not. #203: never so
+   high that two lines in the person's own size and look (--sub-two) reach the big centre button (76 px, centred on
+   --player-center-y): Large on a 390x844 phone was 2 px over the play button with the controls up. The same spot shown
+   or hidden, so the words don't jump when the controls come up; only the size setting moves it. */
 @media (orientation: portrait) {
+  .player-stage { --subs-foot:min(50vh - 26.125vw, 100% - var(--player-center-y) - 42px - var(--sub-two)); }
   .player-stage .player-subs,
-  .player-stage:is(.is-active, .is-paused:not(.is-dismissed)) .player-subs {
-    bottom:max(50vh - 26.125vw, var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))));
+  .player:not(.is-locked) :is(.player-stage:is(.is-active, :is(.is-paused, .is-loading:not(.is-switching), .is-audio, .is-preparing, .is-error):not(.is-dismissed)), .player:has(:is(.player-head, .player-controls, .player-center, .player-note) :focus-visible) .player-stage) .player-subs {
+    bottom:max(var(--subs-foot), calc(var(--player-controls-h, calc(150px + env(safe-area-inset-bottom))) + min(var(--subs-lift, 0px), var(--subs-room, 100vh))));
   }
+}
+
+/* #881 r2 (the desk; docs/PLAY-NOW.md "12-24: one soft box"): the Up next card and Skip Intro stand at the words' foot,
+   later in the page at the same z-index, so they painted over the words (and Box's box). While one shows, the words
+   rise by its height (--player-aside-h, from the player) plus 8 px, in every look. With the controls up on a wide
+   screen that is up to 40 px more than needed (the card sits 40 px lower there); the words' bottom glides as before.
+   With the controls up the lift stops where the words would leave the screen (--subs-room, from the player): on a
+   short landscape phone the card then covers their foot until the controls hide. Under the screen lock and while a
+   menu is open the card is hidden too (display/visibility, not [hidden]), so the words stay down then (#881 R1 nit).
+   A scrub preview hides the card only for a moment, so the words hold their place rather than bob. During a stall
+   with a wait message the card steps aside for the message (below), so the words stay down then too (#1062 R1). */
+.player:not(.is-locked):not(:has(.player-options .player-action.is-on[aria-label^="Subtitles"]):has(.player-stage.is-loading:not(.is-switching)):has(.player-note:not(:empty, .is-steady))) .player-stage:not(:has(.player-menu:not([hidden]))):has(> .player-upnext:not([hidden]), > .player-skipintro:not([hidden])) {
+  --subs-lift:calc(var(--player-aside-h, 0px) + 8px);
 }
 
 .player-menu {
@@ -3893,6 +4106,40 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   line-height:1.35;
 }
 
+/* Bug 109 (docs/EPISODES.md): the in-player Episodes list's watch marks, as the show page's. A started episode's bar and
+   its summary (never an unwatched one's: no spoilers), two quiet lines at most. */
+.player-episode {
+  flex:1;
+  min-width:0;
+  padding:7px 0;
+}
+
+.player-episode .episode-bar {
+  display:block;
+  height:3px;
+  margin-top:6px;
+  border-radius:2px;
+  overflow:hidden;
+  background:rgb(255 255 255 / 0.18);
+}
+
+.player-episode .episode-bar > i {
+  display:block;
+  height:100%;
+  background:var(--brand-aqua);
+}
+
+.player-episode .episode-summary {
+  display:-webkit-box;
+  margin-top:4px;
+  overflow:hidden;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+  color:rgb(255 255 255 / 0.55);
+  font-size:12px;
+  line-height:1.4;
+}
+
 .player-action.is-on, .player-menu-item.is-on { color:#5eead4; }
 
 @media (hover: hover) {
@@ -3955,7 +4202,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
    instead of sliding down through them as they fade (round-2 audit). */
 
 /* Skip Intro (docs/SKIP-INTRO.md): the Up next card's glass and place, one pill, quieter than its Play now. */
-.player-skipintro {
+.player-skipintro, .player-pipback {
   position:absolute;
   right:max(24px, env(safe-area-inset-right));
   bottom:calc(var(--player-controls-h, 168px) - 40px);
@@ -3976,8 +4223,16 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   transition:bottom var(--base) var(--ease), background var(--base) var(--ease);
 }
 
-.player-skipintro:hover {
+:is(.player-skipintro, .player-pipback):hover {
   background:rgb(255 255 255 / 0.2);
+}
+
+/* "Watch here" (the film plays in the small window): centred under the title, clear of the cards and the controls, and
+   there while the controls sleep. */
+.player-pipback {
+  inset:calc(max(12px, env(safe-area-inset-top)) + 72px) 0 auto;
+  width:fit-content;
+  margin-inline:auto;
 }
 
 /* Compact bars (phone, landscape phone): above the controls, clear of the scrubber and the time readout. After the
@@ -4186,7 +4441,9 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   .player-buttons { grid-template-columns:1fr; }
   .player-transport { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; }
   .player-options { display:flex; flex-wrap:wrap; gap:6px; }
-  .player-options > * { flex:1 0 30%; min-width:0; align-self:end; }
+  /* 12-27 (docs/CALM.md): four tools share one row at 390 and 320 (Options never drops alone); five or more wrap 3 + 2. */
+  .player-options > * { flex:1 0 22%; min-width:0; align-self:end; }
+  .player-options:has(> :nth-child(5 of :not([hidden]))) > * { flex-basis:30%; }
 }
 
 /* Video: the same primary playback anchor for mouse and touch. Gaps remain picture hit areas. */
@@ -4221,6 +4478,11 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 .player-center .icon-btn .icon { width:36px; height:36px; }
 .player-center .player-big { width:76px; height:76px; color:#161518; background:#fff9ef; }
 .player-center .player-big .icon { width:44px; height:44px; }
+/* 12-27 (docs/CALM.md "Starting"): the person already pressed Play, so while it starts the centre is the ring only
+   (a big Play would read "press again") and ±10 are hidden (nothing to skip in yet). If the ring goes before the
+   first frame, the big button shows what a press does: "Pause" (markEnd). */
+.player-stage.is-starting.is-loading:not(.is-error, .is-audio) .player-center { visibility:hidden; }
+.player-stage.is-starting:not(.is-error) .player-skip { visibility:hidden; }
 .player-stage:not(.is-audio) .player-touch-hide { display:none; }
 @media (pointer:fine) { .player-sound:is(:hover,:focus-within) .player-volume { display:block; } }
 
@@ -4377,6 +4639,50 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   letter-spacing:-.025em;
 }
 
+/* Get & play texts pass (docs/UI.md): the wait's status line is read aloud, not shown. A calm step sits behind
+   Details (.prep-step); trouble shows in its own line (pressPlay `trouble`); a failure's caption has no role. */
+.prep-caption[role="status"] {
+  position:absolute;
+  width:1px;
+  height:1px;
+  overflow:hidden;
+  clip-path:inset(50%);
+  white-space:nowrap;
+}
+
+.prep-step {
+  font-weight:600;
+}
+
+/* A calm wait's step (pressPlay `slow`): invisible for its first 1.5 s (the animation delay), then faded in, so a quick
+   start shows only the spinner and anything longer says what it is doing. One line at the normal text size, never the
+   big heading; its height is there from the first draw, so nothing moves. */
+.prep-slow {
+  min-height:1.4em;
+  max-width:100%;
+  margin:0;
+  font-size:var(--fs-base);
+  font-weight:500;
+  line-height:1.4;
+  color:rgb(255 250 241 / 0.78);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  opacity:0;
+  animation:prep-slow-in .6s ease 1.5s forwards;
+}
+
+@keyframes prep-slow-in {
+  to { opacity:1; }
+}
+
+/* Still there after the 1.5 s, without the fade. */
+@media (prefers-reduced-motion:reduce) {
+  .prep-slow {
+    animation-duration:.01s;
+  }
+}
+
 .prep-body .btn, .prep-more summary {
   min-height:44px;
   white-space:normal;
@@ -4411,15 +4717,78 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   background:var(--brand-gradient);
 }
 
-/* Details stays closed until the viewer asks for the numbers. */
+/* Details stays closed until the viewer asks for the numbers. No browser triangle: "▶ Details" read as a second Play
+   button. A small chevron points down, and up once open. */
 .prep-more summary {
   cursor:pointer;
   padding:12px;
+  list-style:none;
+}
+
+.prep-more summary::-webkit-details-marker {
+  display:none;
+}
+
+.prep-more summary::after {
+  content:"";
+  display:inline-block;
+  width:6px;
+  height:6px;
+  margin-left:8px;
+  border-right:2px solid currentColor;
+  border-bottom:2px solid currentColor;
+  vertical-align:3px;
+  transform:rotate(45deg);
+  opacity:0.7;
+}
+
+.prep-more[open] summary::after {
+  vertical-align:0;
+  transform:rotate(225deg);
 }
 
 @keyframes player-spin {
   to {
     transform:rotate(360deg);
+  }
+}
+
+/* Reduce Motion (docs/UI.md "Circles that keep turning"): base.css stops every animation after one 0.01 ms run, which
+   left each "I'm working" circle standing still with its arc at 12 o'clock, reading as frozen. Whatever says the app is
+   working keeps moving there, slower, the way the system's own spinner does; these selectors outrank base.css's `*`.
+   Skeleton and pending-button sheens become a soft pulse instead of a sweep. Decorative movement (zooms, slides, page
+   arrivals) stays off. */
+@media (prefers-reduced-motion: reduce) {
+  .player-spinner,
+  .btn-spinner,
+  .auth-card .btn .spinner,
+  .note-live .spinner,
+  .shelf-head .picks-refresh[aria-busy="true"] .icon,
+  .player-upnext.is-starting .upnext-ring,
+  .season-completion.is-checking::before,
+  .boot .boot-bar::after {
+    animation-duration:1.6s !important;
+    animation-iteration-count:infinite !important;
+  }
+
+  .player-stage .icon-btn[aria-busy="true"]::before {
+    animation-duration:1.6s, 0.1s !important;
+    animation-iteration-count:infinite, 1 !important;
+  }
+
+  .sk::after,
+  .btn-primary.is-pending::after {
+    transform:none;
+    animation:still-pulse 1.6s ease-in-out infinite alternate !important;
+  }
+}
+
+@keyframes still-pulse {
+  from {
+    opacity:0.25;
+  }
+  to {
+    opacity:1;
   }
 }
 
@@ -4502,26 +4871,35 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   color:var(--warning);
 }
 
-/* Day 32: a status sentence with its facts behind a Details button (44 px to touch; the pill's padding makes up the rest). */
-.player-more {
-  min-width:44px;
-  min-height:44px;
-  margin:-8px -10px -8px 0;
-  padding:0 12px;
-  border:0;
-  border-radius:999px;
-  background:transparent;
-  color:inherit;
-  font:inherit;
-  text-decoration:underline;
+/* Calm status (docs/CALM.md): a wait the player is getting past shows no sentence. The line stays in the live region
+   for screen readers (visually hidden, still announced); the spinner and its one word say it on screen. */
+.player-note.is-quiet {
+  width:1px;
+  height:1px;
+  padding:0;
+  overflow:hidden;
+  clip-path:inset(50%);
+  white-space:nowrap;
+  background:none;
 }
 
-.player-note:has(.player-facts:not([hidden])) {
-  border-radius:20px;
+/* The one word under the spinner ("Starting", "Slow connection"), shown only while the spinner is. */
+.player-word {
+  position:absolute;
+  top:calc(var(--player-center-y) + 60px);
+  left:50%;
+  z-index:3;
+  display:none;
+  margin:0;
+  color:rgb(255 255 255 / 0.72);
+  font-size:var(--fs-sm);
+  white-space:nowrap;
+  pointer-events:none;
+  transform:translateX(-50%);
 }
 
-.player-note:has(.player-facts:not([hidden])) .player-more {
-  margin-block:0;
+.player-stage.is-loading:not(.is-switching, .is-preparing, .is-error, .is-audio) .player-word:not(:empty) {
+  display:block;
 }
 
 .player-facts {
@@ -4537,6 +4915,61 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   bottom:auto;
   padding:4px 6px 4px 12px;
   font-size:var(--fs-xs);
+}
+
+/* Bug 203: with subtitles on, the words sit just above the controls, where this pill was ("Preparing playback…" over
+   the second line, exactly while someone waits). Words win: the pill goes up, small, like the steady note. Wide
+   screens put it in the title row, right of the title (a phone on its side has no room under that row: the play
+   button starts level with its bottom); narrow ones under the row. Whole track, not per cue, so it never jumps. */
+.player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-note:not(.is-steady) {
+  --note-end:max(20px, env(safe-area-inset-right));
+  top:calc(64px + env(safe-area-inset-top));
+  bottom:auto;
+  padding:4px 12px;
+  font-size:var(--fs-xs);
+  line-height:1.25;
+}
+
+@media (pointer:coarse) {
+  .player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-note:not(.is-steady) {
+    --note-end:calc(max(20px, env(safe-area-inset-right)) + 52px);
+  }
+}
+
+@media (min-width:560px) {
+  .player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-note:not(.is-steady) {
+    top:calc(max(12px, env(safe-area-inset-top)) + 22px);
+    right:var(--note-end);
+    left:auto;
+    max-width:calc(50% - var(--note-end) - 8px);
+    transform:translateY(-50%);
+  }
+
+  .player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-note:not(.is-steady):has(.player-facts:not([hidden])) {
+    top:max(12px, env(safe-area-inset-top));
+    transform:none;
+  }
+
+  /* The title ellipsizes before the pill: it ends by the middle, the pill starts after it. */
+  .player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]):has(.player-note:not(:empty, .is-steady)) .player-heading {
+    max-width:calc(50% - 68px);
+  }
+}
+
+/* While Up next or Skip Intro lifts the words (Bug 881's lift), a short screen sends them up to 8 px under the top,
+   through the title row (568×320: the pill there sat on a lifted line). The card speaks then; the pill steps aside
+   until it goes, at every size, so it never lands on the words. The same conditions as that lift, spelled flat at
+   .player: a :has() inside a :has() is invalid and drops the whole rule.
+   Not during a stall (#1062 R1): then the wait message (reconnecting, the download is slow) is the thing to read, and
+   a stopped clock would keep the card up for as long as the stall lasts. The card steps aside instead, the lift
+   above stops with it, and the pill sits in its usual place over words that are back down. */
+.player:not(.is-locked):has(.player-options .player-action.is-on[aria-label^="Subtitles"]):has(.player-stage > .player-upnext:not([hidden]), .player-stage > .player-skipintro:not([hidden])):not(:has(.player-stage .player-menu:not([hidden]))):not(:has(.player-stage.is-loading:not(.is-switching))) .player-note:not(.is-steady) {
+  opacity:0;
+  pointer-events:none;
+}
+
+.player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]):has(.player-stage.is-loading:not(.is-switching)):has(.player-note:not(:empty, .is-steady)) .player-stage > :is(.player-upnext, .player-skipintro) {
+  visibility:hidden;
 }
 
 .player-note-dismiss {
@@ -4645,7 +5078,7 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   cursor:progress;
 }
 
-.player-stage.is-error :is(.player-center, .player-spinner, .player-upnext, .player-skipintro, .player-resumed, .player-help, .player-subs) {
+.player-stage.is-error :is(.player-center, .player-spinner, .player-upnext, .player-skipintro, .player-pipback, .player-resumed, .player-help, .player-subs) {
   display:none;
 }
 
@@ -5004,6 +5437,10 @@ dialog .toasts[popover]:not(:popover-open) {
   font-size:var(--fs-sm);
 }
 
+/* The demo's sign-in page: "Look around" is the main button, so the password's own button steps back. */
+#login-demo + .muted { margin-top:4px; }
+[data-demo] #login-form [type="submit"] { background:rgb(255 255 255 / .1); color:var(--text); }
+
 /* The error line keeps its space, so the card doesn't jump when a message appears. */
 .auth-card .form-error,
 .auth-card .form-error:empty {
@@ -5012,6 +5449,16 @@ dialog .toasts[popover]:not(:popover-open) {
   margin:-8px 0 -10px;
 }
 
+/* Set-up only shows the name, so it doesn't look like a box to type in. Still an input, for password managers. */
+.auth-card #setup-user {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font-weight: 600;
+  pointer-events: none;
+}
 .auth-card input[aria-invalid="true"] {
   border-color:var(--danger);
 }
@@ -6009,6 +6456,9 @@ dialog .toasts[popover]:not(:popover-open) {
 }
 .continue-wrap { transition: opacity var(--base) var(--ease); }
 .continue-wrap.is-folding { opacity: 0; }
+/* #110: "Go back to 9:14 PM · E3" under a Continue card (docs/EPISODES.md "#110: Go back to where I fell asleep"). */
+.card-wrap > .go-back { margin-top: 4px; max-width: 100%; }
+.continue-wrap.is-hidden .go-back { display: none; }
 /* My List shows remove controls only while editing. Edit and Done are the same width, so switching never re-wraps
    the toolbar and moves the grid under the pointer. */
 #watchlist-edit { min-width: 5.5em; justify-content: center; }
@@ -6242,10 +6692,10 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   color:var(--bg);
 }
 
-/* Browse: a title you already have. Bottom left, clear of the "Series" badge at the top. */
+/* A title you already have: top right, clear of the title a poster prints along its foot and of the "Series" badge. */
 .poster-badge.is-owned {
-  top:auto;
-  bottom:8px;
+  right:8px;
+  left:auto;
   display:inline-flex;
   padding:4px;
   border-radius:50%;
@@ -6256,6 +6706,11 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   width:12px;
   height:12px;
   stroke-width:3;
+}
+
+/* My List and Continue watching have their × in that corner. */
+.card-wrap .poster-badge.is-owned {
+  right:42px;
 }
 
 /* Browse appends pages as you scroll (round 4): the pager is a single "Show more" under the grid. */
@@ -6652,11 +7107,26 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   }
   .sheet-bar #title-bar-resume:not([hidden]) + .dialog-close { margin-left:0; }
 }
-/* Hold space for two lines for the whole track, so tap targets never follow individual cues. */
+/* Hold space for two lines for the whole track, so tap targets never follow individual cues. #203: two lines in the
+   person's own size and look (--sub-two), not the default's: Large in a box on a phone on its side was 8 px over the
+   play button with the controls up. The buttons stay put for the whole track; only the size setting moves them. */
 @media (pointer:coarse) and (orientation:landscape) and (max-height:500px) {
   .player-stage:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) {
-    --player-center-y:max(92px,min(41%, calc(100% - var(--player-controls-h, 180px) - 88px)));
+    --player-center-y:max(92px,min(41%, calc(100% - var(--player-controls-h, 180px) - 44px - var(--sub-two))));
   }
+}
+/* Bug 203 at 568x320: the title row (56 px), the play button (76), two Large lines (48, 57 in a box) and the controls
+   (142) need more than 320 px, so Large touched the play button with the controls up (d49). On a screen this short,
+   with a track on, the centre row is smaller (play 60 px, the 10 s buttons 48) and may rise to 2 px under the title
+   row's buttons; the formula above with half of 60 plus 6. Still bigger than any other button on the screen. */
+@media (pointer:coarse) and (orientation:landscape) and (max-height:340px) {
+  .player-stage:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) {
+    --player-center-y:max(88px,min(41%, calc(100% - var(--player-controls-h, 180px) - 36px - var(--sub-two))));
+  }
+  .player-stage:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-center .icon-btn { width:48px; height:48px; }
+  .player-stage:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-center .icon-btn .icon { width:30px; height:30px; }
+  .player-stage:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-center .player-big { width:60px; height:60px; }
+  .player-stage:has(.player-options .player-action.is-on[aria-label^="Subtitles"]) .player-center .player-big .icon { width:36px; height:36px; }
 }
 
 /* Keep a busy message from capturing the menu. The status returns when the menu closes. */
@@ -6704,6 +7174,14 @@ input[aria-invalid="true"] { border-color: var(--danger); }
     white-space:normal;
     text-wrap:balance;
   }
+}
+
+/* Build 14 of the iPhone app, full screen (docs/IOS-PLAYBACK.md "Build 14: full screen keeps playing in PiP"): WebKit
+   puts its own small pill (close, PiP) at the top left over the player whenever our controls show. The top bar starts
+   after it, so Back and the title stay ours to tap and read. Kept before the Day 33 grain block, which d33 reads
+   to the end of the file. */
+.player-frame.app-full:fullscreen .player-head {
+  padding-left:calc(max(8px, env(safe-area-inset-left)) + 140px);
 }
 
 /* Redesign mix · Home. Keep the existing poster wash and its two grain layers continuous

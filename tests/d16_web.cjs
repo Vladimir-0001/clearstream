@@ -125,7 +125,7 @@ function healthPage({ items = [KINFALL, VESPER] } = {}) {
     ${between('const healthWords = ', 'const warmedPlayback')}
     ${between('function fmtClock(', 'function sheetFor(')}
     function panel() {
-      ${sysBetween('  const healthBox = h("div", { class: "health-list" }', '  if (state.admin) showHealth();')}
+      ${sysBetween('  const healthBox = h("div", { class: "health-list" }', '  if (state.admin && !state.playerOnly) showHealth();')}
       return { healthBox, showHealth };
     }
     this.panel = panel;`, ctx);
@@ -365,7 +365,7 @@ const copy = (id, s, e, position, played_at, duration = 1800) => ({ media: { id,
 const status = (state, extra = {}) => ({ title: 'Sandbox Show', next_status: { season: 1, episode: 4, title: 'Four', state, media_id: null, progress: null, released: '', ...extra } });
 // S1 E3 watched to the end (the file the server's next_status is about), S1 E1 on the NAS too.
 const watched = () => [copy(31, 1, 1, 1800, 900), copy(33, 1, 3, 1795, 1000)];
-const pack = (progress, ready) => ({ hash: 'b'.repeat(40), phase: 'downloading', label: 'Downloading', progress, season: 1, episodes: [4], seasons: [1],
+const pack = (progress, ready) => ({ hash: 'b'.repeat(40), phase: 'downloading', label: 'Downloading', progress, dlspeed: 5e5, season: 1, episodes: [4], seasons: [1],
   files: [], stream: { ready, media: { id: 34 }, fraction: progress } });
 
 test('N. not aired (next_status "upcoming"): the button starts over as before, and the sheet says why', async () => {
@@ -403,6 +403,17 @@ test('N. downloading, start not here yet: Play waits on that download and says s
   assert.equal(p.button(), 'Play S1 E4');
   assert.equal(p.hint(), 'S1 E4 is downloading: 2% so far. Play opens it as soon as its start is here.');
   assert.deepEqual(p.releases(), [], 'a download is under way: nothing asks the sources for another copy');
+});
+
+// Bugfinder 223: the hint promised Play would open a half-done pack nothing was arriving for; Play then gave up.
+test('N. downloading but stalled: the hint promises nothing Play then takes back', async () => {
+  const stalled = { ...pack(0.5, false), phase: 'stalled', dlspeed: 0, wait: { stage: 'stalled', connected: false, age: 600 } };
+  const p = sheetPage({ title: showWith(), local: watched(), downloads: [stalled], partial: false,
+    display: { 33: status('downloading', { media_id: 34, progress: 0.5 }) } });
+  await p.render();
+  assert.equal(p.button(), 'Play S1 E4');
+  assert.equal(p.hint(), 'S1 E4 is downloading: 50% so far, but nothing is arriving right now. Play gives it a moment, then looks for another copy.');
+  assert.doesNotMatch(p.hint(), /as soon as its start is here/);
 });
 
 test('N. guards: an older server (no next_status), an episode part-watched, and a film change nothing', async () => {

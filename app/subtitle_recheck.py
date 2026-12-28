@@ -57,8 +57,10 @@ def _eligible(srt: Path, warm: bool) -> bool:
 def _recheck(fd: int, folder: Path, path: Path, media_stamp: subsync.Identity, srt: Path,
              expected: subsync.Identity, stamp: subsync.Identity,
              stop: Callable[[], bool], warm: bool
-             ) -> Literal["confirmed", "unverified", "withheld"] | tuple[subsync.Identity, subsync.Identity] | None:
-    """Distinguish a positive in-time check from abstention, even with identical bytes."""
+             ) -> (Literal["confirmed", "unverified", "differs", "withheld"]
+                   | tuple[subsync.Identity, subsync.Identity] | None):
+    """Distinguish a positive in-time check from abstention, even with identical bytes. "differs": a fresh fit or the
+    speech check disagrees with a published fit (stored like "unverified", but never kept confirmed by ``_stood``)."""
     original = srt.with_suffix(".orig.srt")
     with subsync.publication:
         if (subsync.identity(srt) != expected or subsync.identity(subsync.record_path(srt)) != stamp
@@ -85,7 +87,7 @@ def _recheck(fd: int, folder: Path, path: Path, media_stamp: subsync.Identity, s
         proposal = kept.copy()
         # On the private copy only. Otherwise align preserves an older "aligned"
         # on abstention, indistinguishable from a positive check of this clock.
-        for field in ("status", "exact", "fit_version", "fitted_at", "in_time", "why", "migration_error"):
+        for field in ("status", "exact", "fit_version", "fitted_at", "in_time", "why", "migration_error", "chosen_at"):
             proposal.pop(field, None)
         subsync.record_path(work).write_text(json.dumps(proposal))
         if stop():
@@ -103,23 +105,37 @@ def _recheck(fd: int, folder: Path, path: Path, media_stamp: subsync.Identity, s
                     or (original.read_bytes() if original.exists() else None) != backup):
                 raise subsync.Changed(srt.name)
             if wrong:
-                if verify_only:  # a second look never withdraws a day-41 alignment on its own
-                    return "unverified"
+                # A second look never withdraws a day-41 alignment on its own, nor one put back with Undo (S-a).
+                if verify_only or kept.get("chosen_at"):
+                    return "differs"  # the words disagree: a real doubt, never kept confirmed by ``_stood``
                 subsync.withhold(srt, (live, backup), kept | {
                     f: result[f] for f in ("status", "fitted_at", "fit_version", "cpu_s") if f in result}, fd=fd)
                 return "withheld"
             if candidate == live:
                 return "confirmed" if result.get("status") == "aligned" else "unverified"
             if verify_only:
-                return "unverified"
-            if "exact" in kept:
-                result["exact"] = kept["exact"]  # provider provenance
+                return "differs"
+            for field in ("exact", "chosen_at"):  # provider provenance; the Undo marker (S-a), dropped on the copy
+                if field in kept:
+                    result[field] = kept[field]
             if backup is None:
                 subfinder.replace_bytes(fd, original.name, live)
             _install(fd, srt, candidate, result)
             # Capture both identities while the publication lock still covers
             # this install. A later Find must never inherit its confirmation.
             return subsync.identity(srt), subsync.identity(subsync.record_path(srt))
+
+
+def _stood(conn: Any, key: str, playable: subsync.Identity, generation: tuple[Any, ...]) -> bool:
+    """Bug #51: a check already confirmed these very subtitle bytes on this very movie (only the record changed since,
+    a metadata note). An unsure check now never relabels that fit as doubtful."""
+    row = conn.execute("SELECT plan FROM probe_cache WHERE cache_key=?", (key,)).fetchone()
+    try:
+        plan = json.loads(row[0]) if row else None
+    except ValueError:
+        return False
+    return (isinstance(plan, list) and len(plan) == 6 and plan[5] is True
+            and plan[0] == json.loads(json.dumps(playable)) and plan[2:5] == json.loads(json.dumps(list(generation))))
 
 
 def attempt(state: Any, media_id: int, srt: Path, expected: subsync.Identity,
@@ -178,8 +194,11 @@ def _attempt(state: Any, media_id: int, fd: int, folder: Path, srt: Path, expect
     if isinstance(outcome, tuple):
         key, confirmed, _ = subfinder.timing_plans(media_id, srt.stem, *outcome, *generation)
     with state.db.connect() as conn:
+        # Bug #51: only abstention keeps an earlier confirmation; a fresh fit that disagrees ("differs") downgrades.
+        if outcome == "unverified" and _stood(conn, key, expected, generation):
+            outcome = "confirmed"
         conn.execute("INSERT OR REPLACE INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
-                     (key, unverified if outcome == "unverified" else confirmed, time.time()))
+                     (key, unverified if outcome in ("unverified", "differs") else confirmed, time.time()))
     return isinstance(outcome, tuple)
 
 
@@ -222,7 +241,8 @@ def attach(monitor: health.HealthMonitor, *, warm: bool = True) -> health.Health
     def warm_fit(mid: int, srt: Path, identity: subsync.Identity, stop: Callable[[], bool]) -> bool | None:
         def defer() -> bool:
             try:
-                return stop() or caretaker._seen_lately(monitor.state.db, time.time())
+                # A find while someone watches goes first (``fit_soon``): yield the soundtrack read to it.
+                return monitor.soon_waiting() or stop() or caretaker._seen_lately(monitor.state.db, time.time())
             except Exception:  # noqa: BLE001 - never strand a running decoder on a failed presence read
                 return True
 
@@ -242,7 +262,7 @@ async def run(monitor: health.HealthMonitor) -> int:
     ahead = readyahead.service(monitor.state)
 
     def stop() -> bool:
-        return (ahead._playback_active() or health.busy(monitor.state) is not None
+        return (monitor.soon_waiting() or ahead._playback_active() or health.busy(monitor.state) is not None
                 or caretaker._seen_lately(monitor.state.db, time.time()))
 
     if await asyncio.to_thread(stop):
@@ -263,7 +283,7 @@ async def run(monitor: health.HealthMonitor) -> int:
             retry = monitor._fit_retry.get(srt)
             if retry and retry[1] == identity and retry[0] > time.monotonic():
                 continue
-            result = await jobs.run(attempt, monitor.state, media_id, srt, identity, stop)
+            result = await jobs.fit(attempt, monitor.state, media_id, srt, identity, stop)
             if result is None:
                 continue
             media._subtitle_tracks.clear()  # a positive no-op also changes the track label

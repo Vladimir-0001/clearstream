@@ -256,7 +256,7 @@ test("the server check accepts the hello and both generations of page title", as
   });
   assert.equal(
     PROBLEM_WORDS.unreachable,
-    "Can’t reach that address. Check your connection and try again.",
+    "Nothing answered at that address. Check the spelling first, then that the server is on and your phone is online.",
   );
   assert.equal(
     PROBLEM_WORDS["not-clearstream"],

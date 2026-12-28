@@ -1,0 +1,27 @@
+# Intel GPU encoding (VA-API) for the app service (docs/GPU-ENCODING.md "Intel (VA-API)", "Compose lines"). Merge
+# these keys into services.app of the reviewed production Compose file, or pass this file as an extra `-f` override.
+# The container may open the one Intel render node and nothing else; ffjail keeps every ffmpeg to that one node.
+#
+# The node is found by vendor (0x8086), never by number: run deployment/gpu/find-intel-node.sh on the host and put
+# its lines (INTEL_RENDER_MINOR, RENDER_GID) in .env.
+#
+# Always starts. `devices:` would refuse to start the whole app when the node is missing (no i915 after a kernel
+# update, a BIOS change): "error gathering device information while adding custom device". So /dev/dri is mounted
+# and the cgroup rule allows only the render node's minor (226 = DRM). Without the node, or with another number,
+# gpu.detect finds no Intel node or its test encode fails, and conversions run on the CPU.
+#
+# Until the image is built with the Intel media driver (--build-arg INTEL_MEDIA=non-free) and transcode has VA-API
+# arguments (gpu.VAAPI_WIRED), the startup check reports the card and conversions stay on the CPU.
+services:
+  app:
+    volumes:
+      - /dev/dri:/dev/dri
+    device_cgroup_rules:
+      - "c 226:${INTEL_RENDER_MINOR:?run deployment/gpu/find-intel-node.sh} rmw"
+    group_add:
+      - "${RENDER_GID:?run deployment/gpu/find-intel-node.sh}"
+    environment:
+      LIBVA_DRIVER_NAME: iHD
+      # auto: use the GPU when the startup test encode passes, else libx264. off: always libx264.
+      # Read from .env: a fixed value here would win over the one somebody writes there.
+      CLEARSTREAM_GPU: ${CLEARSTREAM_GPU:-auto}

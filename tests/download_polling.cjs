@@ -3,6 +3,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('app/static/app.js', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = 'app/static/app.js'.replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync('app/static/app.js', 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
+// updateDownloads asks downloads.js beside the list (downloadsView): here, the functions already run in the context.
+const DL_VIEW = 'var downloadsJs = null; var downloadsView = async () => ({ showRemoved: (l, r) => showRemoved(l, r), '
+  + 'renderTorrents: (l, t) => renderTorrents(l, t) });';
 function setup() {
   const calls = [], timers = new Map(), listeners = {};
   let next = 0;
@@ -14,8 +26,10 @@ function setup() {
     clearTimeout: id => timers.delete(id), $: () => element, h: () => element, emptyState() {},
     fmtSpeed: String, renderTorrents() {}, report() {},
     api: (_path, options) => new Promise((resolve, reject) => calls.push({ resolve, reject, options })) });
-  vm.runInContext(source.slice(source.indexOf('let downloadsActive ='), source.indexOf('const STATE_LABEL =')), ctx);
-  vm.runInContext(source.slice(source.indexOf('async function loadDownloads('), source.indexOf('\nfunction renderTorrents(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('let downloadsActive ='), source.indexOf('const DOWNLOADS_JS')), ctx);
+  vm.runInContext(source.slice(source.indexOf('async function loadDownloads('), source.indexOf('// Writes only what changed')), ctx);
+  vm.runInContext(dlBetween('// Day 21 (PT-71', '// Rows are keyed by hash'), ctx);
+  vm.runInContext(DL_VIEW, ctx);
   const respond = async (index = 0) => {
     calls[index].resolve({ transfer: {}, torrents: [] });
     await new Promise(setImmediate);

@@ -7,6 +7,11 @@
 // ring must lie inside every box that clips it (each ancestor whose overflow is not visible).
 // Run: node --test tests/edgefocus40.test.js. Skipped without Chrome or Chromium (CHROME=path to choose one).
 // TV_WWW: another tree's www/ (the code before this change, to see it fail there).
+// Timing (#186): after each key the test waits until the slide and the lift have stopped (no finite animation
+// running, the focused box and every scroller still across two frames), never a fixed time. Fixed waits measured
+// mid-slide on a loaded machine (E2/E3 red at load ~13-24, green on rerun; the E3 red read one ring as 1.01 of
+// 6.48 px, its box-shadow still in its .16 s transition, focus not lost); with every transition 4x slower the
+// old waits fail E1-E3 and these pass, and the www from before Day 40 still fails E1 and E2.
 // E1  Search: the left column's card (the one by the keyboard), then every column and the rows below it
 // E2  Home: the first card of each row, and the cards to its right
 // E3  Films, Series and My List grids: the first row's first and last columns, and the rows below
@@ -18,7 +23,6 @@ const { launch, chrome } = require('../../../tests/sheet_browser.js');
 
 const WWW = path.resolve(process.env.TV_WWW || path.join(__dirname, '..', 'www'));
 const skip = !chrome() && 'no Chrome or Chromium';
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const USER = 'sbx-member';
 
 function film(i) {
@@ -70,13 +74,30 @@ async function start(overrides = {}) {
     storage: { 'cs-tv:who': JSON.stringify({ user: USER, at: Date.now() }) } });
   await b.send('Page.navigate', { url: 'http://clearstream.test/static/index.html' });
   await b.waitFor(() => document.querySelector('.screen.active .card.is-focus'), { what: 'Home with a focused card' });
-  await wait(600);
+  await settle(b);
   return b;
 }
-// One remote key, then the slide and the lift settle (the longest transition is 0.3 s).
+// The page is still: no finite animation or transition runs, and the focused element's box and every scroll offset
+// above it are the same two frames apart. A fixed sleep (450 ms for a 0.3 s slide) measured mid-slide when the
+// machine was loaded (#186: E3 red once at load ~13, green on the rerun).
+function still() {
+  const el = document.querySelector('.screen.active .is-focus');
+  const now = () => {
+    const parts = [];
+    if (el) { const r = el.getBoundingClientRect(); parts.push(r.left, r.top, r.width, r.height); }
+    for (let p = el && el.parentElement; p; p = p.parentElement) parts.push(p.scrollLeft, p.scrollTop);
+    parts.push(document.scrollingElement.scrollLeft, document.scrollingElement.scrollTop);
+    return parts.join();
+  };
+  const moving = () => document.getAnimations().some((a) => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity);
+  const before = now();
+  return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(!moving() && now() === before))));
+}
+const settle = (b) => b.waitFor(still, { what: 'the slide and the lift to settle' });
+// One remote key, then the slide and the lift settle.
 async function press(b, k, n = 1) {
   for (let i = 0; i < n; i++) await b.key(k);
-  await wait(450);
+  await settle(b);
 }
 async function check(b, seen, where) {
   const m = await b.evaluate(measure);
@@ -101,7 +122,6 @@ async function toTab(b, tab) {
     await press(b, !at || order.indexOf(at) < order.indexOf(tab) ? 'ArrowRight' : 'ArrowLeft');
   }
   await press(b, 'Enter');
-  await wait(400);
 }
 async function noErrors(b) {
   assert.deepEqual(await b.errors(), [], 'no page errors or console.error');
@@ -173,7 +193,7 @@ test('E4. A series\' page: the episode rail\'s first episode and the ones to its
     await press(b, 'ArrowDown');
     await press(b, 'Enter');
     await b.waitFor(() => document.querySelectorAll('.screen.active .ep').length >= 3, { what: 'the episode rail' });
-    await wait(400);
+    await settle(b);
     const seen = [];
     for (let i = 0; i < 6; i++) {
       await press(b, 'ArrowDown');

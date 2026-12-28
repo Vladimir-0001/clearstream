@@ -98,6 +98,12 @@ def test_the_second_of_two_adds_of_one_copy_at_once_is_refused_in_every_interlea
         assert isinstance(key, str), f"the first add failed: {key!r}"
         entry = run.engine.entries[key]
         assert (entry.warm is not None) == (first == "warm"), "the first add's entry is its own"
-        upload = bool(entry.handle.flags() & lt.torrent_flags.upload_mode)
-        assert not upload or first == "warm", "a Play entry never sits on a warm's upload-mode handle"
+        if first == "play":  # a Play entry never sits on a warm's upload-mode handle
+            # Bugfinder #167: a Play magnet's own add asks for nothing until its guard has seen the file list
+            # (``guard_lift``), so it may sit in upload mode here; that upload mode is its own, and the guard lifts it
+            # (libtorrent applies ``unset_flags`` on its own thread, just after ``guard_lift`` drops). A Play entry on
+            # a warm's upload-mode handle would stay in upload mode.
+            engine_swarm.until(lambda: not entry.guard_lift
+                               and not entry.handle.flags() & lt.torrent_flags.upload_mode,
+                               what="the guard saw the Play copy's file list and lifted its upload mode")
         assert calls[0] == "first"

@@ -24,7 +24,7 @@ test('session, access and rate limits read the same everywhere', () => {
   assert.equal(friendlyError(401, 'Authentication required', '/api/library'), 'Your session expired — sign in again.');
   assert.equal(friendlyError(403, 'Missing or invalid CSRF token', '/api/catalogs'), 'You don’t have access to that.');
   assert.equal(friendlyError(429, 'Rate limit exceeded; retry in 12 s', '/api/auth/login'), 'Too many requests — try again in a moment.');
-  assert.equal(friendlyError(507, 'Not enough free space'), 'Your library is full. Free some space in Downloads and try again.');
+  assert.equal(friendlyError(507, 'Not enough free space'), 'Your library is full. Ask the person who runs this server to free some space.');
 });
 test('messages written for people are kept', () => {
   assert.equal(friendlyError(422, 'That username is taken'), 'That username is taken');

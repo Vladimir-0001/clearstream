@@ -31,6 +31,7 @@ const STATIC = JSON.parse(execFileSync("python3", ["-I", "-c", NAMES_PY, path.jo
 const FILES = [
   ...STATIC.map((name) => [`app/static/${name}`, name === "boot.js" ? "script" : "module"]),
   ["app/static/sw.js", "script"], ["apps/tv-web/www/js/core.js", "script"], ["apps/tv-web/www/js/app.js", "script"],
+  ["apps/tv-web/www/js/channels.js", "script"],
 ];
 
 test("every JS file the server strips is in the token check", () => {

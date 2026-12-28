@@ -7,7 +7,7 @@
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d30_r11_area12.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { launch, chrome, text } = require('./sheet_browser.js');
+const { launch, chrome, text, reply } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const FILM = { id: 'tt0000042', kind: 'movie', title: 'Sandbox Film', year: '2024', description: '', poster: null, backdrop: null,
@@ -26,6 +26,9 @@ const ANSWERS = {
   '/api/media/42/subtitles': LANGS.map(([label, language], i) => ({ id: `s${i}`, label, language })),
   '/api/media/42/subtitles/s0.vtt': text(VTT, 'text/vtt'),
   '/api/media/42/hls': () => new Promise(() => {}),
+  // Bug #52: the saved place, as the server answers a file never played (app/routers/playback.py `position`). A 404
+  // here is a failed ask, an unknown place since #827: "Couldn't find where you left off" and no Subtitles menu.
+  '/api/playback/42': (req) => (req.method === 'GET' ? { position: 0, duration: 0, updated_at: 0, server_time: Date.now() / 1000 } : reply(204)),
   '/api/auth/language': (req) => { puts.push(req.body); return { authenticated: true, setup_required: false, username: 'sbx-member', csrf_token: 'x', admin: false,
     language: 'en', languages: ['en'], subtitle_look: req.body.subtitle_look }; },
 };
@@ -37,14 +40,21 @@ const said = () => document.querySelector('#player-dialog .player-subs')?.textCo
 
 async function player() {
   const b = await launch({ answers: ANSWERS });
-  await b.open(`#/title/movie/${FILM.id}`);
-  await b.waitFor(() => document.querySelector('#title-dialog .hero-actions .btn-primary:not(.is-pending)'), { what: 'Play' });
-  await b.evaluate(() => document.querySelector('#title-dialog .hero-actions .btn-primary').click());
-  await b.waitFor((f) => !eval(f)()?.hidden, { what: 'the player with its Subtitles menu' }, `${subsButton}`);
-  return b;
+  // A player that never comes up closes its Chrome before the test fails (bug #52 hung the file with Chrome left open).
+  try {
+    await b.open(`#/title/movie/${FILM.id}`);
+    await b.waitFor(() => document.querySelector('#title-dialog .hero-actions .btn-primary:not(.is-pending)'), { what: 'Play' });
+    await b.evaluate(() => document.querySelector('#title-dialog .hero-actions .btn-primary').click());
+    // The button must exist, not only be not-hidden: `undefined?.hidden` let this pass before the player was built.
+    await b.waitFor((f) => { const n = eval(f)(); return n && !n.hidden; }, { what: 'the player with its Subtitles menu' }, `${subsButton}`);
+    return b;
+  } catch (e) {
+    await b.close();
+    throw e;
+  }
 }
 
-test('area 12 / Batch B1: languages first, timing hidden while Off and revealed once a language is on; every one a menu item reached by ↓', { skip }, async () => {
+test('area 12 / Batch B1: languages first, timing hidden while Off and revealed once a language is on; every one a menu item reached by ↓', { skip, timeout: 60000 }, async () => {
   const b = await player();
   try {
     await b.evaluate(() => [...document.querySelectorAll('#player-dialog button[aria-haspopup="menu"]')].find((n) => n.textContent === 'Subtitles').focus());
@@ -69,7 +79,7 @@ test('area 12 / Batch B1: languages first, timing hidden while Off and revealed 
   }
 });
 
-test('area 12: Later twice says "1 s later" and the words come 1 s later; Earlier undoes it; Reset is in sync; one toast, never on a control', { skip }, async () => {
+test('area 12: Later twice says "1 s later" and the words come 1 s later; Earlier undoes it; Reset is in sync; one toast, never on a control', { skip, timeout: 60000 }, async () => {
   const b = await player();
   try {
     await b.evaluate(() => [...document.querySelectorAll('#player-dialog button[aria-haspopup="menu"]')].find((n) => n.textContent === 'Subtitles').click());
@@ -99,7 +109,7 @@ test('area 12: Later twice says "1 s later" and the words come 1 s later; Earlie
   }
 });
 
-test('area 12: "Subtitle look…" opens in the player: the film stays, paused where it was, and Large changes the words at once', { skip }, async () => {
+test('area 12: "Subtitle look…" opens in the player: the film stays, paused where it was, and Large changes the words at once', { skip, timeout: 60000 }, async () => {
   puts.length = 0;
   const b = await player();
   try {
@@ -122,7 +132,7 @@ test('area 12: "Subtitle look…" opens in the player: the film stays, paused wh
   }
 });
 
-test('the desk\'s review of #374: in the player\'s look, ←/→ change it every time and ↓ reaches Background, by keyboard alone', { skip }, async () => {
+test('the desk\'s review of #374: in the player\'s look, ←/→ change it every time and ↓ reaches Background, by keyboard alone', { skip, timeout: 60000 }, async () => {
   puts.length = 0;
   const b = await player();
   try {

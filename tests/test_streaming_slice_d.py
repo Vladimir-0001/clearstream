@@ -439,7 +439,7 @@ def test_p1_13_event_hls_file_response_returns_410_on_concurrent_prune(
 
     drop_session = False
 
-    async def raced_hls_file(sid: str, _name: str) -> tuple[transcode.HlsSession, Path]:
+    async def raced_hls_file(sid: str, _name: str, kept: bool = False) -> tuple[transcode.HlsSession, Path]:
         assert sid == session.id
         if drop_session:
             transcode._hls.pop(session.id, None)

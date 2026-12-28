@@ -22,7 +22,7 @@ ImdbId = Annotated[str, Path(pattern=r"^tt\d{5,12}$")]
 
 
 def _film(state: Any, imdb: str) -> freefilms.Film:
-    film = freefilms.BY_ID.get(imdb) if freefilms.enabled(state) else None
+    film = freefilms.by_id(state.settings, imdb) if freefilms.enabled(state) else None
     if film is None:
         raise HTTPException(404, "No such film here.")
     return film
@@ -33,8 +33,8 @@ async def films(state: StateDep, session: SessionDep) -> dict[str, Any]:
     if not freefilms.enabled(state):
         raise HTTPException(404, "No such film here.")
     keep = ratings.keeper(state, session.username)  # day 36: the same level as everywhere (docs/PARENTAL.md)
-    return {"enabled": True, "films": await asyncio.gather(*(freefilms.astatus(state, f) for f in freefilms.FILMS
-                                                              if keep(f.imdb)))}
+    listed = [f for f in freefilms.listed(state.settings) if keep(f.imdb)]
+    return {"enabled": True, "films": await asyncio.gather(*(freefilms.astatus(state, f) for f in listed))}
 
 
 @router.get("/{imdb}")

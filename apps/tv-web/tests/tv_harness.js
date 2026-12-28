@@ -35,7 +35,7 @@ function source() {
   if (sources) return sources;
   const app = fs.readFileSync(path.join(WWW, 'app.js'), 'utf8');
   assert.equal(app.split(BOOT_MARKER).length, 2, `app.js has "${BOOT_MARKER.trim()}" once`);
-  sources = { core: fs.readFileSync(path.join(WWW, 'core.js'), 'utf8'), app: app.replace(BOOT_MARKER, HOOK + BOOT_MARKER) };
+  sources = { core: fs.readFileSync(path.join(WWW, 'core.js'), 'utf8'), channels: fs.readFileSync(path.join(WWW, 'channels.js'), 'utf8'), app: app.replace(BOOT_MARKER, HOOK + BOOT_MARKER) };
   return sources;
 }
 
@@ -284,6 +284,7 @@ async function tv(options = {}) {
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(source().core, ctx, { filename: 'core.js' });
+  vm.runInContext(source().channels, ctx, { filename: 'channels.js' }); // #257, before app.js as index.html loads it
   vm.runInContext(source().app, ctx, { filename: 'app.js' });
   const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(setImmediate); };
   const fire = async (timer) => { firstDue ??= timer.due; later(timer.fn, clock); await flush(); };

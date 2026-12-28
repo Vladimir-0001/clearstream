@@ -102,7 +102,7 @@ export default function draw(app, s, m, root) {
     binge.checked = r.binge;
     aheadNote.textContent = r.enabled ? r.note : "";
   };
-  api("/api/ready-ahead").then(showAhead).catch(() => {});
+  if (!state.playerOnly) api("/api/ready-ahead").then(showAhead).catch(() => {});
   const flip = (box, send) => box.addEventListener("change", async () => {
     box.disabled = true;
     try { showAhead(await send(box.checked)); } catch (ex) { box.checked = !box.checked; toast(ex.message); } finally { box.disabled = false; }
@@ -353,50 +353,54 @@ export default function draw(app, s, m, root) {
       if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "nearest" });
     }
   };
-  if (state.admin) showHealth();  // the Server group, administrator only
+  if (state.admin && !state.playerOnly) showHealth();  // the Server group, administrator only
   const healthPanel = panel(
     "check",
     "Library health",
     h("p", { class: "muted small" }, "Every file is checked when it arrives and again in a slow pass: picture and sound must decode cleanly to the end. Damaged copies are listed here and flagged on their title page."),
     healthBox,
   );
-  const player = panel(
+  // The player-only page (app/playeronly.py) keeps nothing ahead: only what the device itself can do is left here.
+  const player = state.playerOnly && !autoPipOffered() && !pipSettingsHelp() ? null : panel(
     "play",
     "Player",
-    // Day 6: only where a browser can do it (autoPipOffered); on phones it never happened.
-    autoPipOffered() ? h("label", { class: "check check-switch" }, h("span", {}, "Keep playing in Picture in Picture when I switch tabs"), pip) : null,
+    // Day 6: only where a browser can do it (autoPipOffered); on phones it never happened. 2026-12-23: the iPhone app
+    // too, where leaving the app is what starts it (docs/IOS-PLAYBACK.md "The iPhone app keeps playing in PiP").
+    autoPipOffered() ? h("label", { class: "check check-switch" }, h("span", {}, inAppShell() ? "Keep playing in Picture in Picture when I leave the app" : "Keep playing in Picture in Picture when I switch tabs"), pip) : null,
     pipSettingsHelp() ? h("p", { class: "muted small" }, pipSettingsHelp()) : null,
-    h("label", { class: "field" }, h("span", {}, "Download ahead while watching"), greedyMode),
-    h("label", { class: "field" }, h("span", {}, "Space for downloaded video"), greedySpace),
-    h("p", { class: "muted small" }, "Keeps the rest of the film here, so a slow connection doesn’t interrupt it."),
-    greedyNote,
-    greedyClearBtn,
+    ...(state.playerOnly ? [] : [
+      h("label", { class: "field" }, h("span", {}, "Download ahead while watching"), greedyMode),
+      h("label", { class: "field" }, h("span", {}, "Space for downloaded video"), greedySpace),
+      h("p", { class: "muted small" }, "Keeps the rest of the film here, so a slow connection doesn’t interrupt it."),
+      greedyNote,
+      greedyClearBtn,
+    ]),
   );
   const rated = m.ratings?.({ h, api, panel, toast, state, formDialog }); // day 36: the administrator's levels and PIN, or a member's own level
   // Day 29: Connectors (app/static/connectors.js) is the administrator's alone, so only the administrator loads it.
   const plugs = h("div", { class: "panel sk", "data-title": "Connectors" });
-  if (state.admin) import("/static/connectors.js").then((m) => plugs.replaceWith(m.default({ h, api, panel, toast })), () => plugs.remove());
+  if (state.admin && !state.playerOnly) import("/static/connectors.js").then((m) => plugs.replaceWith(m.default({ h, api, panel, toast })), () => plugs.remove());
   // Day 30 (docs/UI.md "Day 30: Settings, one language"): the account's language and subtitle look first, and the
   // page's index, from settings.js (day 28's language select moved there).
   root._tocStop?.();
   root.replaceChildren(
-    settingsGroup("Your account", m.language?.({ h, api, panel, toast, state, setIdentity, languageName }), state.admin ? null : rated, player, m.idle?.({ h, panel, toast }), playback, m.devices?.({ h, api, panel, toast, formDialog, signOut, timeEl, icon, state }),
+    settingsGroup("Your account", m.language?.({ h, api, panel, toast, state, setIdentity, languageName }), state.admin ? null : rated, player, m.idle?.({ h, panel, toast }), state.playerOnly ? null : playback, m.devices?.({ h, api, panel, toast, formDialog, signOut, timeEl, icon, state }),
       // Round 12: the Auto-get card, moved as it was to settings.js (its followRow too).
-      m.follows?.({ h, api, panel, toast, icon, refreshFollows, posterEl, openTitle, saveFollow, unfollow, qualityPicker, sizePicker, followDay })),
+      state.playerOnly ? null : m.follows?.({ h, api, panel, toast, icon, refreshFollows, posterEl, openTitle, saveFollow, unfollow, qualityPicker, sizePicker, followDay })),
     // Day 30: Health (settings.js loads health.js) took the Services card's place: the parts, measured, and Fix it.
-    ...(state.admin ? [settingsGroup("Server", m.health?.({ h, api, panel, toast, timeEl, formDialog }, s), rated, storage, healthPanel, plugs)] : []),
+    ...(state.admin ? [settingsGroup("Server", m.health?.({ h, api, panel, toast, timeEl, formDialog }, s), rated, ...(state.playerOnly ? [] : [storage, healthPanel, plugs]))] : []),
     // Day 20 (U20-7): one quiet About panel instead of two cards of paragraphs. The page's footer already says where
     // details and artwork come from; the administrator also gets which catalog.
     settingsGroup("About",
       panel(
         "film",
         "Static",
-        state.admin ? h("p", { class: "muted small" }, "Descriptions, artwork and trailers come from Cinemeta, Stremio’s public catalog; more artwork from Connectors.") : null,
+        state.admin && !state.playerOnly ? h("p", { class: "muted small" }, "Descriptions, artwork and trailers come from Cinemeta, Stremio’s public catalog; more artwork from Connectors.") : null,
         // Day 29: TMDB's terms ask for this line wherever its pictures show.
         h("p", { class: "muted small" }, "This product uses the TMDB API but is not endorsed or certified by TMDB."),
         // The server's notice speaks of indexes and seeding; members get the same terms in plain words.
-        h("p", { class: "muted small" }, state.admin ? s.legal_notice : MEMBER_NOTICE),
-        state.admin ? h("div", { class: "device-buttons" },
+        h("p", { class: "muted small" }, state.admin || state.playerOnly ? s.legal_notice : MEMBER_NOTICE),
+        state.admin && !state.playerOnly ? h("div", { class: "device-buttons" },
           h("button", { class: "btn btn-secondary btn-sm", type: "button", onclick: () => firstRun(true) }, "Run setup again"),
           m.report?.({ h, api, toast })) : null,
       ),

@@ -23,14 +23,14 @@ const node = (tag = 'div', props = {}, ...children) => ({
 
 // `away(path, ms)`: true while the NAS can't be reached (day 23 review, S3): that ask fails with no answer (status 0),
 // availability's too (refreshAvailability then keeps the last answer and sets `failed`, as app.js's does).
-function setup({ releases, availability, rightsAnswer = true, stored = {}, failing = [], flakyReleases = 0, joins = [], away = () => false }) {
+function setup({ releases, availability, rightsAnswer = true, stored = {}, failing = [], flakyReleases = 0, joins = [], away = () => false, admin = false }) {
   const calls = [], played = [], asked = [], forms = [];
   let clock = 0;
   const later = clockLimit();
   const dialog = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
   const nodes = { '#player-dialog': dialog, '#player-title': node(), '#player-sub': node(), '#player-slot': node(), '#player-note': node() };
   const sheet = { key: 'movie/tt1', title: { kind: 'movie', id: 'tt1', title: 'Film', episodes: [] }, avail: { local: [], downloads: [] }, tracked: new Set() };
-  const state = { username: 'ana', sheet, playerToken: null, player: null };
+  const state = { username: 'ana', sheet, playerToken: null, player: null, admin };
   const context = vm.createContext({
     state, URLSearchParams, navigator: {}, toast() {}, console: { warn() {} },
     presentPlayer: dialog => dialog.showModal(),
@@ -215,7 +215,10 @@ test('when no copy can be started Play says so instead of waiting', async () => 
   await t.context.pressPlay(t.sheet, null, null);
   assert.deepEqual(t.played, []);
   const body = t.context.$('#player-slot').children[0].children.at(-1);
-  assert.match(body.children[0].children[0], /couldn’t hand over the copy/); // honest status: what failed
+  // Texts pass (batch 6): one short line; what failed sits behind "Details".
+  assert.equal(body.children[0].children[0], 'Couldn’t get a copy just now.');
+  assert.equal(body.children[1].props.class, 'prep-more');
+  assert.match(body.children[1].children[1].children[0], /couldn’t hand over the copy/); // honest status: what failed
 });
 
 test('a copy naming another year (maybe a remake) is never picked by Play', () => {
@@ -280,11 +283,36 @@ test('when the library check fails, Play does not fetch anything', async () => {
 test('when every source fails, Play says they are not answering and offers Try again', async () => {
   const outage = { complete: true, sources: 2, choices: [], packs: [], queries: [{ error: 'timed out' }, { error: 'HTTP 502' }],
     errors: [{ provider: 'Jackett', message: 'timed out' }, { provider: 'Prowlarr', message: 'HTTP 502' }] };
-  const t = setup({ releases: outage, availability: () => ({ local: [], downloads: [] }) });
-  await t.context.pressPlay(t.sheet, null, null);
-  const body = t.context.$('#player-slot').children[0].children.at(-1);
-  assert.match(body.children[0].children[0], /aren’t answering/);
-  assert.equal(body.children[1]?.children.at(-1), 'Try again');
+  // Lead (#1138): "sources" means nothing to a member who isn't the administrator; they get the plain line, the
+  // reason behind Details. The administrator keeps the exact line.
+  // Desk (#1138 r1): the administrator's Details only said "Try again later." beside the Try again button, so
+  // there is none.
+  for (const [admin, caption, detail] of [[true, 'Your sources aren’t answering.', null],
+    [false, 'Couldn’t get a copy just now.', 'Your sources aren’t answering. Try again later.']]) {
+    const t = setup({ releases: outage, availability: () => ({ local: [], downloads: [] }), admin });
+    await t.context.pressPlay(t.sheet, null, null);
+    const body = t.context.$('#player-slot').children[0].children.at(-1);
+    assert.equal(body.children[0].children[0], caption, `admin: ${admin}`);
+    const more = body.children.find(k => k?.props?.class === 'prep-more');
+    assert.equal(more?.children[1].children[0] ?? null, detail, 'behind Details');
+    assert.equal(body.children.at(-1)?.children.at(-1), 'Try again');
+  }
+});
+
+test('when some sources fail and the rest answer without it, Play says so plainly and offers Try again', async () => {
+  const partial = { complete: true, sources: 2, choices: [], packs: [], queries: [{ error: 'timed out' }, { error: null }],
+    errors: [{ provider: 'Jackett', message: 'timed out' }] };
+  // Lead (#1138): the administrator keeps the exact line; a member gets the plain one, the reason behind Details.
+  for (const [admin, caption, detail] of [[true, 'Some sources aren’t answering.', null],
+    [false, 'Couldn’t get a copy just now.', 'Some sources aren’t answering. Try again in a moment.']]) {
+    const t = setup({ releases: partial, availability: () => ({ local: [], downloads: [] }), admin });
+    await t.context.pressPlay(t.sheet, null, null);
+    const body = t.context.$('#player-slot').children[0].children.at(-1);
+    assert.equal(body.children[0].children[0], caption, `admin: ${admin}`);
+    const more = body.children.find(k => k?.props?.class === 'prep-more');
+    assert.equal(more?.children[1].children[0] ?? null, detail, 'behind Details');
+    assert.equal(body.children.at(-1)?.children.at(-1), 'Try again');
+  }
 });
 
 test('when sources answer without it, Play says no source can supply it, with no Try again', async () => {
@@ -293,8 +321,9 @@ test('when sources answer without it, Play says no source can supply it, with no
   await t.context.pressPlay(t.sheet, null, null);
   const body = t.context.$('#player-slot').children[0].children.at(-1);
   // Plain words, not torrent ones ("sharing", "seeding"): live audit round 2.
-  assert.match(body.children[0].children[0], /None of your sources can supply this one/);
-  assert.equal(body.children.length, 1); // no Try again, and no null printed as text in its place
+  assert.equal(body.children[0].children[0], 'Not available right now.');
+  assert.match(body.children[1].children[1].children[0], /None of your sources can supply this one right now/, 'behind Details');
+  assert.equal(body.children.length, 2); // Details, no Try again, and no null printed as text in its place
 });
 
 test('the quick library-only answer is never enough to start a fetch: Play waits for the full one', async () => {
@@ -486,4 +515,33 @@ test('a free-film module from before rollout returns a ready flag and still open
   await t.context.pressPlay(t.sheet, null, null);
   assert.deepEqual(calls, ['/api/entertainment/availability/movie/tt1?library=true']);
   assert.deepEqual(t.played, [9]);
+});
+
+// Bugfinder #280: "Get another copy" (freshCopy) passes the failed copies' library paths as `skip`; the server leaves
+// their releases out and says how many (`skipped`). The lookup carries them, and with nothing else left the words
+// say so in a few words, not "None of your sources…".
+test('#280: a fresh copy asks without the failed one, and says so when no other copy exists', async () => {
+  const left = { complete: true, sources: 1, choices: [], packs: [], queries: [{ error: null }], errors: [], skipped: 1 };
+  const t = setup({ releases: left, availability: () => ({ local: [], downloads: [] }) });
+  t.context.FRESH_WORDS = 'That copy won’t play. Getting a fresh one…';
+  await t.context.pressPlay(t.sheet, null, null, undefined, undefined, { at: 60, skip: ['Movies/Film.2010/Film.2010.mkv'] });
+  assert.ok(t.calls.some(c => c.includes('/releases/') && c.includes('&skip=Movies%2FFilm.2010%2FFilm.2010.mkv')), t.calls.join('\n'));
+  const body = t.context.$('#player-slot').children[0].children.at(-1);
+  assert.match(body.children[0].children[0], /^No other copy found right now\.$/);
+});
+
+test('#280 guard: a plain press sends no skip, and a skipped answer with copies left picks from those', async () => {
+  const t = setup({ releases: { ...choices({ recommended: true, release: release('B'), alternates: [] }), skipped: 1 }, availability: () => ({ local: [], downloads: [] }) });
+  await t.context.pressPlay(t.sheet, null, null);
+  assert.ok(!t.calls.some(c => c.includes('skip=')));
+  assert.deepEqual(added(t.calls), ['tok-B']);
+});
+
+test('#280 r1 nit: a skipped answer with a season pack left is not "No other copy found"', async () => {
+  const left = { complete: true, sources: 1, choices: [], packs: [{ title: 'Show.S01.1080p', seeders: 9 }], queries: [{ error: null }], errors: [], skipped: 1 };
+  const t = setup({ releases: left, availability: () => ({ local: [], downloads: [] }) });
+  t.context.FRESH_WORDS = 'That copy won’t play. Getting a fresh one…';
+  await t.context.pressPlay(t.sheet, null, null, undefined, undefined, { at: 60, skip: ['Movies/Film.2010/Film.2010.mkv'] });
+  const body = t.context.$('#player-slot').children[0].children.at(-1);
+  assert.doesNotMatch(String(body.children[0].children[0]), /^No other copy found right now\.$/);
 });

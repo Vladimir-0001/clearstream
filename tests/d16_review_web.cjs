@@ -10,6 +10,13 @@
 // H  Library health's Check again kept its 1 s and 5 s intervals after Settings was left, and Settings opened again
 //    meanwhile offered Check again for the same file. The intervals stop when the panel is left; the reopened panel
 //    draws the row busy, follows the same check and says its outcome.
+// 4b (docs/STREAMING.md "4b: the Library's Continue watching"), the evening walk on a real iPhone:
+//    A  the Library tapped 2.8 s after the player's close drew the shelf from before the close (another show first,
+//       tonight's episode missing) until its own reads answered. The close now asks them; until they are in, the
+//       shelf is placeholders (at most LIBRARY_CLOSE_WAIT_MS, 1.5 s, then the last shelf drawn), never the old order.
+//    B  the shelf took its resume points from the 24 titles of the loaded page, in the library's sort: a film off the
+//       page was missing while Home offered it. It is now Home's: "Pick up where you left off" (continueLead) then
+//       Home's row (continueCards), from /api/playback and next-up, however big the library is.
 // L runs the real loadLibrary and continueCards in a vm; T the real attachTypeahead; H loadSystem's real Library
 // health code, drawn twice on one `state` (Settings left and opened again).
 const test = require('node:test');
@@ -139,14 +146,16 @@ const deferred = () => { let resolve, reject; const promise = new Promise((a, b)
 const LIBRARY = {
   total: 2, errors: [], downloads_available: true, stats: { contributors: [], files: 2 },
   items: [
-    { kind: 'movie', name: 'Paper club', title: { id: 'tt8100003' }, resume: { media: { id: 78636 }, season: null, episodes: [] } },
+    { kind: 'movie', name: 'Paper club', title: { id: 'tt8100003' } },
     { kind: 'series', name: 'Larkspur', title: { id: 'tt8100002' } },
   ],
 };
 // Mr Halfway's next episode after S1 E3 watched to its end (the server's /api/playback/next-up).
 const NEXT_UP = [{ title: { id: 'tt8100001' }, after_media_id: 501, show: 'Mr Halfway · S1 E4', played_at: 5 }];
+// 4b: what /api/playback says is being watched (Home's source, and now the Library's shelf's).
+const PLAYING = [{ media: { id: 78636, title: 'Paper club' }, position: 600, duration: 8000, played_at: 9 }];
 
-function libraryPage({ library = LIBRARY } = {}) {
+function libraryPage({ library = LIBRARY, known = [PLAYING, []] } = {}) {
   const { document, h } = dom();
   const c = clock();
   const ids = {};
@@ -161,7 +170,8 @@ function libraryPage({ library = LIBRARY } = {}) {
     document, h, Promise, Map, Set, URLSearchParams, AbortController, AbortSignal,
     Date: c.Date, setTimeout: c.setTimeout, clearTimeout: c.clearTimeout,
     $: (sel, root) => (root ? root.querySelector(sel) : ids[sel]),
-    state: { library: { seq: 0, page: 1, controller: null } },
+    // 4b: `known`, the last answers a Continue watching was drawn from (Home's, here: the Library is reached from Home).
+    state: { library: { seq: 0, page: 1, controller: null }, ...(known ? { continueShelf: { who: undefined, answer: known } } : {}) },
     syncPageUrl() {}, libraryOverview: () => [], skeletons() {}, syncLibraryFilterButton() {},
     routeSignal: () => new AbortController().signal, HOME_TTL: 60000,
     api: (url) => { asked.push(url); return Promise.resolve(JSON.parse(JSON.stringify(library))); },
@@ -172,15 +182,16 @@ function libraryPage({ library = LIBRARY } = {}) {
     collectionShow: (g) => h('article', { class: 'show' }, g.name), collectionMovie: (g) => h('article', { class: 'film' }, g.name),
     libraryFiltersActive: () => false, emptyState: (el, o) => el.replaceChildren(h('div', { class: 'empty' }, o.title)),
     clearLibraryFilters() {}, isAbort: (ex) => ex?.name === 'AbortError', report() {},
+    skeletonCard: () => h('article', { class: 'card is-skeleton' }), sessionStorage: { getItem: () => null },
   });
   // LIBRARY_NEXTS_MS is new with this change: the code before it has none (and no wait).
-  vm.runInContext(`${SOURCE.includes('const LIBRARY_NEXTS_MS') ? between('const LIBRARY_NEXTS_MS', 'async function loadLibrary(') : ''}
+  vm.runInContext(`${SOURCE.includes('const LIBRARY_NEXTS_MS') ? between(SOURCE.includes('const LIBRARY_CLOSE_WAIT_MS') ? 'const LIBRARY_CLOSE_WAIT_MS' : 'const LIBRARY_NEXTS_MS', 'async function loadLibrary(') : ''}
     ${between('async function loadLibrary(', 'async function openCompletionPlan(')}
     ${between('function continueCards(', 'async function loadContinue(')}
     this.loadLibrary = loadLibrary;`, ctx);
   const grid = ids['#library-grid'];
   return {
-    c, ctx, grid, asked, playback, nextUp,
+    c, ctx, grid, asked, playback, nextUp, ids,
     load: () => ctx.loadLibrary(),
     // What the grid shows, top to bottom: the shelf's cards, then each section's titles.
     shown: () => grid.children.map((n) => (n.classes().includes('library-continue')
@@ -204,7 +215,7 @@ test('L. a slow next-episode look-up no longer holds the Library grid: drawn 300
   await loading;
   // 2.2 s later the server answers: Mr Halfway's next episode joins the shelf, in place, above the same sections.
   await p.c.advance(2200);
-  p.playback.resolve([]);
+  p.playback.resolve(PLAYING);
   p.nextUp.resolve(NEXT_UP);
   await flush();
   assert.deepEqual(p.shown(), ['continue: Paper club, Mr Halfway · S1 E4', 'section: Larkspur', 'section: Paper club']);
@@ -212,8 +223,8 @@ test('L. a slow next-episode look-up no longer holds the Library grid: drawn 300
 });
 
 test('L. quick next episodes (cached for a minute after Home) still come in the grid\'s one swap, with no wait', async () => {
-  const p = libraryPage();
-  p.playback.resolve([]);
+  const p = libraryPage({ known: null });
+  p.playback.resolve(PLAYING);
   p.nextUp.resolve(NEXT_UP);
   await p.load();
   assert.deepEqual(p.shown(), ['continue: Paper club, Mr Halfway · S1 E4', 'section: Larkspur', 'section: Paper club']);
@@ -221,7 +232,7 @@ test('L. quick next episodes (cached for a minute after Home) still come in the 
 });
 
 test('L. late next episodes: a shelf comes in above the sections when there was none; nothing after a newer load', async () => {
-  const none = libraryPage({ library: { ...LIBRARY, items: [LIBRARY.items[1]] } }); // no resume point here
+  const none = libraryPage({ library: { ...LIBRARY, items: [LIBRARY.items[1]] }, known: null }); // nothing known yet
   const loading = none.load();
   await none.c.advance(300);
   await loading;
@@ -237,7 +248,7 @@ test('L. late next episodes: a shelf comes in above the sections when there was 
   await first;
   old.ctx.state.library.seq++;
   old.nextUp.resolve(NEXT_UP);
-  old.playback.resolve([]);
+  old.playback.resolve(PLAYING);
   await flush();
   assert.deepEqual(old.shown(), ['continue: Paper club', 'section: Larkspur', 'section: Paper club']);
   // Nothing to add (no next episodes, or the reads failed): the drawn shelf stays as it is (its scroll too).
@@ -246,10 +257,192 @@ test('L. late next episodes: a shelf comes in above the sections when there was 
   await same.c.advance(300);
   await third;
   const shelf = same.grid.querySelector('.library-continue');
-  same.playback.resolve([]);
+  same.playback.resolve(PLAYING);
   same.nextUp.resolve([]);
   await flush();
   assert.equal(same.grid.querySelector('.library-continue'), shelf, 'the same shelf element');
+});
+
+// ---------- 4b: the Library's Continue watching after a close, and off the loaded page
+
+// The evening walk's Home before the close: another show first; tonight's episode (S1 E5 of the show just watched)
+// is missing. After the close's PUT, /api/playback leads with it.
+const BEFORE = [[{ media: { id: 301, title: 'Other show S2 E1' }, position: 900, duration: 2700, played_at: 8, display: { kind: 'series', title_id: 'tt0000301' } },
+  { media: { id: 402, title: 'Tonight show S1 E4' }, position: 2000, duration: 2700, played_at: 7, display: { kind: 'series', title_id: 'tt0000402' } }], []];
+const AFTER = [[{ media: { id: 403, title: 'Tonight show S1 E5' }, position: 120, duration: 2700, played_at: 20, display: { kind: 'series', title_id: 'tt0000402' } },
+  BEFORE[0][0]], []];
+const cards = (p) => p.grid.querySelectorAll('.library-continue').map((n) => n.querySelectorAll('.cw-card').map((a) => a.textContent).join(', '));
+const SECTIONS = ['section: Other show, Tonight show'];
+const placeholders = (p) => p.grid.querySelectorAll('.library-continue').filter((n) => n.classes().includes('is-loading')).length;
+
+// The Library drawn once (from Home's answers), then the player closed: its PUT `put`, then Home's reads asked again
+// answer through `fresh` (a deferred per read); `p.load()` is the Library's tap.
+// The library page says the same of its titles (what the code before 4b drew its shelf from).
+const BEFORE_LIBRARY = { ...LIBRARY, items: [
+  { kind: 'series', name: 'Other show', title: { id: 'tt0000301' }, resume: { media: { id: 301, title: 'Other show S2 E1' }, season: 2, episodes: [1] } },
+  { kind: 'series', name: 'Tonight show', title: { id: 'tt0000402' }, resume: { media: { id: 402, title: 'Tonight show S1 E4' }, season: 1, episodes: [4] } }] };
+async function closedAfterLibrary() {
+  const p = libraryPage({ library: BEFORE_LIBRARY, known: BEFORE });
+  p.playback.resolve(BEFORE[0]);
+  p.nextUp.resolve([]);
+  await p.load();
+  assert.equal(cards(p).length, 1, 'the Library as it was before the close: a shelf');
+  assert.notEqual(cards(p)[0], '', '... from before the close (another show first)');
+  const fresh = { playback: deferred(), nextUp: deferred() };
+  p.ctx.cachedApi = (url) => (url === '/api/playback' ? fresh.playback.promise : fresh.nextUp.promise);
+  const put = deferred();
+  p.ctx.rereadAfterClose?.(put.promise); // the player dialog's close (the code before 4b asks nothing at the close)
+  put.resolve(true);
+  await flush();
+  return { p, fresh };
+}
+
+test('4b A. after a close the Library never shows the shelf from before it: placeholders, then the fresh shelf in place', async () => {
+  const { p, fresh } = await closedAfterLibrary();
+  const loading = p.load(); // the Library's tap, 2.8 s after the close; the reads asked at the close are still out
+  await flush();
+  // Before 4b: the old grid stayed until /api/library answered, its shelf the one from before the close.
+  assert.deepEqual(cards(p), [''], 'the old shelf is gone at once (the iPhone showed it until the answers came)');
+  assert.equal(placeholders(p), 1, 'placeholders where the shelf is, for the shelf only');
+  // Drawn at 300 ms (or, with bugfinder #262's refresh, the list kept on screen until the shelf's answer): the shows
+  // are there and the shelf is still placeholders, not the old order.
+  await p.c.advance(343);
+  assert.deepEqual(cards(p), [''], 'at 343 ms: the shelf still placeholders, not the old order');
+  assert.deepEqual(p.shown().slice(1), SECTIONS, 'the shows are shown meanwhile');
+  assert.doesNotMatch(p.ids['#library-status'].textContent, /\b0 titles?\b/, 'no "0 titles"');
+  // The answer (200 in 343 ms on the iPhone): the fresh shelf replaces the placeholders in place.
+  fresh.playback.resolve(AFTER[0]);
+  fresh.nextUp.resolve([]);
+  await flush();
+  await loading;
+  assert.deepEqual(cards(p), ['Tonight show S1 E5, Other show S2 E1'], "tonight's episode first, as on Home");
+  assert.equal(p.grid.querySelectorAll('.library-continue').length, 1, 'one shelf, replaced in place (no jump)');
+  assert.deepEqual(p.shown().slice(1), SECTIONS, 'the sections stay where they were');
+  // Opened again: the fresh shelf at once, no placeholders (this close's answer is drawn).
+  await p.load();
+  assert.equal(placeholders(p), 0);
+  assert.deepEqual(cards(p), ['Tonight show S1 E5, Other show S2 E1']);
+});
+
+test('4b A. answers already in at the tap: the fresh shelf comes in the grid\'s one swap, no placeholders', async () => {
+  const { p, fresh } = await closedAfterLibrary();
+  fresh.playback.resolve(AFTER[0]);
+  fresh.nextUp.resolve([]);
+  await flush(); // the 2.8 s between the close and the tap: the reads asked at the close are in
+  const loading = p.load();
+  await flush();
+  await loading;
+  assert.equal(p.c.now() - 1_700_000_000_000, 0, 'no wait');
+  assert.equal(placeholders(p), 0);
+  assert.deepEqual(cards(p), ['Tonight show S1 E5, Other show S2 E1']);
+});
+
+test('4b A. reads still out after 1.5 s: the last shelf comes back, and the fresh one replaces it when it lands', async () => {
+  const { p, fresh } = await closedAfterLibrary();
+  const loading = p.load();
+  await p.c.advance(300);
+  assert.equal(placeholders(p), 1, 'placeholders, not the old order, while the reads asked at the close are out');
+  await p.c.advance(1199);
+  assert.equal(placeholders(p), 1, 'placeholders up to LIBRARY_CLOSE_WAIT_MS from the tap');
+  await p.c.advance(1);
+  assert.equal(placeholders(p), 0, 'not a moment past LIBRARY_CLOSE_WAIT_MS, even while the grid still waits (#262)');
+  assert.deepEqual(cards(p), ['Other show S2 E1, Tonight show S1 E4'], 'then the last shelf drawn, not an empty space');
+  await p.c.advance(1500); // past any wait the grid has for the shelf's reads (#262's refresh: 3 s)
+  await loading;
+  assert.equal(placeholders(p), 0);
+  assert.deepEqual(cards(p), ['Other show S2 E1, Tonight show S1 E4'], 'the grid drawn: still the last shelf');
+  fresh.playback.resolve(AFTER[0]);
+  fresh.nextUp.resolve([]);
+  await flush();
+  assert.deepEqual(cards(p), ['Tonight show S1 E5, Other show S2 E1']);
+  assert.equal(p.grid.querySelectorAll('.library-continue').length, 1);
+});
+
+test('#1125 r1. a cold open with next-up late: the shelf comes from what is playing in the grid\'s one swap, never inserted above it', async () => {
+  const p = libraryPage({ known: null }); // #/library opened directly: nothing drawn yet this sign-in
+  p.playback.resolve(PLAYING); // quick; the server's next-episode look-up takes up to 2.5 s on a slow catalog
+  const loading = p.load();
+  await p.c.advance(300);
+  await loading;
+  // Before: no shelf at 300 ms, then one inserted above the sections when next-up answered (the Day 16/21 layout shift).
+  assert.deepEqual(p.shown(), ['continue: Paper club', 'section: Larkspur', 'section: Paper club'], 'the shelf is drawn with the sections');
+  const first = p.grid.children[0];
+  p.nextUp.resolve(NEXT_UP);
+  await flush();
+  assert.deepEqual(p.shown(), ['continue: Paper club, Mr Halfway · S1 E4', 'section: Larkspur', 'section: Paper club']);
+  assert.equal(p.grid.children.length, 3, 'replaced in place, nothing inserted');
+  assert.notEqual(p.grid.children[0], first);
+});
+
+test('#1125 r1. a close whose PUT never answers holds no shelf: asked anew after 1.5 s, and the record goes', async () => {
+  const p = libraryPage({ library: BEFORE_LIBRARY, known: BEFORE });
+  p.playback.resolve(BEFORE[0]);
+  p.nextUp.resolve([]);
+  await p.load();
+  const fresh = { playback: deferred(), nextUp: deferred() };
+  p.ctx.cachedApi = (url) => (url === '/api/playback' ? fresh.playback.promise : fresh.nextUp.promise);
+  p.ctx.rereadAfterClose(new Promise(() => {})); // api() has no timeout: this PUT hangs for good
+  const loading = p.load();
+  await flush();
+  assert.equal(placeholders(p), 1);
+  await p.c.advance(1500);
+  assert.equal(placeholders(p), 0, 'not stuck on placeholders');
+  fresh.playback.resolve(AFTER[0]);
+  fresh.nextUp.resolve([]);
+  await p.c.advance(3000);
+  await loading;
+  assert.deepEqual(cards(p), ['Tonight show S1 E5, Other show S2 E1'], 'the reads asked anew after the cap, not after the PUT');
+  await p.c.advance(10000);
+  assert.equal(p.ctx.state.continueAfterClose, null, 'the hung close\'s record is dropped');
+  await p.load();
+  assert.equal(placeholders(p), 0, 'later opens draw at once');
+});
+
+test('#1125 r1. after a sign-out and sign-in a close\'s record is ignored; an answer in before the tap shows at once', async () => {
+  const { p, fresh } = await closedAfterLibrary();
+  p.ctx.state.csrf = 'another sign-in';
+  p.ctx.state.continueShelf = null;
+  const loading = p.load();
+  await flush();
+  assert.equal(placeholders(p), 0, 'another sign-in waits on nothing of the last one');
+  fresh.playback.resolve(AFTER[0]);
+  fresh.nextUp.resolve([]);
+  await p.c.advance(300);
+  await loading;
+  assert.equal(placeholders(p), 0);
+  // Done before the tap, the shelf already drawn: no placeholder flash, the fresh shelf at once.
+  const again = await closedAfterLibrary();
+  again.fresh.playback.resolve(AFTER[0]);
+  again.fresh.nextUp.resolve([]);
+  await flush();
+  const before = again.p.grid.querySelector('.library-continue');
+  again.p.ctx.loadLibrary();
+  assert.equal(placeholders(again.p), 0, 'no placeholders, synchronously at the tap');
+  assert.notEqual(again.p.grid.querySelector('.library-continue'), before);
+  assert.deepEqual(cards(again.p), ['Tonight show S1 E5, Other show S2 E1']);
+});
+
+test('4b B. a film off the loaded page (a library of 30, 24 a page) is in the Library\'s shelf, in Home\'s order', async () => {
+  // Page 1 of 30 titles: 24 shows, none of them the film resumed at 23:04 (title 27, on page 2).
+  const items = Array.from({ length: 24 }, (_, i) => ({ kind: 'series', name: `Show ${String(i + 1).padStart(2, '0')}`, title: { id: `tt10000${i + 10}` },
+    // what /api/library says of a title on this page being watched (the code before 4b drew its shelf from these)
+    ...(i === 3 ? { resume: { media: { id: 604, title: 'Show 04 S1 E2' }, season: 1, episodes: [2] } } : {}) }));
+  const library = { ...LIBRARY, total: 30, items, stats: { contributors: [], files: 30 } };
+  const playing = [{ media: { id: 27101, title: 'Film 27' }, position: 1384, duration: 6600, played_at: 30 },
+    { media: { id: 604, title: 'Show 04 S1 E2' }, position: 500, duration: 1500, played_at: 20, display: { kind: 'series', title_id: 'tt1000013' } }];
+  const ups = [{ title: { id: 'tt1000019' }, after_media_id: 909, show: 'Show 10 · S3 E1', played_at: 25 }];
+  const p = libraryPage({ library, known: null });
+  p.playback.resolve(playing);
+  p.nextUp.resolve(ups);
+  await p.load();
+  assert.equal(p.shown().filter((l) => l.startsWith('section: ')).join(', ').split(', ').length, 24, 'the page holds 24 titles');
+  // Home: "Pick up where you left off" Film 27, then its row (newest first): Show 10's next episode, Show 04.
+  assert.deepEqual(cards(p), ['Film 27, Show 10 · S3 E1, Show 04 S1 E2'], "Home's titles in Home's order, not only the page's");
+  // The same titles on page 2 (Film 27 is listed there): the shelf is the whole household's, not the page's.
+  p.ctx.state.library.page = 2;
+  p.ctx.api = () => Promise.resolve({ ...library, items: [{ kind: 'movie', name: 'Film 27', title: { id: 'tt0027101' } }] });
+  await p.load();
+  assert.deepEqual(cards(p), ['Film 27, Show 10 · S3 E1, Show 04 S1 E2']);
 });
 
 // ---------- T: a tap on a search suggestion chooses once (the owner's favourite path's first step)
@@ -376,7 +569,7 @@ function settings() {
     ${between('const healthWords = ', 'const warmedPlayback')}
     ${between('function fmtClock(', 'function sheetFor(')}
     function panel() {
-      ${sysBetween('  const healthBox = h("div", { class: "health-list" }', '  if (state.admin) showHealth();')}
+      ${sysBetween('  const healthBox = h("div", { class: "health-list" }', '  if (state.admin && !state.playerOnly) showHealth();')}
       return { healthBox, showHealth };
     }
     this.panel = panel;`, ctx);

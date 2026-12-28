@@ -173,8 +173,8 @@ def test_guard_an_episode_already_in_the_library_is_never_warmed(episodes_net) -
     client = episodes_net.client
     state = client.app.state.cs
     title = client.portal.call(lambda: state.entertainment.detail("series", KESTRELYN, account="admin"))
-    assert _in_library(state, title, 1, 2, "admin") is True
-    assert _in_library(state, title, 1, 4, "admin") is False
+    assert client.portal.call(_in_library, state, title, 1, 2, "admin") is True
+    assert client.portal.call(_in_library, state, title, 1, 4, "admin") is False
 
 
 # ------------------------------------------------------------------ 2 and 3: a weak warm, the adoption's line

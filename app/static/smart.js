@@ -1,10 +1,11 @@
 // Smart Auto-get (day 32; docs/FOLLOW-SHOWS.md "Smart Auto-get"). Lazy: app.js imports it when a series sheet opens, and
-// Settings for the administrator's switch, so a start never loads it. Per account and show, nothing shared.
+// settings.js imports it (Settings' two panels below), so a start never loads it. Per account and show, nothing shared.
+let plain = false;
 try {
   const sheet = new CSSStyleSheet();
-  sheet.replaceSync(".smart-row{margin:0 0 16px}.smart-row-account{min-height:6.5rem}.smart-admin-sk{min-height:16.5rem}.smart-row .small{margin:4px 0 0}.smart-ask{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.smart-line{font-weight:600}");
+  sheet.replaceSync(".smart-row{margin:0 0 16px}.smart-row .small{margin:4px 0 0}.smart-ask{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.smart-line{font-weight:600}.smart-stack{display:grid}.smart-stack>*{grid-area:1/1}.smart-ghost{visibility:hidden}.smart-stack [data-g]::before{content:attr(data-g)}");
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-} catch { /* an older browser: the plain layout */ }
+} catch { plain = true; /* an older browser: the plain layout, without the hidden drawings below */ }
 
 // Day 33 (real-person user team): the sheet has one Auto-get, in one voice. The button is "Auto-get" (new episodes when
 // they air); this tick is "Auto-get as I watch" (what comes next, while you watch). The question is two short lines.
@@ -51,42 +52,62 @@ export default function row(box, { h, api, toast, sheet }) {
   load(true);
 }
 
+// Settings' two panels take the room of their tallest drawing from the start, by layout, not a fixed height: the words
+// wrap differently in each browser, and a 16.5rem guess moved Library health 18 px in the CI's Chromium (S10,
+// docs/WEB-RED-REPAIRS.md). Every text a box may show shares one grid cell; those not shown are drawn hidden, their
+// words from CSS (data-g), so the page's text, a screen reader and the tests see only the shown one. Until the answer
+// (and when it fails) the whole drawing is there hidden, as a div, a select without a name and an inert switch.
+const texts = (h, shown, ...all) => plain ? shown : h("div", { class: "smart-stack" }, shown,
+  ...all.map((t) => h("p", { class: "muted small smart-ghost", "aria-hidden": "true", "data-g": t })));
+const shape = (h, name, words, field, ...more) => plain ? h("div", {}, ...more) : h("div", { class: "smart-stack" },
+  h("div", { class: "smart-ghost", "aria-hidden": "true", inert: true },
+    h("div", { class: "check check-switch" }, h("span", { "data-g": name }), h("input", { type: "checkbox", role: "switch", disabled: true })),
+    texts(h, "", ...words), field), ...more);
+const ready = (box) => box.removeAttribute("aria-busy");
+
 // Settings → Auto-get shows: the account's switch for every show it watches.
+const MINE = "Fetches the next episodes and seasons of shows you’re into. ", EACH = "Each show also has its own switch.";
 export function account({ h, api, toast }) {
-  const box = h("div", { class: "smart-row smart-row-account" });  // settings.js reserves the same height: nothing below moves
+  const ghost = (...more) => shape(h, "Auto-get the shows I watch", [MINE + RIGHTS, MINE + EACH], null, ...more);
+  const box = h("div", { class: "smart-row", "aria-busy": "true" }, ghost());
   let s;
   const draw = (next, asking) => {
     s = next;
-    if (!s.available) return box.replaceChildren(h("p", { class: "muted small" }, "Smart Auto-get is off for this household."));
+    ready(box);
+    if (!s.available) return box.replaceChildren(ghost(h("p", { class: "muted small" }, "Smart Auto-get is off for this household.")));
     const input = h("input", { type: "checkbox", role: "switch", checked: s.on, onchange: () => (input.checked ? draw(s, true) : put(false)) });
     redraw(box,
       h("label", { class: "check check-switch" }, h("span", {}, "Auto-get the shows I watch"), input),
-      h("p", { class: "muted small" }, "Fetches the next episodes and seasons of shows you’re into. " + (asking ? RIGHTS : "Each show also has its own switch.")),
+      texts(h, h("p", { class: "muted small" }, MINE + (asking ? RIGHTS : EACH)), MINE + RIGHTS, MINE + EACH),
       asking ? buttons(h, () => put(true, true), () => draw(s), ["Turn on", "Cancel"]) : "");
   };
   const put = (on, attest) => api(ACCOUNT, { method: "PUT", json: { on, attest_rights: attest } }).then((n) => { draw(n); if (!on) toast(OFF); }, (ex) => { toast(ex.message, "error"); draw(s); });
-  api(ACCOUNT).then(draw, () => box.replaceChildren(h("p", { class: "muted small" }, "Unavailable right now.")));
+  api(ACCOUNT).then(draw, () => { ready(box); box.replaceChildren(ghost(h("p", { class: "muted small" }, "Unavailable right now."))); });
   return box;
 }
 
 // Settings → Server: the household's switch and each person's nightly share.
+const ON = "When someone is into a show, the next episodes and the next season are fetched for them, each person’s own watching only, and big ones in the quiet hours. Each show has its own switch.";
+const NONE = "Off: nothing is fetched from what people watch.", NIGHT = "Downloads a night, for each person, at most";
 export function admin({ h, api, panel, toast }) {
-  const body = h("div", {}, h("div", { class: "sk sk-line sk-mid" }));
+  // The share's ghost label is a span with the label look (base.css "label, .label"), so only the drawn one is a label.
+  const ghost = (...more) => shape(h, "Smart Auto-get", [ON, NONE],
+    h("div", { class: "field" }, h("span", { class: "label", "data-g": NIGHT }), h("select", { disabled: true }, h("option", {}))), ...more);
+  const body = h("div", {}, ghost(h("div", { class: "sk sk-line sk-mid" })));
   const send = (json) => api("/api/admin/smart-get", { method: "PUT", json }).then(draw, (ex) => toast(ex.message, "error"));
   const draw = (c) => {
+    ready(box);
     const night = h("select", { "aria-label": "Downloads a night for each person" }, [...new Set([0, 1, 2, 3, 6, 10, 20, c.per_night])].sort((x, y) => x - y).map((n) => h("option", { value: n, selected: c.per_night === n }, n)));
     night.disabled = !c.enabled;
     night.addEventListener("change", () => send({ enabled: c.enabled, per_night: +night.value }));
     const on = h("input", { type: "checkbox", role: "switch", checked: c.enabled, onchange: () => send({ enabled: on.checked, per_night: c.per_night }) });
     body.replaceChildren(
       h("label", { class: "check check-switch" }, h("span", {}, "Smart Auto-get"), on),
-      h("p", { class: "muted small" }, c.enabled
-        ? "When someone is into a show, the next episodes and the next season are fetched for them, each person’s own watching only, and big ones in the quiet hours. Each show has its own switch."
-        : "Off: nothing is fetched from what people watch."),
-      h("label", { class: "field" }, h("span", {}, "Downloads a night, for each person, at most"), night));
+      texts(h, h("p", { class: "muted small" }, c.enabled ? ON : NONE), ON, NONE),
+      h("label", { class: "field" }, h("span", {}, NIGHT), night));
   };
-  api("/api/admin/smart-get").then(draw, () => body.replaceChildren(h("p", { class: "muted small" }, "Unavailable right now.")));
+  api("/api/admin/smart-get").then(draw, () => { ready(box); body.replaceChildren(ghost(h("p", { class: "muted small" }, "Unavailable right now."))); });
   const box = panel("download", "Smart Auto-get", body);
-  box.classList.add("smart-admin-sk");  // settings.js reserves the same height: nothing below moves
+  box.setAttribute("aria-busy", "true");
   return box;
 }

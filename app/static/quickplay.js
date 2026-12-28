@@ -313,12 +313,15 @@ export function openQuickPlay(app) {
     }
   };
   dialog.onclick = (e) => { if (e.target === dialog) dialog.close(); };
-  dialog.addEventListener("close", () => {
+  // "close" fires a task after close(): a quick Escape then "/" reopens first, and that late event must not
+  // empty the new palette. One handler per opening (onclose), and only while the dialog is really closed.
+  dialog.onclose = () => {
+    if (dialog.open) return;
     clearTimeout(timer);
     ctrl?.abort();
     list.replaceChildren();
     input.value = "";
-  }, { once: true });
+  };
 
   dialog.showModal();
   input.focus();

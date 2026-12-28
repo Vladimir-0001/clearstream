@@ -102,14 +102,17 @@ function app({ wide = true, username = 'owner', stored = {} } = {}) {
     discoveryCard: () => new El(), report: () => {}, toast: () => {}, api: async () => ({}),
     // Day 47: no press is down here, so the hero's fold draws at once (home_press_stable_browser.cjs holds a press).
     homePress: () => (draw) => draw?.(),
+    // Day 48: nor is any press held, so a late answer's rows draw at once (d48_home_keep_tap_browser.cjs holds one).
+    whenFree: (draw) => draw(), free: async () => {},
   });
   vm.runInContext('function readStored(key) { try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; } }', ctx);
   vm.runInContext(slice('function fmtClock(', 'function sheetFor('), ctx);
   vm.runInContext(slice('async function loadHome(', '// "Ready to watch"'), ctx);
   vm.runInContext(slice('async function featureFromLibrary(', 'function renderFeature('), ctx);
   vm.runInContext(slice('// ---------- Day 20: Pick up here', '// ---------- browse ----------'), ctx);
+  const fromLibrary = ctx.featureFromLibrary;
   ctx.featureFromLibrary = () => { calls.library++; };
-  return { ctx, hero, local, calls, current: () => true };
+  return { ctx, hero, local, calls, fromLibrary, current: () => true };
 }
 const words = (hero) => hero.querySelector('.pickup-where')?.textContent;
 
@@ -350,4 +353,14 @@ test('the pick-up is drawn in the brand\'s tokens, never periwinkle', () => {
   assert.doesNotMatch(block.slice(0, block.indexOf('.hero.is-pickup .pickup-bar span')), /#8b9bff/i);
   // The pick-up isn't remembered in the iPhone app's Home snapshot (only the server's answer draws it).
   assert.doesNotMatch(slice('// ---------- Day 20: Pick up here', '// ---------- browse ----------'), /keepHomeSnapshot|SNAPSHOT_KEY/);
+});
+
+test('no pick: the hero is one of the free shelf\'s first three when the library has them, else any title', async () => {
+  const a = app(), film = (id) => ({ title: { id, title: id, poster: '/p' } }), drawn = new Set();
+  a.ctx.answers['/api/library?page_size=48'] = { items: ['dark', 'dim', 'bunny', 'spring', 'grey'].map(film) };
+  a.ctx.cachedApi = async () => a.ctx.answers['/api/library?page_size=48'];
+  a.ctx.renderFeature = (t) => drawn.add(t.id);
+  const draw = async (homeShown) => { drawn.clear(); a.ctx.state.homeShown = homeShown; for (let i = 0; i < 200; i++) await a.fromLibrary(a.current); return [...drawn].sort(); };
+  assert.deepEqual(await draw({ free: { films: ['bunny', 'spring', 'sintel', 'dark'].map((id) => ({ id })) } }), ['bunny', 'spring']);
+  assert.deepEqual(await draw({}), ['bunny', 'dark', 'dim', 'grey', 'spring']);
 });

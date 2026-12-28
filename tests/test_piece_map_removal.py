@@ -10,6 +10,7 @@ import pytest
 
 from app import partial
 from app.qbit import QbitTorrentGone
+from tests.same_bytes import same_bytes
 from tests.test_engine_router import FakeOpening, NotingQbit, _router
 
 HASH = "b3" * 20
@@ -62,7 +63,7 @@ async def test_recheck_holder_after_missing_map(tmp_path, monkeypatch, caplog, h
             except httpx.RemoteProtocolError:
                 pass  # expose the precise byte count on a truncated response
         assert len(body) == pf.size
-        assert body == pf.path.read_bytes()
+        same_bytes(body, pf.path)
         assert calls == ["qbit", "qbit"]
         assert opening.paths().count("pieceStates") == int(handover)
         assert "torrent removed" not in caplog.text

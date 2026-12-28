@@ -15,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app import language, ratings, titleindex
+from app import demo, language, ratings, titleindex, transcode
 from app.deps import (
     ADMIN_ON_A_TV,
     CsrfDep,
@@ -37,10 +37,12 @@ from app.middleware import (
     session_cookie_name,
     session_cookies,
 )
+from app.ratelimit import address_key
 from app.routers import firstrun
 from app.security import (
     MAX_REMEMBERED,
     MIN_PASSWORD_LENGTH,
+    DemoFull,
     DevicePlan,
     Remembered,
     Session,
@@ -111,6 +113,10 @@ class LoginRequest(BaseModel):
     app: bool = False
 
 
+class DemoRequest(BaseModel):
+    app: bool = False  # as LoginRequest.app
+
+
 class SetupRequest(BaseModel):
     bootstrap_token: str = Field(min_length=8, max_length=256)
     password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024)
@@ -137,8 +143,11 @@ def _no_admin_password(request: Request, state: StateDep) -> bool:
 # Day 20, PT-65: over the plain-HTTP LAN port the administrator signs in only with a code from a phone (device sign-in,
 # approved over HTTPS): the password would cross the LAN in clear, and it opens the HTTPS address, which Funnel makes
 # public. Members still sign in there with their password, for a session that works only on the LAN port.
-ADMIN_SIGNIN_OVER_LAN = ("The administrator can't sign in with a password on this local address. Use the code shown "
-                         "on the TV from your phone, or the HTTPS address.")
+# Why, and what to do: a new owner's only account is the administrator's, and this is their phone's first try.
+ADMIN_SIGNIN_OVER_LAN = ("The administrator can't sign in with a password here: this address isn't encrypted, so "
+                         "others on your Wi-Fi could read it. Sign in with another account, or add one under "
+                         "Accounts on the computer that runs Static. Your HTTPS address works too, and on a TV the "
+                         "code it shows.")
 
 
 def _set_cookie(response: Response, state: StateDep, request: Request, token: str, expires_at: float) -> None:
@@ -695,7 +704,6 @@ def _record_slowed(state: StateDep, username: str, addresses: int) -> None:
 @router.post("/login", response_model=SessionInfo, dependencies=[JsonThisSite])  # PT-18
 def login(body: LoginRequest, request: Request, response: Response, state: StateDep,
           tasks: BackgroundTasks) -> SessionInfo | JSONResponse:
-    lan = lan_http(request, state.settings)
     # PT-65: before the check, so no answer says if it was right. Day 21, PT-70: any plain HTTP of an HTTPS deployment.
     if _no_admin_password(request, state) and state.auth.is_admin(body.username):
         log.warning("administrator password sign-in over the plain-HTTP LAN port refused")
@@ -703,9 +711,33 @@ def login(body: LoginRequest, request: Request, response: Response, state: State
     refused = check_password(state, request, body.username, body.password)
     if refused is not None:
         return refused
-    kind = "app" if body.app else "browser"
+    return _sign_in(body.username, body.app, request, response, state, tasks)
+
+
+@router.post("/demo", response_model=SessionInfo, dependencies=[JsonThisSite])
+def demo_login(body: DemoRequest, request: Request, response: Response, state: StateDep,
+               tasks: BackgroundTasks) -> SessionInfo | JSONResponse:
+    """The public demo's "Look around" (docs/APP-STORE-DEMO.md): an account of the visitor's own, with no password,
+    removed by itself. A 404 on every other server, whatever the request says: ``AuthService.demo_guest`` decides, from
+    the server alone."""
+    if state.settings.demo and demo.resting(state.settings):
+        raise HTTPException(status.HTTP_409_CONFLICT, demo.RESTING)
+    try:
+        username = demo.new_visitor(state, address_key(request.client.host if request.client else None))
+    except DemoFull:  # not a 503: the page shows the server's words of a 4xx only
+        raise HTTPException(status.HTTP_409_CONFLICT, demo.FULL) from None
+    if username is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)  # the words of an address that doesn't exist
+    return _sign_in(username, body.app, request, response, state, tasks)
+
+
+def _sign_in(username: str, app: bool, request: Request, response: Response, state: StateDep,
+             tasks: BackgroundTasks) -> SessionInfo | JSONResponse:
+    """Start ``username``'s session on this device. The caller has already decided they may."""
+    lan = lan_http(request, state.settings)
+    kind = "app" if app else "browser"
     client = client_name(request.headers.get("user-agent"))
-    if body.app:
+    if app:
         client = "Clearstream app" + (client[client.index(" on "):] if " on " in client else "")
     # Rotate: the session presented with the request ends in the same write that starts the new one (prevents
     # session fixation; one write, so one wait when the disk stalls: day 6, docs/SECURITY.md "slow sign-in").
@@ -729,11 +761,11 @@ def login(body: LoginRequest, request: Request, response: Response, state: State
         held, active = _held(request, state, conn), _active(request, state, conn, parked=None)
         keep: list[Remembered] = []
         for r in ([active] if active else []) + held:
-            if r.username != body.username and r.username not in {k.username for k in keep}:
+            if r.username != username and r.username not in {k.username for k in keep}:
                 keep.append(r)
         kept, overflow = keep[:MAX_REMEMBERED - 1], keep[MAX_REMEMBERED - 1:]
         stays = {r.token for r in kept}
-        ended = [t for t in cookies if t not in stays] + [r.token for r in held if r.username == body.username
+        ended = [t for t in cookies if t not in stays] + [r.token for r in held if r.username == username
                                                            or r in overflow]
         # Day 32 r3 (review MED 6): the new session joins this jar's device, and every other usable session of the
         # device (a switch from another copy of this jar that landed first) is parked with it.
@@ -741,7 +773,7 @@ def login(body: LoginRequest, request: Request, response: Response, state: State
         return DevicePlan(park=[r.token for r in kept], end=list(dict.fromkeys(ended)), device=device)
 
     try:
-        token, session = state.auth.create_session(body.username, kind=kind, client=client, lan_http=lan,
+        token, session = state.auth.create_session(username, kind=kind, client=client, lan_http=lan,
                                                    replaces=None if page else cookies, plan=settle if page else None)
     except SessionWriteBusy as exc:
         return _disk_busy(request, exc, kind)
@@ -1377,7 +1409,8 @@ def tv_people(request: Request, response: Response, state: StateDep) -> TvPeople
 
 
 @router.post("/tv/switch", response_model=SessionInfo, dependencies=[JsonThisSite])
-def tv_switch(body: TvSwitchRequest, request: Request, response: Response, state: StateDep) -> SessionInfo:
+def tv_switch(body: TvSwitchRequest, request: Request, response: Response, state: StateDep,
+              tasks: BackgroundTasks) -> SessionInfo:
     """The person picked on "Who's watching?": the session cookie becomes their TV session, from the jar. The TV's own
     code sign-in stays in the jar (``_tv_jar``); a session it had that can't join (a member's password sign-in on the
     TV) ends, so nothing is left signed in unseen. PT-100: the person picked is parked like everyone in the jar but
@@ -1423,6 +1456,13 @@ def tv_switch(body: TvSwitchRequest, request: Request, response: Response, state
     if session is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That person isn't on this TV any more.")
     _set_cookie(response, state, request, target, session.expires_at)
+    # #185 (docs/STREAMING.md "#185: a TV's leftover stream"): what the others on this TV left running ends now (an app
+    # that crashed mid-film never ended its own), not at the 75 s idle limit. Their TV sign-ins are this TV's alone.
+    left = {(str(p["username"]), state.auth.signin_digest(str(p["token"]))) for p in people if p["token"] != target}
+    if own is not None and token and token != target:
+        left.add((own.username, own.digest or state.auth.signin_digest(token)))
+    if left:
+        tasks.add_task(transcode.end_screens, left)
     log.info("TV person chosen")
     return SessionInfo(authenticated=True, setup_required=False, username=session.username,
                        csrf_token=session.csrf_token,

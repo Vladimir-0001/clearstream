@@ -25,6 +25,7 @@ set -eu
 REPO=https://github.com/Vladimir-0001/clearstream.git
 MIN_COMPOSE=2.24
 MIN_FREE_GB=4
+MIN_DRIVE_MB=100
 MIN_PASSWORD=12
 
 usage() {
@@ -271,7 +272,7 @@ LIST
     say "Not offered:"
     while IFS='|' read -r state name dev _ _ bytes rest; do
       if [ "$state" = no ]; then say "  - $name ($dev, $(size "$bytes")): $rest"
-      elif [ "$state" = own ]; then say "  - the parts that this or another computer starts and runs from"; fi
+      elif [ "$state" = own ]; then say "  - drives a computer starts from (this one, or one that came out of another computer)"; fi
     done <<LIST
 $DRIVES
 LIST
@@ -394,7 +395,7 @@ find_drive() {
     [ -z "$NO_DRIVES" ] || die "Static can't use another drive here: $NO_DRIVES. Nothing was changed."
     find_named_drive
   elif $ASK && [ -n "$(usable_drives)" ]; then
-    say "Where should Static keep films?"
+    say "Where should Static keep films? It never formats a drive or changes the files already on it."
     say ""
     show_drives true
     say ""
@@ -541,8 +542,13 @@ check_drive() {
   if as_root test -e "$base/Windows/System32" || as_root test -e "$base/etc/os-release" || as_root test -e "$base/usr/lib/os-release"; then
     die "The drive $DRIVE has a Windows or Linux system on it, so Static leaves it alone. Choose another drive."
   fi
-  space=$(as_root df -Pk "$base" | awk 'NR == 2 { print int($4 / 1048576) }')
-  if [ "${space:-0}" -lt "$MIN_FREE_GB" ]; then die "The drive $DRIVE has ${space:-0} GB free, and Static needs about $MIN_FREE_GB GB. Make room on it, or choose another drive."; fi
+  # A drive of films is often nearly full, and Static itself goes on this computer's own disk. So only a drive with no
+  # room for Static's folder is refused; on the others the films play, and app/diskguard.py stops downloads in time.
+  space=$(as_root df -Pm "$base" | awk 'NR == 2 { print int($4) }')
+  if [ "${space:-0}" -lt "$MIN_DRIVE_MB" ]; then die "The drive $DRIVE is full. Make some room on it, or choose another drive, then run this again."; fi
+  if [ "$space" -lt $((MIN_FREE_GB * 1024)) ]; then
+    say "The drive $DRIVE is nearly full. The films on it will play; make room on it before you add more."
+  fi
   as_owner "$base" 'test -r . && test -x .' \
     || die "The drive $DRIVE belongs to another account, which doesn't let Static (account number $OWNER) read it. Static never changes that itself."
   if as_root test -L "$base/Static"; then die "The folder Static on the drive $DRIVE is a link to somewhere else. Rename it, then run this again."; fi
@@ -876,7 +882,8 @@ ask_home() {
   HOME_NETWORK=no
   if $ASK && [ ! -e "$DIR/.env" ] && ! on_the_internet; then
     say "Should phones and TVs on your home network be able to open Static?"
-    say "That connection isn't encrypted. Say no on a rented server or a network you share with strangers."
+    say "Yes is fine on your own Wi-Fi. Say no on a rented server or a network you share with strangers: what goes"
+    say "between Static and your devices isn't encrypted."
     if ask "Home network? [y/N]" n; then HOME_NETWORK=yes; fi
     say ""
   fi
@@ -900,7 +907,7 @@ print_plan() {
   elif [ "$HOME_NETWORK" = yes ]; then say "  - let devices on your home network open it"
   else say "  - let only this computer open it"; fi
   if [ -n "$DRIVE" ]; then
-    say "  - keep films on the drive $DRIVE, in a folder called Static; everything else on it can only be read"
+    say "  - keep films on the drive $DRIVE, in a folder called Static, and never change anything else on it"
     if $BY_SYSTEM; then say "  - use the drive where your system already connects it, $PLACE (uses sudo)"
     else say "  - connect the drive now and every time this computer starts (uses sudo)"; fi
     if [ -n "$PLACE" ] && ! $BY_SYSTEM; then

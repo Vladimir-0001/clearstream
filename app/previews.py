@@ -21,7 +21,13 @@ from app import jobs, transcode
 
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 RENDER_TIMEOUT = 20
-_render_slots = asyncio.Semaphore(1)
+_render_slots = asyncio.Semaphore(1)  # pictures: one at a time, each about a second (below)
+_clip_slots = asyncio.Semaphore(1)  # six-second clips decode every frame; they never hold a picture up (#306)
+# #306: a 4K HEVC frame at an exact time took 3.6-14.7 s on one thread (decoding from the keyframe before it), so a
+# title page's eight episode pictures took 5-14 s each. Pictures and their brightness checks now decode keyframes only:
+# the first keyframe at or after the point, about 0.5 s on the same file. Both use the same frame, so the picture is
+# the one that was measured. A file whose keyframes can't be found this way falls back to the exact frame.
+KEYFRAMES = ("-skip_frame", "nokey")
 # Day 38 (docs/ARTWORK.md "Day 38: no black resume pictures"): the picture was the frame at min(30 s, 10 %), and that is
 # black in many films (a studio card's fade, a black opening: Ferris Bueller's Day Off is black from 12 s to 40 s).
 # 68 of production's 256 cached pictures were near black. Now a few points are measured first (a 16x9 grey frame each,
@@ -70,7 +76,8 @@ def _frame_luma(path: Path, at: float) -> float | None:
     try:
         out = subprocess.run(  # noqa: S603 - fixed arguments; the path is a resolved library file
             [*jobs.low_priority(), ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "1",
-             "-ss", f"{at:.3f}", "-protocol_whitelist", "file", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+             *KEYFRAMES, "-ss", f"{at:.3f}", "-protocol_whitelist", "file", "-i", str(path), "-map", "0:v:0",
+             "-frames:v", "1",
              "-vf", "scale=16:9,format=gray", "-f", "rawvideo", "pipe:1"],
             capture_output=True, timeout=PROBE_TIMEOUT, check=False,
         )
@@ -109,8 +116,8 @@ async def render(path: Path, mime: str, directory: Path, *, clip: bool = False) 
     # Published previews need no encoder slot; an unrelated cache miss may be rendering.
     if await asyncio.to_thread(destination.is_file):
         return destination
-    # One encoder at a time, with a second cache check to coalesce concurrent requests.
-    async with _render_slots:
+    # One encoder of each kind at a time, with a second cache check to coalesce concurrent requests.
+    async with _clip_slots if clip else _render_slots:
         if await asyncio.to_thread(destination.is_file):
             return destination
         try:
@@ -121,36 +128,51 @@ async def render(path: Path, mime: str, directory: Path, *, clip: bool = False) 
             raise PreviewUnavailable("This file has no readable video track")
         duration = float(info.get("duration") or 0)
         start = await pick_point(path, duration)
-        output = await asyncio.to_thread(_temporary, directory, destination.suffix)
-        args = [
-            *jobs.low_priority(), shutil.which("ffmpeg") or "ffmpeg",
-            "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
-            "-threads", "1", "-ss", f"{start:.3f}", "-protocol_whitelist", "file", "-i", str(path),
-            "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "1",
-        ]
-        if clip:
-            args += [
-                "-t", "6", "-vf", "scale=480:-2,setsar=1,fps=15", "-c:v", "libx264",
-                "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-threads", "1",
-                "-movflags", "+faststart",
-            ]
-        else:
-            args += ["-frames:v", "1", "-vf", "scale=640:-2,setsar=1", "-q:v", "3", "-threads", "1"]
-        process = None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *args, str(output), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            if await asyncio.wait_for(process.wait(), RENDER_TIMEOUT) != 0:
-                raise PreviewUnavailable("This video is not ready for a preview yet")
-            if not await asyncio.to_thread(_publish, output, destination):
-                raise PreviewUnavailable("This video is not ready for a preview yet")
-        except (asyncio.TimeoutError, OSError) as exc:
-            raise PreviewUnavailable("The video preview could not be prepared") from exc
-        finally:
-            if process is not None and process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                await process.wait()
-            await asyncio.to_thread(output.unlink, missing_ok=True)
+        # A clip decodes every frame anyway; a picture tries keyframes first, then the exact frame.
+        for keyframes in ((False,) if clip else (True, False)):
+            if await _encode(path, start, destination, clip=clip, keyframes=keyframes, last=not keyframes):
+                break
         return destination
+
+
+async def _encode(path: Path, start: float, destination: Path, *, clip: bool, keyframes: bool, last: bool) -> bool:
+    """One ffmpeg run into a temporary file, published on success. False: it failed and another try may follow
+    (``last`` raises instead)."""
+    output = await asyncio.to_thread(_temporary, destination.parent, destination.suffix)
+    args = [
+        *jobs.low_priority(), shutil.which("ffmpeg") or "ffmpeg",
+        "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-threads", "1", *(KEYFRAMES if keyframes else ()), "-ss", f"{start:.3f}", "-protocol_whitelist", "file",
+        "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "1",
+    ]
+    if clip:
+        args += [
+            "-t", "6", "-vf", "scale=480:-2,setsar=1,fps=15", "-c:v", "libx264",
+            "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-threads", "1",
+            "-movflags", "+faststart",
+        ]
+    else:
+        args += ["-frames:v", "1", "-vf", "scale=640:-2,setsar=1", "-q:v", "3", "-threads", "1"]
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *args, str(output), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await asyncio.wait_for(process.wait(), RENDER_TIMEOUT) == 0 and await asyncio.to_thread(
+                _publish, output, destination):
+            return True
+        if last:
+            raise PreviewUnavailable("This video is not ready for a preview yet")
+        return False
+    except asyncio.TimeoutError as exc:
+        if last:
+            raise PreviewUnavailable("The video preview could not be prepared") from exc
+        return False  # a keyframe try that runs out of time still gets the exact frame
+    except OSError as exc:
+        raise PreviewUnavailable("The video preview could not be prepared") from exc
+    finally:
+        if process is not None and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+        await asyncio.to_thread(output.unlink, missing_ok=True)

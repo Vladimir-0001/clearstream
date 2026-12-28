@@ -152,7 +152,8 @@ async function endedPlayer(answer, { ended = true } = {}) {
   probe = answer;
   return t;
 }
-const STOPPED = { ok: false, status: 404, headers: { 'x-clearstream-stopped': 'account' } };
+const STOPPED = { ok: false, status: 404, headers: { 'x-clearstream-stopped': 'share' } };
+const ACCOUNT_STOPPED = { ok: false, status: 404, headers: { 'x-clearstream-stopped': 'account' } };
 
 test('E2. a film that ended: its stopped session starts nothing and shows no card (U8-4)', async () => {
   const t = await endedPlayer(STOPPED);
@@ -170,10 +171,18 @@ test('E2. a film that ended: a session that is gone is not reconnected', async (
   assert.doesNotMatch(t.note(), /Reconnecting/);
 });
 
-test('E2. guard: a paused film that has not ended still starts again when its place was taken (day 3, U3)', async () => {
-  const t = await endedPlayer(STOPPED, { ended: false });
+test('E2. guard: a paused film that has not ended is no ended film; day 50: the viewer\'s Pause waits for Play', async () => {
+  // Day 3 (U3) started it again at once; day 50 (docs/IOS-PLAYBACK.md "Day 50: two screens") found that start stopped
+  // a screen someone was watching. It says so quietly, no card, and Play starts its session.
+  const t = await endedPlayer(ACCOUNT_STOPPED, { ended: false });
   await t.advance(31_000);
-  assert.equal(t.requests.length, 2, 'a start again: its answer says why');
+  assert.equal(t.requests.length, 1, 'nothing started without a tap');
+  assert.match(t.note(), /Playing on another screen\. Press Play to watch here\./);
+  assert.equal(t.card(), undefined, 'no card');
+  t.video().paused = false;
+  t.video().emit('play');
+  await t.flush();
+  assert.equal(t.requests.length, 2, 'Play starts it: its answer says why');
 });
 
 // ---------- C3: the 409 card's time

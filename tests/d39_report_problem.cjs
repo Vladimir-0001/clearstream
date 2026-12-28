@@ -105,5 +105,5 @@ test('a blank issues_url or a failed report closes the tab and says why', async 
 
 test('only the administrator gets the button, in About beside Run setup again', () => {
   const about = system.slice(system.indexOf('settingsGroup("About"'));
-  assert.match(about, /state\.admin \? h\("div", \{ class: "device-buttons" \},[\s\S]*?Run setup again[\s\S]*?m\.report\?\.\(\{ h, api, toast \}\)\) : null/);
+  assert.match(about, /state\.admin && !state\.playerOnly \? h\("div", \{ class: "device-buttons" \},[\s\S]*?Run setup again[\s\S]*?m\.report\?\.\(\{ h, api, toast \}\)\) : null/);
 });

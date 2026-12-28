@@ -36,22 +36,31 @@ pytestmark = pytest.mark.usefixtures("fixture_account_cost")
 ROWS: list[list[Any]] = [
     ["tt0000001", "Springfield Family", "1989–", None, 3, [
         [5, 5, "Treehouse of Horror IV"], [2, 3, "Treehouse of Horror"], [1, 1, "Simmering Christmas"],
-        [3, 1, "Pilot"]]],
+        [3, 1, "Pilot"], [5, 1, "Barbershop Quartet"]]],
     ["tt0000002", "Chemistry Teacher", "2008–2013", None, 1, [
-        [5, 14, "Ozymandias"], [3, 10, "Fly"], [1, 1, "Pilot"], [2, 2, "Grilled"]]],
+        [5, 14, "Ozymandias"], [3, 10, "Fly"], [1, 1, "Pilot"], [2, 2, "Grilled"], [5, 16, "Felina"]]],
     ["tt0000003", "Lawyer Prequel", "2015–2022", None, 9, [[6, 11, "Chemistry Teacher"], [1, 1, "Uno"]]],
     ["tt0000004", "Paper Company", "2005–2013", None, 4, [
         [4, 13, "Dinner Party"], [3, 11, "Pine Barrens Again"]]],
     ["tt0000005", "Cooking Show", "2020–", None, 50, [[1, 4, "Dinner Party"]]],
     ["tt0000006", "Mob Family", "1999–2007", None, 6, [[3, 11, "Pine Barrens"], [0, 1, "Behind the Scenes"],
                                                        [1, 2, "Episode 2"]]],
+    ["tt0000007", "Oxford Detective", "2012–2023", None, 40, [[5, 5, "Quartet"]]],
+    ["tt0000008", "Space Western", "2019–", None, 20, [[2, 4, "Chapter 12: The Siege"]]],
+    ["tt0000009", "Agents Files", "1993–2018", None, 30, [[2, 25, "Trust No 1"]]],
+    ["tt0000010", "Spy Drama", "2011–2020", None, 60, [[1, 3, "Trust No One"]]],
 ]
 
 
 # The thresholds count how rare a word is among tens of thousands of names (the real index holds ~69,000): a filler
 # show of made-up names gives the few names above the same rarity they have there.
+# Common words get about the share of names they have there ("new" in 555 of 69,381), so a common phrase ("New York",
+# "Lost in the Woods") is as common here as it is in the real index.
+_COMMON = {"new": 555, "york": 40, "lost": 268, "woods": 42, "dont": 361, "night": 464, "shift": 14, "table": 26,
+           "hole": 66, "wall": 49, "planet": 62, "earth": 82, "fun": 65, "run": 151, "two": 441, "big": 397}
+_COMMON_WORDS = [w for w, n in _COMMON.items() for _ in range(n)]
 FILLER: list[Any] = ["tt0009999", "Filler Show", "2000", None, 999, [
-    [1 + i // 100, 1 + i % 100, f"Qz{i} Vx{i}"] for i in range(20000)]]
+    [1 + i // 100, 1 + i % 100, " ".join((f"Qz{i} Vx{i}", *_COMMON_WORDS[i:i + 1]))] for i in range(69000)]]
 
 
 def _index(rows: list[list[Any]] = ROWS) -> EpisodeIndex:
@@ -60,8 +69,11 @@ def _index(rows: list[list[Any]] = ROWS) -> EpisodeIndex:
     return index
 
 
-def _find(query: str, keep: Any = None) -> list[tuple[str, int, int]]:
-    index = _index()
+_BUILT: dict[str, EpisodeIndex] = {}  # rows -> their index, built once (find never changes it)
+
+
+def _find(query: str, keep: Any = None, rows: list[list[Any]] = ROWS) -> list[tuple[str, int, int]]:
+    index = _BUILT.get(key := json.dumps(rows)) or _BUILT.setdefault(key, _index(rows))
     return [(i["id"], i["season"], i["episode"])
             for i in map(index.item, index.find(query, keep or (lambda _identity: True)))]
 
@@ -82,6 +94,21 @@ def test_season_and_episode_are_read_in_every_usual_spelling(caption: str, seaso
     assert read.words[:2] == ("dinner", "party") or read.words[-2:] == ("dinner", "party")
 
 
+@pytest.mark.parametrize(("caption", "season", "episode"), [
+    ("season five episode sixteen felina", 5, 16),
+    ("Season Twenty-One Episode 3 felina", 21, 3),
+    ("felina episode 16", None, 16),
+    ("felina ep. 16", None, 16),
+    ("S5 felina", 5, None),
+    ("felina series 5 ep 16", 5, 16),
+])
+def test_spoken_numbers_and_a_lone_season_or_episode_are_read(caption: str, season: int | None,
+                                                               episode: int | None) -> None:
+    read = read_caption(caption)
+    assert (read.season, read.episode) == (season, episode)
+    assert read.words == ("felina",), "the season and episode words are not left behind as name words"
+
+
 def test_emoji_hashtags_mentions_and_links_are_not_words() -> None:
     read = read_caption("Pine Barrens 😭😭 #sopranos @someone https://example.invalid/x lol")
     assert read.words == ("pine", "barrens", "lol")
@@ -97,7 +124,7 @@ def test_an_episode_name_inside_longer_text_finds_its_show() -> None:
 def test_season_and_episode_decide_between_shared_names_and_both_are_shown() -> None:
     found = _find("Dinner Party (S4 E13) I cant breathe")
     assert found[0] == ("tt0000004", 4, 13)
-    assert ("tt0000005", 1, 4) in found, "a name two shows share: both answered, side by side"
+    assert ("tt0000005", 1, 4) not in found[:1], "a name two shows share: the season and episode decide"
     found = _find("Dinner Party S1E4")
     assert found[0] == ("tt0000005", 1, 4)
     alone = _find("Dinner Party")
@@ -106,6 +133,34 @@ def test_season_and_episode_decide_between_shared_names_and_both_are_shown() -> 
 
 def test_roman_numerals_and_numbers_are_the_same_word() -> None:
     assert _find("Treehouse of Horror 4")[0] == ("tt0000001", 5, 5)
+
+
+def test_a_name_without_its_part_number_finds_the_part_the_season_and_episode_name() -> None:
+    assert _find("season 5 episode 5 treehouse of horror")[0] == ("tt0000001", 5, 5)
+    assert _find("Treehouse of Horror")[0] == ("tt0000001", 2, 3), "without S/E the name itself wins"
+    assert ("tt0000001", 5, 5) not in _find("treehouse of horror v"), "another part number is another episode"
+
+
+def test_a_chapter_prefix_may_be_left_out() -> None:
+    assert _find("the siege s2e4 that ending")[0] == ("tt0000008", 2, 4)
+    assert _find("chapter 12 the siege")[0] == ("tt0000008", 2, 4)
+
+
+def test_a_short_name_inside_a_longer_one_is_not_chosen_by_season_and_episode_alone() -> None:
+    found = _find("season 5 episode 5 Barbershop Quartet he remembers his old band")
+    assert found[0] == ("tt0000001", 5, 1)
+    assert ("tt0000007", 5, 5) not in found
+
+
+def test_spoken_season_and_episode_find_a_one_word_name() -> None:
+    assert _find("season five episode sixteen felina")[0] == ("tt0000002", 5, 16)
+    assert _find("felina episode 16")[0] == ("tt0000002", 5, 16)
+
+
+def test_a_number_word_that_is_also_a_common_word_stays_a_word() -> None:
+    found = _find("trust no one")
+    assert found[0] == ("tt0000010", 1, 3)
+    assert ("tt0000009", 2, 25) not in found
 
 
 def test_a_typo_in_a_long_rare_name_is_forgiven_but_not_in_a_short_one() -> None:
@@ -127,7 +182,7 @@ def test_a_shows_own_name_never_answers_another_shows_same_named_episode() -> No
     assert ("tt0000003", 6, 11) not in _find("chemistry teacher")
 
 
-def test_specials_and_numbered_names_are_not_indexed() -> None:
+def test_specials_and_numbered_names_are_no_words_to_find() -> None:
     assert _find("behind the scenes") == []
     assert _find("episode 2") == []
 
@@ -138,8 +193,180 @@ def test_a_show_the_viewer_may_not_see_is_never_answered() -> None:
 
 
 def test_nonsense_finds_nothing() -> None:
-    for caption in ("", "😭😭😭", "#fyp #foryou", "lol this is so me", "the and of", "a" * 400):
+    for caption in ("", "😭😭😭", "#fyp #foryou", "lol this is so me", "the and of", "a" * 400,
+                    "season two episode nine lol this is so me", "episode 5 of my life", "s3 was mid"):
         assert _find(caption) == [], caption
+
+
+# ----- captions as people post them (bugfinder #121): fixed cases that must never regress. Wrong is worse than
+# nothing here: with no exact title match the page shows Episodes first.
+
+CAPTION_ROWS: list[list[Any]] = [
+    ["tt0000101", "Track Club", "2010–", None, 5, [
+        [1, 1, "Fun Run (1)"], [1, 2, "Fun Run (2)"], [2, 1, "Big Heist Part 1"], [2, 2, "Big Heist Part 2"],
+        [3, 1, "Hole in One"], [3, 2, "Table for One"], [3, 3, "Escape from Planet X"],
+        [3, 4, "Moonbase Saga Episode IV"], [4, 1, "Moonlight Gambit (1)"], [4, 2, "Moonlight Gambit (2)"]]],
+    ["tt0000102", "Night Desk", "2001–", None, 5, [[9, 9, "Night Shift"], [2, 22, "Two Cathedrals"]]],
+    ["tt0000103", "Ward Nine", "2015–", None, 80, [[1, 1, "Night Shift"]]],
+    ["tt0000104", "Time Doctor", "2005–", None, 2, [[3, 10, "Blink"]]],
+    ["tt0000105", "City Cops", "2014–", None, 300, [[4, 2, "Don't Blink"]]],
+    ["tt0000106", "Rough Lads", "2017–", None, 400, [[2, 3, "Lost in the Woods"]]],
+    ["tt0000107", "Mini Saga", "2016", None, 500, [[1, 3, "Part III"]]],
+    ["tt0000108", "Agency Boys", "2004–2011", None, 90, [[2, 5, "New York"]]],
+    ["tt0000109", "Avatar Land", "2005–2008", None, 70, [[2, 15, "The Tales of Copper Bay"]]],
+    ["tt0000110", "Mountain Town", "1997–", None, 15, [[9, 14, "Season Finale"], [3, 7, "The Wren We Are"]]],
+    ["tt0000111", "Lawyer Saga", "2015–2022", None, 9, [[2, 5, "Chicanery"]]],
+    ["tt0000112", "Island Mystery", "2004–2010", None, 25, [[4, 5, "The Constant"], [5, 3, "The Plant"]]],
+    ["tt0000113", "Coffee Friends", "1994–2004", None, 12, [[2, 3, "The One with the Cop"]]],
+    ["tt0000114", "Crime City", "2014–2021", None, 600, [[2, 1, "My Life"]]],
+    ["tt0000115", "Space Voyage", "1995–2001", None, 20, [[5, 14, "Demon"]]],
+    ["tt0000116", "Archer Town", "2012–2020", None, 10, [[3, 9, "The Demon"]]],
+    ["tt0000117", "Diner Days", "1990–1996", None, 30, [[1, 7, "Five at Five"], [2, 3, "Part Twenty"]]],
+    ["tt0000118", "Lucky Streak", "1984–1992", None, 200, [[8, 14, "Lucky Streak"]]],
+    ["tt0000119", "Card Sharks", "1990–1996", None, 50, [[4, 15, "Lucky Streak"]]],
+    ["tt0000120", "Retro Shows", "2021", None, 40, [[1, 11, "Here We Go"]]],
+    ["tt0000121", "Family Nest", "1982–1989", None, 60, [[3, 2, "Here We Go Again"]]],
+    ["tt0000122", "Bay Patrol", "1989–2001", None, 70, [[2, 2, "Here We Go Again"]]],
+    ["tt0000123", "Rock Hall", "2008–2012", None, 100, [[1, 4, "Stairway to Heaven"]]],
+]
+EVERY_ROW = [*ROWS, *CAPTION_ROWS]
+
+
+def _caption(query: str) -> list[tuple[str, int, int]]:
+    return _find(query, rows=EVERY_ROW)
+
+
+@pytest.mark.parametrize(("caption", "right", "other"), [
+    ("fun run part 2", 1, 2), ("fun run pt 2", 1, 2), ("part 2 fun run", 1, 2),
+    ("moonlight gambit 2 was so good", 4, 2), ("moonlight gambit part two had me crying", 4, 2)])
+def test_a_part_said_beside_the_name_is_that_part_alone(caption: str, right: int, other: int) -> None:
+    found = _caption(caption)
+    assert found[0] == ("tt0000101", right, other), caption
+    assert ("tt0000101", right, 3 - other) not in found, "the other part is no tie"
+
+
+@pytest.mark.parametrize(("caption", "never"), [
+    ("big heist part 3", ("tt0000101", 2, 2)),
+    ("big heist part 3", ("tt0000101", 2, 1)),
+    ("treehouse of horror part 5", ("tt0000001", 5, 5)),
+    ("treehouse of horror part 4 was better", ("tt0000001", 2, 3)),
+    ("treehouse of horror pt v", ("tt0000001", 5, 5)),
+    ("the siege chapter 13", ("tt0000008", 2, 4)),
+    ("chapter thirteen the siege", ("tt0000008", 2, 4)),
+    ("chapter 13 the siege", ("tt0000008", 2, 4)),
+])
+def test_another_part_or_chapter_number_is_never_this_episode(caption: str, never: tuple[str, int, int]) -> None:
+    assert never not in _caption(caption), caption
+
+
+def test_a_part_or_chapter_number_that_fits_finds_it() -> None:
+    assert _caption("treehouse of horror part 4 was better")[0] == ("tt0000001", 5, 5)
+    assert _caption("the siege chapter 12")[0] == ("tt0000008", 2, 4)
+    assert _caption("chapter twelve the siege")[0] == ("tt0000008", 2, 4)
+
+
+@pytest.mark.parametrize("caption", ["night shift episode one of the best ever", "the night shift season one of my favs",
+                                     "night shift episode twenty one of the greats"])
+def test_episode_one_of_the_best_is_no_episode_number(caption: str) -> None:
+    read = read_caption(caption)
+    assert (read.season, read.episode) == (None, None), caption
+    found = _caption(caption)  # two shows share the name, so nothing is fine; another show's S1E1 is wrong
+    assert ("tt0000103", 1, 1) not in found and found[:1] in ([], [("tt0000102", 9, 9)]), found
+
+
+def test_episode_one_of_season_two_is_still_read() -> None:
+    read = read_caption("episode one of season two")
+    assert (read.season, read.episode) == (2, 1)
+
+
+@pytest.mark.parametrize(("caption", "hit"), [
+    ("the episode two cathedrals was perfect", ("tt0000102", 2, 22)),
+    ("that episode two cathedrals", ("tt0000102", 2, 22)),
+    ("moonbase saga episode 4", ("tt0000101", 3, 4)),
+    ("moonbase saga episode iv is peak", ("tt0000101", 3, 4)),
+])
+def test_a_names_own_numbers_stay_in_the_name(caption: str, hit: tuple[str, int, int]) -> None:
+    assert _caption(caption)[:1] == [hit], caption
+
+
+@pytest.mark.parametrize("caption", [
+    "escape from planet earth was so good", "hole in the wall", "set the table for dinner", "table for two please",
+])
+def test_a_trailing_x_i_or_one_gives_no_loose_hit(caption: str) -> None:
+    assert _caption(caption) == [], caption
+
+
+def test_a_name_ending_in_x_i_or_one_is_found_whole_or_with_its_number() -> None:
+    assert _caption("hole in one")[0] == ("tt0000101", 3, 1)
+    assert _caption("table for one s3e2")[0] == ("tt0000101", 3, 2)
+    assert _caption("escape from planet x is peak")[0] == ("tt0000101", 3, 3)
+
+
+def test_a_following_i_or_one_is_a_word_not_a_part() -> None:
+    assert _caption("moonlight gambit i love this one")[0][:2] == ("tt0000101", 4)
+    assert _caption("fun run part one")[0] == ("tt0000101", 1, 1)
+
+
+def test_a_leading_the_may_be_left_out() -> None:
+    assert _caption("tales of copper bay")[0] == ("tt0000109", 2, 15)
+    assert _caption("avatar land tales of copper bay")[0] == ("tt0000109", 2, 15)
+
+
+def test_a_name_said_whole_beats_a_common_phrase_beside_it() -> None:
+    assert _caption("the wren we are season finale")[0] == ("tt0000110", 3, 7)
+
+
+@pytest.mark.parametrize(("caption", "never"), [
+    ("blink dont blink weeping angels", ("tt0000105", 4, 2)),
+    ("pine barons paulie and chris lost in the woods", ("tt0000106", 2, 3)),
+])
+def test_a_generic_phrase_never_stands_in_for_the_real_answer(caption: str, never: tuple[str, int, int]) -> None:
+    assert never not in _caption(caption)[:1], caption
+
+
+@pytest.mark.parametrize("caption", ["wait for the end part 3", "the best pizza in new york",
+                                     "my cat knocked the glass off the table for no reason"])
+def test_a_caption_with_no_episode_in_it_finds_none(caption: str) -> None:
+    assert _caption(caption) == [], caption
+
+
+def test_a_rare_one_word_name_leads_a_longer_caption() -> None:
+    assert _caption("chicanery he defecated through a sunroof")[0] == ("tt0000111", 2, 5)
+
+
+@pytest.mark.parametrize(("caption", "hit"), [
+    ("the constant is the best one desmond and penny", ("tt0000112", 4, 5)),
+    ("rewatching the one with the cop tonight", ("tt0000113", 2, 3)),
+])
+def test_a_rare_long_word_or_a_long_name_inside_other_words_is_found(caption: str, hit: tuple[str, int, int]) -> None:
+    assert _caption(caption)[0] == hit, caption
+
+
+@pytest.mark.parametrize("caption", ["my cat knocked over the plant again", "season 2 episode 7 of my life lol"])
+def test_a_short_word_or_a_name_among_other_words_is_no_answer(caption: str) -> None:
+    assert _caption(caption) == [], caption
+
+
+def test_a_name_said_whole_beats_the_same_name_with_a_the() -> None:
+    assert _caption("demon")[0] == ("tt0000115", 5, 14)
+
+
+@pytest.mark.parametrize(("caption", "hit"), [("five at five", ("tt0000117", 1, 7)),
+                                              ("part twenty", ("tt0000117", 2, 3))])
+def test_a_name_of_number_words_said_whole_is_found(caption: str, hit: tuple[str, int, int]) -> None:
+    assert _caption(caption)[:1] == [hit], caption
+
+
+def test_an_episode_named_like_its_own_show_beats_another_shows_episode_of_that_name() -> None:
+    assert _caption("lucky streak")[0] == ("tt0000118", 8, 14)
+
+
+def test_a_shorter_name_inside_the_longer_name_said_is_no_answer() -> None:
+    assert ("tt0000120", 1, 11) not in _caption("here we go again this scene is everything")
+
+
+def test_a_weighty_name_that_starts_the_caption_is_found() -> None:
+    assert _caption("stairway to heaven made me cry")[0] == ("tt0000123", 1, 4)
 
 
 # ----- the file

@@ -2,7 +2,7 @@
 // Day 24 (owner's P0; docs/EPISODES.md "Day 24: credits on 10-bit and dark endings"). The real openPlayer in the shared
 // harness. Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d24_credits.cjs
 // /credits without credits (a `guess` or no verdict): no Up next card over the story, the real end moves on (12-23;
-// day 24 offered the card at the guess). Bug #103 (12-24, no Up next card on a show without credits marks): with the
+// day 24 offered the card at the guess). #103 (12-24, no Up next card on a show without credits marks): with the
 // server's no-credits verdict the card shows for the last 10 s only, its ring filling to the real end, which moves on;
 // never when a scene follows the credits. Found credits keep their 15 s countdown.
 const test = require('node:test');
@@ -45,9 +45,9 @@ async function episode(answer) {
 }
 
 // 12-23: the guess, and before it the last 20 s, covered a cartoon's last scene under colored credits the detector
-// can't see. #103 (12-24): but with no card at all the next episode came unannounced. Without credits
-// found the card shows for the last 10 s only; its ring fills by the video's own time and the real end, not a
-// countdown, moves on, so no story is ever cut.
+// can't see. #103 (12-24): but with no card at all the next episode came unannounced. Without credits found the card
+// shows for the last 10 s only; its ring fills by the video's own time and the real end, not a countdown, moves on,
+// so no story is ever cut.
 test('#103 no credits found: the card shows for the last 10 s only, its ring fills to the real end, which moves on', async () => {
   const t = await episode({ start: null, duration: 1800, guess: 1722 });
   for (const at of [120, 1700, 1722, 1723, 1761, 1781, 1789.5]) {
@@ -127,26 +127,10 @@ test('#918 the card is said again on its next showing', async () => {
   assert.match(said(), /^Up next/);
 });
 
-// Must-fix 2 and should-fix 3: the card's bottom follows the controls (a transition) and it rises in (an animation).
-// Where it comes to rest it is measured again, paused too (no timeupdate), so the words never sit under it.
-test('#918 the words step up to where the card comes to rest, paused too', async () => {
-  const t = await episode({ start: null, duration: 1800, guess: 1722 });
-  const card = byClass(t, 'player-upnext'), stage = t.elements.find((e) => [...(e.kids ?? [])].includes(card));
-  const tops = [];
-  stage.style = { setProperty: (name, value) => { if (name === '--upnext-top') tops.push(value); } };
-  stage.getBoundingClientRect = () => ({ top: 0, bottom: 800, height: 800 });
-  let top = 708; // mid rise: 8px low
-  card.getBoundingClientRect = () => ({ top, bottom: top + 80, height: 80 });
-  await t.at(1792);
-  assert.deepEqual(tops, ['100px']);
-  t.video().paused = true;
-  top = 700; card.emit('animationend', { target: card });
-  assert.deepEqual(tops, ['100px', '108px'], 'before: measured only mid rise');
-  top = 600; card.emit('transitionend', { target: card }); // the controls woke: the card rose
-  assert.deepEqual(tops, ['100px', '108px', '208px'], 'before: stale until a timeupdate (none while paused)');
-  card.emit('transitionend', { target: {} }); // a button's own hover fade inside it
-  assert.equal(tops.length, 3);
-});
+// Must-fix 2 and should-fix 3 (#918) measured the card's top for the words (--upnext-top). #203 (12-26) dropped that
+// second lift: the words rise by #881's --subs-lift alone, which the player's ResizeObserver keeps up with the card
+// in a real browser (tests/sub_box_player.cjs "the words rise for Up next only while the card shows",
+// d32_player_ui_browser.cjs "#103 the last 10 s card leaves the subtitles readable").
 
 test('credits found (the opening card rule): the 15 s countdown, as for any found credits', async () => {
   const t = await episode({ start: 1733, duration: 1800 });

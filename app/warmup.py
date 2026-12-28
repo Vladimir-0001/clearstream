@@ -166,7 +166,7 @@ async def index_library(state: Any) -> int:
                     continue
                 if await asyncio.to_thread(health.busy, state):
                     return done
-                if await vod.index_ahead(path, plan, stamp, health._low_priority()):
+                if await vod.index_ahead(path, plan, stamp, health._low_priority(), int(row["id"])):
                     done += 1
                     await asyncio.sleep(PROBE_PAUSE)
                 break  # both plans share one index

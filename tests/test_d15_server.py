@@ -38,6 +38,17 @@ def _file(root: Path, rel: str) -> None:
     path.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 64)
 
 
+@pytest.fixture(autouse=True)
+def _patient_qbit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Day 32 (CI 6144 flake, #995): these tests check what Home and the Library do with a download's edge, not the
+    0.5 s qBittorrent wait (test_d4_review covers that). Under parallel CI load the fake's list could take past 0.5 s;
+    Continue watching then knew no download, read E02's 96 % as the end credits and dropped it: ``{} == {3: 1500}``.
+    Same stretch as test_d4_review's ``_known_finished`` test."""
+    from app.routers import media
+
+    monkeypatch.setattr(media, "QBIT_WAIT_SECONDS", 5.0)
+
+
 def _ids(client: TestClient) -> dict[str, int]:
     client.app.state.cs.indexer.scan()
     return {i["rel_path"]: i["id"] for i in client.get("/api/media", params={"page_size": 100}).json()["items"]}

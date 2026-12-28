@@ -19,7 +19,8 @@ from app.config import Settings
 from app.main import STATIC_DIR, TV_DIR
 from app.strip import strip, strip_css, strip_js
 
-CSS_FILES = [STATIC_DIR / "styles.css", STATIC_DIR / "base.css", TV_DIR / "css" / "tv.css"]
+CSS_FILES = [STATIC_DIR / "styles.css", STATIC_DIR / "base.css", TV_DIR / "css" / "tv.css",
+             TV_DIR / "css" / "channels.css"]
 
 # CSS Syntax §4, coarse but on its own: comments vanish, a run of spaces is one flag on the next token, and names,
 # numbers with units, strings, unquoted url()s and escapes are whole tokens, so two that a removed comment glued
@@ -171,8 +172,10 @@ def test_stripping_is_done_once_per_body(monkeypatch: pytest.MonkeyPatch) -> Non
     Assets(STATIC_DIR)
     Assets(STATIC_DIR)
     assert sorted(calls) == ["accounts.js", "app.js", "base.css", "boot.js", "caretaker.js", "completion.js",
-                             "connectors.js", "episodes.js", "firstrun.js", "intro.js", "library-use.js", "link.js",
+                             "connectors.js", "downloads.js", "episodes.js", "firstrun.js", "intro.js", "library-use.js", "link.js",
                              "phone.js",
-                             "player-stats.js", "settings.js", "sources.js", "styles.css", "system.js"]
+                             "player-stats.js", "settings.js", "sources.js", "styles.css", "system.js",
+                             "wrongtitle.js"]
     # day 30: settings.js; day 31: app.js's other lazy pages, and settings.js's Connect your phone (phone.js); day 37:
-    # completion.js; day 40: caretaker.js and library-use.js
+    # completion.js; day 40: caretaker.js and library-use.js; day 47: downloads.js;
+    # 2026-12-24: wrongtitle.js

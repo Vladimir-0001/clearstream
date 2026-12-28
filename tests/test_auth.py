@@ -159,7 +159,7 @@ def test_member_account(client: TestClient) -> None:
 
 def test_opt_in_lan_login_retains_cookie_and_logout(make_client, settings: Settings) -> None:
     base = make_client(settings.model_copy(update={"cookie_secure": True, "allow_http_lan_login": True}))
-    local = TestClient(base.app, base_url="http://192.168.1.13:8000", client=("192.168.1.19", 12345))
+    local = TestClient(base.app, base_url="http://192.168.1.13:8000", client=("192.168.1.20", 12345))
     # Day 20, PT-65: a member (the administrator's password is refused over LAN HTTP: tests/test_d20_security.py)
     base.app.state.cs.auth.create_user("rowan", "member-password-123")
     response = local.post("/api/auth/login", json={"username": "rowan", "password": "member-password-123"})
@@ -180,16 +180,16 @@ def test_lan_exception_is_opt_in_and_does_not_apply_to_remote_or_https(settings:
     from app.routers.auth import _secure_cookie
 
     cases = [
-        ("http", "192.168.1.13", "192.168.1.19", True, False),
-        ("http", "192.168.1.13", "192.168.1.19", True, False),
-        ("http", "192.168.1.13", "192.168.1.19", False, True),
-        ("https", "192.168.1.13", "192.168.1.19", True, True),
-        ("https", "example.com", "192.168.1.19", True, True),
-        ("http", "example.com", "192.168.1.19", True, True),
+        ("http", "192.168.1.13", "192.168.1.20", True, False),
+        ("http", "192.168.1.13", "192.168.1.20", True, False),
+        ("http", "192.168.1.13", "192.168.1.20", False, True),
+        ("https", "192.168.1.13", "192.168.1.20", True, True),
+        ("https", "example.com", "192.168.1.20", True, True),
+        ("http", "example.com", "192.168.1.20", True, True),
         ("http", "192.168.1.13", "203.0.113.42", True, True),
         ("http", "192.168.1.13", "100.64.0.1", True, True),
         ("http", "192.168.1.13", "testclient", True, True),
-        ("http", "203.0.113.5", "192.168.1.19", True, True),
+        ("http", "203.0.113.5", "192.168.1.20", True, True),
     ]
     for scheme, host, peer, enabled, expected in cases:
         request = Request({"type": "http", "scheme": scheme, "path": "/", "query_string": b"",

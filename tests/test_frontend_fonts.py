@@ -253,7 +253,7 @@ def check_script_type(text: str) -> None:
 
 def test_static_typography_is_inter_with_system_fallbacks() -> None:
     root = Path(__file__).resolve().parents[1]
-    for folder in ("app/static", "apps/tv-web/www", "apps/tv-web/launcher", "apps/desktop/src/shell", "deployment/demo/site"):
+    for folder in ("app/static", "apps/tv-web/www", "apps/tv-web/launcher", "apps/desktop/src/shell"):
         for path in (root / folder).rglob("*"):
             if path.suffix.lower() in {".woff2", ".woff", ".ttf", ".otf"}:
                 assert path.name in FONT_FILES, path

@@ -22,7 +22,19 @@ for file in App.tsx src/bridge.ts test/dock.test.ts; do
       mv "$root/normalized" "$root/$side"
     done
   fi
-  git merge-file -p "$root/mobile/$file" "$root/base" "$root/native" > "$root/merged"
+  # merge-file exits with the number of conflicts. The 1.0.6 shell (#23 pill room, #24 dock width) rewrote the lines
+  # the HDMI patch guards with !tv.remote, so App.tsx has exactly four known conflicts; scripts/stage-resolve.ts resolves
+  # each to the release's lines plus the patch's guard and stops the stage on any other, changed or missing conflict.
+  conflicts=0
+  git merge-file -p "$root/mobile/$file" "$root/base" "$root/native" > "$root/merged" || conflicts=$?
+  if [[ "$file" == App.tsx ]] && (( conflicts == 4 )); then
+    node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/stage-resolve.ts "$root/merged"
+    conflicts=0
+  fi
+  if (( conflicts )) || grep -q '^<<<<<<< ' "$root/merged"; then
+    echo "stage-static: $file has $conflicts unresolved merge conflicts" >&2
+    exit 1
+  fi
   mv "$root/merged" "$root/mobile/$file"
 done
 # Tests read web sources from a sibling. Keep them outside the EAS project.

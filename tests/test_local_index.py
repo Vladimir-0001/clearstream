@@ -266,3 +266,30 @@ def test_a_slow_local_index_never_holds_up_typed_search(net):
     data = net.client.get("/api/search", params={"q": "Inception"}).json()
     assert time.monotonic() - started < 2.0  # the 0.5 s budget plus the public answer, not the 3 s local one
     assert PUBLIC[0] in {r["title"] for r in data["results"]}
+
+
+def test_an_episode_finds_its_own_file_which_bitmagnet_hides_from_a_season_only_query(net, upstream):
+    """#159: Bitmagnet v0.10's ``season`` filter alone answers only whole-season packs; a single-episode file comes
+    only with ``season`` + ``ep``. 11 of 33 Rackett picks were such files our index held. Both are asked, at once."""
+    eps = [{"season": 2, "episode": e, "title": f"E{e}", "released": "2012-04-01T00:00:00.000Z"} for e in (1, 2, 3)]
+    upstream.routes["v3-cinemeta.strem.io/meta/series/tt8100006.json"] = lambda r: httpx.Response(
+        200, json=_meta("tt8100006", "Crown of Embers", "series", "2011–2019", videos=eps)
+    )
+    singles = [(f"Crown.of.Embers.S02E02.{q}.BluRay.x264-GRP", 30, "5000") for q in ("1080p", "720p", "2160p")]
+    pack = ("Crown.of.Embers.S02.1080p.BluRay.x264-GRP", 25, "5000")
+    asked: list[dict[str, str]] = []
+
+    def bitmagnet(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        asked.append(params)
+        items = singles if params.get("ep") == "2" else [pack] if params.get("season") == "2" else []
+        return httpx.Response(200, text=_feed(items if params.get("offset", "0") == "0" else [], "8100006"))
+
+    upstream.routes[LOCAL] = bitmagnet
+    data = net.client.get("/api/entertainment/releases/series/tt8100006",
+                          params={"season": 2, "episode": 2, "wait": 5}).json()
+    assert data["complete"] is True and data["local"] == "answered" and data["more"] == "available"
+    assert {s[0] for s in singles} <= _titles(data)  # the episode's own files, from our index
+    assert net.asked("pub") == []  # three good files: no public top-up, no Rackett
+    queries = [{k: v for k, v in q.items() if k in ("season", "ep")} for q in asked]
+    assert {"season": "2", "ep": "2"} in queries and {"season": "2"} in queries

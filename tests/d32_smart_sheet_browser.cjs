@@ -275,8 +275,16 @@ test('S10. the smart panels in Settings arrive, are off or fail without moving L
         await wait(300);
         const before = await top();
         assert.ok(b.requests.some((r) => r.path === '/api/admin/smart-get'), 'the admin panel asked');
+        // The panels are on the page from the start, keeping their room, and say they're waiting (aria-busy) until the
+        // answer: that is the signal for "drawn" below, so the measure is after both answers, not a guess at them.
+        const busy = () => b.evaluate(() => ({
+          account: !!document.querySelector('.smart-row[aria-busy="true"]'),
+          admin: [...document.querySelectorAll('.panel[aria-busy="true"]')].some((e) => e.querySelector('h2,h3')?.textContent === 'Smart Auto-get'),
+        }));
+        assert.deepEqual(await busy(), { account: true, admin: true }, `${name} at ${width}px: both smart panels wait for their answer`);
         release();
-        await b.waitFor(() => !document.querySelector('.panel.sk[data-title="Smart Auto-get"]') && !document.querySelector('.smart-row:empty'), { what: 'the smart panels drawn' });
+        await b.waitFor(() => !document.querySelector('.smart-row[aria-busy="true"]') && ![...document.querySelectorAll('.panel[aria-busy="true"]')].some((e) => e.querySelector('h2,h3')?.textContent === 'Smart Auto-get'),
+        { what: 'the smart panels drawn' });
         await wait(400);
         const after = await top();
         assert.ok(Math.abs(after - before) <= 2, `${name} at ${width}px: Library health moved from ${before} to ${after}`);

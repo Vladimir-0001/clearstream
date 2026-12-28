@@ -14,3 +14,9 @@
 .screen-acts .btn-secondary{width:44px;padding:0}
 .screen-acts .btn-primary{flex:auto}
 .screens-status:empty{display:none}
+/* #245: the title sheet's send-to-TV chip. Last in the row, never wider than the room left there: the TV's name gives
+   way (an ellipsis) before Play, My List or Trailer move. Unseen but in its place until Play has a copy to send. */
+.hero-actions .send-chip{flex:0 1 auto;min-width:44px;max-width:220px}
+.send-chip .send-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.send-chip.is-off{visibility:hidden}
+@media (max-width:767px){#title-dialog .hero-actions .send-chip{flex:1 1 0;padding-inline:8px}}

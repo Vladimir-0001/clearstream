@@ -160,7 +160,8 @@ class Computer:
         """Free space in GB."""
         there = everywhere if drive is None else drive
         self.tool("df", f'#!/bin/sh\ncase "$*" in *static-real*) room={there} ;; *) room={everywhere} ;; esac\n'
-                        'printf "Filesystem\\nx 1 1 %s\\n" "$((room * 1048576 + 1))"\n')
+                        'case "$1" in -Pm) unit=1024 ;; *) unit=1048576 ;; esac\n'
+                        'printf "Filesystem\\nx 1 1 %s\\n" "$((room * unit + 1))"\n')
 
     def checkout(self) -> Path:
         folder = self.home / "clearstream"
@@ -243,18 +244,30 @@ printf '%s%s\n' "$(printf '%s' "$3" | sed 's|^/||; s|/$||; s/-/\\x2d/g; s/ /\\x2
         return subprocess.run(["/bin/sh", self.script, *flags], cwd=self.home, env=self.env(**more), text=True,  # noqa: S603
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
 
-    def at_terminal(self, *flags: str, answers: dict[str, str] | None = None, **more: str) -> tuple[int, str]:
-        """As a person runs it: each question gets its answer once it is on the screen."""
+    def at_terminal(self, *flags: str, answers: dict[str, str] | None = None, deadline: float = 120,
+                    **more: str) -> tuple[int, str]:
+        """As a person runs it: each question gets its answer once it is on the screen. The whole run has one deadline
+        (as `run` has): a script that keeps printing, or a child of it that holds the terminal open, can't keep the
+        test going, and the failure shows the last lines it printed."""
         waiting, said = dict(answers or {}), ""
         ours, theirs = pty.openpty()
         child = subprocess.Popen(["/bin/sh", self.script, *flags], cwd=self.home, env=self.env(**more),  # noqa: S603
                                  stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True)
         os.close(theirs)
+        ends = time.monotonic() + deadline
+
+        def stop(why: str) -> None:
+            os.killpg(child.pid, signal.SIGKILL)  # its own session: the script and every child it left running
+            last = "\n".join(said.splitlines()[-20:])
+            pytest.fail(f"{why} after {deadline:g} s. The last lines it printed:\n{last}")
+
         try:
             while True:
-                if not select.select([ours], [], [], 60)[0]:
-                    child.kill()
-                    pytest.fail(f"it stopped answering after: {said}")
+                left = ends - time.monotonic()
+                if left <= 0:
+                    stop("it never finished")
+                if not select.select([ours], [], [], min(60, left))[0]:
+                    stop("it never finished" if ends <= time.monotonic() else "it stopped answering")
                 try:
                     part = os.read(ours, 4096)
                 except OSError:  # Linux's way to say the other side closed
@@ -274,6 +287,15 @@ printf '%s%s\n' "$(printf '%s' "$3" | sed 's|^/||; s|/$||; s/-/\\x2d/g; s/ /\\x2
 @pytest.fixture
 def computer(tmp_path: Path) -> Computer:
     return Computer(tmp_path)
+
+
+def test_a_script_that_never_finishes_fails_with_what_it_said(computer: Computer) -> None:
+    """The desk's hang (batch 4dfa7c85): each read was bounded, the run was not, so a script that printed a dot every
+    few seconds held an xdist worker with no end. The script here starts a child that keeps printing and then waits
+    for it, the way install.sh's dots can when their stop is lost."""
+    Path(computer.script).write_text('echo "Installing Docker"\n( while :; do printf .; sleep 0.1; done ) & wait\n')
+    with pytest.raises(pytest.fail.Exception, match=r"(?s)never finished after 2 s.*Installing Docker\n\.\.\."):
+        computer.at_terminal(deadline=2)
 
 
 def test_without_a_terminal_or_yes_it_only_says_what_it_would_do(computer: Computer) -> None:
@@ -500,7 +522,7 @@ def test_a_person_picks_a_drive_by_number(computer: Computer) -> None:
     code, said = computer.at_terminal(answers=PICK)
     assert code == 0, said
     assert "1  This computer's own disk:" in said and "2  Films: 2.0 TB in all" in said
-    assert "keep films on the drive Films, in a folder called Static; everything else on it can only be read" in said
+    assert "keep films on the drive Films, in a folder called Static, and never change anything else on it" in said
     assert sorted(each.name for each in drive.iterdir()) == ["Movies", "Static"]
     assert "COMPOSE_FILE=docker-compose.yml:docker-compose.drive.yml\nSTATIC_DRIVE=Films\nSTATIC_DRIVE_ID=id-sdb1\n" \
         in computer.settings.read_text()
@@ -664,7 +686,7 @@ def test_drives_it_never_offers(computer: Computer, line: str, why: str | None) 
     offered, _, left_out = listed.stdout.partition("Not offered:")
     assert "/dev/sdb" not in offered
     assert why in left_out if why else "/dev/sdb" not in left_out
-    assert "the parts that this or another computer starts and runs from" in left_out
+    assert "drives a computer starts from" in left_out
     assert computer.units == {}
 
 
@@ -840,7 +862,7 @@ def test_a_drive_opened_on_the_desktop_is_closed_first_or_left_when_busy(compute
 def test_a_drive_that_does_not_fit_leaves_nothing_behind(computer: Computer, trouble: str) -> None:
     drive = computer.drives(disk("sdb1", "ntfs", "Films"))
     words = {"wont-start": "Windows may have left it half open", "windows": "has a Windows or Linux system on it",
-             "link": "is a link to somewhere else", "taken": "already has something called Static", "full": "has 1 GB free"}
+             "link": "is a link to somewhere else", "taken": "already has something called Static", "full": "The drive Films is full."}
     if trouble == "wont-start":
         computer.put("wont-start")
     elif trouble == "windows":
@@ -850,12 +872,23 @@ def test_a_drive_that_does_not_fit_leaves_nothing_behind(computer: Computer, tro
     elif trouble == "taken":
         (drive / "Static").write_text("mine")
     else:
-        computer.room(everywhere=95, drive=1)
+        computer.room(everywhere=95, drive=0)
     before = sorted(drive.rglob("*"))
     done = computer.run("--yes", "--drive", "Films")
     assert done.returncode == 1 and words[trouble] in done.stdout, done.stdout
     assert computer.units == {} and list((computer.root / "srv").iterdir()) == []
     assert sorted(drive.rglob("*")) == before and "compose up" not in computer.calls
+
+
+def test_a_nearly_full_drive_of_films_is_taken_with_a_word(computer: Computer) -> None:
+    """#86: the first stranger's drive had films on it and 2 GB free, and was refused after "Go ahead"."""
+    computer.drives(*FILMS)
+    computer.room(everywhere=95, drive=2)
+    done = computer.run("--yes", "--drive", "Films")
+    assert done.returncode == 0 and "The drive Films is nearly full. The films on it will play" in done.stdout, done.stdout
+    computer.room(everywhere=95, drive=40)
+    again = computer.run("--yes")
+    assert again.returncode == 0 and "nearly full" not in again.stdout, again.stdout
 
 
 def test_a_unit_that_is_not_ours_is_left_alone(computer: Computer) -> None:

@@ -30,6 +30,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
     dialog.close();
     if (!search) return;
     if (data.free) { location.hash = "#/"; return; } // Home, where the free films are: they play with nothing set up
+    if (data.own) { location.hash = "#/library"; return; } // nothing can be fetched yet: these films play
     // On Search with the cursor in its box (the page's on a phone, the bar's wider), after route()'s own focus move
     // (focusWhenSettled, docs/UI.md "Day 31: focus once the page has settled"): app.js's hashchange runs route() first.
     const box = () => focusWhenSettled(["#search-page-q", "#global-q"].map((id) => document.querySelector(id)).find((b) => b?.offsetParent));
@@ -150,7 +151,7 @@ export default async function firstRun({ h, api, toast, state, setIdentity, lang
         at ? h("button", { class: "btn btn-secondary", type: "button", onclick: () => go(-1) }, "Back") : null,
         last ? null : h("button", { class: "btn btn-quiet", type: "button", onclick: () => end(false) }, "Skip setup"),
         h("button", { class: "btn btn-primary firstrun-next", type: "button", onclick: () => (last ? end(true) : go(1)) },
-          last ? (data.free ? "Watch a free film" : "Find something to watch") : "Next")));
+          last ? (data.free ? "Watch a free film" : data.own ? "Play your files" : "Find something to watch") : "Next")));
   };
   draw();
   document.body.append(dialog);

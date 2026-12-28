@@ -57,12 +57,12 @@ object ShellAddress {
         return path == "/tv" || path.startsWith("/tv/")
     }
 
-    private fun shown(server: String) = server.removePrefix("http://")
-
-    fun notAnswering(server: String) = "Static isn't answering at ${shown(server)}. Check the address."
+    // No address in either line (lead, December 26, bugfinder list #9): the family sees these over the player and Home, and
+    // an address is plumbing. The address stays where someone sets the server up: Change address (prefilled) and INVALID.
+    const val NOT_ANSWERING = "Static isn't answering. Check that your server is on, then retry."
 
     /** The page's renderer was ended (Android ran out of memory) again and again within a couple of minutes. */
-    fun stopped(server: String) = "Static stopped on this TV. Retry, or check that ${shown(server)} is right."
+    const val STOPPED = "Static stopped on this TV. Retry."
 
     const val INVALID = "Enter your Static server address, for example media.local:8000."
 

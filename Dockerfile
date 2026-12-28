@@ -37,6 +37,24 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && /usr/local/bin/python -m pip uninstall --yes pip setuptools wheel
+# Intel GPU encoding (docs/GPU-ENCODING.md "Intel (VA-API)"): the Intel media driver (iHD), opt-in per build, so the
+# default image is unchanged. INTEL_MEDIA=non-free: Debian's full driver (Expat licence; "non-free" only because
+# some GPU kernels ship without source; needed for HEVC encode on 9th-gen and older). INTEL_MEDIA=free: the main
+# build. Empty: no driver. Declared here so the layers above keep their cache.
+ARG INTEL_MEDIA=
+RUN case "$INTEL_MEDIA" in \
+      "") exit 0 ;; \
+      free) pkg=intel-media-va-driver ;; \
+      non-free) pkg=intel-media-va-driver-non-free \
+        && sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources ;; \
+      *) echo "INTEL_MEDIA must be empty, free or non-free" >&2; exit 1 ;; \
+    esac \
+    && { [ "$(dpkg --print-architecture)" = amd64 ] \
+         || { echo "INTEL_MEDIA needs an amd64 build: the iHD driver is x86-64 only" >&2; exit 1; }; } \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends "$pkg" \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -f /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so
 RUN groupadd --system --gid 10001 clearstream \
     && useradd --system --uid 10001 --gid clearstream --home-dir /nonexistent --shell /usr/sbin/nologin clearstream \
     && mkdir -p /config /data /downloads \
@@ -46,13 +64,15 @@ WORKDIR /srv
 COPY app ./app
 COPY scripts/intro_worker.py scripts/intro_match.py scripts/intro_chapters.py ./scripts/
 # Jail shims, plus bytecode for the few stdlib modules the jail imports (the slim image ships none, and compiling
-# them on every launch would add ~12 ms to each ffmpeg start).
+# them on every launch would add ~12 ms to each ffmpeg start). Bug #3: a subtitle fit made while someone watches
+# pauses ffmpeg and relies on `setpriv --pdeathsig` (util-linux) to end it with the app; the build fails without it.
 RUN mkdir -p /usr/local/lib/clearstream/ffjail \
     && ln -s /srv/app/ffjail.py /usr/local/lib/clearstream/ffjail/ffmpeg \
     && ln -s /srv/app/ffjail.py /usr/local/lib/clearstream/ffjail/ffprobe \
     && stdlib="$(/usr/local/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && /usr/local/bin/python3 -m compileall -q -o 0 "$stdlib/ctypes" "$stdlib/encodings" "$stdlib/struct.py" \
-    && /usr/local/lib/clearstream/ffjail/ffprobe -version >/dev/null
+    && /usr/local/lib/clearstream/ffjail/ffprobe -version >/dev/null \
+    && setpriv --pdeathsig KILL true
 # The LG/Samsung TV app (apps/tv-web/README.md), served at /tv/.
 COPY apps/tv-web/www ./apps/tv-web/www
 USER clearstream:clearstream

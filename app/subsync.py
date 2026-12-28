@@ -20,6 +20,8 @@ docs/PLAY-NOW.md "Day 41: found subtitles checked against the episode".
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -28,6 +30,8 @@ import math
 import os
 import re
 import resource
+import shutil
+import signal
 import statistics
 import subprocess
 import threading
@@ -49,6 +53,17 @@ IN_TIME = 0.3  # near-zero shift in the initial search, in seconds. Publication 
 NEAR = 0.9  # rate 1 is kept while it scores at least this share of the best rate's lift
 TIMEOUT = 1800.0
 POLL = 2.0  # how often a running read asks whether to stop (``speech``), seconds
+# Bug #3 (docs/SUBTITLE-LIVE-FIT.md): a read made while someone watches is paced from outside (SIGSTOP/SIGCONT on
+# ffmpeg, by the bytes /proc/PID/io says it read) and paused while ``hold`` says a viewer is falling behind. A paused
+# ffmpeg keeps its place, so nothing read is read twice.
+RATE = 60 * 1024 * 1024  # bytes a second, at most, on average (the Seagate reads ~150 MB/s sequentially)
+BURST = 16 * 1024 * 1024  # what may be read ahead of that average (the jail's own start reads a few MB)
+TICK = 0.25  # how often a paced read is looked at, seconds
+WALL = 6 * 3600.0  # a read paused this long in all (a long watch) stops and is done later (Deferred)
+closing = threading.Event()  # set by ``close`` as the app stops: every read stops at once
+_live: set[subprocess.Popen[str]] = set()
+_live_lock = threading.Lock()
+_blind = False  # /proc/PID/io could not be read once: logged once, then the duty cycle
 # Day 31 (the fuzzer, docs/FUZZING.md): a frame rate outside this range is no film's (ffprobe reads a hostile or
 # broken file's r_frame_rate as written: "1/1000000" made the 25 fps ratio 25 million, and ``_bits`` a bitset of
 # gigabytes, enough to stop the app). Only rates in it are tried against 25, 24 and 23.976.
@@ -71,9 +86,15 @@ class Fit:
     b: float
     lift: float  # the global fit's
     runner_up: float  # the best lift at any other frame rate
-    windows: int  # local fits that agreed
+    windows: int  # local fits that agreed (0 when already in time: ``align`` keeps the file as found)
     cut: float | None = None  # first cue on the second clock, in original subtitle seconds
     after: float = 0.0  # absolute offset after the cut
+    agreeing: int | None = None  # #867 r3: local fits that agreed, in time or not (None: as ``windows``)
+
+    @property
+    def agreed(self) -> int:
+        """Local fits that agreed, also for a fit already in time (whose ``windows`` is 0)."""
+        return self.windows if self.agreeing is None else self.agreeing
 
 
 def _seconds(m: re.Match[bytes]) -> float:
@@ -460,7 +481,7 @@ def _verdict(spans: list[Span], speech: int, fps: float | None) -> tuple[
         b = round(b / RES) * RES
     rate, (b,) = _calibrate(spans, speech, [points], rate, [b])
     windows_used = 0 if rate == 1 and abs(b) < IN_TIME else len(points)
-    return "supported", Fit(rate, b, lift, runner, windows_used)
+    return "supported", Fit(rate, b, lift, runner, windows_used, agreeing=len(points))
 
 
 def fit(spans: list[Span], speech: int, fps: float | None) -> Fit | None:
@@ -669,7 +690,7 @@ def judged(spans: list[Span], speech: int, fps: float | None, stop: Callable[[],
     between rates: the fit can take 10-19 s of CPU, so it ends with Deferred, changing nothing, once someone plays."""
 
     def go() -> None:
-        if stop is not None and stop():
+        if closing.is_set() or (stop is not None and stop()):
             raise Deferred("playback started")
 
     old = _verdict(spans, speech, fps)
@@ -803,35 +824,125 @@ class Deferred(RuntimeError):
     """Round 4 (the desk): playback started while the soundtrack was being read; the read stopped, to be done later."""
 
 
-def speech(path: Path, audio: dict[str, Any], stop: Callable[[], bool] | None = None) -> tuple[int, float]:
+def _rchar(pid: int) -> int | None:
+    """Bytes the process has read so far (``rchar`` of /proc/PID/io: every read call, page cache or disk, FUSE too)."""
+    try:
+        with open(f"/proc/{pid}/io", "rb") as fh:
+            for line in fh:
+                if line.startswith(b"rchar:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _signal(proc: subprocess.Popen[str], sig: int) -> None:
+    with contextlib.suppress(OSError):
+        proc.send_signal(sig)  # never to a pid already reaped (Popen checks)
+
+
+def close() -> None:
+    """The app is stopping: every soundtrack read stops now (a paused ffmpeg is killed, never left stopped)."""
+    closing.set()
+    with _live_lock:
+        procs = list(_live)
+    for proc in procs:
+        _signal(proc, signal.SIGKILL)
+
+
+@functools.cache
+def _parent_death() -> tuple[str, ...]:
+    """``setpriv --pdeathsig KILL``: ffmpeg dies with the thread that started it, should the app die without
+    ``close`` (util-linux; the image build checks it). Absent, no paced read starts: a stopped ffmpeg could outlive
+    the app; an unpaced one still ends with the container."""
+    found = shutil.which("setpriv")
+    return (found, "--pdeathsig", "KILL") if found else ()
+
+
+def speech(path: Path, audio: dict[str, Any], stop: Callable[[], bool] | None = None,
+           hold: Callable[[], bool] | None = None) -> tuple[int, float]:
     """The speech steps of one soundtrack, and the CPU seconds ffmpeg took. Blocking: a whole-file read at the
     health check's priority (``health._low_priority``). ``stop`` is asked every ``POLL`` seconds; when it says so
-    (someone started watching), ffmpeg is stopped and Deferred raised."""
+    (someone started watching), ffmpeg is stopped and Deferred raised.
+
+    Bug #3: with ``hold`` (a read made while someone watches; it must be cheap, asked every ``TICK``) ffmpeg reads at
+    most ``RATE`` on average and is paused (SIGSTOP) while ``hold`` says so, then resumed where it was. ffmpeg reads
+    the file itself, never a pipe: an MP4 with its index at the end can't be read from one. ``TIMEOUT`` counts the
+    time it was not held and ``WALL`` caps the whole; either one ends a paced read with Deferred (never a failure:
+    the sweep reads the file later, unpaced). A stopped ffmpeg never outlives the read: it is killed on every way
+    out, by ``close`` as the app stops, and by the kernel should the app's thread die (``setpriv``; without it no
+    paced read starts)."""
     from app import health
 
+    global _blind
+    if closing.is_set():
+        raise Deferred("the app is stopping")
+    if hold is not None and not _parent_death():  # a paused ffmpeg the kernel can't end is never risked
+        raise Deferred("no setpriv to pause ffmpeg safely")
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
-        proc = subprocess.Popen([*health._low_priority(), *speech_command(path, audio)],  # noqa: S603
+        proc = subprocess.Popen([*_parent_death(), *health._low_priority(), *speech_command(path, audio)],  # noqa: S603
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
     except OSError as exc:
         raise health.CheckFailed(f"the soundtrack could not be read: {type(exc).__name__}") from exc
-    deadline = time.monotonic() + TIMEOUT
-    while True:
-        try:
-            out, _ = proc.communicate(timeout=POLL)
-            break
-        except subprocess.TimeoutExpired:
-            stopped = bool(stop and stop())
-            if stopped or time.monotonic() > deadline:
-                proc.kill()
+    with _live_lock:
+        _live.add(proc)
+    began = last = time.monotonic()
+    held = 0.0  # seconds paused for a viewer, not counted against TIMEOUT
+    paused = holding = False
+    ticks = 0
+    try:
+        while True:
+            try:
+                out, _ = proc.communicate(timeout=TICK if hold else POLL)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.monotonic()
+            if holding:
+                held += now - last
+            last = now
+            if closing.is_set():
+                raise Deferred("the app is stopping")
+            if stop is not None and stop():
+                raise Deferred("playback started")
+            if now - began - held > TIMEOUT:
+                if hold is not None:  # a paced read of a huge file: the sweep reads it later, at full speed
+                    raise Deferred("paced read ran out of time")
+                raise health.CheckFailed("the soundtrack could not be read: TimeoutExpired")
+            if hold is None:
+                continue
+            if now - began > WALL:
+                raise Deferred("held while people watched")
+            holding = bool(hold())
+            ticks += 1
+            read = None if _blind else _rchar(proc.pid)
+            if read is None:
+                if not _blind:
+                    _blind = True
+                    log.warning("subtitle fit pacing by duty cycle", extra={"reason": "/proc/PID/io unreadable"})
+                ahead = ticks % 2 == 0  # half the time: about half the disk's speed
+            else:
+                ahead = read > RATE * (now - began - held) + BURST
+            want = holding or ahead
+            if want != paused:
+                _signal(proc, signal.SIGSTOP if want else signal.SIGCONT)
+                paused = want
+    finally:
+        with _live_lock:
+            _live.discard(proc)
+        if proc.returncode is None:
+            _signal(proc, signal.SIGKILL)  # SIGKILL ends a stopped process too
+            with contextlib.suppress(OSError, ValueError):
                 proc.communicate()
-                if stopped:
-                    raise Deferred("playback started") from None
-                raise health.CheckFailed("the soundtrack could not be read: TimeoutExpired") from None
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
     if proc.returncode != 0:
+        if closing.is_set():
+            raise Deferred("the app is stopping")
         raise health.CheckFailed("the soundtrack could not be read")
+    if hold is not None:
+        log.info("soundtrack read", extra={"seconds": round(time.monotonic() - began, 1), "held_s": round(held, 1)})
     return read_speech(out), cpu
 
 
@@ -980,11 +1091,33 @@ def _eligible(srt: Path, kept: dict[str, Any]) -> bool:
     if kept.get("why"):
         return False
     # One retry for old inconclusive scans and slight stretches that may have smeared a release cut.
-    rate = kept.get("a")
     return kept.get("status") == "unverified" or (
-        isinstance(rate, int | float) and 0 < abs(rate - 1) <= 0.005
-        and srt.with_name(f"{srt.stem}.orig.srt").exists()
+        _slight(kept.get("a")) and srt.with_name(f"{srt.stem}.orig.srt").exists()
     )
+
+
+SLIGHT = 0.005  # a stretch this small more often smears a release cut than fixes a real rate
+
+
+def _slight(rate: Any) -> bool:
+    return isinstance(rate, int | float) and not isinstance(rate, bool) and 0 < abs(rate - 1) <= SLIGHT
+
+
+def poor(kept: dict[str, Any]) -> bool:
+    """#50: a found subtitle whose fit says it may be off: nothing stood out (unverified), or only a slight stretch.
+    A file the speech check could not read (``why``), an exact match, or one not fitted yet is never poor."""
+    if kept.get("exact") or kept.get("why") or "fitted_at" not in kept:
+        return False
+    return kept.get("status") == "unverified" or (kept.get("status") == "aligned" and _slight(kept.get("a")))
+
+
+def wants_another(srt: Path) -> bool:
+    """#50: the walk down the provider's list (``health._another``) has not had its turn at this poor fit yet."""
+    with publication:
+        if not srt.exists() or _pending(srt) is not None:
+            return False
+        kept = _read_record(srt)
+        return poor(kept) and "another_at" not in kept
 
 
 class Changed(RuntimeError):
@@ -1020,13 +1153,17 @@ def resting(seen: dict[str, Any]) -> bool:
 def withhold(srt: Path, bodies: Iterable[bytes | None], kept: dict[str, Any], fd: int | None = None) -> dict[str, Any]:
     """Day 41, under publication: ``srt`` is from another episode or language. Never served again: it moves aside
     to ``<code>.wrong.<sha8>.srt``, its download is remembered so Find takes the next one, and the language becomes a
-    gap the health sweep fills (or says plainly that nothing fits)."""
+    gap the health sweep fills (or says plainly that nothing fits). #910 M1/S1: when a swap kept the subtitle it
+    replaced (``<code>.prev.srt``), that set comes back in its place, so a wrong "Try another" never leaves the person
+    with less than they had; an earlier set that was itself withheld is dropped instead."""
     from app import subfinder
 
+    back = False
     mine = fd is None
     if fd is None:
         fd = os.open(srt.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        _settle(srt)  # #910 S2: an interrupted undo is finished or dropped before the earlier set is read
         seen = rejected(srt)
         refs = [*seen["refs"], *([str(kept["ref"])] if kept.get("ref") else [])]
         sums = [hashlib.sha256(b).hexdigest() for b in bodies if b is not None]
@@ -1035,20 +1172,88 @@ def withhold(srt: Path, bodies: Iterable[bytes | None], kept: dict[str, Any], fd
         subfinder.replace_bytes(fd, f"{srt.stem}.rejected.json", json.dumps(listed).encode())
         # M2: each withheld track keeps its own name (a second one in the language never overwrites the first)
         os.replace(srt.name, f"{srt.stem}.wrong.{(sums or ['0' * 8])[0][:8]}.srt", src_dir_fd=fd, dst_dir_fd=fd)
-        subfinder.replace_bytes(fd, record_path(srt).name, json.dumps(kept).encode())
+        back = _bring_back(srt, fd, kept, frozenset(listed["sha256"]))
+        if not back:
+            subfinder.replace_bytes(fd, record_path(srt).name, json.dumps(kept).encode())
     finally:
         if mine:
             os.close(fd)
-    log.info("subtitle withheld", extra={"refs": len(listed["refs"]), "cpu_s": kept.get("cpu_s")})
+    log.info("subtitle withheld", extra={"refs": len(listed["refs"]), "cpu_s": kept.get("cpu_s"), "back": back})
     return kept
 
 
+def _read_at(fd: int, name: str) -> bytes | None:
+    try:
+        handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(handle, "rb") as f:
+        return f.read()
+
+
+def _unlink_at(fd: int, name: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=fd)
+
+
+def _bring_back(srt: Path, fd: int, kept: dict[str, Any], sums: frozenset[str]) -> bool:
+    """#910 round 1 M1/S1 (the desk), inside ``withhold``: the withheld subtitle had replaced another (a press of
+    "Try another subtitle" or the walk, ``swap``), so that earlier one is served again with its backup and record,
+    as ``undo`` would, and the language never becomes a gap the person sees. An earlier one that was itself withheld
+    (its sha256 listed) is dropped instead. Returns whether one came back."""
+    from app import subfinder
+
+    prev = previous(srt)
+    names = (f"{prev.stem}.orig.srt", record_path(prev).name, prev.name)
+    body = _read_at(fd, prev.name)
+    if body is None:
+        return False
+    if hashlib.sha256(body).hexdigest() in sums:
+        for name in reversed(names):  # playable first: never an earlier set without its playable file
+            _unlink_at(fd, name)
+        return False
+    try:
+        earlier = json.loads(_read_at(fd, record_path(prev).name) or b"{}")
+    except ValueError:
+        earlier = {}
+    if not isinstance(earlier, dict):
+        earlier = {}
+    refs = [kept["ref"]] if isinstance(kept.get("ref"), str) else []
+    restored = earlier | {
+        "tried": sorted({*_strings(earlier.get("tried")), *_strings(kept.get("tried")), *refs}),
+        "releases": sorted({*_strings(earlier.get("releases")), *_strings(kept.get("releases"))}),
+        "another_at": time.time(),  # the walk had its turn: it never swaps the restored one again
+    }
+    orig = f"{srt.stem}.orig.srt"
+    if _read_at(fd, names[0]) is not None:
+        os.replace(names[0], orig, src_dir_fd=fd, dst_dir_fd=fd)
+    else:
+        _unlink_at(fd, orig)
+    subfinder.replace_bytes(fd, record_path(srt).name, json.dumps(restored).encode())
+    os.replace(prev.name, srt.name, src_dir_fd=fd, dst_dir_fd=fd)  # last: served only with its record in place
+    _unlink_at(fd, names[1])
+    return True
+
+
+def _between(stop: Callable[[], bool] | None, hold: Callable[[], bool] | None) -> bool:
+    """M1: asked between the fit's rates. A fit made while someone watches (``hold``) lets the app's threads run
+    and ends (the sweep fits later) while a viewer falls behind."""
+    if hold is not None:
+        time.sleep(0.02)
+        if hold():
+            return True
+    return stop is not None and stop()
+
+
 def align(path: Path, srt: Path, facts: dict[str, Any] | None = None,
-          stop: Callable[[], bool] | None = None, expected: Identity | None = None) -> dict[str, Any]:
+          stop: Callable[[], bool] | None = None, expected: Identity | None = None,
+          hold: Callable[[], bool] | None = None, *, heard: tuple[Any, float] | None = None) -> dict[str, Any]:
     """Fit ``srt`` (a found ``<code>.srt``) to the speech of ``path`` once, rewriting it when a fit stands out.
     Returns its record: ``status`` "aligned" (with ``a``, ``b``) or "unverified" (nothing stood out; left as found).
     Blocking; raises health.CheckFailed when the file can't be read, Deferred when ``stop`` stopped the read, and
-    Changed when ``srt`` was replaced meanwhile (never overwritten with a fit of the one it replaced)."""
+    Changed when ``srt`` was replaced meanwhile (never overwritten with a fit of the one it replaced). ``hold``: a
+    paced read made while someone watches (``speech``, bug #3). ``heard``: the speech already read for this file
+    (``hear``), so a subtitle tried by the walk (#50) is fitted without a second read."""
     began = time.monotonic()
     with publication:
         stamp = identity(srt)
@@ -1076,12 +1281,17 @@ def align(path: Path, srt: Path, facts: dict[str, Any] | None = None,
     track = _soundtrack(facts.get("audio") or [], srt.stem)
     if track is None:
         return failed(srt, "no soundtrack", stamp)
-    steps, cpu = speech(path, track, stop)
+    if heard is not None:
+        steps, cpu = heard
+    else:
+        steps, cpu = speech(path, track, stop, hold) if hold is not None else speech(path, track, stop)
     if identity(srt) != stamp:
         raise Changed(srt.name)
     begin_fit = time.process_time()
-    verdict, found = judged(cues(body), steps, facts.get("fps"), stop)
-    if verdict == "wrong":
+    verdict, found = judged(cues(body), steps, facts.get("fps"), functools.partial(_between, stop, hold))
+    # #900 follow-up (S-a): a subtitle put back with "Use the earlier subtitle" stays; a poor match is only
+    # "unverified" (below), never withheld behind the person's back.
+    if verdict == "wrong" and not kept.get("chosen_at"):
         cpu += time.process_time() - begin_fit
         with publication:
             if identity(srt) != stamp:
@@ -1131,3 +1341,233 @@ def align(path: Path, srt: Path, facts: dict[str, Any] | None = None,
     log.info("subtitle fitted", extra={"status": kept["status"], "a": kept.get("a"), "b": kept.get("b"),
                                        "cpu_s": kept.get("cpu_s"), "seconds": round(time.monotonic() - began, 1)})
     return kept
+
+
+# ----- #50: another subtitle when the kept one fits poorly (docs/SUBTITLE-LIVE-FIT.md "Another subtitle")
+
+
+def hear(path: Path, srt: Path, facts: dict[str, Any] | None = None, stop: Callable[[], bool] | None = None,
+         hold: Callable[[], bool] | None = None) -> tuple[dict[str, Any], Any, float] | None:
+    """The film's speech in the subtitle's language, read once for every subtitle the walk tries: (probe facts,
+    speech steps, cpu seconds), or None when the film has no soundtrack. Raises Deferred like ``align``."""
+    facts = facts or probe(path)
+    track = _soundtrack(facts.get("audio") or [], srt.stem)
+    if track is None:
+        return None
+    steps, cpu = speech(path, track, stop, hold) if hold is not None else speech(path, track, stop)
+    return facts, steps, cpu
+
+
+STANDS_WINDOWS = 4  # #867 review S1: a swap needs at least this many local fits agreeing (an offset on 2 is a guess)
+BETTER = 1.25  # #867 review S1 (the lead): a swap's fit must lift this many times the kept one's, on the same speech
+
+
+def stands_out(body: bytes, steps: Any, fps: float | None, kept: bytes | None = None) -> bool:
+    """#50: whether a downloaded subtitle fits the speech clearly (a fit stands out, not only as a slight stretch,
+    with at least ``STANDS_WINDOWS`` local fits agreeing), judged by the same ``fit`` as ``align`` with the same
+    thresholds. With ``kept`` (the kept subtitle as downloaded), it must also clearly beat that one's fit on the same
+    speech: as many agreeing windows and ``BETTER`` times its lift (#867 review S1). Agreeing windows are counted in
+    time too (``Fit.agreed``): an answer already timed for this release is the walk's main win (#867 r3). One carve-out
+    (#867 r3, the lead): an answer in time (``_in_time``) beats a kept fit that is only a slight stretch at a lift no
+    lower than the kept one's, with no ``BETTER`` margin: the stretch only smeared that same speech (the real file A,
+    0.2771 against 0.2765, docs/SUBTITLE-LIVE-FIT.md). Every other swap keeps ``BETTER``. Blocking."""
+    found = fit(cues(body), steps, fps)
+    if found is None or _slight(found.a) or found.agreed < STANDS_WINDOWS:
+        return False
+    if kept is None:
+        return True
+    now = fit(cues(kept), steps, fps)
+    if now is None:
+        return True
+    if _in_time(found) and _slight(now.a):
+        return found.lift >= now.lift
+    return found.agreed >= now.agreed and found.lift >= now.lift * BETTER
+
+
+def _in_time(found: Fit) -> bool:
+    """A fit that keeps the file as found: no stretch, no shift beyond ``IN_TIME``, one clock."""
+    return found.a == 1 and abs(found.b) < IN_TIME and found.cut is None
+
+
+def previous(srt: Path) -> Path:
+    """The subtitle a swap replaced (``<code>.prev.srt``), with its own backup and record beside it. Never listed:
+    ``subfinder.fetched`` takes only ``<code>.srt``."""
+    return srt.with_name(f"{srt.stem}.prev.srt")
+
+
+def _copy(source: Path, target: Path) -> None:
+    """Atomic copy, or removal of a stale ``target`` when ``source`` is absent."""
+    try:
+        body = source.read_bytes()
+    except FileNotFoundError:
+        target.unlink(missing_ok=True)
+        return
+    part = target.with_name(f"{target.name}.part")
+    part.write_bytes(body)
+    part.replace(target)
+
+
+def _keep_previous(srt: Path) -> None:
+    """Keep the current set (backup, record, playable) as the earlier one. #910 S2: the old earlier playable goes
+    first, so a crash in between leaves no earlier set at all, never one mixing two subtitles."""
+    prev = previous(srt)
+    prev.unlink(missing_ok=True)
+    _copy(srt.with_name(f"{srt.stem}.orig.srt"), prev.with_name(f"{prev.stem}.orig.srt"))
+    _copy(record_path(srt), record_path(prev))
+    _copy(srt, prev)  # last: the set counts as kept only once its playable file is there
+
+
+def forget(srt: Path) -> None:
+    """Remove a found subtitle with everything kept beside it, the earlier one and an unfinished ``undo`` included.
+    The caller holds ``publication``."""
+    for path in (srt, previous(srt), _held(srt)[0]):
+        path.unlink(missing_ok=True)
+        for suffix in (".sync.json", ".orig.srt", ".sync.pending", ".sync.staging", ".part", ".fit.part",
+                       ".orig.part", ".sync.part"):
+            path.with_name(f"{path.stem}{suffix}").unlink(missing_ok=True)
+    _held(srt)[2].unlink(missing_ok=True)
+
+
+def _held(srt: Path) -> tuple[Path, Path, Path]:
+    """#910 S2: where ``undo`` stages the subtitle it replaces (its playable, backup and a note of its record and
+    whether it had a backup) until the earlier one is served."""
+    return (srt.with_name(f"{srt.stem}.held.srt"), srt.with_name(f"{srt.stem}.held.orig.srt"),
+            srt.with_name(f"{srt.stem}.held.json"))
+
+
+def _settle(srt: Path) -> None:
+    """#910 S2, under publication: finish or drop an ``undo`` a crash interrupted. Once ``srt`` no longer reads as
+    the staged copy, the earlier subtitle was served (and maybe fitted since), so the staged one becomes the earlier
+    one; before that, the staging is dropped and both sets stand as they were. Each step can be repeated."""
+    playable, backup, note_path = _held(srt)
+    if not playable.is_file():
+        backup.unlink(missing_ok=True)
+        note_path.unlink(missing_ok=True)
+        return
+    prev = previous(srt)
+    try:
+        served = srt.read_bytes() != playable.read_bytes()
+        held = json.loads(note_path.read_text())
+    except (OSError, ValueError):
+        served, held = False, None
+    if not served or not isinstance(held, dict):
+        for path in (playable, backup, note_path):
+            path.unlink(missing_ok=True)
+        return
+    if prev.is_file():
+        # the earlier one's backup goes beside it (``install`` dropped the replaced one's), then its set goes
+        _copy(prev.with_name(f"{prev.stem}.orig.srt"), srt.with_name(f"{srt.stem}.orig.srt"))
+        prev.unlink()
+    prev_backup = prev.with_name(f"{prev.stem}.orig.srt")
+    if not held.get("orig"):
+        prev_backup.unlink(missing_ok=True)
+    elif backup.is_file():
+        backup.replace(prev_backup)
+    if isinstance(held.get("record"), dict):
+        _write_record(prev, held["record"])
+    else:
+        record_path(prev).unlink(missing_ok=True)
+    playable.replace(prev)  # last: the earlier set is offered only once complete
+    note_path.unlink(missing_ok=True)
+
+
+def undo_stamp(srt: Path) -> str | None:
+    """#910 S3: which pair "Use the earlier subtitle" was offered for (the served and the earlier file), so a press
+    from a menu shown before another swap or undo changes nothing. None: nothing to bring back."""
+    with publication:
+        _settle(srt)
+        try:
+            pair = (identity(srt), identity(previous(srt)))
+        except FileNotFoundError:
+            return None
+    return hashlib.sha256(repr(pair).encode()).hexdigest()[:12]
+
+
+def swap(srt: Path, body: bytes, kept: dict[str, Any], *, keep_previous: bool,
+         expected: Identity | None = None, still: Callable[[], bool] | None = None) -> dict[str, Any]:
+    """Publish another download of the same language over ``srt`` (raw, like a Find: its fit follows). With
+    ``keep_previous`` the replaced set (playable, backup, record) is kept first, so ``undo`` can bring it back.
+    Raises Changed when ``srt`` is not the file the caller chose against, or when ``still`` says the file no longer
+    counts as the title asked for."""
+    with publication:
+        if still is not None and not still():
+            raise Changed(srt.name)
+        _settle(srt)
+        if expected is not None and identity(srt) != expected:
+            raise Changed(srt.name)
+        pending = _pending(srt)
+        if pending is not None:
+            _finish(srt, pending)
+        if keep_previous:
+            _keep_previous(srt)
+        part = srt.with_suffix(".part")
+        part.write_bytes(body)
+        return install(srt, part, kept, find=True)
+
+
+def undo(srt: Path, expected: str | None = None) -> dict[str, Any]:
+    """Bring back the subtitle the last swap replaced, keeping the current one in its place (a second undo redoes).
+    What was tried stays tried, and the walk does not swap the restored one again. FileNotFoundError when nothing
+    was replaced; Changed when ``expected`` (``undo_stamp``, #910 S3) is not the pair on disk. #910 S2: the current
+    set is staged (``_held``) before the earlier one is served, and becomes the earlier one only after, so a crash at
+    any step keeps both subtitles (``_settle``)."""
+    with publication:
+        _settle(srt)
+        prev = previous(srt)
+        body = prev.read_bytes()
+        if expected is not None and undo_stamp(srt) != expected:
+            raise Changed(srt.name)
+        try:
+            restored = json.loads(record_path(prev).read_text())
+        except FileNotFoundError:
+            restored = {}
+        except ValueError as exc:
+            raise OSError("invalid subtitle timing record") from exc
+        if not isinstance(restored, dict):
+            raise OSError("invalid subtitle timing record")
+        pending = _pending(srt)
+        if pending is not None:
+            _finish(srt, pending)
+        current = _read_record(srt)
+        playable, backup, note_path = _held(srt)
+        orig = srt.with_name(f"{srt.stem}.orig.srt")
+        _copy(orig, backup)
+        staged = note_path.with_name(f"{note_path.name}.part")
+        staged.write_text(json.dumps({"orig": orig.is_file(), "record": current if record_path(srt).is_file()
+                                      else None}))
+        staged.replace(note_path)
+        _copy(srt, playable)  # last: staged only once complete
+        restored = restored | {
+            "tried": sorted({*_strings(restored.get("tried")), *_strings(current.get("tried"))}),
+            "releases": sorted({*_strings(restored.get("releases")), *_strings(current.get("releases"))}),
+            "another_at": time.time(),
+            # #900 follow-up (review S-a): someone chose this one, so a later fit never withholds it ("wrong");
+            # a swap or a new Find writes a fresh record without it.
+            "chosen_at": time.time(),
+        }
+        part = srt.with_suffix(".part")
+        part.write_bytes(body)
+        kept = install(srt, part, restored, find=True)  # find: drops the current backup (staged above)
+        _settle(srt)
+        return kept
+
+
+def _strings(value: Any) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def tried(srt: Path, refs: set[str], releases: set[str], expected: Identity, done: bool = False) -> dict[str, Any]:
+    """Note what the walk has downloaded for ``srt`` (so a restart does not spend on it again); ``done``: the walk
+    had its turn (``another_at``), whatever it found."""
+    with publication:
+        if identity(srt) != expected:
+            raise Changed(srt.name)
+        pending = _pending(srt)
+        kept = _finish(srt, pending) if pending is not None else _read_record(srt)
+        fields: dict[str, Any] = {
+            "tried": sorted({*_strings(kept.get("tried")), *refs}),
+            "releases": sorted({*_strings(kept.get("releases")), *releases}),
+        }
+        if done:
+            fields["another_at"] = time.time()
+        return _write_record(srt, kept | fields)

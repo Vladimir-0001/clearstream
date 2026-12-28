@@ -129,6 +129,7 @@ function webLabels(row) {
   vm.runInContext(between("function episodeText(", "// The watch point the player saves"), web);
   vm.runInContext(between("function libraryCard(", "// Hiding keeps the resume point"), web);
   vm.runInContext(between("function isResumable(", "function playButton("), web);
+  vm.runInContext(between("const RESUME_FROM =", "\n"), web); // episodeSeen reads the player's resume floor
   const card = web.libraryCard(row.media, row);
   return { sub: card.querySelector(".card-meta").textContent, episode: web.episodeSeen(row).label };
 }

@@ -28,6 +28,7 @@ from app.config import Settings
 from app.entertainment import Title
 from tests.conftest import FakeQbit, Upstream, login
 from tests.helpers import wait_until
+from tests.same_bytes import same_bytes
 from tests.test_accounts import create, member
 
 BBB = "tt1254207"
@@ -202,7 +203,7 @@ def test_a_fetch_becomes_an_ordinary_library_file_that_plays(stranger: TestClien
     answer = _fetched(stranger)
     assert answer["state"] == "ready" and answer["pct"] == 100
     path = fresh.data_dir / "free-films" / FILE_NAME
-    assert path.read_bytes() == BODY, "every range landed where it belongs"
+    same_bytes(path, BODY, "every range landed where it belongs")
     assert not list(path.parent.glob("*.part")), "no half file is left beside it"
 
     _title_of(monkeypatch, BBB_TITLE)
@@ -313,7 +314,7 @@ def test_no_room_says_so_before_anything_is_written(make_client: Callable[[Setti
     client = make_client(fresh.model_copy(update={"data_min_free_bytes": 1 << 60}))
     login(client)
     refused = client.post(f"/api/free/{BBB}/fetch")
-    assert refused.status_code == 409 and "room" in refused.json()["detail"].lower()
+    assert refused.status_code == 507 and "room" in refused.json()["detail"].lower()
     assert not any(r.url.host == "ia800.us.archive.org" for r in upstream.requests)
 
 
@@ -500,7 +501,7 @@ def test_the_licence_says_who_to_credit(stranger: TestClient) -> None:
     assert "© Blender Foundation" in films[BBB]["licence"] and films[BBB]["licence"].startswith("CC BY")
     elephants = films["tt0807840"]["licence"]
     assert elephants.startswith("CC BY") and "©" in elephants
-    assert films["tt0010323"]["licence"] == "Public domain", "nothing to credit"
+    assert films["tt0010323"]["licence"] == "Public domain in the US", "nothing to credit"
 
 
 def test_half_files_a_stopped_server_left_are_swept_at_start(

@@ -1,8 +1,10 @@
 """Native VOD playlists stay finite and can satisfy a seek without the movie prefix."""
 
 import asyncio
+import errno
 import itertools
 import json
+import logging
 import shutil
 import subprocess
 
@@ -337,6 +339,115 @@ async def test_a_rested_film_that_reads_in_time_is_stored(tmp_path, monkeypatch,
     vod._indexes.clear()
     s = await vod.start(src, info, 600, 0, tmp_path, stamp)
     assert s.info["copy_video"] and s.boundaries == index[0] and not outcomes
+
+
+def _failed_reads(src):
+    """#160: reads that fail for a moment (a disk error, a file mid-move, ffprobe dying) say nothing about the film."""
+    return [OSError(errno.EIO, "Input/output error", str(src)),
+            subprocess.CalledProcessError(1, ["ffprobe", str(src)])]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("which", [0, 1], ids=["oserror", "ffprobe-exit"])
+async def test_a_failed_read_is_never_stored_as_no_copy(tmp_path, monkeypatch, stored_indexes, caplog, which):
+    """Bugfinder #160: the "no copy" verdict was stored for good after any OSError or ffprobe failure, so one passing
+    read error made a copyable film re-encode on every Play until the file changed. Now it rests and reads again."""
+    src = tmp_path / "movie.mkv"
+    src.write_bytes(b"fixture")
+    stamp = (src.stat().st_size, src.stat().st_mtime)
+    info = transcode.plan(_probe(MKV), "video/x-matroska")
+    index = ((0.0, 5.5, 11.0, 1234.5), (0.0, 7.0, 13.0))
+    clock = [1_000_000.0]
+    monkeypatch.setattr(vod.time, "time", lambda: clock[0])
+    outcomes = [_failed_reads(src)[which], _failed_reads(src)[which], index]
+    def read(*_args):
+        got = outcomes.pop(0)
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(vod, "_copy_index", read)
+
+    def rows(kind):
+        with stored_indexes.connect() as conn:
+            return [json.loads(r["plan"]) for r in conn.execute(
+                "SELECT plan FROM probe_cache WHERE cache_key LIKE ?", (f'["{kind}",%',))]
+
+    with caplog.at_level(logging.WARNING, logger=vod.log.name):
+        s = await vod.start(src, info, 600, 0, tmp_path, stamp, media_id=4242)
+    assert not s.info["copy_video"], "this session converts"
+    assert rows("vod-index") == [] and rows("vod-index-rest") == [] and not vod._indexes, "nothing kept from Play"
+    said = [r for r in caplog.records if "copy index" in r.getMessage()]
+    assert said and said[-1].media == 4242 and said[-1].reason, "the log line names the film and the reason"
+    assert str(tmp_path) not in said[-1].reason, "no path in the reason"
+    await vod.stop_all()
+
+    assert not await vod.index_ahead(src, info, stamp, (), 4242)  # the background read fails too: it rests
+    assert rows("vod-index") == [], "a failed read is not a verdict"
+    assert [(r["tries"], r["until"] - clock[0]) for r in rows("vod-index-rest")] == [(1, REST[0])]
+    clock[0] += REST[0] + 1
+    assert await vod.index_ahead(src, info, stamp)  # the disk is fine again: the film gets its index
+    vod._indexes.clear()
+    s = await vod.start(src, info, 600, 0, tmp_path, stamp)
+    assert s.info["copy_video"] and s.boundaries == index[0] and not outcomes
+
+
+@pytest.mark.anyio
+async def test_a_real_verdict_is_still_stored_and_logged_with_its_reason(tmp_path, monkeypatch, stored_indexes,
+                                                                        caplog):
+    src = tmp_path / "movie.mkv"
+    src.write_bytes(b"fixture")
+    def invalid(*_args):
+        raise ValueError("Invalid keyframes")
+    monkeypatch.setattr(vod, "_copy_index", invalid)
+    with caplog.at_level(logging.WARNING, logger=vod.log.name):
+        s = await vod.start(src, transcode.plan(_probe(MKV), "video/x-matroska"), 0, 0, tmp_path, media_id=7)
+    assert not s.info["copy_video"]
+    said = [r for r in caplog.records if "Ambiguous" in r.getMessage()]
+    assert said and said[-1].media == 7 and said[-1].reason == "ValueError: Invalid keyframes"
+    with stored_indexes.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM probe_cache WHERE cache_key LIKE '[\"vod-index\",%'"
+                            ).fetchone()[0] == 1, "a real ambiguous index stays a stored verdict"
+
+
+@pytest.mark.anyio
+async def test_a_no_copy_stored_without_a_reason_gets_one_new_look(tmp_path, monkeypatch, stored_indexes):
+    """#160, lead 12-26: a "no copy" stored before this fix may come from a passing failure. Rows without a reason
+    are read once more; the new verdict (a good index, or a real one with its reason) is then kept as usual."""
+    src = tmp_path / "movie.mkv"
+    src.write_bytes(b"fixture")
+    stamp = (src.stat().st_size, src.stat().st_mtime)
+    info = transcode.plan(_probe(MKV), "video/x-matroska")
+    key = (str(src), int(stamp[0]), float(stamp[1]), transcode._float(info.get("duration")))
+    index = ((0.0, 5.5, 11.0, 1234.5), (0.0, 7.0, 13.0))
+    with stored_indexes.connect() as conn:  # as stored before #160: empty boundaries, no reason
+        conn.execute("INSERT INTO probe_cache(cache_key, plan, created_at) VALUES(?,?,?)",
+                     (vod._index_key(key), json.dumps({"boundaries": [], "seeks": []}), 0.0))
+    reads = []
+    monkeypatch.setattr(vod, "_copy_index", lambda *_a: reads.append(1) or index)
+    assert await vod.index_ahead(src, info, stamp), "the background pass looks again"
+    vod._indexes.clear()
+    s = await vod.start(src, info, 600, 0, tmp_path, stamp)
+    assert s.info["copy_video"] and s.boundaries == index[0] and len(reads) == 1, "copied, and read only once"
+    await vod.stop_all()
+
+
+@pytest.mark.anyio
+async def test_a_no_copy_stored_with_its_reason_is_not_read_again(tmp_path, monkeypatch, stored_indexes):
+    src = tmp_path / "movie.mkv"
+    src.write_bytes(b"fixture")
+    stamp = (src.stat().st_size, src.stat().st_mtime)
+    info = transcode.plan(_probe(MKV), "video/x-matroska")
+    reads = []
+    def invalid(*_args):
+        reads.append(1)
+        raise ValueError("Invalid keyframes")
+    monkeypatch.setattr(vod, "_copy_index", invalid)
+    assert await vod.index_ahead(src, info, stamp), "read once: a verdict, stored with its reason"
+    vod._indexes.clear()
+    assert not await vod.index_ahead(src, info, stamp), "nothing left to read"
+    s = await vod.start(src, info, 600, 0, tmp_path, stamp)
+    assert not s.info["copy_video"] and len(reads) == 1, "a real verdict stays stored"
+    await vod.stop_all()
 
 
 def test_copy_index_moves_seek_requests_away_from_irregular_gop_boundaries(tmp_path, monkeypatch):

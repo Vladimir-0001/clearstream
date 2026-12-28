@@ -90,6 +90,47 @@ for (const [name, viewport] of [['landscape', { width: 844, height: 390 }], ['po
   }
 }
 
+// The way back (the store app on the real iPhone, 12-26): the film played on in the small window over a page that showed
+// nothing to press, and the window's own button did not bring it back. "Watch here" stands there, controls asleep or not.
+for (const [name, viewport] of [['landscape', { width: 844, height: 390 }], ['portrait', { width: 390, height: 844 }]]) {
+  test(`a phone (${name}): while the film is in the small window, one tap on "Watch here" brings it back`, { skip }, async () => {
+    const b = await phone('webkit', viewport);
+    const mode = (m) => b.evaluate((to) => {
+      const el = document.querySelector('.player-stage video');
+      Object.defineProperty(el, 'webkitPresentationMode', { configurable: true, value: to });
+      el.dispatchEvent(new Event('webkitpresentationmodechanged'));
+    }, m);
+    const back = () => b.evaluate(() => {
+      const btn = [...document.querySelectorAll('.player-stage button')].find((x) => x.textContent === 'Watch here');
+      if (!btn || !btn.getBoundingClientRect().width) return null;
+      const r = btn.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+      const over = [...document.querySelectorAll('.player-head button, .player-center button, .player-controls button')].some((o) => {
+        const q = o.getBoundingClientRect();
+        return q.width && q.left < r.right && q.right > r.left && q.top < r.bottom && q.bottom > r.top;
+      });
+      return { x, y, height: r.height, over, met: btn.contains(document.elementFromPoint(x, y)),
+        seen: getComputedStyle(btn).opacity === '1', middle: Math.abs(x - innerWidth / 2) < 2 };
+    });
+    try {
+      assert.equal(await back(), null, 'nothing to bring back yet');
+      await mode('picture-in-picture');
+      await b.evaluate(() => document.querySelector('.player-stage').classList.remove('is-active', 'is-paused', 'is-loading')); // asleep
+      await wait(600); // the pill's own arrival
+      const at = await back();
+      assert.ok(at, 'no way back on the page');
+      assert.deepEqual({ over: at.over, met: at.met, seen: at.seen, middle: at.middle }, { over: false, met: true, seen: true, middle: true });
+      assert.ok(at.height >= 44, 'a finger\'s size');
+      await tap(b, at);
+      assert.deepEqual(await b.evaluate(() => window.__pip), [{ mode: 'inline', gesture: true }]);
+      await mode('inline');
+      assert.equal(await back(), null, 'gone with the small window');
+      assert.deepEqual(await b.errors(), []);
+    } finally {
+      await b.close();
+    }
+  });
+}
+
 // Feature (the player's diagnostics on a phone): five quick taps on Options open the playback stats with what a stall
 // needs; four don't; its close closes it. Only this viewing's own title and copy (a copy still downloading, held by
 // the opening engine).

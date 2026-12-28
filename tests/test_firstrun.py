@@ -6,10 +6,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.deps import require_admin
 from app.indexer import MediaIndexer
 from tests.test_accounts import MEMBER_PASSWORD, create, member
 
@@ -143,13 +145,47 @@ def test_with_free_films_the_guide_ends_at_them(make_client, settings) -> None:
     client = _new_install(make_client, settings, free_films=True)
     state = client.app.state.cs
     state.settings.free_root.mkdir(parents=True, exist_ok=True)  # Compose's volumes step makes it (app/volumes_init.py)
+    for f in [f for root in state.settings.media_roots for f in root.rglob("*") if f.is_file()]:
+        f.unlink()  # nothing of the household's own yet: Home shows the free films
     state.indexer.scan()
     view = client.get("/api/firstrun").json()
-    assert view["free"] is True
+    assert (view["free"], view.get("own")) == (True, False)
     folder = next(f for f in view["libraries"] if f["name"] == "Free films")
     assert (folder["state"], folder["words"]) == (
         "ready", "Empty for now: a free film is saved here when you press Play.")
     assert f"your user name is {settings.admin_username}:" in view["steps"][0]["text"]
+
+
+def test_with_films_of_its_own_the_guide_ends_at_the_library(make_client, settings, monkeypatch) -> None:
+    """docs/NEWCOMER-TEST.md: Home shows no free films beside the household's own, so "Watch a free film" led nowhere."""
+    client = _new_install(make_client, settings, free_films=True)
+    state = client.app.state.cs
+    state.indexer.scan()  # the fixture's library holds a film
+    view = client.get("/api/firstrun").json()
+    assert (view["free"], view.get("own")) == (False, False), "downloads work: the last page ends at Search, as before"
+
+    async def no_vpn(*_a: object) -> str:
+        return "vpn"
+
+    async def gone() -> str:
+        raise ConnectionError
+    monkeypatch.setattr(state.qbit, "version", gone)
+    monkeypatch.setattr("app.grab.refused", no_vpn)
+    view = client.get("/api/firstrun").json()
+    assert (view["free"], view.get("own")) == (False, True)
+    assert "free films" not in view["steps"][-1]["text"] and "Your own files play already." in view["steps"][-1]["text"]
+
+
+def test_step_1_says_the_name_of_whoever_is_signed_in(make_client, settings) -> None:
+    """Only the settings' account administers today, so the second administrator is stood in for here."""
+    client = _new_install(make_client, settings)
+    client.app.dependency_overrides[require_admin] = lambda: SimpleNamespace(username="second")
+    try:
+        said = client.get("/api/firstrun").json()["steps"][0]["text"]
+    finally:
+        client.app.dependency_overrides.clear()
+    assert "your user name is second:" in said
+    assert f"your user name is {settings.admin_username}" not in said
 
 
 def test_without_free_films_the_guide_never_mentions_them(make_client, settings) -> None:

@@ -12,7 +12,8 @@ const RELEASE = 'Quiet.Lodger.2026.1080p.WEBRip.x265.10bit';
 const DAMAGED = { status: 'bad', issues: [{ code: 'decode_errors', severity: 'bad', at_seconds: 566.4,
   message: '3 decoding errors in short samples at 9:26, 47:09, 1:24:51; the picture or sound may glitch there' }] };
 
-function setup({ info = {}, subtitles = null, health = null, storage = new Map(), app = false } = {}) {
+// `admin`: bugfinder #273, the damage marks and notes are the administrator's only.
+function setup({ info = {}, subtitles = null, health = null, storage = new Map(), app = false, admin = false } = {}) {
   const elements = [], nodes = new Map(), requests = [], uiTimers = [], asked = [];
   class Element {
     constructor(tag, attrs = {}) {
@@ -59,7 +60,7 @@ function setup({ info = {}, subtitles = null, health = null, storage = new Map()
     if (path.startsWith('/api/media/1/hls?')) return new Promise((resolve, reject) => requests.push({ resolve, reject }));
     return Promise.resolve(null);
   };
-  const ctx = vm.createContext({ state: { player: null, username: 'viewer' }, $, api, document: { hidden: false, createElement: tag => new Element(tag), ...noop },
+  const ctx = vm.createContext({ state: { player: null, username: 'viewer', admin }, $, api, document: { hidden: false, createElement: tag => new Element(tag), ...noop },
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
     navigator: { vendor: 'Apple Computer, Inc.', language: 'en-US' }, Image: class { addEventListener() {} },
     h: (tag, attrs, ...kids) => {
@@ -167,7 +168,7 @@ test('subtitle labels are languages, never the release name, in the menu and the
 
 test('a damaged copy: marks on the timeline, a small note only near a mark, and × remembers it for this film', async () => {
   const storage = new Map();
-  const t = setup({ health: DAMAGED, storage });
+  const t = setup({ health: DAMAGED, storage, admin: true });
   await t.open(); await t.respond(0); await t.play(0);
   assert.equal(t.status(), '', 'nothing at the start');
   assert.equal(t.ticks().length, 3, 'one faint mark per damaged sample');
@@ -183,10 +184,17 @@ test('a damaged copy: marks on the timeline, a small note only near a mark, and 
   assert.equal(storage.get('clearstream.player.health-dismissed:1'), '1');
   await t.at(84 * 60 + 45);
   assert.equal(t.status(), '', 'dismissed: no more notes for this film');
-  const again = setup({ health: DAMAGED, storage });
+  const again = setup({ health: DAMAGED, storage, admin: true });
   await again.open(); await again.respond(0); await again.play(0); await again.at(9 * 60 + 20);
   assert.equal(again.status(), '', 'remembered on this device');
   assert.equal(again.ticks().length, 3, 'the marks stay');
+  // Bugfinder #273 (real-life tester: "This copy has a problem…" made a viewer think the TV was broken): anyone else
+  // plays the copy as a film, with no marks and no notes.
+  const member = setup({ health: DAMAGED });
+  await member.open(); await member.respond(0); await member.play(0);
+  assert.equal(member.ticks().length, 0, 'no marks');
+  await member.at(47 * 60 + 9 - 15);
+  assert.equal(member.status(), '', 'no note near a damaged spot');
 });
 
 test('healthMarks reads the damaged times, never a length, and words them plainly', () => {

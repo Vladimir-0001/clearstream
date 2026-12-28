@@ -91,6 +91,22 @@ test('with the free films on, the last page leads to them on Home', { skip }, as
   }
 });
 
+// docs/NEWCOMER-TEST.md: films of the household's own hide Home's free ones, so the last page leads to what plays.
+test('with films of its own and nothing to fetch yet, the last page leads to them in the library', { skip }, async () => {
+  const b = await launch({ answers: { ...answers(ADMIN), '/api/firstrun': { ...VIEW(), free: false, own: true } }, viewport: { width: 390, height: 844 }, mobile: true });
+  try {
+    await b.open('#/search');
+    await b.waitFor(page, { what: 'the guide' });
+    for (let i = 0; i < 6; i++) await press(b, 'Next');
+    await b.waitFor((f) => (0, eval)(f)()?.step === 'Step 7 of 7', { what: 'the last page' }, `(${page})`);
+    await press(b, 'Play your files');
+    await b.waitFor(() => !document.querySelector('dialog.firstrun-modal') && location.hash === '#/library', { what: 'the library, the guide closed' });
+    assert.ok(b.requests.some((r) => r.method === 'POST' && r.path === '/api/firstrun/done'), 'done: not again by itself');
+  } finally {
+    await b.close();
+  }
+});
+
 // Day 44: another drive for the films, before the first download (app/routers/drives.py, tests/test_d44_drives.py).
 for (const [size, viewport, mobile] of [['a laptop', { width: 1280, height: 800 }, false], ['a phone', { width: 390, height: 844 }, true]]) {
   test(`on ${size}: the library page connects another drive and waits for Static to start again`, { skip }, async () => {

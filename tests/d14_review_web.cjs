@@ -101,25 +101,39 @@ test('W2. a native fullscreen Pause, then its Play, during the re-attach: the lo
 });
 
 // The load algorithm (hls.js's detach and attach call media.load()) sets `paused` at once and queues its `pause`
-// before the new source's `loadstart`. Here the player's play() after it is refused (an iPhone without a fresh tap:
-// NotAllowedError), so the element is still paused when the re-attach's 4 s are up, with that `pause` behind it.
-const resetPauses = (el) => {
+// before the new source's `loadstart`. Here the player's play() after it is refused once, so the element is still paused
+// when the re-attach's 4 s are up, with that `pause` behind it. An AbortError (the load interrupting play()) is no
+// person's answer: the load again comes. A NotAllowedError on coming back is iOS waiting for a tap (day 47, #231: the
+// reload's play is refused the same way on an iPhone, and it sat paused under the loading words).
+const resetPauses = (name) => (el) => {
   el.paused = true;
   const play = el.play;
   el.play = function refused() {
     el.play = play;
-    return Promise.reject(Object.assign(new Error('play() not allowed'), { name: 'NotAllowedError' }));
+    return Promise.reject(Object.assign(new Error('play() refused'), { name }));
   };
   Promise.resolve().then(() => { el.emit('pause'); el.emit('loadstart'); });
 };
 
 test('W2. guard: the reset\'s own pause (queued before its loadstart) is no press: the load again plays', async () => {
-  const { t, v } = await reattaching({ reset: resetPauses });
+  const { t, v } = await reattaching({ reset: resetPauses('AbortError') });
   assert.equal(v.paused, true, 'the re-attach\'s play was refused');
   await t.advance(4100);
   assert.equal(t.requests.length, 2, 'the load again');
   await t.answer(); await t.advance(3000);
   assert.equal(v.paused, false, 'it plays, as before: the viewer pressed nothing');
+});
+
+test('W2. guard, #231: iOS refusing the re-attach\'s play on coming back: the big Play, no load again; its tap plays', async () => {
+  const { t, v } = await reattaching({ reset: resetPauses('NotAllowedError') });
+  assert.equal(v.paused, true, 'the re-attach\'s play was refused');
+  await t.advance(9000);
+  assert.equal(t.requests.length, 1, 'nothing loads again: it waits for the tap');
+  assert.notEqual(t.note(), 'Loading this part again…');
+  const play = t.elements.find((e) => e.tag === 'button' && !e.hidden && t.labelOf(e) === 'Play');
+  assert.ok(play, `the big Play (${t.buttons().join(', ')})`);
+  play.emit('click', { detail: 1 }); await t.flush();
+  assert.equal(v.paused, false, 'the reset\'s own pause held nothing: one tap plays');
 });
 
 test('W2. guard: no Pause during the re-attach: the load again plays (as before)', async () => {

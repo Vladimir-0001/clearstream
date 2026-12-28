@@ -112,6 +112,12 @@ test('Play keeps polling the same unmapped pack until the exact S2 E4 opening ar
   assert.deepEqual(t.calls, []);
 });
 
+// Texts pass (batch 6): the give-up caption is one short line and the reason sits behind "Details": the words a person
+// reads with Details open (the "Details" label itself left out), and the caption alone.
+const words = (n) => (typeof n === 'string' ? n : !n || n.tag === 'summary' ? '' : (n.children ?? []).map(words).filter(Boolean).join(' '));
+const captionIn = (n) => (!n || typeof n === 'string' ? null : n.props?.class === 'prep-caption' ? n.children[0]
+  : (n.children ?? []).reduce((found, kid) => found ?? captionIn(kid), null));
+
 test('a fast pack whose episode never becomes identifiable ends the wait without removing it', async () => {
   const unknown = { ...pack(), dlspeed: 2e6, stream: { ready: true, media: media(2) } };
   const t = player(() => ({ local: [], downloads: [unknown] }));
@@ -120,7 +126,9 @@ test('a fast pack whose episode never becomes identifiable ends the wait without
   assert.deepEqual(t.played, []);
   assert.deepEqual(t.calls, []);
   assert.ok(t.elapsed() >= 45000 && t.elapsed() < 60000);
-  assert.match(JSON.stringify(t.slot), /No working copy found.*episode unknown/i);
+  // Bugfinder 224: a whole clause, and what happens next in one plain sentence (the pack is not Play's to stop).
+  assert.equal(captionIn(t.slot), 'No working copy found.');
+  assert.match(words(t.slot), /No working copy found\. The download already here: it couldn’t tell which of its files is this episode after 45 s\. It stays in your library and carries on by itself, so try again later or choose a different version\./);
 });
 
 test('Play on an episode of the pack waits for that episode, never playing the file being fetched', async () => {
@@ -230,7 +238,31 @@ test('a lost map never turns a known pack into a combined file, even when it nev
   assert.deepEqual(t.played, []);
   assert.deepEqual(t.calls, []);
   assert.ok(t.elapsed() >= 45000 && t.elapsed() < 60000);
-  assert.match(JSON.stringify(t.slot), /episode unknown/i);
+  assert.match(JSON.stringify(t.slot), /couldn’t tell which of its files is this episode/);
+});
+
+// Bugfinder 223/224: a half-done pack that stops (nobody sending, as a fake download never moves) said "episode not
+// ready" and nothing about what comes next. It names the real cause now; a moving one says it was busy elsewhere.
+test('a stalled half-done pack gives up with the real cause and says it carries on by itself', async () => {
+  const stalled = { ...pack({ ready: false, media: media(3), fraction: 0 }), phase: 'stalled', dlspeed: 0,
+    wait: { stage: 'stalled', connected: false, age: 60, stuck: false } };
+  const t = player(() => ({ local: [], downloads: [stalled] }));
+  t.context.localStorage.getItem = () => null;
+  await t.context.pressPlay(t.sheet, { season: 2, episode: 3 }, null);
+  assert.deepEqual(t.played, []);
+  assert.deepEqual(t.calls, [], 'the download already here is left alone');
+  const said = words(t.slot);
+  assert.equal(captionIn(t.slot), 'No working copy found.');
+  assert.match(said, /No working copy found\. The download already here: nobody was sending it after 45 s\. It stays in your library and carries on by itself, so try again later or choose a different version\./);
+  assert.doesNotMatch(said, /episode not ready|episode unknown/);
+});
+
+test('a moving pack busy with other episodes says so when Play gives up', async () => {
+  const busy = { ...pack({ ready: false, media: media(3), fraction: 0 }), dlspeed: 2e6 };
+  const t = player(() => ({ local: [], downloads: [busy] }));
+  t.context.localStorage.getItem = () => null;
+  await t.context.pressPlay(t.sheet, { season: 2, episode: 3 }, null);
+  assert.match(JSON.stringify(t.slot), /The download already here: it was downloading its other episodes, not this one, for 45 s\. It stays in your library/);
 });
 
 test('data on another hash cannot keep an empty new request', async () => {
@@ -1065,7 +1097,7 @@ test('chooser confirmation retains a narrowed pack while unrelated bytes keep ar
   });
   const refresh = t.context.refreshAvailability;
   Object.assign(t.context, { sheet: t.sheet, startedReleases: new Map(), releaseLink: r => r.title,
-    targetLabel: () => 'E10', markStarted() {}, refreshAvailability() {} });
+    targetLabel: () => 'E10', markStarted() {}, refreshAvailability() {}, releaseSubmit() {} });
   const get = t.context.$;
   t.context.$ = id => get(id) || { showModal() {} };
   vm.runInContext(source.slice(source.indexOf('  const confirmDownload ='), source.indexOf('  const releaseRow =')) +
@@ -1254,7 +1286,7 @@ function chooser(admin) {
   choiceBox.setAttribute = (key, value) => { choiceBox.props[key] = value; };
   const h = c.h;
   Object.assign(c, { title: t.sheet.title, chooserSeq: 0, chooserHeading: {}, chooserSub: {}, choiceBox,
-    content: { contains: box => box === choiceBox }, renderStatus() {}, renderEpisodes() {}, rowSkeleton() {},
+    content: { contains: box => box === choiceBox }, renderStatus() {}, renderEpisodes() {}, lateEpisodes() {}, rowSkeleton() {},
     manualSearch() {}, markStarted() {}, h: (...args) => ({ ...h(...args), addEventListener() {} }) });
   c.state.admin = admin;
   const part = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
@@ -1308,7 +1340,7 @@ test('Check again on the episode row clears the old answer and requests a fresh 
   const h = c.h;
   Object.assign(c, {
     sheet: t.sheet, title: t.sheet.title, asked: new Map(), list: {}, content: { contains: () => true }, rowOffer: () => 'none',
-    renderEpisodes: () => calls.push('rows'), renderPrimary: () => calls.push('main'),
+    renderEpisodes: () => calls.push('rows'), lateEpisodes: () => calls.push('rows'), renderPrimary: () => calls.push('main'),
     h: (...args) => Object.assign(h(...args), {
       addEventListener(name, fn) { this[name] = fn; }, getAttribute(k) { return this.props[k]; },
       setAttribute(k, v) { this.props[k] = v; }, removeAttribute(k) { delete this.props[k]; },

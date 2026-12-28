@@ -19,8 +19,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import db as db_module
-from app import saves
-from tests.helpers import wait_until
+from app import saves, security
+from tests.helpers import PATIENT, wait_until
 from tests.test_d22_security import THEIRS, theirs  # noqa: F401 - a member's pack, episode 2 still coming
 
 SLOW = 3.0  # seconds each of qBittorrent's file-list answers takes (production: 2.2-3.9 s, a host stall)
@@ -239,8 +239,12 @@ def test_a_last_seen_commit_the_disk_holds_doesnt_hold_the_request(authed: TestC
     assert _seen(state) > time.time() - 600  # the stamp landed once the disk let it
 
 
-def test_a_quick_last_seen_write_is_written_before_the_answer(authed: TestClient) -> None:
-    """With no stall the stamp is written before the request answers, as before."""
+def test_a_quick_last_seen_write_is_written_before_the_answer(authed: TestClient,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no stall the stamp is written before the request answers, as before. The request waits for the write
+    itself: under CI load a write can take longer than SEEN_ANSWER_WAIT, and the bound is the held-commit test's
+    (Bugfinder #178)."""
+    monkeypatch.setattr(security, "SEEN_ANSWER_WAIT", PATIENT)
     state = authed.app.state.cs
     _stale(state)
     assert authed.get("/api/system/release").status_code == 200

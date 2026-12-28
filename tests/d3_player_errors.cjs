@@ -538,7 +538,7 @@ test('R5. Safari: a decode error from a dead session is a reconnect; a stopped o
   assert.equal(restarted.start(restarted.requests[1]), 50);
   const offline = await run(() => { throw new TypeError('Load failed'); }); // no answer at all
   assert.doesNotMatch(offline.requests[1].path, /force=true/);
-  const stopped = await run(() => ({ ok: false, status: 404, headers: { 'x-clearstream-stopped': 'account' } }));
+  const stopped = await run(() => ({ ok: false, status: 404, headers: { 'x-clearstream-stopped': 'share' } }));
   assert.equal(stopped.requests.length, 2);
   assert.doesNotMatch(stopped.requests[1].path, /force=true/);
   assert.doesNotMatch(stopped.note(), /damaged/);
@@ -607,8 +607,8 @@ test('R7. the wait’s live region is in the page, empty, before its first words
   assert.equal(tell.region.textContent, '', 'empty until there is news');
   tell('HD · 1.2 MB/s · 12% of the opening');
   assert.equal(tell.region.textContent, 'HD · 1.2 MB/s · 12% of the opening');
-  // pressPlay puts the region into the wait's body with the detail line, not later (when the words are already there).
-  assert.match(between('const tell = prepAnnouncer(', 'preloadPlayerEngine();'), /caption, meter, fold, tell\.region, other\]/);
+  // pressPlay puts the region into the wait's body with the detail line (and the trouble words, shown only when the wait goes wrong), not later (when the words are already there).
+  assert.match(between('const tell = prepAnnouncer(', 'preloadPlayerEngine();'), /caption, trouble, slow, meter, fold, tell\.region, space, other\]/);
   const key = (s) => vm.runInContext(`prepNewsKey(${JSON.stringify(s)})`, ctx);
   // Day 27 (F4, review n3): the line no longer says "copy 1 is slow, 150 KB/s" / "was slow; 800 KB/s now" (its replace
   // went with those words). Two copies racing read "2 copies at once", whatever their speeds.

@@ -95,7 +95,7 @@ SKIP_LIMIT_PATHS = {"/healthz", "/readyz"}
 # Day 32: "/api/auth/switch" is NOT here: a switch holds a remembered session already (a household taps it many times
 # a minute, and one address's ten sign-ins a minute must not refuse a child's tap); the only password it takes, the
 # administrator's, goes through check_password's own wrong-password guard.
-LOGIN_PATHS = {"/api/auth/login", "/api/auth/setup", "/api/auth/device/start", "/api/auth/reauth"}
+LOGIN_PATHS = {"/api/auth/login", "/api/auth/demo", "/api/auth/setup", "/api/auth/device/start", "/api/auth/reauth"}
 # One address (a household behind one router) may use this many sessions' worth of the per-session budget.
 ADDRESS_SESSIONS = 5
 # Request bodies: every JSON body is small. The two exceptions are a .torrent upload (multipart, with room for
@@ -658,7 +658,7 @@ SITE_REFUSED = "This request came from another site"
 # 4 in a minute across every address, and at most 8 refused (401/403) requests from one address in a minute: 60 is 7x
 # the busiest. A refused request is refused either way; the 429 tells a client to wait and writes no access line.
 GUARD_REFUSALS_PER_MINUTE = 60
-SIGN_IN_PATHS = {"/api/auth/login", "/api/auth/setup", "/api/auth/device/poll",
+SIGN_IN_PATHS = {"/api/auth/login", "/api/auth/demo", "/api/auth/setup", "/api/auth/device/poll",
                  "/api/auth/switch"}  # the answers that set a new session (day 32: or another remembered one)
 _PATH_DEPTH = 12  # path segments a deletion covers (the API's deepest path has 6)
 _DOMAIN_LABELS = 8
@@ -1330,7 +1330,9 @@ class AppGZipMiddleware(GZipMiddleware):
         path = scope.get("path", "")
         # /sw.js (day 17) is encoded by its own ShellWorker like the shell; gzipping it again sent Vary twice (day 18).
         precompressed = path in ("/", "/sw.js") or path.startswith("/static/") or path.endswith(ALREADY_COMPRESSED)
-        if precompressed or path == "/api/entertainment/art" or (path.startswith("/api/media/") and (
+        # #163: the streamed search sends one line per source as it answers; gzip would hold them until the end.
+        unbuffered = path in ("/api/entertainment/art", "/api/search/stream")
+        if precompressed or unbuffered or (path.startswith("/api/media/") and (
             path.endswith(("/stream", "/transcode", "/poster", ".jpg", ".bif")) or path.startswith("/api/media/hls/")
         )):
             await self.app(scope, receive, send)

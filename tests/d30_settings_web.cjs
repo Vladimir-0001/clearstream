@@ -37,6 +37,8 @@ class El {
   click() { if (this.tag === 'input') { for (const r of this.root().querySelectorAll(`input[name="${this.attrs.name}"]`)) r.checked = false; this.checked = true; this.fire('change'); } else this.fire('click'); }
   root() { let el = this; while (el.parent) el = el.parent; return el; }
   get isConnected() { return this.root() === document.body; }
+  replaceWith() {} // a card that couldn't load takes itself away
+  remove() {}
   get children() { return this.nodes.filter((n) => typeof n !== 'string'); }
   get all() { return this.children.flatMap((n) => [n, ...n.all]); }
   scrollIntoView() { scrolled.push(this); }
@@ -166,11 +168,33 @@ test('Library health: the rows behind one disclosure, the same element across re
   assert.match(settings, /healthBox\.replaceChildren\(summaryLine, healthDone, n \? healthMore : "",/);
 });
 
+// tests/test_moved_files.py has the server's side: index.forget_places.
+test('"Forget them" says how many of the files have someone\'s place before it asks', async () => {
+  const { health } = await import(settingsFile);
+  const asked = [], sent = [];
+  globalThis.confirm = (words) => { asked.push(words); return false; };
+  const press = (forget, forget_places) => {
+    const cards = health({ h, panel, toast() {}, api: (...a) => { sent.push(a); return Promise.resolve({}); } }, { index: { forget, forget_places, forget_token: 't' } });
+    const button = cards.flatMap((c) => [c, ...c.all]).find((el) => el.tag === 'button');
+    button?.fire('click');
+    return button ? asked.at(-1) : null;
+  };
+  assert.equal(press(0, 0), null, 'nothing to forget: no button');
+  assert.equal(press(4, 0), 'Forget 4 missing files? Nobody has a place in them. This can\'t be undone.');
+  assert.equal(press(4, 1), 'Forget 4 missing files? 1 of them has someone\'s place, and that goes too. This can\'t be undone.');
+  assert.equal(press(4, 3), 'Forget 4 missing files? 3 of them have someone\'s place, and those places go too. This can\'t be undone.');
+  assert.equal(press(4, 4), 'Forget 4 missing files? All of them have someone\'s place, and those places go too. This can\'t be undone.');
+  assert.equal(press(1, 1), 'Forget 1 missing file? Someone has a place in it, and that goes too. This can\'t be undone.');
+  assert.equal(press(1, 0), 'Forget 1 missing file? Nobody has a place in it. This can\'t be undone.');
+  assert.deepEqual(sent, [], 'a "no" sends nothing');
+  delete globalThis.confirm;
+});
+
 test('the player\'s words follow the account\'s look on <html data-sub>', () => {
   assert.match(part('function setIdentity(', '\n}\n'), /state\.subtitleLook = document\.documentElement\.dataset\.sub = s\.subtitle_look \|\| "";/);
   assert.match(css, /font-size:calc\(var\(--sub-k, 1\) \* clamp\(15px, min\(4\.6vh, 3\.2vw \+ 0\.5rem\), 54px\)\);/);
   for (const rule of [/\[data-sub\^=s\] \{ --sub-k:0\.8; \}/, /\[data-sub\^=l\] \{ --sub-k:1\.3; \}/,
-    /\[data-sub\$=none\] \.player-subs \{ text-shadow:/, /\[data-sub\$=box\] \.player-subs > span \{[^}]*background:rgb\(0 0 0 \/ 0\.75\)/]) {
+    /\[data-sub\$=none\] \.player-subs \{ text-shadow:/, /\[data-sub\$=box\] \.player-subs \{[^}]*background:rgb\(0 0 0 \/ 0\.78\)/]) {
     assert.match(css, rule);
   }
 });

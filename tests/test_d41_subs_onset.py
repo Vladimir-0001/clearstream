@@ -245,8 +245,9 @@ def test_a_fit_ends_unchanged_the_moment_someone_plays(tmp_path: Path, monkeypat
     record = json.dumps({"status": "unverified", "exact": False, "ref": "9"})
     subsync.record_path(srt).write_text(record)
     _hear(monkeypatch, HEARD)
-    with pytest.raises(subsync.Deferred):
-        subsync.align(tmp_path / "film.mkv", srt, {"fps": FPS, "audio": [{"language": "eng"}]}, lambda: True)
+    for stopped, hold in ((lambda: True, None), (None, lambda: True)):  # the sweep's stop; a fit while people watch
+        with pytest.raises(subsync.Deferred):
+            subsync.align(tmp_path / "film.mkv", srt, {"fps": FPS, "audio": [{"language": "eng"}]}, stopped, hold=hold)
     assert srt.read_bytes() == body and subsync.record_path(srt).read_text() == record
     assert sorted(f.name for f in tmp_path.iterdir()) == ["en.srt", "en.sync.json"]
 

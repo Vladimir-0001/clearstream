@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Collection
 from typing import Any
 
+from app import titlepick
 from app.entertainment import Title
 from app.providers import ProviderError
 from app.releases import normalize
@@ -20,6 +22,16 @@ CACHE_SECONDS = 600.0
 YEAR_SLACK = 8  # a re-release or festival year in the catalog (Skälvan is listed as 1929)
 
 _cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
+_cache_titles = 0  # the corrected titles (``titlepick.generation``) _cache was made with
+
+
+def _kept() -> dict[tuple[int, str], tuple[float, dict[str, Any]]]:
+    """``_cache``, emptied when somebody corrected a title: a person's ratings level is decided on it."""
+    global _cache_titles
+    if _cache_titles != (now := titlepick.generation()):
+        _cache.clear()
+        _cache_titles = now
+    return _cache
 
 
 def _year(text: str) -> int | None:
@@ -29,9 +41,14 @@ def _year(text: str) -> int | None:
 
 async def _by_name(state: Any, kind: str, name: str, year: str, cached: list[Title]) -> Title | None:
     """Exact-name match tolerant of a few years' difference; the library's resolver needs the year
-    to agree exactly, which misses re-release years."""
+    to agree exactly, which misses re-release years. A film without a year is the catalog's to settle, as there."""
+    from app.routers.library import nameless
+
+    if nameless(kind, name, year) or titlepick.tag(name) is not None:
+        return None
     wanted = normalize(name)
-    candidates: dict[str, Any] = {t.id: t for t in cached if t.kind == kind and normalize(t.title) == wanted}
+    known = cached if year or kind != "movie" else []
+    candidates: dict[str, Any] = {t.id: t for t in known if t.kind == kind and normalize(t.title) == wanted}
     if not candidates:
         try:
             page = await asyncio.wait_for(state.entertainment.browse(kind, name, "", 0), 8)
@@ -56,8 +73,8 @@ async def _by_name(state: Any, kind: str, name: str, year: str, cached: list[Tit
 
 
 def _fallback(kind: str, name: str, year: str) -> dict[str, Any]:
-    return {"title": name, "subtitle": year, "kind": kind, "title_id": None, "backdrop": None, "poster": None,
-            "season": None, "episode": None}
+    return {"title": titlepick.shown(name), "subtitle": year, "kind": kind, "title_id": None, "backdrop": None,
+            "poster": None, "season": None, "episode": None}
 
 
 def episode_short(season: int, first: int, last: int | None = None) -> str:
@@ -88,21 +105,34 @@ def episode_name(subtitle: str) -> str:
 def described_at(row: Any) -> float | None:
     """When ``describe``'s kept answer for this row was made (time.monotonic), or None: none kept. Day 36 round 4: a
     copy of it kept elsewhere ages from then, not from when it was copied."""
-    hit = _cache.get((int(row["id"]), str(row["rel_path"])))
+    hit = _kept().get((int(row["id"]), str(row["rel_path"])))
     return hit[0] if hit else None
 
 
 async def describe(state: Any, row: Any, cached: list[Title] | None = None) -> dict[str, Any]:
     """Display title, subtitle (year, or "S1 E2 · Episode title"; day 15, ``episode_short``) and catalog artwork for a
     media row."""
-    from app.routers.library import cached_titles, file_identity, resolve_title
-    from app.watch import _local_match, library_episodes, target_for
-
     row = dict(row)
     key = (int(row["id"]), str(row["rel_path"]))
-    hit = _cache.get(key)
-    if hit and hit[0] > time.monotonic() - CACHE_SECONDS:
-        return hit[1]
+    while True:
+        hit = _kept().get(key)
+        if hit and hit[0] > time.monotonic() - CACHE_SECONDS:
+            return hit[1]
+        corrected = titlepick.generation()
+        result = await _describe(state, row, cached)
+        if titlepick.generation() == corrected:
+            break  # else a title was corrected while the catalog was asked: this may be the old one
+    _kept()[key] = (time.monotonic(), result)
+    if len(_cache) > 2000:
+        for stale in sorted(_cache, key=lambda k: _cache[k][0])[:500]:
+            _cache.pop(stale, None)
+    return result
+
+
+async def _describe(state: Any, row: dict[str, Any], cached: list[Title] | None) -> dict[str, Any]:
+    from app.routers.library import cached_titles, file_identity, resolve_title
+    from app.watch import library_episodes, row_match, target_for
+
     kind, name, year = file_identity(row)
     result = _fallback(kind, name, year)
     if kind == "series":
@@ -125,7 +155,7 @@ async def describe(state: Any, row: Any, cached: list[Title] | None = None) -> d
             subtitle = year or title.year[:4]
             season = episode = None
             if title.kind == "series":
-                match = _local_match(row["rel_path"], target_for(title))
+                match = row_match(row, target_for(title))
                 subtitle = ""
                 if match and match.seasons and match.episodes:
                     season, first = match.seasons[0], match.episodes[0]
@@ -135,10 +165,6 @@ async def describe(state: Any, row: Any, cached: list[Title] | None = None) -> d
                     episode = match.episodes[-1]  # the player offers the episode after the file's last one
             result = {"title": title.title, "subtitle": subtitle, "kind": title.kind, "title_id": title.id,
                       "backdrop": title.backdrop, "poster": title.poster, "season": season, "episode": episode}
-    _cache[key] = (time.monotonic(), result)
-    if len(_cache) > 2000:
-        for stale in sorted(_cache, key=lambda k: _cache[k][0])[:500]:
-            _cache.pop(stale, None)
     return result
 
 
@@ -183,7 +209,7 @@ async def episodes_after(state: Any, row: Any, named: dict[str, Any],
     watching order. Every file of the library, finished or not: the caller drops the ones still downloading.
     ``groups``: ``series_groups``, when the caller looks up several shows at once (else grouped here, in a thread)."""
     from app.routers.library import cached_titles, file_identity, resolve_title, show_parts
-    from app.watch import _local_match, catalog_episodes, library_episodes, target_for
+    from app.watch import catalog_episodes, library_episodes, row_match, target_for
 
     row = dict(row)
     season, last = named.get("season"), named.get("episode")
@@ -210,7 +236,7 @@ async def episodes_after(state: Any, row: Any, named: dict[str, Any],
             match = await resolve_title(state, "series", groups[key][0], key[1], cached)
             return match is not None and match.id == title_id
 
-        keys = [key for key in groups if key[0] in names]
+        keys = [key for key in groups if key[0] in names or titlepick.tag(groups[key][0]) == title_id]
         try:
             kept = await asyncio.wait_for(asyncio.gather(*(same_show(k) for k in keys)), NEXT_LOOKUP_SECONDS)
         except asyncio.TimeoutError:
@@ -218,7 +244,7 @@ async def episodes_after(state: Any, row: Any, named: dict[str, Any],
         target = target_for(title)
         for key, same in zip(keys, kept, strict=True):
             for other in groups[key][1] if same else []:
-                match = _local_match(other["rel_path"], target)
+                match = row_match(other, target)
                 if match and match.seasons and match.episodes:
                     numbers = catalog_episodes(title, match.seasons[0], match.episodes, other["rel_path"])
                     found.append((other, match.seasons[0], sorted(numbers)))
@@ -327,10 +353,37 @@ def download_match(name: str, catalog: dict[str, list[Title]] | None = None) -> 
     return candidates[0] if len({t.id for t in candidates}) == 1 else None
 
 
+def download_titles(name: str, media_ids: Collection[int], catalog: dict[str, list[Title]],
+                    path: str = "") -> list[Title | None]:
+    """The titles a download holds: those somebody corrected its library files to, and what its name says
+    (``download_match``) for the files nobody corrected. None = no title known. Before it has library files: the
+    correction they will take (``path``: where it's saved in the downloads folder)."""
+    found: dict[str, Title | None] = {}
+    for pick in {titlepick.picked(media_id) for media_id in media_ids} or {titlepick.coming(name, path)}:
+        if pick is None:
+            title = download_match(name, catalog)
+        elif not pick.title_id:
+            title = None
+        else:
+            known = [t for t in catalog.get(normalize(pick.title), []) if t.id == pick.title_id]
+            title = known[0] if known else Title(id=pick.title_id, kind=pick.kind, title=pick.title, year=pick.year)
+        found[title.id if title else ""] = title
+    return list(found.values())
+
+
+def named_title(name: str, catalog: dict[str, list[Title]]) -> Title | None:
+    """The title of a download known by its name only (a removed one, an old add), corrected like its files were."""
+    return download_titles(name, (), catalog)[0]
+
+
 def download_title(name: str, catalog: dict[str, list[Title]] | None = None) -> str:
     """display_title, with the catalog's own title when the cache knows exactly one title by that name (and year):
     a member's "the -matrix 1999 1080p" download reads "The Matrix (1999)", as its title sheet does (day 1)."""
-    title = download_match(name, catalog)
+    return titled(name, named_title(name, catalog or {}))
+
+
+def titled(name: str, title: Title | None) -> str:
+    """A download's name on screen, once its title is known."""
     if title is None:
         return display_title(name)
     label = _name_parts(name)[2]
@@ -340,14 +393,13 @@ def download_title(name: str, catalog: dict[str, list[Title]] | None = None) -> 
     return f"{title.title} ({shown})" if shown else title.title
 
 
-def download_poster(name: str, catalog: dict[str, list[Title]] | None = None) -> str | None:
+def download_poster(name: str, title: Title | None) -> str | None:
     """Cached catalog poster URL for a download row, when uniquely matched, non-adult, and allowlisted."""
     from app import family
     from app.entertainment import artwork
 
     if not name or family.adult(name):
         return None
-    title = download_match(name, catalog)
     if not title or title.adult:
         return None
     return artwork(title.poster)

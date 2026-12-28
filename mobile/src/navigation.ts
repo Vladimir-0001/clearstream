@@ -10,7 +10,7 @@ export function unreachable(
 ): { title: string; text: string; action: string; switchTo: Server | null } {
   return {
     title: `Can’t reach ${server.name}`,
-    text: "Check that Tailscale is connected (if you use it) and the server is on, then try again.",
+    text: "Check that Tailscale is connected (if you use it) and the server is on. This opens by itself once it’s back.",
     action: "Try again",
     switchTo: other,
   };

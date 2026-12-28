@@ -46,7 +46,7 @@ def test_sign_in_limits_follow_the_visitor_not_the_proxy(make_client, settings: 
 
 def test_forwarded_headers_from_anyone_else_are_ignored(make_client, settings: Settings) -> None:
     app = behind_proxy(make_client, settings, rate_limit_login_per_minute=2)
-    lan = TestClient(app, client=("192.168.1.19", 40000))
+    lan = TestClient(app, client=("192.168.1.20", 40000))
     bad = {"username": "admin", "password": "wrong-password"}
     codes = [lan.post("/api/auth/login", json=bad, headers={"X-Forwarded-For": f"203.0.113.{i}"}).status_code
              for i in range(3)]
@@ -67,7 +67,7 @@ def test_https_through_the_proxy_gives_https_links_hsts_and_secure_cookies(make_
     with proxy.app.app.state.cs.db.connect() as conn:  # type: ignore[attr-defined]
         assert conn.execute("SELECT client_ip FROM device_codes").fetchone()[0] == "198.51.100.7"
     # The same proxy claiming https from an untrusted peer changes nothing.
-    other = TestClient(app, base_url="http://192.168.1.13:8000", client=("192.168.1.19", 40000))
+    other = TestClient(app, base_url="http://192.168.1.13:8000", client=("192.168.1.20", 40000))
     d = other.post("/api/auth/device/start", json={"client": "TV"}, headers=https).json()
     # Day 20, PT-66: still plain http (a believed claim would give https://192.168.1.13:8000), so the TV shows the app's
     # HTTPS address rather than its own.

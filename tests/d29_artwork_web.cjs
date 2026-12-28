@@ -70,6 +70,7 @@ test('a poster card and an episode picture come through the NAS; h() leaves a sr
 test('the rendered continuity card falls back from NAS backdrop to file poster, frame and film icon', () => {
   const ctx = page();
   ctx.resumeLeft = () => '15 min left';
+  ctx.goBackButton = () => null; // #110: no fell_asleep here
   vm.runInContext(part('function continuitySurface(', 'async function loadContinue('), ctx);
   const backdrop = 'https://image.tmdb.org/t/p/w1280/resume.jpg';
   const card = ctx.continuitySurface({
@@ -141,7 +142,7 @@ test('an episode without a file of ours shows TMDB\'s picture of it, through the
 test('only the administrator loads Connectors; a member\'s page never asks for it', () => {
   // Day 37 lean: Settings' page is system.js's (app.js imports it only when Settings opens).
   const settings = fs.readFileSync('app/static/system.js', 'utf8');
-  assert.match(settings, /if \(state\.admin\) import\("\/static\/connectors\.js"\)/);
+  assert.match(settings, /if \(state\.admin && !state\.playerOnly\) import\("\/static\/connectors\.js"\)/);
   assert.equal((settings.match(/connectors\.js/g) || []).length, 2, 'one import, one comment');
   assert.doesNotMatch(source, /connectors\.js/, 'nothing in app.js loads it');
 });

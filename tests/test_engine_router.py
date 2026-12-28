@@ -303,6 +303,8 @@ def test_an_engine_that_stops_answering_keeps_its_downloads_listed_without_speed
         listed = {t["hash"]: t for t in await router.torrents()}
         assert set(listed) == {QB_HASH, digest}  # never "removed": a Play waiting on it doesn't start another copy
         assert listed[digest]["dlspeed"] == 0 and listed[digest]["progress"] == 0.3
+        # #150 B: the stand-in says so, for playback-info's "The download is restarting"; qBittorrent's own row doesn't
+        assert listed[digest]["engine_away"] is True and "engine_away" not in listed[QB_HASH]
         await router.aclose()
 
     asyncio.run(run())

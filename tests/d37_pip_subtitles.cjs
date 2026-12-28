@@ -160,6 +160,40 @@ for (const api of ['fullscreen', 'flagonly']) {
   });
 }
 
+// Build 14 (docs/IOS-PLAYBACK.md "Build 14"): on the test iPhone a track already showing in Apple's full screen drew
+// nothing once the film went on into the PiP window; a fresh track did. Full screen → PiP → full screen → inline, 5
+// times: the PiP window's words are on a track that was never showing in full screen, the other track is empty and
+// off, nothing shows inline, and the element never holds more than 2 tracks. Fails before: one track for both places.
+test('full screen → PiP → back, 5 times: PiP gets its own track, the other is empty and off, 2 tracks at most', { skip }, async () => {
+  const b = await phone('fullscreen');
+  const fs = (m, f) => b.evaluate(`window.__fs(document.querySelector('#player-dialog video'), ${JSON.stringify(m)}, ${f}, 'webkitpresentationmodechanged')`);
+  const words = ['0-1 Line A', '0-2 Line B &amp; co'];
+  try {
+    for (let round = 1; round <= 5; round++) {
+      await fs('fullscreen', true);
+      const full = await b.evaluate(tracks);
+      assert.deepEqual((await b.evaluate(showing)).sort(), words, `round ${round}: full screen shows the words`);
+      const fullAt = full.findIndex((t) => t.mode === 'showing');
+      await fs('picture-in-picture', false);
+      const pip = await b.evaluate(tracks);
+      assert.deepEqual((await b.evaluate(showing)).sort(), words, `round ${round}: the PiP window shows the words`);
+      const pipAt = pip.findIndex((t) => t.mode === 'showing');
+      assert.notEqual(pipAt, fullAt, `round ${round}: not the track that was showing in full screen`);
+      assert.ok(pip.every((t, i) => i === pipAt || (t.mode === 'disabled' && !t.cues.length)), `round ${round}: the other track is empty and off`);
+      await fs('fullscreen', true);
+      assert.deepEqual((await b.evaluate(showing)).sort(), words, `round ${round}: back in full screen, the words once`);
+      await fs('inline', false);
+      assert.deepEqual(await b.evaluate(showing), [], `round ${round}: inline, the page draws the words, the element none`);
+      assert.ok((await b.evaluate(tracks)).every((t) => t.mode !== 'showing' && !t.cues.length));
+      assert.ok((await b.evaluate(tracks)).length <= 2, `round ${round}: no pile of tracks`);
+    }
+    assert.equal(await b.evaluate(() => document.querySelector('#player-dialog .player-subs').textContent), 'Line ALine B & co');
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
 // r2 review, test gap: a session that starts at 0:40 (a remux; the load's p.offset 40) and a playing clock. A real
 // fMP4 HLS film (ffmpeg, as tests/d33_reload_browser.cjs) played by hls.js: the words on the element's track sit at
 // movie time − 40 − the nudge, and as the film plays the track's live cue and the page's words are the same line.

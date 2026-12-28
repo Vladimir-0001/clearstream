@@ -8,7 +8,7 @@ const source = fs.readFileSync('app/static/app.js', 'utf8');
 function setup(api) {
   const calls = [], timers = new Map();
   let next = 0;
-  const context = vm.createContext({ URLSearchParams, document: { hidden: false }, navigator: {},
+  const context = vm.createContext({ URLSearchParams, state: {}, document: { hidden: false }, navigator: {},
     setTimeout: fn => { timers.set(++next, fn); return next; }, clearTimeout: id => timers.delete(id),
     api: path => { calls.push(path); return api(path); } });
   vm.runInContext(source.slice(source.indexOf('const responses ='), source.indexOf('\nasync function api(')), context);

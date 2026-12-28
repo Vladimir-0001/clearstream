@@ -133,7 +133,8 @@ export type Check =
 export const PROBLEM_WORDS = {
   invalid:
     "That doesn’t look like an address. Try one like https://clearstream.example.com.",
-  unreachable: "Can’t reach that address. Check your connection and try again.",
+  unreachable:
+    "Nothing answered at that address. Check the spelling first, then that the server is on and your phone is online.",
   busy: "Can’t connect right now. Try again in a moment.",
   "not-clearstream": "That’s not a Static server.",
 } as const;

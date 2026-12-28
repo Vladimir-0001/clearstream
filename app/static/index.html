@@ -52,6 +52,7 @@
       <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2z" /></symbol>
       <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M7 3v18M17 3v18M3 12h18M3 7.5h4M3 16.5h4M17 7.5h4M17 16.5h4" /></symbol>
       <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2" /><path d="m17 2-5 5-5-5" /></symbol>
+      <symbol id="i-episodes" viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="12" rx="2" /><path d="M6 5.5h12M9 2h6" /></symbol>
       <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></symbol>
       <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></symbol>
       <symbol id="i-library" viewBox="0 0 24 24"><path d="M22 12H2" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /><path d="M6 16h.01M10 16h.01" /></symbol>
@@ -161,10 +162,10 @@
           <button class="icon-btn health-badge" id="health-badge" type="button" popovertarget="account-menu" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-alert" /></svg>
           </button>
-          <a class="icon-btn" href="#/downloads" data-nav="downloads" aria-label="Downloads">
+          <!--get--><a class="icon-btn" href="#/downloads" data-nav="downloads" aria-label="Downloads">
             <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>
             <span class="badge" id="active-count" hidden></span>
-          </a>
+          </a><!--/get-->
           <button class="avatar-btn" type="button" popovertarget="account-menu" aria-label="Account and settings"></button>
           <div class="menu" id="account-menu" popover>
             <div class="menu-identity">
@@ -178,8 +179,8 @@
               <div><strong>Static</strong><small id="server-label">Connecting…</small></div>
             </div>
             <div id="menu-switch"></div>
-            <a href="#/downloads" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>Downloads</a>
-            <a href="#/connections" class="menu-item" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-plug" /></svg>Sources</a>
+            <!--get--><a href="#/downloads" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>Downloads</a><!--/get-->
+            <!--get--><a href="#/connections" class="menu-item" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-plug" /></svg>Sources</a><!--/get-->
             <a href="#/accounts" class="menu-item" id="menu-accounts" data-admin hidden><svg class="icon" aria-hidden="true"><use href="#i-users" /></svg>Accounts</a>
             <button id="menu-screens" type="button" class="menu-item" hidden><svg class="icon" aria-hidden="true"><use href="#i-cast" /></svg>Cast &amp; remote</button>
             <a href="#/system" class="menu-item"><svg class="icon" aria-hidden="true"><use href="#i-settings" /></svg>Settings</a>
@@ -197,7 +198,10 @@
           <svg class="auth-wordmark" role="img" aria-label="Static"><use href="#i-wordmark" /></svg>
           <h1 id="login-heading">Sign in</h1>
           <div id="login-accounts" hidden></div>
-          <div class="field">
+<!--demo-->          <p class="muted" id="login-demo-note" role="status">Ten free films to try Static with. No account needed. Your list is yours alone, and it’s gone about two hours after you leave.</p>
+          <button id="login-demo" class="btn btn-primary btn-block" type="button">Look around</button>
+          <p class="muted">Or sign in with a username:</p>
+<!--/demo-->          <div class="field">
             <label for="login-user">Username</label>
             <input id="login-user" autocomplete="username" autocapitalize="none" spellcheck="false" required aria-describedby="login-error" />
           </div>
@@ -225,7 +229,7 @@
             <input id="setup-token" required autocomplete="off" aria-describedby="setup-error" />
           </div>
           <div class="field">
-            <label for="setup-user">User name <span class="hint">you sign in with this</span></label>
+            <label for="setup-user">Your user name</label>
             <input id="setup-user" value="admin" readonly tabindex="-1" autocomplete="username" />
           </div>
           <div class="field">
@@ -374,7 +378,7 @@
             <span class="visually-hidden">Collection status</span>
             <select id="library-completion">
               <option value="all">Everything</option>
-              <option value="missing">Missing episodes</option>
+              <!--get--><option value="missing">Missing episodes</option><!--/get-->
               <option value="complete">Ready / up to date</option>
               <option value="watching">In progress</option>
             </select>
@@ -404,7 +408,7 @@
         </nav>
       </section>
 
-      <section class="view page" id="view-downloads" hidden aria-labelledby="downloads-heading">
+      <!--get--><section class="view page" id="view-downloads" hidden aria-labelledby="downloads-heading">
         <header class="page-header">
           <div>
             <h1 id="downloads-heading">Downloads</h1>
@@ -447,9 +451,9 @@
           </form>
         </details>
         <ul id="torrent-list" class="torrent-list"></ul>
-      </section>
+      </section><!--/get-->
 
-      <section class="view page" id="view-connections" hidden aria-labelledby="connections-heading">
+      <!--get--><section class="view page" id="view-connections" hidden aria-labelledby="connections-heading">
         <header class="page-header">
           <div>
             <h1 id="connections-heading">Sources</h1>
@@ -536,7 +540,7 @@
             <button class="btn btn-secondary" id="source-next" type="button">Next</button>
           </nav>
         </section>
-      </section>
+      </section><!--/get-->
 
       <section class="view page" id="view-accounts" hidden aria-labelledby="accounts-heading">
         <header class="page-header">
@@ -613,7 +617,7 @@
       </div>
       <div id="title-content"></div>
     </dialog>
-    <dialog id="release-dialog" class="modal" aria-labelledby="release-heading">
+    <!--get--><dialog id="release-dialog" class="modal" aria-labelledby="release-heading">
       <form id="release-form" class="modal-body">
         <button class="icon-btn dialog-close" type="button" data-close aria-label="Close">
           <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
@@ -635,7 +639,7 @@
           </button>
         </div>
       </form>
-    </dialog>
+    </dialog><!--/get-->
     <dialog id="player-dialog" class="player" aria-labelledby="player-title">
       <!-- Fullscreen target: browsers refuse fullscreen on <dialog> itself. -->
       <div class="player-frame">
@@ -646,6 +650,7 @@
         <div class="player-heading">
           <h2 id="player-title"></h2>
           <p id="player-sub" class="player-sub"></p>
+          <button id="player-quality" class="quality-word" type="button" hidden></button>
         </div>
         <button class="player-lock" type="button" aria-label="Lock screen">
           <svg class="icon" aria-hidden="true"><use href="#i-lock" /></svg>
@@ -660,11 +665,11 @@
     </dialog>
     <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-title">
       <form method="dialog" class="modal-body">
-        <h2 id="confirm-title">Remove download?</h2>
+        <h2 id="confirm-title"><!--get-->Remove download?<!--/get--></h2>
         <p id="confirm-text" class="muted"></p>
         <label class="check">
           <input type="checkbox" id="confirm-files" />
-          <span>Also delete downloaded files</span>
+          <span><!--get-->Also delete downloaded files<!--/get--></span>
         </label>
         <div class="modal-actions">
           <button class="btn btn-secondary" value="cancel">Cancel</button>

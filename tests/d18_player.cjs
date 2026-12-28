@@ -55,6 +55,14 @@ function quickNas() {
     return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(size) };
   } };
 }
+// "At once" means served from memory: the answer comes before the event loop's next check phase, so it waited on no
+// fetch and no timer, however busy the machine. A read that goes to the NAS waits on its answer and can't.
+const settlesThisTurn = async (promise) => {
+  let settled = false;
+  promise.then(() => { settled = true; }, () => { settled = true; });
+  await new Promise((r) => setImmediate(r));
+  return settled;
+};
 const until = async (check, ms = 5000) => { const end = Date.now() + ms; while (!check() && Date.now() < end) await sleep(5); };
 
 test('M1. paused out of sight (lean): memory keeps the next 30 s and drops the rest (before: ~130 MB here, up to 320 MB), fetches nothing past it, and a resume is served from memory at once', async () => {
@@ -77,10 +85,10 @@ test('M1. paused out of sight (lean): memory keeps the next 30 s and drops the r
   assert.equal(nas.asked.length, asked, `nothing fetched past the window: ${nas.asked.slice(asked).join(' ')}`);
   // Back: the paused frame's fragment and the next ones come from memory, no fetch (an instant resume).
   for (const i of [100, 101, 102, 103, 104, 105]) {
-    const t0 = Date.now();
-    const media = await feed.get(i, 'media');
-    assert.equal(media.byteLength, 4 * MB);
-    assert.ok(Date.now() - t0 < 100, `fragment ${i} at once`);
+    const read = feed.get(i, 'media');
+    assert.ok(await settlesThisTurn(read), `fragment ${i} at once (from memory, no fetch or timer wait)`);
+    assert.equal((await read).byteLength, 4 * MB);
+    assert.equal(nas.asked.length, asked, `fragment ${i} asked the NAS for nothing`);
   }
   assert.equal(nas.asked.length, asked, 'the resume asked the NAS for nothing');
   feed.lean(null); // play

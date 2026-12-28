@@ -19,11 +19,17 @@ def test_hint_cannot_reset_a_fallback_deadline_before_the_tick_sends_it() -> Non
     handle = Mock()
     handle.status.return_value = SimpleNamespace(
         pieces=[p in (1, 32) for p in range(35)], has_metadata=True, flags=0, download_rate=0,
+        is_seeding=False, is_finished=False, total_payload_download=0,
     )
+    handle.get_download_queue.return_value = []  # (#84: the engine reads the queue on every refresh)
     handle.torrent_file.return_value.num_pieces.return_value = 35
+    files = handle.torrent_file.return_value.files.return_value  # (bugfinder #167: the engine reads every name)
+    files.num_files.return_value = 3
+    files.file_path.side_effect = lambda i: f"synthetic/part{i}.mkv"
     handle.get_piece_priorities.return_value = [4] * 35
     entry = Entry(handle, "", 0, play=True, windows={1: plan.Focus(file=1)}, priority_intent=[0, 4, 0])
     engine = Engine.__new__(Engine)
+    engine._pops, engine._wake, engine._written_lock = 0, threading.Event(), threading.Lock()  # (#84)
     engine._span = Mock(return_value=span)
     engine._wanted_pieces = Mock(return_value=set(range(1, 33)))
     sent: set[int] = set()

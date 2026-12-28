@@ -16,6 +16,18 @@ const vm = require('node:vm');
 const { makeDocument } = require('./downloads_dom.js');
 
 const source = fs.readFileSync(process.env.D23W_APP || 'app/static/app.js', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = (process.env.D23W_APP || 'app/static/app.js').replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync((process.env.D23W_APP || 'app/static/app.js'), 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
+// updateDownloads asks downloads.js beside the list (downloadsView): here, the functions already run in the context.
+const DL_VIEW = 'var downloadsJs = null; var downloadsView = async () => ({ showRemoved: (l, r) => showRemoved(l, r), '
+  + 'renderTorrents: (l, t) => renderTorrents(l, t) });';
 const between = (from, to) => {
   const at = source.indexOf(from);
   assert.ok(at >= 0, `app.js has ${from}`);
@@ -116,8 +128,12 @@ function downloadsPage() {
   vm.runInContext(between('function fmtClock(', 'function sheetFor('), ctx); // "updated 0:09 ago"
   // The code before this change has no stale rule: its Downloads code runs alone.
   const stale = source.includes('const DOWNLOADS_STALE_MS');
-  vm.runInContext(`${between('let downloadsActive = false', '// Rows are keyed by hash')}
-    ${between('// Rows are keyed by hash and updated in place', 'function playDownload(')}
+  vm.runInContext(`${between('let downloadsActive = false', 'const DOWNLOADS_JS')}
+    ${between('async function loadDownloads(', '// Writes only what changed')}
+    ${dlBetween('const STATE_LABEL = {', '// Rows are keyed by hash')}
+    ${DL_VIEW}
+    ${dlBetween('// Rows are keyed by hash and updated in place', 'function playDownload(')
+    + between('// Writes only what changed', '// Day 30: the administrator')}
     this.start = startDownloadsPolling;`, ctx);
   if (!stale) vm.runInContext('var statusAt = 0, STATUS_SOON_MS = 10000;', ctx);
   const row = { hash: 'a'.repeat(40), name: 'Harbor Lights', title: 'Harbor Lights (1994)', progress: 0.91, size: 3e9,
@@ -199,8 +215,9 @@ test('W. U23-7: the title page says the download\'s state in its Downloads row\'
     icon: (name) => dom.h('svg', { class: `icon-${name}` }) });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), ctx);
   vm.runInContext(between('function fmtClock(', 'function sheetFor('), ctx);
-  vm.runInContext(between('const STATE_LABEL = {', 'async function loadDownloads('), ctx);
-  vm.runInContext(between('// Rows are keyed by hash and updated in place', 'function playDownload('), ctx);
+  vm.runInContext(dlBetween('const STATE_LABEL = {', '// Day 21 (PT-71'), ctx);
+  vm.runInContext(dlBetween('// Rows are keyed by hash and updated in place', 'function playDownload(')
+    + between('// Writes only what changed', '// Day 30: the administrator'), ctx);
   vm.runInContext(`${between('function downloadingWords(', '// Get & play can\'t start anything')};
     this.downloadingWords = downloadingWords; this.downloadHint = downloadHint; this.watchableWords = watchableWords;`, ctx);
   // Downloads' chip for the same download (qBittorrent's row), and the title page's (the availability answer's row).

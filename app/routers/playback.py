@@ -15,9 +15,9 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
-from app import display, grab, ratings, saves, transcode
+from app import asleep, channels, display, grab, playeronly, ratings, saves, titleindex, titlepick, transcode
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.qbit import QbitError
 from app.routers.auth import DISK_BUSY, DISK_BUSY_RETRY_SECONDS
@@ -35,6 +35,7 @@ from app.routers.media import (
 )
 from app.security import ACCOUNT_GENERATION, MEMBER_VIEW
 from app.security import _busy as busy_error
+from app.watch import shared_point, tidy_copy_points
 
 router = APIRouter(prefix="/api/playback", tags=["playback"])
 log = logging.getLogger(__name__)
@@ -45,10 +46,21 @@ log = logging.getLogger(__name__)
 SAVE_WAIT_MS = 20_000
 
 
+class Awake(BaseModel):
+    """#110 (app/asleep.py): the seconds from the last press in the player to the point, the episodes that started
+    by themselves since, and whether "Still watching?" is on screen. Nothing else: a time and a place."""
+    ago: int = Field(ge=0, le=asleep.MAX_AGO)
+    chain: int = Field(ge=0, le=asleep.MAX_CHAIN)
+    asked: StrictBool = False
+
+
 class PlaybackPosition(BaseModel):
     position: float = Field(ge=0, le=10_000_000, allow_inf_nan=False)
     duration: float = Field(gt=0, le=10_000_000, allow_inf_nan=False)
     observed_at: float | None = Field(default=None, gt=0, le=10_000_000_000, allow_inf_nan=False)
+    awake: Awake | None = None  # #110: optional, from the players that send it (the TV app first)
+    # #284: the player's Start over press. Its save is a choice, so no guard below keeps an older place over it.
+    start_over: bool = False
 
     @model_validator(mode="after")
     def valid_position(self) -> PlaybackPosition:
@@ -74,12 +86,43 @@ class TrackSubtitle(BaseModel):
     shift: float = Field(default=0.0, ge=-30.0, le=30.0, multiple_of=0.5)
 
 
+# Batch 7 (bug: Off chosen while "Get subtitles" is still finding could come back): a screen numbers each subtitle pick
+# it makes, a Get/Try another/Use the earlier press too, under a random name for that page (``screen``). The server
+# keeps each screen's highest number landed per account and file (``_picks``, memory only, ``PICK_MEMORY_S``): a pick
+# numbered lower than one that screen already landed changes nothing, whatever order the requests are served in. The
+# screen's own clock is never read. Unnumbered (an old app) and cross-screen picks keep Find's time rule (``before``).
+PICK_SCREEN = r"^[A-Za-z0-9_-]{8,40}$"
+PICK_MAX = 2 ** 53
+PICK_MEMORY_S = 900.0
+_PICKS_MAX = 4096
+_PICK_SCREENS_MAX = 16
+
+
+class _Picks:
+    __slots__ = ("at", "last", "screens")
+
+    def __init__(self) -> None:
+        self.last: str | None = None  # the screen whose pick wrote last (None: an unnumbered one)
+        self.screens: dict[str, int] = {}
+        self.at = 0.0  # monotonic
+
+
+_picks: dict[tuple[str, int], _Picks] = {}
+_picks_lock = threading.Lock()
+
+
 class TrackChoice(BaseModel):
     """Day 28 round 2: what the viewer picked in this file, either or both (``subtitle``: the track, or "off"). Kept
     apart from the resume point's journaled save, as one small write per pick."""
 
     audio: TrackAudio | None = None
     subtitle: TrackSubtitle | Literal["off"] | None = None
+    # Batch 7: this screen's own order of its subtitle picks (``keep_tracks``'s ``order``); both or neither
+    screen: str | None = Field(default=None, pattern=PICK_SCREEN)
+    pick: int | None = Field(default=None, ge=1, le=PICK_MAX)
+
+    def order(self) -> tuple[str, int] | None:
+        return (self.screen, self.pick) if self.screen and self.pick else None
 
 
 # Seconds watched before a title is listed in Continue watching, on Home and in the Library alike. Shorter
@@ -107,6 +150,13 @@ RUN_SLACK = 5.0
 RUN_KEEP = 900.0
 RUNS_MAX = 1024
 _RUNS_LOCK = threading.Lock()
+# #204 (docs/STREAMING.md "Day 47: the place through an engine restart"): a save under NEAR_START from the sign-in
+# that saved a point on the Continue watching line within SEEK_BACK is the same viewing falling to the opening (an
+# emptied player read 0:00 while the engine was away), not a choice: the point stays, until the play from there runs
+# START_OVER_RUN on (``_started_over``, a start over). Another sign-in (a phone fresh while the TV plays): as before.
+NEAR_START = 5.0
+# #284 round 1: Start over's own save is at 0:00; its mark on a save past this is ignored
+START_OVER_AT = 1.0
 # Day 41 round 4 (desk note): ``_watching_gen`` holds this many accounts at most; past it, it starts over (``_forget``)
 WATCHING_GENS_MAX = 1024
 _GENS_LOCK = threading.Lock()
@@ -211,6 +261,61 @@ def _started_over(state: Any, username: str, media_id: int, position: float, at:
         return False
 
 
+def _fell_to_start(state: Any, username: str, generation: int, media_id: int, digest: str, point: float,
+                   at: float) -> bool:
+    """#204: whether this save of ``point`` (seen at ``at``) is this sign-in's viewing fallen to the opening: a save
+    under NEAR_START while its newest written point (``_held_here``) is on the Continue watching line and at most
+    SEEK_BACK old, or a later save of the play on from that fall (an open page from before the player kept its place
+    plays on from 0:00: 0:05, 0:10, ...). A written point ends the fall (``_held_here``)."""
+    key = (username, generation, media_id, digest)
+    with _RUNS_LOCK:
+        falls: dict[tuple[str, int, int, str], float] | None = getattr(state, "_falls", None)
+        if falls is None:
+            falls = state._falls = {}
+        began = falls.get(key)
+        if began is not None and began <= at <= began + RUN_KEEP and point <= at - began + NEAR_START + RUN_SLACK:
+            return True
+        if point >= NEAR_START:
+            return False
+        last = getattr(state, "_session_points", {}).get(key)
+        if last is None or not (continuing_at(last[0], last[1]) and at - SEEK_BACK <= last[2] <= at + RUN_SLACK):
+            return False
+        if key not in falls and len(falls) >= RUNS_MAX:
+            falls.clear()
+        falls[key] = at - point  # when the play from the opening began
+        return True
+
+
+def _held_here(state: Any, username: str, generation: int, media_id: int, digest: str, point: float,
+               duration: float, at: float) -> None:
+    """#204: this sign-in's newest written point for the file, for ``_fell_to_start``; it ends a fall."""
+    with _RUNS_LOCK:
+        held: dict[tuple[str, int, int, str], tuple[float, float, float]] | None = getattr(
+            state, "_session_points", None)
+        if held is None:
+            held = state._session_points = {}
+        key = (username, generation, media_id, digest)
+        if key not in held and len(held) >= RUNS_MAX:
+            held.clear()
+        held[key] = (point, duration, at)
+        getattr(state, "_falls", {}).pop(key, None)
+
+
+SAME_PLACE = 0.5  # s: bugfinder #237, a sign-in's save this close to its own last written point is that point again
+
+
+def _passed_by(state: Any, conn: Any, session: Any, media_id: int, point: float, at: float,
+               kept: tuple[float, float, float] | None) -> bool:
+    """Bugfinder #237: whether this save is a sign-in's own last written point sent again (a paused player back on the
+    page) after another screen saved a different, newer place. That re-send carried a fresh stamp, so it replaced the
+    newer place everywhere. A move of the sign-in's own (play on, a jump back) is a different point and is written."""
+    here = getattr(state, "_session_points", {}).get((session.username, session.generation, media_id, session.digest))
+    if here is None or abs(point - here[0]) > SAME_PLACE:
+        return False
+    newest = kept or _kept_point(state, conn, session.username, media_id, session.generation)
+    return newest is not None and here[2] < newest[2] <= at and abs(newest[0] - here[0]) > SAME_PLACE
+
+
 def _finish_point(state: Any, media_id: int, position: float, duration: float) -> float:
     """The point a save stores: ``position``, or just past the FINISHED_AT line when an episode was left where the
     player offers the next one (its credits, else its last UP_NEXT_SECONDS). The owner's flow (U17-5): S2 E3 closed in
@@ -259,6 +364,21 @@ class ContinueItem(BaseModel):
     # saved, when this answer was made. None for a point saved before day 20 and for a next-episode card (nothing of
     # it was played). Additive: the web's Home and the TV's Continue row offer the pick-up from it; others ignore it.
     saved_from: dict[str, Any] | None = None
+    # #110 (docs/EPISODES.md "#110: Go back to where I fell asleep"): on the show's first card only, when an autoplay
+    # chain of it ended with nobody there: ``{media_id, position, ago, season, episode}``, the place of the last press
+    # (RESUME_BACK earlier, never below 0) and the seconds since it. The apps say "Go back to 9:14 PM · E3" in their
+    # own clock and send ``DELETE /api/playback/fell-asleep`` when it's used. Additive: older apps ignore it.
+    fell_asleep: dict[str, Any] | None = None
+
+
+def show_key(name: dict[str, Any]) -> tuple[str, str] | None:
+    """A ``display.describe`` answer's show (one card per show, day 10), or None: a film, a special or a file without
+    an episode number."""
+    if name.get("kind") != "series" or not name.get("season"):
+        return None
+    if name.get("title_id"):
+        return ("id", str(name["title_id"]))
+    return ("name", str(name.get("title", "")).casefold())
 
 
 # Day 20: a sign-in's name ("Clearstream app on iPhone", "Chrome on Windows", "Clearstream TV (tizen)"; security.py
@@ -371,7 +491,14 @@ async def _downloading(state: Any, rows: list[Any],
     qBittorrent is asked only for library rows (root 0) not known finished lately (``media._known_finished``, the
     PT-13 check's 5-minute memory, filled here too), with the PT-13 check's wait. Without an answer nothing is known to
     be downloading, and the 95 % rule holds as before."""
-    from app.routers.media import _finished_seen, _known_finished
+    from app.routers.media import (
+        _coming_in_stall,
+        _drop_finished,
+        _engine_unsure,
+        _finished_seen,
+        _known_finished,
+        _unwritten,
+    )
     from app.watch import finished_files, unfinished_local
 
     found = {int(r["id"]): dict(r) for r in rows if r["root_index"] == 0}
@@ -380,22 +507,70 @@ async def _downloading(state: Any, rows: list[Any],
         return set()
     torrents = await torrents_of()
     if torrents is None:
-        return set()
+        # Day 47 (#194): qBittorrent didn't answer in time (a slow one). Was "nothing is downloading", so a card past
+        # FINISHED_AT dropped from Continue watching mid-download. Now the stall's rule (PT-75, ``_coming_in_stall``):
+        # a file inside what was coming at the last answer, not lately cleared as finished, is still downloading.
+        try:
+            coming = set(await asyncio.to_thread(_coming_in_stall, state))
+        except Exception:  # noqa: BLE001 (the database: the card stays, as for a file still coming)
+            return {int(r["id"]) for r in unsure}
+        return {int(r["id"]) for r in unsure if str(r["rel_path"]) in coming}
     save_root = state.settings.qbit_save_path
     held = []
     for r in unsure:
         if unfinished_local(r, torrents, save_root):
             held.append(r)
-        elif remember:  # a household review must not prime the playback cache for the entire library
-            _finished_seen(state, r)
+        elif not remember:
+            continue
+        elif await asyncio.to_thread(_unwritten, state, r):  # day 47: never on an unwritten file (round 3: proven)
+            _drop_finished(state, int(r["id"]))
+        elif not await asyncio.to_thread(_engine_unsure, state, r):  # round 3: a suspicion only holds the mark back
+            _finished_seen(state, r)  # (not a household review: it must not prime the cache for the whole library)
     done = await finished_files(state, torrents, {str(r["rel_path"]) for r in held}) if held else set()
-    return {int(r["id"]) for r in held if r["rel_path"] not in done}
+    coming = {int(r["id"]) for r in held if r["rel_path"] not in done}
+    for media_id in coming:  # day 47, round 2: a live "still downloading" answer: no finished mark stays
+        _drop_finished(state, media_id)
+    return coming
 
 
 @router.get("", response_model=list[ContinueItem])
 async def continuing(state: StateDep, session: SessionDep) -> list[ContinueItem]:
     items = (await _watching(state, session.username))[0]
-    return await _for_signin(state, session, items)
+    return await _fell_asleep(state, session.username, await _for_signin(state, session, items))
+
+
+async def _fell_asleep(state: Any, username: str, items: list[ContinueItem]) -> list[ContinueItem]:
+    """#110: the account's "Go back" offer (``asleep.offer``) on its show's first card. Per request and per account
+    (the shared read stays as it was). Nothing when the card is already within SAME_PLACE of the place, when the show
+    has no card here, or when the offer can't be read (a busy database costs only the offer)."""
+    if not items:
+        return items
+    try:
+        got = await asyncio.to_thread(asleep.offer, state, username)
+        if got is None:
+            return items
+
+        def media_row() -> Any:
+            with state.db.connect() as conn:
+                return conn.execute("SELECT * FROM media WHERE id=?", (got["media_id"],)).fetchone()
+
+        row = await asyncio.to_thread(media_row)
+        name = await display.describe(state, row) if row is not None else None
+    except Exception as exc:  # noqa: BLE001 - only the offer is lost
+        log.info("the Go back offer couldn't be read", extra={"error": repr(exc)[:200]})
+        return items
+    if name is None or (key := show_key(name)) is None:
+        return items
+    for n, item in enumerate(items):
+        if show_key(item.display or {}) != key:
+            continue
+        if item.media.id == got["media_id"] and abs(item.position - got["position"]) <= asleep.SAME_PLACE:
+            return items
+        spot = {"media_id": got["media_id"], "position": round(max(0.0, got["position"] - asleep.RESUME_BACK), 1),
+                "ago": round(max(0.0, time.time() - got["pressed_at"]), 1),
+                "season": name.get("season"), "episode": name.get("episode")}
+        return [*items[:n], item.model_copy(update={"fell_asleep": spot}), *items[n + 1:]]
+    return items
 
 
 async def _for_signin(state: Any, session: Any, items: list[ContinueItem]) -> list[ContinueItem]:
@@ -439,6 +614,14 @@ async def next_up(state: StateDep, session: SessionDep) -> list[NextUp]:
     ``GET /api/playback`` lists the ones it plays. A separate read because that answer is a list every installed app
     parses as cards with a ``media``."""
     return (await _watching(state, session.username))[1]
+
+
+@router.delete("/fell-asleep", status_code=204, response_class=Response)
+async def fell_asleep_used(state: StateDep, session: CsrfDep) -> Response:
+    """#110: "Go back" was used (or put away): the account's offer and the viewing it follows are forgotten. Declared
+    before ``/{media_id}`` (an int there would answer 422)."""
+    await asyncio.to_thread(asleep.clear, state, session.username)
+    return Response(status_code=204)
 
 
 async def next_episode_points(state: Any, username: str) -> dict[int, dict[str, Any]]:
@@ -511,12 +694,25 @@ def _forget(state: Any, username: str) -> None:
         state._watching_clock = (count, floor)
 
 
+def forget_name(state: Any, username: str) -> None:
+    """``create_user``'s and ``delete_user``'s ``forget`` (day 41 rounds 7 and 8): only while that call holds the name
+    and has just confirmed its state (free before a create; removed by this delete), so it never runs late over an
+    account of the name made meanwhile (docs/SECURITY.md "Day 41 round 8")."""
+    # Day 41 review: a read of Continue watching still running (or kept for reuse) for this name was made for the
+    # account just removed, or before this one was made: none is shared with the account made next (_watching shares by
+    # name). Was: a name removed and made again got the old account's 700 s point from a read in flight.
+    _forget(state, username)
+    titleindex.forget(state, username)  # day 24: a name made again starts with no searched titles
+    ratings.forget(state, username)  # day 41 round 6: nor a level a removed account's request cached
+
+
 def watching_changes(state: Any, username: str) -> int:
     """The number of this account's last save, hide or restore (``_forget``): a Continue watching read kept from
-    before it is no longer current."""
+    before it is no longer current. A corrected title counts too: its card changes for everyone."""
     with _GENS_LOCK:  # day 41 round 5 (desk P3): the floor and the numbers of one moment (``_forget`` starts over)
         floor = (getattr(state, "_watching_clock", None) or (0, 0))[1]
-        return (getattr(state, "_watching_gen", None) or {}).get(username, floor)  # type: ignore[no-any-return]
+        count: int = (getattr(state, "_watching_gen", None) or {}).get(username, floor)
+        return count + titlepick.generation()
 
 
 async def still_account(state: Any, username: str, generation: int | None) -> None:
@@ -583,7 +779,11 @@ async def _watching(state: Any, username: str, reuse: float = 0.0) -> tuple[list
 async def _continue_watching(state: Any, username: str) -> tuple[list[ContinueItem], list[NextUp]]:
     """``_read_watching`` within the person's ratings level (day 36, docs/PARENTAL.md): a card whose title is above it,
     or unrated, is not offered: neither Continue watching, a next episode, nor the Library's resume names it."""
-    items, upcoming = await _read_watching(state, username)
+    while True:
+        corrected = titlepick.generation()
+        items, upcoming = await _read_watching(state, username)
+        if titlepick.generation() == corrected:
+            break  # else a card may still carry a title that was just corrected
     if ratings.restricted(state, username):
         keep = ratings.keeper(state, username)
         kept = [i for i in items if keep((i.display or {}).get("title_id"))]
@@ -612,7 +812,11 @@ async def unreachable_points(state: Any, username: str, unsure: dict[int, Any],
     Day-17 review: without an answer, one on a file qBittorrent cleared as finished lately (``_hidden_from`` reads
     ``media._finished_kept``) or inside this member's own download (``media._own_download``) lists, as it opens.
     Were dropped for the whole stall once the 5-minute memory lapsed: the hand-off card missing on the second
-    screen."""
+    screen.
+
+    Without a VPN no download client ever answers, so each point stays provisional: while none was ever set up here
+    (``grab.nothing_fetched``), one on a file that opens lists too. Was dropped: a new install's members had an empty
+    Continue watching with their positions saved (docs/NEWCOMER-TEST.md, finding 10)."""
     from app.routers.media import _hidden_from, _known_finished, _own_download
 
     if not unsure or state.auth.is_admin(username):
@@ -629,12 +833,13 @@ async def unreachable_points(state: Any, username: str, unsure: dict[int, Any],
     # itself, as before, should one lapse meanwhile)
     asks = any(r["root_index"] == 0 and not _known_finished(state, dict(r)) for r in unsure.values())
     listed = await torrents_of() if asks else ...
+    fetched_none = listed is None and await grab.nothing_fetched(state)
 
     async def hidden(media_id: int, row: Any) -> bool:
         stalled: list[int] = []
         if await _hidden_from(state, username, media_id, dict(row), unsure=stalled, torrents=listed):
             return True
-        return bool(stalled) and media_id not in own
+        return bool(stalled) and media_id not in own and not fetched_none
 
     gone = await asyncio.gather(*(hidden(i, r) for i, r in unsure.items()))
     return {i for i, out in zip(unsure, gone, strict=True) if out}
@@ -805,12 +1010,7 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
     # end (the show's Play then offers the next one; docs/EPISODES.md "Day 10: resuming a show"). Was every unfinished
     # episode, so an episode left behind stayed listed after later ones; web filtered its own row, the TV and phone
     # apps didn't. A special or a file with no episode number is its own card, as a film is.
-    def show(name: dict[str, Any]) -> tuple[str, str] | None:
-        if name.get("kind") != "series" or not name.get("season"):
-            return None
-        if name.get("title_id"):
-            return ("id", str(name["title_id"]))
-        return ("name", str(name.get("title", "")).casefold())
+    show = show_key
 
     async def latest(group: list[Any]) -> tuple[tuple[str, str], Any, dict[str, Any]] | None:
         """The show of these finished episodes (one name and year, newest first), its latest finish and that one's
@@ -945,11 +1145,14 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
     except Exception as exc:  # noqa: BLE001 - the library's grouping (a busy database): the list without them
         log.info("next episodes for Continue watching failed", extra={"error": repr(exc)[:200]})
         return [], []
+    if playeronly.asked():
+        found = [(playeronly.settled(s) if s else s, t) for s, t in found]
     ids = sorted({int(s["media_id"]) for s, _t in found if s and s.get("media_id") is not None})
     answered = await torrents_of() is not None
+    fetched_none = not answered and await grab.nothing_fetched(state)  # no VPN ever: nothing here is a download
     account = bound_generation(username)
     member = not state.auth.is_admin(username)
-    off = f"{grab.VPN_OFF}." if await grab.cannot_fetch(state) else None
+    off = grab.off_words() if await grab.cannot_fetch(state) else None
 
     def files() -> tuple[dict[int, dict[str, Any]], set[int]]:
         if not ids:
@@ -994,7 +1197,7 @@ async def _next_cards(state: Any, username: str, later: list[tuple[Any, dict[str
             if other is None or other["hidden"]:
                 return
             if (not answered and other["root_index"] == 0 and not _known_finished(state, other) and member
-                    and int(other["id"]) not in cleared):
+                    and int(other["id"]) not in cleared and not fetched_none):
                 # Day 17 (PT-57): qBittorrent didn't answer, so nothing says this file is ready, or this member's: it
                 # was listed as "Next: S1 E2" with its path while another account downloaded it. The administrator
                 # may play every file, as during the stall on the Library page. Day-17 review: unless qBittorrent
@@ -1063,6 +1266,8 @@ def position(media_id: int, state: StateDep, session: SessionDep) -> dict[str, A
         except sqlite3.Error:
             picked = None  # day 28 round 2: never fails the resume point; the language rule picks instead
         point = _kept_point(state, conn, session.username, media_id, session.generation)
+        if point is None:  # bugfinder #87: a copy never played here starts at the title's other copy's place
+            point = shared_point(conn, session.username, media_id)
         if point is None:  # bugfinder #156: a healthy copy starts at the place in a bad copy of it, carried
             from app.watch import carried_point
 
@@ -1080,6 +1285,8 @@ def position(media_id: int, state: StateDep, session: SessionDep) -> dict[str, A
 def choose_tracks(media_id: int, body: TrackChoice, state: StateDep, session: CsrfDep) -> Response:
     """Day 28 round 2: the soundtrack and/or subtitles this account picked in this file, for its other screens'
     hand-off and resume. Only this account's; a field left out keeps what was kept."""
+    if channels.marked(session.username, session.digest, media_id):
+        return Response(status_code=204)  # bugfinder #257: a channel's play keeps no picks (docs/CHANNELS.md)
     audio = json.dumps(body.audio.model_dump()) if body.audio else None
     # Day 30: the nudge only when there is one, so a pick without reads back as it was sent
     subtitle = json.dumps(body.subtitle.model_dump(exclude=set() if body.subtitle.shift else {"shift"})) \
@@ -1088,12 +1295,12 @@ def choose_tracks(media_id: int, body: TrackChoice, state: StateDep, session: Cs
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
     keep_tracks(state.db, session.username, media_id, audio, subtitle,
-                owner=(session.username == state.settings.admin_username, session.generation))
+                owner=(session.username == state.settings.admin_username, session.generation), order=body.order())
     return Response(status_code=204)
 
 
 def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtitle: str | None, *,
-                owner: tuple[bool, int], before: float | None = None) -> None:
+                owner: tuple[bool, int], before: float | None = None, order: tuple[str, int] | None = None) -> bool:
     """This account's picks in this file (JSON, or "off"; None keeps what was kept). Day 30 round 4: also the found
     track after the administrator's Find from the player (``media._find_track``). Blocking.
 
@@ -1101,13 +1308,49 @@ def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtit
     generation's account exists, in the same statement, as a save does (``_write_point``). Was by name alone: a pick
     sent by a request let in before the account was removed landed on the account made again under its name. The
     administrator has no ``users`` row and is always written. Day 41 round 5 (desk): ``owner`` is required; a default
-    that skipped the check let a new caller write by name alone."""
+    that skipped the check let a new caller write by name alone.
+
+    Batch 7: ``order`` (screen, number) is that screen's pick number (``_picks``). Lower than one the screen already
+    landed, the subtitle is left as it is; when that screen wrote last, its numbers decide and ``before`` is not used.
+    Whether anything was written."""
+    if subtitle is None:
+        return _write_tracks(db, username, media_id, audio, None, owner=owner, before=before)
+    key, tick = (username, media_id), time.monotonic()
+    with _picks_lock:  # the check, the write and the record together: a pick landing between can't be overwritten
+        kept = _picks.get(key)
+        if kept is not None and tick - kept.at >= PICK_MEMORY_S:
+            kept = None
+        if order is not None and kept is not None:
+            if order[1] <= kept.screens.get(order[0], 0):
+                # A later pick from this screen landed first: it stands
+                return _write_tracks(db, username, media_id, audio, None, owner=owner) if audio else False
+            if kept.last == order[0]:
+                before = None
+        if not _write_tracks(db, username, media_id, audio, subtitle, owner=owner, before=before):
+            return False
+        if kept is None:
+            kept = _picks[key] = _Picks()
+        kept.last, kept.at = order[0] if order else None, tick
+        if order is not None:
+            kept.screens.pop(order[0], None)
+            kept.screens[order[0]] = order[1]
+            while len(kept.screens) > _PICK_SCREENS_MAX:
+                del kept.screens[next(iter(kept.screens))]
+        if len(_picks) > _PICKS_MAX:
+            stale = [k for k, v in _picks.items() if tick - v.at >= PICK_MEMORY_S]
+            for old in stale or list(_picks)[:len(_picks) // 4]:
+                _picks.pop(old, None)
+        return True
+
+
+def _write_tracks(db: Any, username: str, media_id: int, audio: str | None, subtitle: str | None, *,
+                  owner: tuple[bool, int], before: float | None = None) -> bool:
     admin, generation = owner
     now = time.time()
     # Only Find consumes this clock. Advance it on every subtitle choice
     # (including Off again), never on an unrelated soundtrack change.
     with db.connect() as conn:
-        conn.execute(
+        return conn.execute(
             "INSERT INTO user_tracks(username, media_id, audio, subtitle, updated_at) SELECT ?,?,?,?,? "
             "WHERE ? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?) "
             "ON CONFLICT(username, media_id) DO UPDATE SET audio=COALESCE(excluded.audio, user_tracks.audio), "
@@ -1116,7 +1359,7 @@ def keep_tracks(db: Any, username: str, media_id: int, audio: str | None, subtit
             # Bugfinder #40: a pick stamped later than now (before a host clock step back) doesn't hold Find's out
             "WHERE ? IS NULL OR user_tracks.updated_at < ? OR user_tracks.updated_at > ?",
             (username, media_id, audio, subtitle, now if subtitle is not None else 0,
-             1 if admin else 0, username, generation, before, before, now))
+             1 if admin else 0, username, generation, before, before, now)).rowcount > 0
 
 
 def _subtitle_kept(raw: str | None) -> dict[str, Any] | str | None:
@@ -1141,6 +1384,10 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     # Keep slow old-tab/keepalive writes from replacing newer watch points: the point is stamped with when it was
     # seen (``observed_at``, in the server's clock; clients calibrate it from GET's ``server_time``), else now, and a
     # stamp older than the saved one changes nothing. Never accept a future stamp.
+    if channels.marked(session.username, session.digest, media_id):
+        # Bugfinder #257 (docs/CHANNELS.md): this sign-in plays this file on a TV channel, which never touches a place
+        log.info("a channel's place was not written", extra={"media_id": media_id})
+        return Response(status_code=204)
     now = time.time()
     offset = now - time.monotonic()  # bugfinder #40 R2: saves.clock_offset() at the stamp, with the point
     updated_at = min(body.observed_at or now, now)
@@ -1148,18 +1395,38 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     with state.db.connect() as conn:
         if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
             raise HTTPException(404, "Media not found")
+        if body.awake is not None:  # #110: noted in the background, whatever the point does below (app/asleep.py)
+            asleep.note(state, session.username, session.generation, media_id, body.position, updated_at,
+                        body.awake.ago, body.awake.chain, body.awake.asked)
+        # #284 round 1: the mark counts only on a save at the start (a late or odd one further on is an ordinary save),
+        # and its point is still read, for _kept_point's account check (StaleAccount) and _passed_by
+        start_over = body.start_over and point <= START_OVER_AT
         kept = None if point >= _continue_line(body.duration) else _kept_point(state, conn, session.username, media_id,
                                                                             session.generation)
+        if kept is None and point < _continue_line(body.duration) and not start_over:
+            # Bugfinder #87 round 1 (M1): a copy never played here guards the title's shared place, so a few seconds
+            # on another copy of it (Start over, an old client, a resume that failed) never replace a long place
+            kept = shared_point(conn, session.username, media_id, body.duration)
+        if _passed_by(state, conn, session, media_id, point, updated_at, kept):
+            log.info("an unchanged place kept the newer one saved on another screen",
+                     extra={"media_id": media_id, "sent": round(point, 1)})
+            return Response(status_code=204)
     # Bugfinder #40: a kept point stamped later than now was saved before a host clock step back, so long ago here
-    if (kept is not None and kept[0] > point and continuing_at(kept[0], kept[1])
-            and (kept[2] < updated_at - SEEK_BACK or kept[2] > now)
+    fell = False
+    if (not start_over and kept is not None and kept[0] > point and continuing_at(kept[0], kept[1])
+            and (kept[2] < updated_at - SEEK_BACK or kept[2] > now
+                 or (fell := _fell_to_start(state, session.username, session.generation, media_id, session.digest,
+                                            point, updated_at)))
             and not _started_over(state, session.username, media_id, point, updated_at, session.generation)):
         # Day 30 (docs/STREAMING.md "Day 30: a short play keeps the place"): a play short of the Continue watching
         # line never replaces a point on it further on, saved over SEEK_BACK earlier (a seek back to the opening in the
-        # same viewing follows a save moments before); once it has played START_OVER_RUN on, it does (a start over)
-        log.info("a short play kept the earlier resume point",
+        # same viewing follows a save moments before); once it has played START_OVER_RUN on, it does (a start over).
+        # #204: nor does a fall to the opening from the sign-in that saved a point on the line moments before
+        log.info("a fall to the start kept the resume point" if fell else "a short play kept the earlier resume point",
                  extra={"media_id": media_id, "kept": round(kept[0], 1), "sent": round(point, 1)})
         return Response(status_code=204)
+    _held_here(state, session.username, session.generation, media_id, session.digest, point, body.duration,
+               updated_at)
     params = (session.username, media_id, point, body.duration, updated_at, 0 if sure else 1, session.digest,
               session.username, 1 if session.username == state.settings.admin_username else 0, session.username)
     # Day 41: the account generation beside the params (which stay ten, as an earlier image reads them): a write
@@ -1245,6 +1512,7 @@ def _rebuilt(record: dict[str, Any], admin_username: str | None = None) -> saves
     def write(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA busy_timeout={SAVE_WAIT_MS}")
         _write_point(conn, (*point, made.offset))
+        tidy_copy_points(conn, point[0], point[1])  # bugfinder #87: one place per title kept in two copies
 
     made = saves.Point(float(record["position"]), float(record["duration"]), float(record["updated_at"]), write,
                        generation=generation, offset=None if offset is None else float(offset))
@@ -1365,6 +1633,11 @@ def _set_hidden(media_id: int, hidden: int, request: Request, state: StateDep, u
         log.warning("continue-watching change not saved: the database stayed busy",
                     extra={"change": what, "waited_s": round(time.monotonic() - started, 1), "media_id": media_id})
         return _disk_busy(request)
+    if hidden:
+        try:  # #110: a hidden card takes its "Go back" with it (the rows naming this file)
+            asleep.clear(state, username, media_id)
+        except Exception:  # noqa: BLE001 - the hide stands
+            log.info("could not clear the Go back offer of a hidden card", exc_info=True)
     _forget(state, username)
     return Response(status_code=204)
 

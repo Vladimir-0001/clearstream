@@ -132,7 +132,7 @@ test('member copy names no torrent internals; the episode button says what it do
   for (const phrase of ['download and share', 'In the app, not in a browser tab', 'Nobody is sharing', 'until someone shares it']) {
     assert.ok(!system.includes(phrase) && !completion.includes(phrase), phrase);
   }
-  assert.match(system, /state\.admin \? s\.legal_notice : MEMBER_NOTICE/);
+  assert.match(system, /state\.admin \|\| state\.playerOnly \? s\.legal_notice : MEMBER_NOTICE/);
   const notice = vm.runInContext(`${system.slice(system.indexOf('const MEMBER_NOTICE'), system.indexOf('export default function draw('))}; MEMBER_NOTICE`, vm.createContext({}));
   assert.doesNotMatch(notice, /seed|index|torrent|Cinemeta/i);
 });
@@ -333,7 +333,7 @@ test('a search result already downloading offers no second Download', () => {
   vm.runInContext('startedReleases.set("https://t/1", { hash: null, at: Date.now() })', ctx);
   assert.equal(ctx.alreadyAdded({ torrent_url: 'https://t/1' }, new Set()), true); // added from this tab
   // The confirm button is busy at once and says so.
-  const submit = slice('$("#release-form").addEventListener("submit"', 'const magnetHash');
+  const submit = slice('$("#release-form")?.addEventListener("submit"', 'const magnetHash');
   assert.match(submit, /"Adding…"/);
   assert.match(submit, /stillWorking\(label\)/);
   assert.match(submit, /joined \? "That’s already in your downloads\."/);

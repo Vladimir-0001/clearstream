@@ -50,7 +50,10 @@ NO_SESSION = {("POST", "/api/auth/setup"), ("POST", "/api/auth/login"), ("POST",
               # Day 32 remembered accounts: no session cookie needed (the sign-in page, with nobody active, uses both);
               # the device's own parked tokens in its container cookie are the credential, ThisSite/JsonThisSite stand
               # for CSRF, and a name the container does not hold is a 404.
-              ("POST", "/api/auth/switch"), ("POST", "/api/auth/logout/all")}
+              ("POST", "/api/auth/switch"), ("POST", "/api/auth/logout/all"),
+              # Day 39 "Look around": sign-in to the public demo's one member account. Any other server answers 404
+              # (tests/test_d39_app_store_demo.py); JsonThisSite stands for CSRF, as for the sign-in form.
+              ("POST", "/api/auth/demo")}
 BAD_PARTS = ["../../etc/passwd", "..%2f..%2fetc%2fpasswd", "%00", "x%00.vtt", "a" * 300, "%ED%A0%80", "-1",
              "99999999999999999999", "0", "1.5", "%2e%2e", "‮", "%C0%AE%C0%AE", "~admin", "*", "null", ""]
 RANGES = ["bytes=0-0", "bytes=0-", "bytes=-1", "bytes=5-2", "bytes=0-1,2-3,4-5", "bytes=99999999999-",
@@ -479,7 +482,11 @@ def _check(req: dict[str, Any], resp: Any, app: _App, trail: list[str], asked: l
     plain = resp.text.strip() == "Internal Server Error"
     if status == 500 or status >= 505 or (status >= 500 and (plain or "detail" not in resp.text)):
         traces = app.admin.app.traces
-        trace = traces[-1] if traces else ""
+        # No traceback: no exception left the app. An empty 500 is then TestClient's own, made when the app raised a
+        # BaseException or this thread was interrupted (the engine's deadline) before any answer (2026-12-25).
+        trace = traces[-1] if traces else (
+            "(no traceback: no exception left the app. This empty 500 came from the test client: the request was "
+            "cut off, by the run's deadline for example, or the app raised a BaseException)")
         traces.clear()
         LOGGED.records.clear()
         raise Violation("5xx", f"{where}: {status} {resp.text[:120]!r}; program: {trail}\n--- server traceback ---\n"

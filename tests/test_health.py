@@ -3,6 +3,7 @@
 import asyncio
 import os
 import shutil
+import sqlite3
 import subprocess
 import time
 
@@ -121,6 +122,120 @@ def _media_id(client, rel_path):
         return conn.execute("SELECT id FROM media WHERE rel_path=?", (rel_path,)).fetchone()["id"]
 
 
+def _vanish(authed, monkeypatch, path, media_id):
+    from app.routers import media
+
+    real = media._resolve
+
+    def resolve_then_remove(state, m, **kw):
+        out = real(state, m, **kw)
+        path.unlink()  # removed between finding the file and reading it
+        return out
+
+    monkeypatch.setattr(media, "_resolve", resolve_then_remove)
+
+
+def _drop_row(authed, monkeypatch, path, media_id):
+    real, state = health.check, authed.app.state.cs
+
+    def check_then_drop(*args):
+        out = real(*args)
+        with state.db.connect() as conn:  # the scan removed the row while the file was read
+            conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
+        return out
+
+    monkeypatch.setattr(health, "check", check_then_drop)
+
+
+def _locked(*_args):
+    raise sqlite3.OperationalError("database is locked")
+
+
+def _locked_store(authed, monkeypatch, path, media_id):
+    monkeypatch.setattr(health, "store", _locked)
+
+
+def _locked_read(authed, monkeypatch, path, media_id):
+    from app.routers import health as health_routes
+
+    monkeypatch.setattr(health_routes, "_library_row", _locked)
+
+
+def _pool_stopped(authed, monkeypatch, path, media_id):
+    from app import jobs
+
+    async def stopped(*_args):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(jobs, "run", stopped)
+
+
+def _drive_drops(authed, monkeypatch, path, media_id):
+    from app.routers import media
+
+    real, root = media._resolve, path.parents[2]
+
+    def resolve_then_drop(state, m, **kw):
+        out = real(state, m, **kw)
+        aside = root.parent / "unmounted"  # the drive went away: its mount point is left empty
+        aside.mkdir()
+        for entry in list(root.iterdir()):
+            entry.rename(aside / entry.name)
+        return out
+
+    monkeypatch.setattr(media, "_resolve", resolve_then_drop)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(("cause", "code", "words"), [
+    (_vanish, 404, "no longer in the library"),
+    (_drive_drops, 503, "isn’t answering"),
+    (_drop_row, 404, "no longer in the library"),
+    (_locked_store, 503, "Try again in a minute"),
+    (_locked_read, 503, "Try again in a minute"),
+    (_pool_stopped, 503, "Try again in a minute"),
+])
+def test_a_check_that_cannot_finish_answers_in_words(authed, media_root, monkeypatch, cause, code, words):
+    """2026-12-25 (docs/LIBRARY-HEALTH.md "A check that can't finish answers in words"): each of these was a bare 500
+    "Internal Server Error" before; a person who presses Check gets a plain answer instead."""
+    from tests.helpers import screen
+
+    rel = "Films/Good Film (2001)/Good.Film.2001.mkv"
+    clip(media_root / rel, seconds=4)
+    media_id = _media_id(authed, rel)
+    cause(authed, monkeypatch, media_root / rel, media_id)
+    loose = screen(authed, raise_server_exceptions=False)  # a bare 500 shows as one instead of raising here
+    loose.headers.update(authed.headers)
+    loose.cookies = authed.cookies
+    resp = loose.post(f"/api/media/{media_id}/health/check")
+    assert resp.status_code == code, resp.text
+    assert words in resp.json()["detail"]
+
+
+def _bug_store(exc):
+    def raise_it(*_args):
+        raise exc
+    return raise_it
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("exc", [sqlite3.OperationalError("no such table: media_health"),
+                                 RuntimeError("dictionary changed size during iteration")])
+def test_a_bug_in_the_check_stays_a_500_with_its_traceback(authed, media_root, monkeypatch, exc):
+    """#957 review S1: only a busy database, the disk or the app stopping answer "Try again in a minute"; any other
+    OperationalError or RuntimeError is a bug, which a 503 would hide from the logs and the fuzz suite."""
+    from tests.helpers import screen
+
+    rel = "Films/Good Film (2001)/Good.Film.2001.mkv"
+    clip(media_root / rel, seconds=4)
+    media_id = _media_id(authed, rel)
+    monkeypatch.setattr(health, "store", _bug_store(exc))
+    loose = screen(authed, raise_server_exceptions=False)
+    loose.headers.update(authed.headers)
+    loose.cookies = authed.cookies
+    assert loose.post(f"/api/media/{media_id}/health/check").status_code == 500
+
+
 @needs_ffmpeg
 def test_routes_check_store_and_summarise(authed, media_root):
     clip(media_root / "Films" / "Good Film (2001)" / "Good.Film.2001.mkv", seconds=12)
@@ -178,6 +293,81 @@ def test_a_changed_file_is_checked_again(authed, media_root, monkeypatch):
     assert health.candidates(state.db, 100) == []
 
 
+@needs_ffmpeg
+def test_a_file_finished_between_scans_is_checked_once_per_change(authed, media_root, monkeypatch):
+    """Bugfinder #134: a download that finished after the last scan was stored with the file's own mtime, so it stayed
+    a candidate and was checked again every few seconds until the next scan."""
+    monkeypatch.setattr(health, "PAUSE_SECONDS", 0)
+    state = authed.app.state.cs
+    path = clip(media_root / "Films" / "Finishing (2011)" / "Finishing.2011.mkv", seconds=10)
+    old = time.time() - 3600
+    os.utime(path, (old, old))
+    media_id = _media_id(authed, "Films/Finishing (2011)/Finishing.2011.mkv")
+    monitor = health.service(state)
+    first = asyncio.run(monitor.check_media(media_id))
+    with state.db.connect() as conn:  # only this file is left to check
+        others = [r["id"] for r in conn.execute("SELECT id FROM media WHERE id != ?", (media_id,))]
+    for other in others:
+        health.store(state.db, other, *_row_stamp(state, other), {**first, "checked_at": 1.0})
+    reads = []
+    real_check = health.check
+    monkeypatch.setattr(health, "check", lambda *a, **k: reads.append(1) or real_check(*a, **k))
+
+    def run_once():
+        return asyncio.run(asyncio.wait_for(monitor.run_once(), RUN_ONCE_GUARD))
+
+    os.utime(path, (old + 600, old + 600))  # the download's last write lands after the scan
+    asyncio.run(monitor.check_media(media_id))
+    assert health.candidates(state.db, 100) == [], "checked: current until a scan records another change"
+    assert health.stored(state.db, media_id)["status"] == "ok"
+    assert run_once() == 0 and len(reads) == 1
+
+    state.indexer.scan()  # the scan records the version already checked: no second read
+    assert run_once() == 0 and len(reads) == 1
+    assert health.candidates(state.db, 100) == [] and health.stored(state.db, media_id)["status"] == "ok"
+
+    os.utime(path, (old + 1200, old + 1200))  # a real change after that is checked again, once
+    state.indexer.scan()
+    assert run_once() == 1 and len(reads) == 2
+    assert health.candidates(state.db, 100) == []
+
+
+@needs_ffmpeg
+def test_a_file_rewritten_after_the_scan_is_never_stamped_with_a_half_written_verdict(authed, media_root, monkeypatch):
+    """#951 review M1: a file changed after the scan and written just now was checked half-written and the verdict
+    stored under the row's old identity, so it was current: playback-info refused Play until the next scan."""
+    from app.routers.media import _resolve
+
+    monkeypatch.setattr(health, "PAUSE_SECONDS", 0)
+    state = authed.app.state.cs
+    path = clip(media_root / "Films" / "Rewritten (2012)" / "Rewritten.2012.mkv", seconds=10)
+    old = time.time() - 3600
+    os.utime(path, (old, old))
+    media_id = _media_id(authed, "Films/Rewritten (2012)/Rewritten.2012.mkv")
+    with state.db.connect() as conn:  # only this file is left to check
+        others = [r["id"] for r in conn.execute("SELECT id FROM media WHERE id != ?", (media_id,))]
+    for other in others:
+        health.store(state.db, other, *_row_stamp(state, other),
+                     {"status": "ok", "issues": [], "version": health.VERSION, "checked_at": 1.0})
+    path.write_bytes(b"\0" * 4096)  # a new copy being written over it, after the scan: half-written, just now
+    reads = []
+    real_check = health.check
+    monkeypatch.setattr(health, "check", lambda *a, **k: reads.append(1) or real_check(*a, **k))
+    monitor = health.service(state)
+
+    def cant_start():
+        _path, row = _resolve(state, media_id, scan=True)
+        return health.scan_cant_start(row["scan_status"], row["scan_result"])
+
+    assert asyncio.run(asyncio.wait_for(monitor.run_once(), RUN_ONCE_GUARD)) == 0 and reads == [], \
+        "the background pass waits for the file's own write to settle"
+    assert health.stored(state.db, media_id)["status"] == "unchecked" and not cant_start()
+
+    asyncio.run(monitor.check_media(media_id))  # a requested check reads it anyway: the verdict isn't current
+    assert reads == [1] and health.stored(state.db, media_id)["status"] == "unchecked"
+    assert not cant_start(), "Play isn't refused on a half-written file's verdict"
+
+
 def _row_stamp(state, media_id):
     with state.db.connect() as conn:
         row = conn.execute("SELECT rel_path, size, mtime FROM media WHERE id=?", (media_id,)).fetchone()
@@ -188,7 +378,7 @@ def test_files_still_downloading_or_just_written_are_left_alone(authed, media_ro
     monkeypatch.setattr(health, "PAUSE_SECONDS", 0)
     checked = []
 
-    async def fake_check(media_id):
+    async def fake_check(media_id, **_):
         checked.append(media_id)
         return {}
 
@@ -237,7 +427,7 @@ def test_a_library_file_is_checked_on_a_host_booted_half_a_minute_ago(authed, me
 
     state = authed.app.state.cs
 
-    async def fake_check(media_id):  # stores a result, as check_media does, so the file is no longer a candidate
+    async def fake_check(media_id, **_):  # stores a result, as check_media does, so the file is no longer a candidate
         checked.append(media_id)
         health.store(state.db, media_id, *_row_stamp(state, media_id), {"status": "ok", "checked_at": 1.0})
         return {}

@@ -1077,9 +1077,9 @@ def test_beside_rows_from_before_a_new_film_is_listed_once_and_a_deleted_one_goe
     now = _rows(db)["media"]
     assert before <= {r[0] for r in now}
     assert [(r[1], r[2]) for r in now if r[0] not in before] == [(0, new.relative_to(drive / "Static").as_posix())]
-    nested[3].unlink()
+    nested[7].unlink()  # a size no other film has (tests/test_moved_files.py: one that may have moved is kept)
     assert idx.scan().removed == 2  # its row in each folder
-    assert not [r for r in _rows(db)["media"] if r[2].endswith(nested[3].name) and "Static" in r[2]]
+    assert not [r for r in _rows(db)["media"] if r[2].endswith(nested[7].name) and "Static" in r[2]]
 
 
 def test_a_library_folder_inside_the_downloads_folder_is_read_as_before(tmp_path: Path) -> None:

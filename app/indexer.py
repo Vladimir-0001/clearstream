@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app import jobs, moved, titlepick
 from app.db import Database
 from app.formats import MPEG_TS_SUFFIXES, VIDEO_MIME
 from app.paths import is_within
@@ -79,7 +80,9 @@ MARKED_KEY = "library.marked"  # settings table: the root folders seen with thei
 HELD_KEY = "library.held"  # settings table: {root path: {"rows": [...], "base": n, "admin": bool}}
 REMOVED_KEY = "library.removed"  # settings table: {root path: [[unix time, rows removed], ...]} of the last 24 h
 DAY = 24 * 3600.0
-FORGET_WAIT = 10.0  # seconds a Forget waits for a running scan before it says "busy" (well inside Cloudflare's ~100 s)
+# Seconds a Forget waits for a running scan before it says "busy": longer than a scan may look for moved files
+# (moved.MATCH_SECONDS), and inside Cloudflare's ~100 s.
+FORGET_WAIT = 70.0
 
 
 class ForgetRefused(Exception):
@@ -273,6 +276,8 @@ class MediaIndexer:
         # root index -> (first missed, rel paths kept, the root's row count when the hold began, the administrator's
         # word only: a hold the rolling cap made, #401 S2); kept in HELD_KEY too, so a restart keeps it (S1)
         self.held: dict[int, tuple[float, frozenset[str], int, bool]] = {}
+        # root index -> missing rel paths that may have moved, nobody can tell (app/moved.py): kept, and told
+        self.unsure: dict[int, frozenset[str]] = {}
         self._tasks: set[asyncio.Task[object]] = set()
         self._loaded = False
         self._saved_held = ""
@@ -281,6 +286,8 @@ class MediaIndexer:
         # #401 N1 (revised): whether qBittorrent lists a path as a torrent's file (True/False), or None when it can't
         # be asked; app/main.py sets it. Unset (tests, a scan from the event loop): root 0 learns no new marker.
         self.marker_listed: Callable[[Path], bool | None] | None = None
+        # Whether someone needs the library disk now (playing, or a download being watched); app/main.py sets it.
+        self.disk_wanted: Callable[[], bool] | None = None
         self.listeners: list[Callable[[], None]] = []  # called (from any thread) after files were added or changed
         # A .ts/.m2ts file's verdict (``mpeg_ts``) by path, with the size and mtime it was read at: an unchanged file is
         # not re-read every scan; a changed one (a download's bytes arriving) is. Only True/False are kept.
@@ -330,6 +337,7 @@ class MediaIndexer:
                find_poster(path, root_resolved), time.time())
         with self.db.connect() as conn:
             conn.execute(UPSERT, row)
+            titlepick.refresh(conn)
         self._changed()
         return True
 
@@ -365,7 +373,8 @@ class MediaIndexer:
             # Walk and stat outside any transaction: on a slow or stalled share this takes seconds
             # to minutes, and holding the write lock meanwhile failed every other writer (sessions,
             # progress saves) with "database is locked". The write below is one short transaction.
-            rows: list[tuple[object, ...]] = []
+            carried = 0
+            rows: list[tuple[Any, ...]] = []
             scanned_roots: list[int] = []
             unavailable: dict[int, str] = {}
             walk_failed: set[int] = set()
@@ -453,10 +462,18 @@ class MediaIndexer:
             for key in existing:
                 if key[0] in scanned_roots and key[0] not in walk_failed and key not in seen:
                     missing.setdefault(key[0], set()).add(key[1])
+            found_again = self._moved(missing, existing, rows, changes, unavailable)
+            for moved_row, _ in found_again.moves + found_again.carries:
+                if moved_row.root in missing:  # not missing: a renamed folder is no mass loss
+                    missing[moved_row.root].discard(moved_row.rel)
+                    if not missing[moved_row.root]:
+                        del missing[moved_row.root]
             sizes = Counter(key[0] for key in existing)
             held_now = time.monotonic()
             removable = {(i, rel) for i, rels in missing.items()
                          for rel in self._removable(i, rels, sizes[i], held_now)}
+            self.unsure, waiting = self._doubts(found_again.unsure, removable, now)
+            removable -= waiting
             gone: dict[int, list[tuple[int, float]]] = {}
             for key, old in existing.items():
                 if key in removable or key[0] >= len(self.roots):
@@ -467,12 +484,15 @@ class MediaIndexer:
             self._save_held()
             self.walk_failed = walk_failed
             self.unavailable = unavailable
-            if additions or changes or gone:
+            if additions or changes or gone or found_again.moves or found_again.carries:
                 # Match the exact version we saw, even if a one-file update lands after the last stat.
                 # A replaced file has a new id. A refreshed one keeps its id but has a new stamp.
                 history = self._removed_log() if gone else {}
+                fresh = {(row[0], row[1]): row for row in additions}
                 with self.db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
+                    if found_again.moves or found_again.carries:
+                        carried = self._carry(conn, found_again, fresh)
                     if additions:
                         stats.upserted = conn.executemany(
                             INSERT_MEDIA + " ON CONFLICT(root_index, rel_path) DO NOTHING", additions,
@@ -495,6 +515,10 @@ class MediaIndexer:
                         stats.removed = sum(removed.values())
                         self._note_removed(conn, history, removed)
                     conn.execute("COMMIT")
+                    titlepick.refresh(conn)
+                stats.upserted += carried
+                if carried:
+                    log.info("library: moved files keep their places", extra={"rows": carried})
             if stats.upserted:
                 self._changed()
         except Exception:
@@ -508,6 +532,93 @@ class MediaIndexer:
             self._lock.release()
         log.info("media index scan complete", extra=vars(stats))
         return stats
+
+    def _moved(self, missing: dict[int, set[str]], existing: dict[tuple[int, str], tuple[Any, ...]],
+               rows: list[tuple[Any, ...]], changes: list[tuple[Any, ...]], unavailable: dict[int, str]) -> moved.Found:
+        """Where the missing rows' files are now (app/moved.py): certain matches, and the doubts. A folder emptied
+        in one go counts too, but only while its marker says its drive is there."""
+        emptied = {i for i, why in unavailable.items() if why == "empty" and self._marked(self.roots[i])}
+        lost = [key for key in existing if key[1] in missing.get(key[0], ()) or key[0] in emptied]
+        if not lost:
+            return moved.Found()
+        olds = [moved.Row(*key, old[3], old[5], old[6], old[0], old[1]) for key in lost for old in (existing[key],)]
+        wanted = {(old.kind, old.size) for old in olds}
+        files = []
+        for row in rows:
+            if (row[3], row[5]) in wanted:
+                known = existing.get((row[0], row[1]))
+                files.append(moved.Row(row[0], row[1], row[3], row[5], row[6], known[0] if known else 0,
+                                       known[1] if known else 0.0))
+        if not files:
+            return moved.Found()
+        with self.db.connect() as conn:
+            prints = {r["media_id"]: (r["size"], r["mtime"], r["print"])
+                      for r in conn.execute("SELECT media_id, size, mtime, print FROM media_print")}
+            placed = {r[0] for r in conn.execute(moved.PLACED)}
+        return moved.match(olds, files, path=lambda row: self.roots[row.root].resolve() / row.rel, prints=prints,
+                           placed=placed, changed={change[-2] for change in changes},
+                           doubtful_roots={i for i, why in unavailable.items() if why == "unmarked"},
+                           present=lambda i: i not in emptied or self._marked(self.roots[i]))
+
+    def _doubts(self, unsure: set[tuple[int, str]], removable: set[tuple[int, str]], started: float,
+                ) -> tuple[dict[int, frozenset[str]], set[tuple[int, str]]]:
+        """The rows this scan keeps though they could go: ``unsure`` ones (kept until found or forgotten), and those
+        whose folder changed while the scan was reading (the next scan knows)."""
+        doubts: dict[int, set[str]] = {}
+        for i, rel in removable & unsure:
+            doubts.setdefault(i, set()).add(rel)
+        waiting = {(i, rel) for i, rel in removable - unsure
+                   if moved.moving_now(self.roots[i].resolve() / rel, started)}
+        return {i: frozenset(rels) for i, rels in doubts.items()}, (removable & unsure) | waiting
+
+    @staticmethod
+    def _carry(conn: sqlite3.Connection, found: moved.Found, fresh: dict[tuple[int, str], tuple[Any, ...]]) -> int:
+        """Write the matches, each only if its rows are still as the scan read them. A moved row keeps its id, so
+        every place, track choice and check stays with it; the other copy of a deleted file takes them over."""
+        done = 0
+        moving = pending_prunes(conn)
+        for old, new in found.moves:
+            if old.id in moving:
+                continue
+            row = fresh[new.key]
+            changed = conn.execute(
+                "UPDATE media SET root_index=?, rel_path=?, title=?, kind=?, mime=?, size=?, mtime=?, "
+                "poster_rel_path=?, indexed_at=? WHERE id=? AND indexed_at=? "
+                "AND NOT EXISTS (SELECT 1 FROM media WHERE root_index=? AND rel_path=?)",
+                (*row, old.id, old.indexed_at, *new.key)).rowcount
+            if not changed:
+                continue
+            for table in ("media_health", "media_finished", "media_damage"):  # the same bytes, so what was found holds
+                conn.execute(f"UPDATE {table} SET rel_path=?, mtime=? WHERE media_id=? AND rel_path=? AND size=? "  # noqa: S608
+                             "AND mtime=?", (new.rel, new.mtime, old.id, old.rel, old.size, old.mtime))
+            conn.execute("UPDATE media_print SET mtime=? WHERE media_id=? AND mtime=?", (new.mtime, old.id, old.mtime))
+            done += 1
+        for old, new in found.carries:
+            still = "SELECT 1 FROM media WHERE id=? AND indexed_at=?"
+            if (old.id in moving or not conn.execute(still, (old.id, old.indexed_at)).fetchone()
+                    or not conn.execute(still, (new.id, new.indexed_at)).fetchone()
+                    or any(conn.execute(f"SELECT 1 FROM {table} WHERE media_id=?", (new.id,)).fetchone()  # noqa: S608
+                           for table in moved.PERSONAL)):
+                continue
+            for table in moved.PERSONAL:
+                conn.execute(f"UPDATE {table} SET media_id=? WHERE media_id=?", (new.id, old.id))  # noqa: S608
+            done += conn.execute("DELETE FROM media WHERE id=?", (old.id,)).rowcount
+        return done
+
+    def take_prints(self) -> None:
+        """After a scan, outside its lock: fingerprints for files that have none yet (app/moved.py). They can wait: a
+        file is only begun while nobody needs the disk (``disk_wanted``), on a thread of its own at the lowest priority
+        (a thread can't be raised again, so never one of the shared ones)."""
+        def take() -> None:
+            jobs.lower_thread()
+            try:
+                moved.take_prints(self.db, self.roots, busy=self.disk_wanted)
+            except Exception:
+                log.exception("taking file fingerprints failed")
+
+        reader = threading.Thread(target=take, name="clearstream-prints")
+        reader.start()
+        reader.join()
 
     def _removable(self, root_index: int, missing: set[str], size: int, now: float) -> set[str]:
         """Which of a root's missed files a scan may forget now. A few go at once (a film deleted, a pack replaced);
@@ -562,6 +673,14 @@ class MediaIndexer:
             return ("A library drive looks disconnected or empty, so its titles and everyone's places are kept "
                     "until it's back. Check the drive is plugged in and mounted.")
         held = dict(self.held)  # a scan thread may change it meanwhile (the desk's review, N2)
+        if not held and self.unsure:
+            rows = self._offer_rows()
+            if rows:
+                n = len(rows)
+                what = ("1 missing file was moved or deleted, and Static can't tell which, so it's kept" if n == 1 else
+                        f"{n} missing files were moved or deleted, and Static can't tell which, so they're kept")
+                places = f", with everyone's place in {'it' if n == 1 else 'them'}" if self.forget_places() else ""
+                return f"{what}{places}. {how}"
         if not held:
             # #401 S6 (revised): only a downloads folder with no library rows is "empty for now"; one with rows that
             # turns up empty is the late or missing drive above
@@ -607,7 +726,22 @@ class MediaIndexer:
         held, unavailable = dict(self.held), dict(self.unavailable)  # snapshots: a scan thread may change them
         failed = set(self.walk_failed)  # #401 B1: a folder the scan couldn't read may hold the files: never offered
         roots = sorted(i for i in held if i not in unavailable and i not in failed and self._forgettable(i))
-        return sorted((roots[0], rel) for rel in held[roots[0]][1]) if roots else []
+        if held:
+            return sorted((roots[0], rel) for rel in held[roots[0]][1]) if roots else []
+        # nothing held: the files that may have moved (app/moved.py), by the same rules
+        unsure = dict(self.unsure)
+        doubts = sorted(i for i in unsure if i not in unavailable and i not in failed)
+        return sorted((doubts[0], rel) for rel in unsure[doubts[0]]) if doubts else []
+
+    def forget_places(self) -> int:
+        """How many of the files "Forget them" would take have someone's place."""
+        rows = self._offer_rows()
+        if not rows:
+            return 0
+        with self.db.connect() as conn:
+            placed = {(r[0], r[1]) for r in conn.execute(
+                f"SELECT root_index, rel_path FROM media WHERE id IN ({moved.PLACED})")}  # noqa: S608 - constant SQL
+        return sum(row in placed for row in rows)
 
     def forget_offer(self) -> tuple[int, str] | None:
         """(count, token) for Settings' button, or None when there is nothing to forget. The token names exactly these
@@ -660,6 +794,8 @@ class MediaIndexer:
                 conn.execute("COMMIT")
             for i in {i for i, _ in rows}:
                 self.held.pop(i, None)
+                left = self.unsure.get(i, frozenset()) - {rel for j, rel in rows if j == i}
+                self.unsure = {k: v for k, v in {**self.unsure, i: left}.items() if v}
             self._save_held()
             log.info("library: forgot missing files at the administrator's word", extra={"rows": len(rows)})
             return len(rows)
@@ -821,4 +957,5 @@ class MediaIndexer:
             # Failures are logged inside scan(); keep the background loop alive.
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self.scan)
+                await asyncio.to_thread(self.take_prints)
             await asyncio.sleep(interval)

@@ -31,7 +31,7 @@ import time
 from datetime import date
 from typing import Any
 
-from app import ratings
+from app import episode_claims, ratings
 from app.qbit import QbitError
 from app.storage import has_free_space
 
@@ -60,8 +60,12 @@ PROGRESS_SHARE = 0.5  # trigger next-episode ready-ahead once an episode passes 
 PROGRESS_REMAINING = 600.0  # ...or has <= 10 minutes remaining
 PLAYBACK_YIELD_RETRY = 30.0  # re-check fill sooner after yielding to active Gate/Play traffic
 BINGE_WINDOW = 900.0  # s: an account whose latest save is this recent is watching now (binge-ahead)
+# Next-ready (settings.next_ready, docs/EPISODES.md): binge-ahead starts once the episode has played this long, not at
+# halfway. 12-10 in production: 22-minute episodes out of one pack, ~12-17 min to fetch each; halfway left 11.
+BINGE_FROM = 180.0
 CALM = 30.0  # s with no Play wait, race or growing-file read before a yielded whole episode takes the bandwidth again
 YIELD_RATE = 16 * 1024  # bytes/s while it yields: its peers stay connected (greedy's TRICKLE)
+STUCK_AFTER = 1800.0  # s without a byte in: a whole next episode stops counting toward the one-per-person limit
 WHOLE = ("whole", "yielded")  # binge-ahead's states: fetching the whole next episode, at full speed or yielding
 AHEAD = ("fetching", "primed", *WHOLE)  # an unplayed fetch-ahead: Play claims it, Settings counts it (and the SQL)
 
@@ -75,6 +79,11 @@ def _past_halfway(position: float, duration: float) -> bool:
             duration > PROGRESS_REMAINING * 2 and (duration - position) <= PROGRESS_REMAINING
         )
     return True
+
+
+def _binge_started(position: float, duration: float, early: bool) -> bool:
+    """Is the episode far enough in for binge-ahead? With next-ready on, BINGE_FROM seconds in; else past halfway."""
+    return position >= BINGE_FROM if early else _past_halfway(position, duration)
 
 
 def best_release(found: dict[str, Any]) -> dict[str, Any] | None:
@@ -135,8 +144,9 @@ class ReadyAhead:
         self._soon = TEND_INTERVAL  # when the next fetching opening may reach its stop
         self._missing: dict[str, float] = {}  # info_hash -> when qBittorrent's list first left it out
         self._caption_retry: dict[str, float] = {}
-        self._progress_poked: dict[str, tuple[int, float]] = {}  # username -> (media_id, monotonic)
+        self._progress_poked: dict[str, tuple[int, float, int]] = {}  # username -> (media_id, monotonic, stage)
         self._fill_deferred = False
+        self._whole_grew: dict[str, tuple[float, float]] = {}  # info_hash -> (bytes in, monotonic when they last grew)
         self._trickled: set[str] = set()  # info hashes this service held to YIELD_RATE (``_yield``)
         self._calm_from: float | None = None  # monotonic: since when no stream needs the tunnel (``_calm``)
         self.yielding = False  # a whole episode is fetching: a new Play wait pokes the service (watch.note_play_wait)
@@ -164,7 +174,7 @@ class ReadyAhead:
         """Binge-ahead's once-only offer on a series sheet (static/binge.js, through smart.js's ``binge``): this
         account was never asked (``binge`` NULL: showing the offer records "not now", Yes records Yes; the openings
         switch leaves it alone) and has watched an episode of this show past halfway here."""
-        from app.watch import _local_match, target_for
+        from app.watch import row_match, target_for
 
         with self.state.db.connect() as conn:
             row = conn.execute("SELECT binge FROM user_ready_ahead WHERE username=?", (username,)).fetchone()
@@ -173,7 +183,7 @@ class ReadyAhead:
         recent, _saved = self._load_candidates_rows(username)
         target = target_for(title)
         return any(_past_halfway(float(r.get("position") or 0), float(r.get("duration") or 0))
-                   and _local_match(r["rel_path"], target) for r in recent)
+                   and row_match(r, target) for r in recent)
 
     def note(self, primed: int) -> str:
         """Day 27 (docs/DOWNLOADS.md "Day 27: Settings says when free space pauses it"): Settings' one sentence. With
@@ -244,15 +254,20 @@ class ReadyAhead:
         self._poke.set()
 
     def progress(self, username: str, media_id: int, position: float, duration: float) -> None:
-        """Poke ready-ahead from playback.save() once an episode passes ~50% or <= 10 min remaining.
-        Safe to call from FastAPI's sync thread pool."""
-        if duration <= 0 or not _past_halfway(position, duration):
+        """Poke ready-ahead from playback.save() once an episode passes ~50% or <= 10 min remaining, and (next-ready)
+        once it is BINGE_FROM in: each stage once per episode and INTERVAL. Safe to call from FastAPI's sync thread
+        pool."""
+        if duration <= 0:
+            return
+        stage = 2 if _past_halfway(position, duration) else int(
+            self.state.settings.next_ready and _binge_started(position, duration, True))
+        if not stage:
             return
         now = time.monotonic()
         last = self._progress_poked.get(username)
-        if last is not None and last[0] == media_id and now - last[1] < INTERVAL:
+        if last is not None and last[0] == media_id and now - last[1] < INTERVAL and last[2] >= stage:
             return
-        self._progress_poked[username] = (media_id, now)
+        self._progress_poked[username] = (media_id, now, stage)
         self.poke()
 
     def played(self, info_hash: str, username: str | None = None) -> None:
@@ -369,13 +384,36 @@ class ReadyAhead:
             row = conn.execute("SELECT enabled, binge FROM user_ready_ahead WHERE username=?", (username,)).fetchone()
         return bool(row and row["enabled"]), bool(row and row["binge"])
 
-    def _wants(self, username: str, state: str, kind: str) -> bool:
-        """Is this row still the account's choice? A whole episode only with binge-ahead on; an opening with openings
-        on, or a series' opening binge-ahead fell back to (no room for the whole episode) with binge-ahead on."""
+    def _wants(self, username: str, state: str, kind: str, title_id: str | None = None) -> bool:
+        """Is this row still the account's choice? A whole episode only with binge-ahead on (or, next-ready, the
+        account's Smart Auto-get yes for the show); an opening with openings on, or a series' opening binge-ahead fell
+        back to (no room for the whole episode) with that same consent."""
         openings, binge = self._flags(username)
         if state in WHOLE:
-            return binge
-        return openings or (binge and kind == "series")
+            return binge or self._smart_yes(username, title_id)
+        if openings:
+            return True
+        return kind == "series" and (binge or self._smart_yes(username, title_id))
+
+    def _smart_yes(self, username: str, title_id: str | None) -> bool:
+        """Next-ready: the account said yes to smart Auto-get for this show (its own Settings yes or the show's tick),
+        under every rule smart Auto-get has (household switch, ratings level, "Not interested", the show's switch)."""
+        smart = self._smart()
+        return title_id is not None and smart is not None and smart.effective(username, title_id)
+
+    def _smart_any(self, username: str) -> bool:
+        """Next-ready: could the account's Smart Auto-get yes cover any show? (Cheap check before ``binge_target``.)"""
+        smart = self._smart()
+        return bool(smart is not None and smart.config()["enabled"]
+                    and (smart.account(username)["on"] or smart.has_opt_in(username)))
+
+    def _smart(self) -> Any:
+        """Next-ready: the app's smart Auto-get service, read off the app state rather than imported. smartget
+        imports follow (and this module), so importing it here made every importer of ready-ahead depend on follow
+        and moved follow/smartget/caretaker into the full CI tier (desk #911 r1). ``main`` starts smartget with
+        ready-ahead (qbit_automation), and ``smartget.service`` stores it as ``state._smartget``; None (not started,
+        or the off switch) is no yes."""
+        return getattr(self.state, "_smartget", None) if self.state.settings.next_ready else None
 
     def _fetching(self) -> bool:
         """An opening or a whole episode in flight: checked every TEND_INTERVAL (or sooner) rather than INTERVAL."""
@@ -483,8 +521,13 @@ class ReadyAhead:
 
     def _load_run_state(self) -> tuple[list[str], list[dict[str, Any]]]:
         with self.state.db.connect() as conn:
-            users = [r["username"] for r in conn.execute(
-                "SELECT username FROM user_ready_ahead WHERE enabled=1 OR binge=1").fetchall()]
+            # Next-ready: an account's Smart Auto-get yes is binge-ahead's consent for that show's next episode
+            query = ("SELECT username FROM user_ready_ahead WHERE enabled=1 OR binge=1 UNION SELECT username"
+                     " FROM smart_accounts WHERE enabled=1 UNION SELECT username FROM user_smart"
+                     " WHERE chosen=1 AND enabled=1"
+                     if self.state.settings.next_ready else
+                     "SELECT username FROM user_ready_ahead WHERE enabled=1 OR binge=1")
+            users = [r["username"] for r in conn.execute(query).fetchall()]
             entries = [dict(r) for r in conn.execute("SELECT * FROM ready_ahead").fetchall()]
         return users, entries
 
@@ -569,8 +612,8 @@ class ReadyAhead:
             await asyncio.to_thread(self._delete, *key)  # resumed from Downloads
             return
         who = entry["username"]
-        if not await asyncio.to_thread(self._wants, who, entry["state"], entry["kind"]) or not ratings.allowed(
-                self.state, who, entry["title_id"]):
+        wants = await asyncio.to_thread(self._wants, who, entry["state"], entry["kind"], entry["title_id"])
+        if not wants or not ratings.allowed(self.state, who, entry["title_id"]):
             # Switched off while a run was adding it: remove it like the switch-off did the others. Day 36 review M4:
             # so is an opening above the person's ratings level (set or lowered since it was opened).
             await asyncio.to_thread(self._delete, *key)
@@ -579,6 +622,7 @@ class ReadyAhead:
         if entry["state"] in WHOLE:
             await self._tend_whole(entry, t, key, now)
             return
+        self._whole_grew.pop(entry["info_hash"], None)  # cut to an opening: a whole state again starts a new clock
         if entry["state"] == "primed":
             return
         stream = None
@@ -630,6 +674,12 @@ class ReadyAhead:
         an opening (``fetching``) without room on the disk for the rest; held to YIELD_RATE while a stream needs the
         tunnel, and at full speed again after CALM without one."""
         info_hash = entry["info_hash"]
+        got = float(t.get("progress", 0) or 0) * int(t.get("size", 0) or 0)
+        waiting = str(t.get("state", "")).startswith(("queued", "paused", "stopped"))  # qBittorrent's choice
+        if (seen := self._whole_grew.get(info_hash)) is None or got != seen[0] or waiting:
+            # ``_stuck``: when it last gained bytes. A recheck that lowers it, or a wait in qBittorrent's queue or
+            # a pause, starts the clock again: neither is a swarm that gave up.
+            self._whole_grew[info_hash] = (got, time.monotonic())
         if self._claimed(info_hash):
             # Someone presses Play on it or watches it: an ordinary download now, at full speed, never yielded again
             await asyncio.to_thread(self._delete, *key)
@@ -770,6 +820,12 @@ class ReadyAhead:
                 await transcode.probe(path, str(row["mime"]), hevc=hevc, source=source, key=key,
                                       stamp=(int(row["size"]), float(row["mtime"])), db=self.state.db)
 
+    def _stuck(self, info_hash: str | None) -> bool:
+        """A whole next episode that gained no byte in STUCK_AFTER (``_tend_whole`` notes when it last grew). Not yet
+        seen since a start: not stuck, so the clock starts again after a restart."""
+        seen = self._whole_grew.get(info_hash or "")
+        return seen is not None and time.monotonic() - seen[1] >= STUCK_AFTER
+
     def _load_fill_state(self, username: str) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
         with self.state.db.connect() as conn:
             rows = {(r["kind"], r["title_id"]): dict(r) for r in conn.execute(
@@ -785,16 +841,27 @@ class ReadyAhead:
             self._fill_deferred = True
             return
         rows, fetching = await asyncio.to_thread(self._load_fill_state, username)
+        for gone in [h for h in self._whole_grew if h not in torrents]:
+            del self._whole_grew[gone]  # removed in Downloads, or never listed: nothing left to watch
         openings, binge_on = await asyncio.to_thread(self._flags, username)
         active = sum(1 for r in rows.values() if r["state"] in ("fetching", "primed"))
         # One opening at a time across accounts, so fetch-ahead never fills qBittorrent's active slots. Day 38: no
         # openings without their opt-in, and no whole episode without binge-ahead's (each its own consent).
         budget = min(NEW_PER_RUN, PER_ACCOUNT - active, FETCHING_MAX - fetching) if openings else 0
         s = self.state.settings
-        found_candidates = await self.candidates(username)
-        binge = await self.binge_target(username) if found_candidates and binge_on else None
+        smart = await asyncio.to_thread(self._smart_any, username)
+        binge = await self.binge_target(username) if binge_on or smart else None
+        if binge is not None and not binge_on and not await asyncio.to_thread(self._smart_yes, username, binge[0]):
+            binge = None  # next-ready: Smart said yes to other shows, not this one
         if budget <= 0 and binge is None:
             return
+        found_candidates = await self.candidates(username)
+        if binge is not None and not any((t.id, se, ep) == binge for t, se, ep in found_candidates):
+            # Next-ready: reached BINGE_FROM in, before ``candidates`` (halfway) lists it
+            with contextlib.suppress(Exception):
+                title = await self.state.entertainment.detail("series", binge[0])
+                found_candidates = [*ratings.only(self.state, username, [(title, *binge[1:])], lambda c: c[0].id),
+                                    *(c for c in found_candidates if c[0].id != binge[0])]
         for title, season, episode in found_candidates:
             if self._playback_active():
                 self._fill_deferred = True
@@ -804,6 +871,12 @@ class ReadyAhead:
             # Binge-ahead: the episode after the one being watched now is fetched whole, whatever openings are in
             # flight (FETCHING_MAX is the openings' limit; one whole episode per account, the series being watched)
             whole = binge == (title.id, season, episode)
+            if whole and any(r["state"] in WHOLE and not self._stuck(r["info_hash"])
+                             for k, r in rows.items() if k != (title.kind, title.id)):
+                # One unfinished next episode per person (lead 12-24): hopping between shows must not fill the
+                # drive. The other show's is never deleted to make room; this one waits until that one is done, or
+                # has had no byte in for STUCK_AFTER (no peers, an error): a stuck one doesn't block the rest.
+                whole = False
             if budget <= 0 and not whole:
                 continue
             existing = rows.get((title.kind, title.id))
@@ -819,21 +892,37 @@ class ReadyAhead:
                 await self.forget(username, title.kind, title.id)
             if self._greedy_warming(username, title.kind, title.id, season, episode):
                 continue
-            if await self._have(username, title, season, episode, torrents):
+            # One episode, one start: smart Auto-get may be searching for, or have just added, this very episode
+            eps = (episode,) if season is not None and episode is not None else ()
+            if eps and not episode_claims.claim(self.state, "ready-ahead", title.id, season, eps):
                 continue
+            added = None
             try:
-                found = await asyncio.wait_for(self.state.releases.find(title, season, episode), SEARCH_TIMEOUT)
-                # Re-check after the potentially 120 s release search before adding to qBittorrent.
-                if self._playback_active():
-                    self._fill_deferred = True
-                    return
-                if self._greedy_warming(username, title.kind, title.id, season, episode):
+                if await self._have(username, title, season, episode, torrents):
                     continue
-                added = await _add_free(self.state, well_shared(found))
-            except Exception as exc:  # noqa: BLE001 - a failed candidate must not stop the others
-                log.info("ready-ahead skipped", extra={"title": title.id, "reason": str(exc)[:200]})
-                await asyncio.to_thread(self._upsert, username, title.kind, title.id, season, episode, None, "failed")
-                continue
+                try:
+                    found = await asyncio.wait_for(self.state.releases.find(title, season, episode), SEARCH_TIMEOUT)
+                    # Re-check after the potentially 120 s release search before adding to qBittorrent.
+                    if self._playback_active():
+                        self._fill_deferred = True
+                        return
+                    if self._greedy_warming(username, title.kind, title.id, season, episode):
+                        continue
+                    copies = well_shared(found)
+                    if whole and not binge_on and smart:
+                        # Next-ready on a Smart-only yes: Smart's own size cap an episode (desk #911 r1)
+                        pf = await asyncio.to_thread(self._smart()._pseudo_follow, username, title.id)
+                        copies = [r for r in copies
+                                  if not r.get("size_bytes") or int(r["size_bytes"]) <= pf["max_bytes"]]
+                    added = await _add_free(self.state, copies)
+                except Exception as exc:  # noqa: BLE001 - a failed candidate must not stop the others
+                    log.info("ready-ahead skipped", extra={"title": title.id, "reason": str(exc)[:200]})
+                    await asyncio.to_thread(self._upsert, username, title.kind, title.id, season, episode, None,
+                                            "failed")
+                    continue
+            finally:
+                if eps:
+                    episode_claims.release(self.state, "ready-ahead", title.id, season, eps, added is not None)
             # A join is recorded as "joined" (never this account's to pause or delete), with request_id
             # "ready-ahead" so it is told apart from the account's own Play (watch.pack_pick): the episode it
             # wants out of a season pack already there is selected too.
@@ -862,7 +951,7 @@ class ReadyAhead:
                 return
 
     def _still_wanted(self, username: str, title: Any, whole: bool = False) -> bool:
-        if not self._wants(username, WHOLE[0] if whole else "fetching", title.kind):
+        if not self._wants(username, WHOLE[0] if whole else "fetching", title.kind, title.id):
             return False
         if not ratings.allowed(self.state, username, title.id):
             return False  # day 36 review M4: nothing opened ahead above the person's ratings level
@@ -951,7 +1040,7 @@ class ReadyAhead:
         """(title, season, episode) in the order they are likely to be played."""
         from app import display
         from app.routers.library import cached_titles
-        from app.watch import _local_match, target_for
+        from app.watch import row_match, target_for
 
         catalog = self.state.entertainment
         out: list[tuple[Any, int | None, int | None]] = []
@@ -967,7 +1056,7 @@ class ReadyAhead:
                     continue
                 seen.add(("series", named["title_id"]))
                 title = await catalog.detail("series", named["title_id"])
-                match = _local_match(row["rel_path"], target_for(title))
+                match = row_match(row, target_for(title))
                 if not match or not match.seasons or not match.episodes:
                     continue
                 last = (match.seasons[0], match.episodes[-1])
@@ -989,24 +1078,25 @@ class ReadyAhead:
 
     async def binge_target(self, username: str) -> tuple[str, int, int] | None:
         """Binge-ahead's episode: (title id, season, episode) after the one this account's latest save is in, when that
-        save is under BINGE_WINDOW old and past halfway (it is watching now). It is fetched whole only as one of
-        ``candidates`` (whose ratings rule it so keeps)."""
+        save is under BINGE_WINDOW old and BINGE_FROM in (next-ready; else past halfway): it is watching now. Fetched
+        whole only as one of ``candidates`` (``_fill`` adds it, under the ratings rule, before halfway lists it)."""
         from app import display
         from app.routers.library import cached_titles
-        from app.watch import _local_match, target_for
+        from app.watch import row_match, target_for
 
         recent, _saved = await asyncio.to_thread(self._load_candidates_rows, username)
         row = recent[0] if recent else None
         if (row is None or time.time() - float(row.get("watched_at") or 0) >= BINGE_WINDOW
-                or not _past_halfway(float(row.get("position") or 0), float(row.get("duration") or 0))):
+                or not _binge_started(float(row.get("position") or 0), float(row.get("duration") or 0),
+                                      self.state.settings.next_ready)):
             return None
         with contextlib.suppress(Exception):
             named = await display.describe(self.state, row, await asyncio.to_thread(cached_titles, self.state))
             if named.get("kind") != "series":
                 return None
             title = await self.state.entertainment.detail("series", named["title_id"])
-            match = _local_match(row["rel_path"], target_for(title))
-            if match and match.seasons and match.episodes:
+            match = row_match(row, target_for(title))
+            if match and match.seasons and match.episodes and match.seasons[0] > 0:  # a special: no next
                 later = [e for e in _aired(title) if e > (match.seasons[0], match.episodes[-1])]
                 if later:
                     return (title.id, *later[0])

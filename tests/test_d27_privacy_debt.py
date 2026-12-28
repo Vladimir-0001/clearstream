@@ -209,6 +209,10 @@ def test_b_library_reads_a_download_as_if_nobody_had_looked(
     download for 30 s for everyone (and qBittorrent's read for a second). B's page found A's look's work and asked
     nothing, so B could tell that someone had just looked at that download. Counted in qBittorrent's file-list reads."""
     client = show.client  # the administrator, who Get & played the pack: episode 1 done, episode 2 coming
+    # Turning episode 2's file on also schedules qBittorrent's first/last-piece raises 1 s and 5 s later, in real
+    # time. Each is a change, and a change drops qBittorrent's raw reads (app/qbit.py), so on a slow host one landed
+    # between a member's two reads and counted 2. This test counts what the Library page reads, not those raises.
+    monkeypatch.setattr(watch, "FIRST_LAST_AGAIN", ())
     _pack_fetching_episode_2(client, fake_qbit, media_root)
     for name in ("kid", "sib", "pal"):
         create(client, name)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import platform
@@ -14,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app import __version__, connectors, diskguard, grab, healthnotes, qr, sourcehealth
+from app import __version__, connectors, diskguard, grab, healthnotes, playeronly, qr, sourcehealth
 from app.deps import AdminDep, SessionDep, StateDep
 from app.logging_setup import error_tally, log_file_note
 from app.qbit import QbitError
@@ -29,6 +30,12 @@ LEGAL_NOTICE = (
     "is available in your library or connected indexes. You are responsible for copyright permissions "
     "for files you download, stream or seed."
 )
+# The store app and the demo (app/playeronly.py) have no indexes and no downloads to speak of.
+PLAYER_NOTICE = (
+    "Static is your private movie and TV hub. Movie descriptions, posters and trailers are "
+    "provided by Cinemeta and their respective owners. Catalog listings do not imply that a title "
+    "is in your library. You are responsible for having the right to watch the files on your server."
+)
 
 
 class IndexStatus(BaseModel):
@@ -40,6 +47,7 @@ class IndexStatus(BaseModel):
     # names, and the token POST /api/library/forget must send back, so a press acts on exactly these rows
     forget: int = 0
     forget_token: str | None = None
+    forget_places: int = 0  # how many of them have someone's place, for the same confirmation
 
 
 class SourceHealth(BaseModel):
@@ -140,7 +148,9 @@ class SystemStatus(BaseModel):
 
 def _forget_offer(state: Any, admin: bool) -> dict[str, Any]:
     offer = state.indexer.forget_offer() if admin else None
-    return {"forget": offer[0], "forget_token": offer[1]} if offer else {}
+    if not offer:
+        return {}
+    return {"forget": offer[0], "forget_token": offer[1], "forget_places": state.indexer.forget_places()}
 
 
 @router.get("/healthz", include_in_schema=True)
@@ -168,15 +178,16 @@ async def readyz(state: StateDep) -> JSONResponse:
 
 @router.get("/api/system/legal")
 def legal() -> dict[str, str]:
-    return {"notice": LEGAL_NOTICE}
+    return {"notice": PLAYER_NOTICE if playeronly.asked() else LEGAL_NOTICE}
 
 
 # The iPhone app's first screen (docs/IPHONE-APP.md): it asks an address this, with no sign-in, before saving it, so a
 # typo or another site reads "That's not a Clearstream server" instead of a strange page. Names the product and its
-# version only: nothing about the library, the accounts or the set-up.
+# version only: nothing about the library, the accounts or the set-up. ``player_only``: this server leaves out what the
+# App Store app doesn't have (app/playeronly.py), which that app checks before it opens one.
 @router.get("/api/app/hello")
-def app_hello() -> dict[str, str]:
-    return {"app": "clearstream", "version": __version__}
+def app_hello() -> dict[str, Any]:
+    return {"app": "clearstream", "version": __version__, "player_only": True}
 
 
 PAIR_WORDS = {
@@ -185,6 +196,20 @@ PAIR_WORDS = {
               "Sign in there with your Static account."],
     "note": "The code holds only this server's address, never a sign-in.",
 }
+
+
+PAIR_HERE = ("This address only works on this computer, so a phone can't open it. Open Static at its "
+             "address on your home network first, then show the code there.")
+
+
+def _only_here(host: str) -> bool:
+    """localhost and the loopback addresses: on a phone they mean the phone itself."""
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:  # a name
+        return False
 
 
 @router.get("/api/app/pair")
@@ -204,6 +229,8 @@ def app_pair(request: Request, _: SessionDep, address: str = "") -> dict[str, An
             or parts.path not in ("", "/") or parts.query or parts.fragment
             or not (ours or origin in request.app.state.cs.settings.public_origins)):
         raise refused
+    if _only_here((parts.hostname or "").rstrip(".")):  # Static opened on the server itself (NEWCOMER-TEST.md)
+        raise HTTPException(status_code=400, detail=PAIR_HERE)
     try:
         modules = qr.rows(origin)
     except ValueError:  # longer than a version-10 code holds (a legal 253-character name): words, never a 500
@@ -371,7 +398,7 @@ async def system_status(request: Request, state: StateDep, session: SessionDep) 
     # lasts, so they're built in a worker thread, never on the event loop
     note, offer = await asyncio.to_thread(lambda: (state.indexer.note(), _forget_offer(state, admin)))
     vpn_off = qbit != "ok" and grab.downloads_known(state) == "vpn"  # the last reading, never an ask: PT-85's hold
-    return SystemStatus(
+    answer = SystemStatus(
         version=__version__,
         qbittorrent=qbit,
         qbittorrent_version=qbit_version,
@@ -396,6 +423,12 @@ async def system_status(request: Request, state: StateDep, session: SessionDep) 
         release=page_release(request.app),
         downloading=active,
     )
+    if playeronly.asked():  # nothing it can't act on: no download client, sources or keys (app/playeronly.py)
+        return answer.model_copy(update={
+            "qbittorrent": "ok", "qbittorrent_version": None, "storage": [], "storage_note": None, "keys_note": None,
+            "downloads_stopped": None, "vpn_off": False, "no_vpn": True, "downloading": None,
+            "sources": SourceHealth(checked=checked, failing=[]), "legal_notice": PLAYER_NOTICE})
+    return answer
 
 
 # Day 39 (docs/OPERATIONS.md "Report a problem"): Settings -> About -> Report a problem copies this, with the

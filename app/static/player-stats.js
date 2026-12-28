@@ -1,6 +1,6 @@
 // Formatting only, loaded on the first request for playback stats. Values are sampled on every tick.
 export default function statsRows({ $, item, info, p, tally, el, stage, hlsClient, hlsSession, feed, total, now, qualityCan, inPip, canPip,
-    hevc, nativeHls, mbps, fmtBytes, fmtClock, healthLine, STATS_MODES, STATS_ENCODERS, STATS_READY }) {
+    hevc, nativeHls, mbps, fmtBytes, fmtClock, healthLine, STATS_MODES, STATS_ENCODERS, STATS_READY, waiting }) {
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   // Seconds buffered behind and ahead of the playhead, in the range that holds it.
   const bufferAround = (t) => {
@@ -19,6 +19,7 @@ export default function statsRows({ $, item, info, p, tally, el, stage, hlsClien
     ["Title", `${$("#player-title").textContent} (#${item.id})`],
     ["Playback", `${STATS_MODES[p.mode] || p.mode}${p.force ? ", forced re-encode" : ""}, via ${delivery}`],
     ["Why", p.force ? "This browser refused the copy" : info.reason],
+    waiting && ["Waiting", waiting], // the status line's facts (docs/CALM.md): the numbers behind a stall
     qualityCan() && ["Quality", p.low ? (p.pick === "low" ? "Lower" : "Lower, slow link") : "Auto"], // day 8
     v && ["Video", [v.codec, v.pix_fmt, v.width && `${v.width}×${v.height}`].filter(Boolean).join(" · ")],
     a && ["Audio", [a.codec, a.channels && `${a.channels} ch`, a.language, a.title].filter(Boolean).join(" · ")],

@@ -155,3 +155,23 @@ test('S4: closing the player during "Getting a fresh one…" stops the fresh pre
   await t.flush();
   assert.equal(t.pressed.length, 0, 'before: pressPlay ran after the Close, reopening the player and a download');
 });
+
+test('#280: the fresh press leaves out the copy that failed (its library path as `skip`), and a plain one sends none', async () => {
+  const item = { id: 7, title: 'Sandbox Broken Film', kind: 'video', mtime: 1, rel_path: 'Shows/Show/S01/Show.S01E02.mkv' };
+  const t = player({ item, position: 30, info: { mode: 'unreadable', still_downloading: false, reason: 'x' } });
+  await t.open();
+  assert.equal(t.pressed.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.pressed[0][5])), { at: 30, skip: ['Shows/Show/S01/Show.S01E02.mkv'] });
+  assert.ok(t.ctx.state.badPaths.has(item.rel_path));
+  const plain = player({ info: { mode: 'unreadable', still_downloading: false, reason: 'x' } });
+  await plain.open();
+  assert.deepEqual(Object.keys(plain.pressed[0][5]), ['at'], 'no library path known: the press is as before');
+});
+
+test('#280 guard: a file gone from the library (404) is not left out: its release may be fetched again', async () => {
+  const item = { id: 8, title: 'Sandbox Broken Film', kind: 'video', mtime: 1, rel_path: 'Shows/Show/S01/Show.S01E02.mkv' };
+  const t = player({ item, info: { mode: 'failed', status: 404 } });
+  await t.open();
+  assert.equal(t.pressed.length, 1);
+  assert.deepEqual(Object.keys(t.pressed[0][5]), ['at']);
+});

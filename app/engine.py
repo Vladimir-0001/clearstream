@@ -25,7 +25,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
@@ -53,6 +53,7 @@ ENGINE_QUIET = 10.0  # seconds the engine's list isn't asked for after it didn't
 PENDING_WAIT = 2 * ENGINE_QUIET  # seconds a Play add the engine took may go unlisted before qBittorrent gets it
 FALLEN_KEEP = 600.0  # seconds a Play add that fell back stays qBittorrent's whatever the engine lists (late takes)
 REMOVED_KEEP = FALLEN_KEEP  # seconds a member's removal of an engine copy follows it into qBittorrent (a hand-over)
+LOST_KEEP = FALLEN_KEEP  # day 47: seconds a held download the engine stopped listing stays on the list (no speed)
 ENGINE_API = 1  # the engine API this adapter speaks (OPENING-ENGINE.md "The engine's API (v1, frozen)"); health's "api"
 WARM_API = 1  # day 28: health's "warm" (opening_engine/lease.py WARM_API), the engine's warm class this adapter speaks
 # qBittorrent's states once it holds a hash complete (opening_engine/handover.py DONE_STATES, the engine's own rule for
@@ -243,6 +244,15 @@ class EngineRouter:
         # look, with no size cap (an evicting cap would let A's adds cost B an ask).
         self._health: dict[str | None, tuple[float, bool]] = {}
         self._quiet_until = 0.0  # monotonic: the engine's list is skipped (its last rows stand in) until then
+        # Day 47 (docs/STREAMING.md "Day 47: a download the engine stops listing"). ``_lost``: held downloads the
+        # engine's answered list (or a per-hash read's 404) left out while qBittorrent doesn't list them either, by
+        # hash: (monotonic expiry, its last row). An engine shutting down or restarting answers a short or empty list;
+        # dropping the row made the file look finished (no download holds it): its "finished" mark stopped the web
+        # player's info polls mid-film. Its row stands in, with no speed, until the engine or qBittorrent lists it
+        # again, a member removes it, or LOST_KEEP passes. ``engine_answered``: the engine's last list answered (False
+        # from the start until one does: after an app restart its downloads are not known yet).
+        self._lost: dict[str, tuple[float, dict[str, Any]]] = {}
+        self.engine_answered = False
         # Round 5: the wall clock (tests inject theirs) and when this process's router began: ``recover`` never judges
         # a copy added since, nor one younger than ABANDON_AFTER.
         self.wall: Callable[[], float] = time.time
@@ -344,6 +354,7 @@ class EngineRouter:
         caller drops the engine's copy (``_drop``) once qBittorrent took the add, or ``_abandon``s it if qBittorrent
         refused it too (round 3: dropping first left the engine's partial files with nobody holding them)."""
         self._fallen[digest] = time.monotonic() + FALLEN_KEEP
+        self._lost.pop(digest, None)
         self._held.discard(digest)
         self._both.discard(digest)
         if self._pending.pop(digest, None) is not None and not rescuing:
@@ -569,19 +580,32 @@ class EngineRouter:
                 self._quiet_until = time.monotonic() + ENGINE_QUIET
             if not quiet:
                 log.warning("opening engine list failed", extra={"error": str(exc)[:200] or type(exc).__name__})
-            opening = [{**row, "dlspeed": 0, "dlspeed_carried": False, "upspeed": 0} for h, row in self._rows.items()
+            # #150 B: ``engine_away`` marks a stand-in, so playback-info can say "The download is restarting".
+            opening = [{**row, "dlspeed": 0, "dlspeed_carried": False, "upspeed": 0, "engine_away": True}
+                       for h, row in self._rows.items()
                        if h in self._held and (category is None or row.get("category") == category)]
+            self.engine_answered = False
             self._settle(None)
         else:
+            self.engine_answered = True
             if category is None:
-                self._rows = {str(row.get("hash", "")).lower(): dict(row) for row in opening}
+                fresh = {str(row.get("hash", "")).lower(): dict(row) for row in opening}
+                self._lose([h for h in self._rows if h in self._held and h not in self._both
+                            and h not in fresh and h not in listed])
+                self._rows = fresh
                 for digest in [h for h in self._held if h not in self._rows and h in listed]:
                     self._held.discard(digest)  # handed over: the engine forgot it, qBittorrent has it
                     self._both.discard(digest)
                 self._settle(set(self._rows))
+        lost = self._lost_rows({str(row.get("hash", "")).lower() for row in opening}, listed, category)
+        opening = [*opening, *lost.values()]
         added = False
         for row in opening:
             digest = str(row.get("hash", "")).lower()
+            if digest in lost:  # (day 47) a stand-in: the engine holds it no longer, nor qBittorrent yet
+                rows.append(row)
+                added = True
+                continue
             if digest in self._fallen:  # qBittorrent's (it fell back): the engine's late copy goes, its row never shows
                 self._rows.pop(digest, None)
                 # (round 3: with the files it wrote when qBittorrent refused the press too, else without them)
@@ -603,6 +627,26 @@ class EngineRouter:
                 self.qbittorrent.on_torrents(rows)  # the last full answer a stall decides by (PT-75) has them too
         return rows
 
+    def _lose(self, digests: Iterable[str]) -> None:
+        """Day 47: these held downloads went missing from the engine's answer (or a read's 404) with qBittorrent not
+        holding them: their last rows stand in for LOST_KEEP (``_lost``)."""
+        for digest in digests:
+            row = self._rows.get(digest)
+            if row is None or digest in self._lost:
+                continue
+            self._lost[digest] = (time.monotonic() + LOST_KEEP, dict(row))
+            self._held.discard(digest)  # (its reads go to qBittorrent: "not found" there reads as unanswered)
+            log.warning("opening engine lost a download", extra={"hash": digest[:8]})
+
+    def _lost_rows(self, opening: set[str], listed: set[str], category: str | None) -> dict[str, dict[str, Any]]:
+        """The stand-ins for ``_lost`` downloads neither client lists now, by hash; one either lists, or past its
+        expiry, leaves ``_lost``."""
+        now = time.monotonic()
+        for digest in [h for h, (until, _row) in self._lost.items() if h in opening or h in listed or until <= now]:
+            del self._lost[digest]
+        return {h: {**row, "dlspeed": 0, "dlspeed_carried": False, "upspeed": 0, "engine_away": True}
+                for h, (_until, row) in self._lost.items() if category is None or row.get("category") == category}
+
     async def _read(self, info_hash: str, read: Callable[[TorrentEngine], Awaitable[T]]) -> T:
         """A per-hash read from its holder. The engine's, at most HEALTH_WAIT (item 10: a hung engine made each
         piece-map ask wait the client's 10 s), then ``QbitUnavailable``, which the gate and the polls already treat as
@@ -619,6 +663,8 @@ class EngineRouter:
             if "not found" not in str(exc).lower():
                 raise
             digest = info_hash.strip().lower()
+            if digest not in self._both:
+                self._lose([digest])  # (day 47: kept on the list until a client lists it again)
             self._held.discard(digest)
             self._both.discard(digest)
             self._rows.pop(digest, None)
@@ -780,6 +826,8 @@ class EngineRouter:
         late: list[str] = []
         for h in hashes:
             digest = h.strip().lower()
+            if self._lost.pop(digest, None) is not None:  # (day 47) its stand-in goes; a late hand-over copy follows
+                self._removed[digest] = (time.monotonic() + REMOVED_KEEP, delete_files, ACCOUNT.get(), asked)
             self._pending.pop(digest, None)  # desk review: a deleted add is never rescued into qBittorrent later
             self._journal_drop(digest)  # (nor after a restart)
             if digest in self._fallen:  # a fallen-back Play add (item 8): any late engine copy goes too

@@ -190,3 +190,59 @@ def test_d31_the_deep_run_is_capped_and_never_root() -> None:
     refused = subprocess.run(["bash", str(script), "--memory", "8g"], env=env, capture_output=True, text=True,  # noqa: S603, S607
                              timeout=60)
     assert refused.returncode == 2 and "4g" in refused.stderr
+
+
+def test_a_deadline_the_harness_swallowed_is_still_a_hang():
+    """2026-12-25: the engine's watchdog raises Hang in the main thread; a TestClient with
+    ``raise_server_exceptions=False`` caught it and made up an empty 500, which the HTTP harness reported as a 5xx with
+    no traceback (POST /api/media/{id}/health/check, once in 250 runs at load 13-18). The run is a Hang, said so."""
+    import asyncio
+
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    async def slow(request):
+        await asyncio.sleep(30)  # never reached: the deadline stops the request first
+        return PlainTextResponse("late")
+
+    made_up = []
+
+    def func(data: bytes) -> None:
+        client = TestClient(Starlette(routes=[Route("/", slow)]), raise_server_exceptions=False)
+        resp = client.get("/")  # not entered: the request's own portal, cancelled when the Hang leaves it
+        made_up.append((resp.status_code, resp.text))
+        raise AssertionError(f"5xx: {resp.status_code} {resp.text!r}")  # what a harness's check raises
+
+    h = engine.Harness(name="swallow", func=func, targets=(), deadline=1.0)
+    exc = engine.run_one(h, b"")
+    assert made_up == [(500, "")]  # the made-up answer the fuzzer reported
+    assert isinstance(exc, engine.Hang) and "AssertionError" in str(exc), exc
+
+
+def test_a_hang_that_lands_in_a_weakref_callback_still_stops_the_run():
+    """CI 6324: the watchdog's Hang landed while the main thread ran a weakref callback; Python swallowed it as
+    unraisable and the one-shot timer let the run sleep on for 30 s. Here the deadline lands in such a callback on
+    purpose: the run still stops at about the deadline, and the swallowed Hang is no unraisable warning (pytest's
+    filterwarnings makes one an error)."""
+    import time
+    import weakref
+
+    class Thing:
+        pass
+
+    reached = []
+
+    def func(data: bytes) -> None:
+        thing = Thing()
+        ref = weakref.ref(thing, lambda _: time.sleep(30))  # the deadline lands in here
+        del thing  # runs the callback now, in this (main) thread
+        assert ref() is None
+        reached.append("after the callback")
+        time.sleep(30)  # never finished: the watchdog fires again here
+        reached.append("slept on")
+
+    h = engine.Harness(name="weakref", func=func, targets=(), deadline=1.0)
+    exc = engine.run_one(h, b"")
+    assert isinstance(exc, engine.Hang), exc  # before the fix: None, after the full 30 s sleep
+    assert reached == ["after the callback"], "the swallowed Hang let the run go on"

@@ -25,6 +25,22 @@ window.playerEpisodes = function (o) {
     el.textContent = text;
     return el;
   };
+  // #109 (docs/EPISODES.md): the show page's watch marks (app.js episodeSeen: FINISHED_AT 0.95, resumable from
+  // min(120 s, 10 %)), from the viewer's own point the server adds to each episode with a file.
+  function seen(ep) {
+    const d = ep.duration, p = ep.position;
+    if (!(d > 0 && p > 0)) return null;
+    if (p >= d * 0.95) return { text: "Watched" };
+    if (p < Math.min(120, d * 0.1)) return null;
+    const left = Math.max(1, Math.ceil(d - p));
+    return { text: left < 60 ? left + " sec left" : Math.ceil(left / 60) + " min left", share: p / d };
+  }
+  function bar(share) {
+    const track = element("span", "", "episode-bar"), fill = element("i", "");
+    fill.style.width = Math.min(100, Math.round(share * 1000) / 10) + "%";
+    track.appendChild(fill);
+    return track;
+  }
   function render(title, rows) {
     box.textContent = "";
     box.appendChild(element(tv ? "h3" : "h2", title));
@@ -53,6 +69,12 @@ window.playerEpisodes = function (o) {
         name.appendChild(document.createElement("br"));
         name.appendChild(element("small", it.status));
       }
+      if (it.share != null) name.appendChild(bar(it.share));
+      // Web only, and only an episode this viewer has started: an unwatched one's summary can spoil it (the TV's rows
+      // are one fixed height, with no room for it calmly).
+      if (it.summary) name.appendChild(element("span", it.summary, "episode-summary"));
+      if (!tv && (it.share != null || it.summary)) name.className = "player-episode";
+      else if (it.share != null) name.style.flex = "1 1 auto";
       row.appendChild(name);
       box.appendChild(row);
     });
@@ -73,12 +95,14 @@ window.playerEpisodes = function (o) {
       const pick = () => render("Seasons", seasons.map((s) => ({ label: seasonName(s), on: s === n, run: () => season(s) })));
       const rows = seasons.length > 1 ? [{ label: seasonName(n) + "  ▾", run: pick }] : [];
       list.filter((ep) => ep.season === n).forEach((ep) => {
-        const id = ep.media_ids && ep.media_ids[0];
-        const on = data.title ? n === current.season && ep.episode === current.episode : id === (tv ? s.media.id : o.mediaId);
+        const id = ep.resume_media_id != null ? ep.resume_media_id : ep.media_ids && ep.media_ids[0]; // the show page's pick (#920 follow-up, #936 R2)
+        const on = data.title ? n === current.season && ep.episode === current.episode : (ep.media_ids || []).includes(tv ? s.media.id : o.mediaId);
         const future = ep.status === "upcoming";
-        const status = on ? "Now playing" : id ? "Ready" : future ? "Not aired yet"
+        const mark = id && seen(ep);
+        const status = on ? "Now playing" : mark ? mark.text : id ? "Ready" : future ? "Not aired yet"
           : ep.status === "downloading" ? "Downloading" : o.noVpn ? "Not in your library" : "Get & play";
         rows.push({ label: short(ep) + (ep.last > ep.episode ? "–" + ep.last : "") + (ep.title ? " · " + ep.title : ""), on, status,
+          share: mark && mark.share != null && !on ? mark.share : null, summary: !tv && mark && ep.overview || "",
           run: future || status === "Not in your library" ? null : () => { close(); if (!on) choose(data.title, ep, id); } });
       });
       render(seasons.length > 1 ? "Episodes" : "Episodes · " + seasonName(n), rows);
@@ -95,7 +119,8 @@ window.playerEpisodes = function (o) {
     // Unmatched shows have only the player's own library files, never a catalog Get & play.
     draw({ episodes: local.map(({ file, season, episode }) => {
       const numbers = file.episodes && file.episodes.length ? file.episodes : [episode];
-      return { season, episode: Math.min(...numbers), last: Math.max(...numbers), media_ids: [file.media.id] };
+      return { season, episode: Math.min(...numbers), last: Math.max(...numbers), media_ids: [file.media.id],
+        position: file.position, duration: file.duration };
     }) });
   }
 };

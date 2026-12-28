@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any, Literal, NamedTuple
 
+from app import cinema
+
 ReleaseKind = Literal["movie", "episode", "multi", "season", "series"]
 
 COUNTRIES = {
@@ -1668,9 +1670,11 @@ def effective_start_size(r: dict[str, Any]) -> int | None:
 DV_ONLY_WARNING = "Colours may look wrong (Dolby Vision only)"
 
 
-def _manual_reason(r: dict[str, Any], original: str | None, ours: str | None) -> str:
+def _manual_reason(r: dict[str, Any], original: str | None, ours: str | None, film_rule: bool = True) -> str:
     """A manual choice stays available even when automatic playback must pass it over. Dolby Vision without HDR10
-    (``Quality.dv_only``) too: below every copy shown in the right colours, in every pick path, with its warning."""
+    (``Quality.dv_only``) too: below every copy shown in the right colours, in every pick path, with its warning.
+    A WEB/BluRay-labelled copy of a film still only in cinemas (``cinema.mark``: ``r["cinema"]``) too, unless
+    ``film_rule`` is False (is it held back by that rule alone?)."""
     quality = r.get("quality") or {}
     languages = r.get("languages") or []
     parts: list[str | None] = []
@@ -1680,6 +1684,8 @@ def _manual_reason(r: dict[str, Any], original: str | None, ours: str | None) ->
         parts = [r.get("language") or "Check audio language"]
     if quality.get("dv_only"):
         parts.append(DV_ONLY_WARNING)
+    if film_rule and r.get("cinema"):
+        parts.append(f"{cinema.WORDS}. {cinema.SENTENCE}")
     return " · ".join(filter(None, parts))
 
 
@@ -1840,6 +1846,43 @@ def _sooner(r: dict[str, Any], tier: str, lead: dict[str, Any], lead_tier: str, 
     return gains
 
 
+# #297 (docs/GET-AND-PLAY.md "Day 51: a big opening gives way within best quality"). The private swarm at production's
+# slow 2.45 MB/s (an 8 MiB head plus the index guess's 2 tail pieces): 1 MiB pieces 5.4 s, 4 MiB 9.0 s, 16 MiB 23.6 s.
+QUICK_PIECE_BYTES = 4 * _MIB  # a quick copy's pieces, and a pack's that truly starts as fast, at most this
+
+
+def _big_opening(r: dict[str, Any]) -> bool:
+    """A copy whose opening is big: a season or series pack, or 16 MiB pieces (GIANT_PIECE_BYTES; the real piece size
+    when known, else the estimate: over 16 GiB). ``_as_fast`` keeps a compact pack that starts as fast."""
+    return _is_pack(r) or (estimated_piece_bytes(r) or 0) >= GIANT_PIECE_BYTES
+
+
+def picture_rank(r: dict[str, Any]) -> int:
+    """HDR as part of the tier: 0 none (or Dolby Vision only, which ours shows in the wrong colours), 1 HDR, 2 Dolby
+    Vision with an HDR base."""
+    q = r.get("quality") or {}
+    return 0 if not q.get("hdr") or q.get("dv_only") else 2 if q["hdr"] == "Dolby Vision" else 1
+
+
+def _quick(r: dict[str, Any], lead: dict[str, Any], runtime: str, picture: bool = True) -> bool:
+    """A copy that starts quickly: one file (not a pack), well shared (WEAK_SEEDERS), no costlier to start than the
+    lead, pieces of QUICK_PIECE_BYTES at most, not below LIGHT_FLOOR_MBPS (a fake or a cut rip), and (``picture``)
+    the lead's HDR or better (``picture_rank``)."""
+    piece, rate = estimated_piece_bytes(r), bitrate(r, runtime)
+    return (not _is_pack(r) and (r["seeders"] or 0) >= WEAK_SEEDERS and start_cost(r) <= start_cost(lead)
+            and piece is not None and piece <= QUICK_PIECE_BYTES and (rate is None or rate >= LIGHT_FLOOR_MBPS)
+            and (not picture or picture_rank(r) >= picture_rank(lead)))
+
+
+def _as_fast(lead: dict[str, Any], r: dict[str, Any]) -> bool:
+    """The pack ``lead`` truly starts as fast as ``r``: one season, pieces of QUICK_PIECE_BYTES at most, as well shared
+    (up to HEALTHY_SEEDERS) and no costlier to start."""
+    piece = estimated_piece_bytes(lead)
+    return (_is_pack(lead) and not _is_multi_season(lead) and piece is not None and piece <= QUICK_PIECE_BYTES
+            and min(lead["seeders"] or 0, HEALTHY_SEEDERS) >= min(r["seeders"] or 0, HEALTHY_SEEDERS)
+            and start_cost(lead) <= start_cost(r))
+
+
 def _lead(choices: list[dict[str, Any]], best: dict[str, Any], original: str | None, runtime: str,
           prefer: str = "balanced", ours: str | None = None) -> dict[str, Any]:
     """The copy-rank rule (docs/GET-AND-PLAY.md "Day 29 P0: one copy-rank rule"): fast start first, within good
@@ -1850,23 +1893,52 @@ def _lead(choices: list[dict[str, Any]], best: dict[str, Any], original: str | N
     lead, so no swap is counted from another swap's pick (a heavy 1080p never ends as SD). The choice records ``why``
     (``tier``, or the swap's gains joined by "+") and, when the tier lead was slow, ``slow``, for the press's stages
     line (``watch.note_play_candidates``). Returns the choice to recommend, with that copy as its release. Day 31:
-    "Prefer best quality" (``prefer``) never gives way to a lower tier."""
+    "Prefer best quality" (``prefer``) never gives way to a lower tier. #297: a lead whose opening is big
+    (``_big_opening``) is slow ("opening"), and a ``_quick`` copy of its own tier leads (why "quick"), unless the lead
+    is a compact pack that truly starts as fast (``_as_fast``). With no such copy the big one stays, and the best
+    quick copy of the tier below is named in ``quick_other`` (its title): Play's "Taking a while — try another version"
+    starts that one in one tap."""
     lead = best["release"]
     slow = _slow(lead, runtime)
+    # #297: under best quality, a big opening is a slow start too; the lead gives way only within its own tier
+    opening = prefer == "quality" and _big_opening(lead)
+    if opening:
+        slow.append("opening")
     below = None if prefer == "quality" else TIER_ORDER[TIER_ORDER.index(best["tier"]) + 1] if best[
         "tier"] in TIER_ORDER[:-3] else None
+
+    def gains_of(r: dict[str, Any], tier: str) -> list[str]:
+        sooner = _sooner(r, tier, lead, best["tier"], slow, runtime)
+        return ["quick", *sooner] if opening and _quick(r, lead, runtime) else sooner
+
     pool = [(c, r, gains) for c in choices if slow and c["tier"] in (best["tier"], below)
             and c["tier"] not in ("unknown", "cam") for r in (c["release"], *c["alternates"])
             if r is not lead and not _pick_order(r, original, prefer, ours)[0]
             and not (r.get("confidence") or {}).get("year_differs") and not altered(r, prefer, runtime)
-            and (gains := _sooner(r, c["tier"], lead, best["tier"], slow, runtime))]
+            and (gains := gains_of(r, c["tier"]))]
     choice, why = best, "tier"
     if pool:
-        c, r, gains = max(pool, key=lambda p: (min(p[1]["seeders"] or 0, HEALTHY_SEEDERS), -start_cost(p[1]),
-                                                -RESOLUTION_PREFERENCE.index(p[0]["tier"]), -_pack_tier(p[1]),
-                                                p[1]["seeders"] or 0, p[0] is best))
-        choice, why = _promote(c, r), "+".join(gains)
+        if opening:  # best quality, one tier: a quick copy first, then well shared, the bigger file
+            key = lambda p: (p[2][0] == "quick", picture_rank(p[1]),  # noqa: E731
+                             min(p[1]["seeders"] or 0, HEALTHY_SEEDERS), -start_cost(p[1]), -_pack_tier(p[1]),
+                             p[1]["seeders"] or 0, p[1]["size_bytes"] or 0)
+        else:
+            key = lambda p: (min(p[1]["seeders"] or 0, HEALTHY_SEEDERS), -start_cost(p[1]),  # noqa: E731
+                             -RESOLUTION_PREFERENCE.index(p[0]["tier"]), -_pack_tier(p[1]),
+                             p[1]["seeders"] or 0, p[0] is best)
+        c, r, gains = max(pool, key=key)
+        if not (opening and gains == ["quick"] and _as_fast(lead, r)):  # a compact pack that truly starts as fast
+            choice, why = _promote(c, r), "+".join(gains)
     choice["why"] = why
+    if opening and why == "tier" and best["tier"] in TIER_ORDER[:-3]:
+        # #297: the big one stays Recommended; the quick copy of the tier below is offered openly, one tap away
+        lower = TIER_ORDER[TIER_ORDER.index(best["tier"]) + 1]
+        quick = [r for c in choices if c["tier"] == lower for r in (c["release"], *c["alternates"])
+                 if not _pick_order(r, original, prefer, ours)[0] and not altered(r, prefer, runtime)
+                 and not (r.get("confidence") or {}).get("year_differs") and _quick(r, lead, runtime, picture=False)]
+        if quick:
+            choice["quick_other"] = max(quick, key=lambda r: (min(r["seeders"] or 0, HEALTHY_SEEDERS),
+                                                              r["seeders"] or 0))["title"]
     if slow:
         choice["slow"] = "+".join(slow)
     # Day 30: the Recommended copy's Mbit/s (a heavy pick shows), and a catalog runtime set aside as implausible
@@ -1907,7 +1979,8 @@ def _play_key(r: dict[str, Any], original: str | None, prefer: str = "balanced",
 
 
 def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str = "",
-          runtime: str = "", prefer: str | None = None, language: str | None = None) -> list[dict[str, Any]]:
+          runtime: str = "", prefer: str | None = None, language: str | None = None,
+          film: str | None = None, title: Any = None) -> list[dict[str, Any]]:
     """One choice per quality tier, each led by its easiest-to-watch release. The recommendation:
 
     1. skip cams, releases nobody is sharing, and audio in neither English nor the film's language;
@@ -1922,7 +1995,11 @@ def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str
     best resolution and the biggest file of it; a copy tagged with ``language`` goes first among copies as watchable,
     alive and well shared (round 2, the desk's S3: never ahead of a difference in those, so a dead copy in the
     household's language can't lead a tier).
+
+    ``film`` (an IMDb id, films only) and its ``title``: a film still only in cinemas (``cinema``) has its WEB/BluRay
+    labelled copies pushed down as manual choices with the words; ``anyway`` marks those held back by that rule alone.
     """
+    cinema.mark(releases, film, title)
     prefer = prefer or preferences["prefer"] or "balanced"
     ours = language if language is not None else preferences["language"]
     original = original_language(country)
@@ -1976,4 +2053,8 @@ def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str
             r["manual_only"] = reason
         else:
             r.pop("manual_only", None)
+        if r.get("cinema") and not _manual_reason(r, original, ours, film_rule=False):
+            r["anyway"] = True  # "Get & play anyway" may take it (``entertainment.play_order``)
+        else:
+            r.pop("anyway", None)
     return choices

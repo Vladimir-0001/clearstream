@@ -332,7 +332,8 @@ async def _recommendations(state: Any, username: str, *, refresh: bool, expected
     keep = ratings.keeper(state, username)  # day 36: a person's level narrows what can be picked, not only shown
     pool = [t for k, t in candidates.items() if k not in excluded and keep(t.id)]
     salt = f"{username}:{generation}"
-    heroes = select_diverse([t for t in pool if t.backdrop or t.poster], seeds, shown, salt, now, 1)
+    leading = [t for t in pool if t.backdrop or t.poster]
+    heroes = select_diverse(leading, seeds, shown, salt, now, 1)
     used = {key(t) for t in heroes}
     taste = profile(seeds)
     relevant = [t for t in pool if key(t) not in used and (not seeds or score(t, taste)[0] > 0)]

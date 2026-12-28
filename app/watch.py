@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from app import diskguard, family, grab, health, race
+from app import cinema, diskguard, family, grab, health, race, titlepick
 from app.attribution import RETIRED_PREFIX
 from app.entertainment import EntertainmentCatalog, Title
 from app.indexer import FAILED_RECHECK, pending_prunes, set_aside_download
@@ -38,6 +38,7 @@ from app.releases import (
     COUNTRIES,
     GOOD_SEEDERS,
     Match,
+    Quality,
     Rejection,
     Target,
     build_release,
@@ -164,10 +165,38 @@ _PACK_SEASON = re.compile(r"(?i)(?<![a-z0-9])(?:season|s)[ ._-]*(\d{1,2})(?![a-z
 _PACK_EPISODE = re.compile(r"(?i)^(?:s(\d{1,2})[ ._-]*)?e(?:p(?:isode)?)?[ ._-]*(\d{1,3})(?=$|[ ._\[(\]-])")
 
 
+# "411" or "Seinfeld 411" in a season folder: the season's own number, then a two-digit episode.
+_SEASON_AND_EPISODE = re.compile(r"(?:(.*?)[ ._-]+)?(?!(?:19|20)\d\d)(\d{1,2})(\d\d)(?=$|[ ._\[(-])")
+_PACK = re.compile(r"(?i)[ ._-]+(?:s\d{1,2}|season[ ._-]*\d{1,2})(?![^\W_]).*$")
+_COMPLETE = re.compile(r"(?i)[ ._-]+(?:the[ ._-]+)?complete(?:[ ._-]+series)?[ ._-]*$")
+
+
+def show_name(folder: str) -> str:
+    """A show's folder without what a pack adds to it: "Seinfeld Complete" and "Seinfeld.S04.1080p" are Seinfeld."""
+    return _COMPLETE.sub("", _PACK.sub("", folder))
+
+
+def _season_and_episode(path: PurePosixPath) -> PurePosixPath | None:
+    """"Seinfeld/S4/411.mkv" reads like S04E11: only when the number starts with its folder's own season, and whatever
+    stands before it is the show folder's name. So "Season 4/137.mkv" stays episode 137. Left alone too, because it may
+    just as well count from the show's start: any number in a first season ("Season 1/101.mkv" in a long show kept in
+    one folder), and "Show - 411", the way fansubs number."""
+    season, found = _SEASON_DIR.fullmatch(path.parent.name), _SEASON_AND_EPISODE.match(path.stem)
+    if not season or not found or found[3] == "00" or int(found[2]) != int(season[1])\
+            or int(season[1]) == 1:
+        return None
+    if found[1] and (re.search(r"[ ._]-+[ ._]*$", path.stem[: found.start(2)])
+                     or normalize(found[1]) != normalize(show_name(path.parent.parent.name))):
+        return None
+    return path.with_name(f"S{int(season[1]):02d}E{found[3]}{path.name[found.end():]}")
+
+
 def library_path(name: str) -> PurePosixPath:
-    """A parsing hint only. Show - Season 5 1080p/E07 Title.mp4 reads like Show S05E07 Title.mp4.
-    Leave the actual path, media ID and the download picker's pack-wide evidence alone."""
+    """A parsing hint only. Show - Season 5 1080p/E07 Title.mp4 reads like Show S05E07 Title.mp4, and Show/S4/411.mp4
+    like Show/S4/S04E11.mp4. Leave the actual path, media ID and the download picker's pack-wide evidence alone."""
     path = PurePosixPath(name)
+    if (numbered := _season_and_episode(path)) is not None:
+        return numbered
     episode = _PACK_EPISODE.match(path.name)
     if not episode:
         return path
@@ -318,13 +347,15 @@ def torznab_queries(
 
 def local_queries(title: Title, season: int | None, episode: int | None) -> list[dict[str, str]]:
     """What the local index (Bitmagnet) is asked: it classifies torrents itself and honours IMDb ids for films and
-    shows, so one query by id. An episode is asked for with its whole season, because Bitmagnet's ``ep`` filter
-    returns only packs: one answer then carries the single episode files and the season packs together."""
+    shows, so it is asked by id. Bitmagnet v0.10's ``season`` filter alone returns only whole-season packs; a
+    single-episode file answers only ``season`` + ``ep`` (#159: 11 of 33 Rackett copies were such files our own
+    index held). So an episode is asked both ways at once: its own files, and the packs it can be played out of."""
     if title.kind == "movie":
         return [{"t": "movie", "imdbid": title.id}]
     if season is None:
         return [{"t": "tvsearch", "imdbid": title.id}]
-    return [{"t": "tvsearch", "imdbid": title.id, "season": str(season)}]
+    whole = {"t": "tvsearch", "imdbid": title.id, "season": str(season)}
+    return [whole] if episode is None else [{**whole, "ep": str(episode)}, whole]
 
 
 def local_name_query(title: Title, season: int | None) -> dict[str, str]:
@@ -382,6 +413,9 @@ class Entry:
     provider: Any
     result: SearchResult
     verdict: Match | Rejection
+    # A rejected copy's own link (a match's is in ``result``): a re-judge with the catalog's title (Search.rejudge)
+    # may take it back.
+    url: str | None = None
 
 
 class Search:
@@ -413,6 +447,10 @@ class Search:
         # was slow. Kept FAILED_CACHE_SECONDS at most, never answers a lookup that has the catalog's title, keeps no
         # namesake verdict (M-B), and says so in its snapshot so the browser doesn't keep it either (M-A).
         self.provisional = provisional
+        # Day 50: what its queries were asked with. Search.rejudge clears ``provisional`` only when the catalog's
+        # title asks the same queries (else they can't be asked again).
+        self.asked = (title.kind, title.id, title.title, title.year)
+        self.rejudging = False  # a re-judge with the catalog's title was started (once per search)
         self.previous = previous
         self.ambiguous = False
         self.target = target_for(title, season, episode)
@@ -694,20 +732,28 @@ class Search:
         return bool(self.errors) and not any(isinstance(e.verdict, Match) for e in self.entries.values())
 
     async def _query_local(self, source: Source) -> None:
-        """The local index: one query by IMDb id (a second page when the first is full), then by name if the id
-        found nothing verified. Sent before the namesake check is in; only judging waits for it."""
+        """The local index: by IMDb id (an episode: its files and its season's packs, side by side; a second page
+        when a first is full), then by name if the id found nothing verified. Sent before the namesake check is in;
+        only judging waits for it."""
         provider = source.provider
         self.local_state = "asking"
         answered = False
         try:
             cat = "2000" if self.title.kind == "movie" else "5000"
-            for params in local_queries(self.title, self.season, self.episode):
+
+            async def pages(params: dict[str, str]) -> bool:
+                heard = False
                 for page in range(LOCAL_PAGES):
                     query = {**params, "cat": cat, **({"offset": str(page * LOCAL_LIMIT)} if page else {})}
                     found = await self._collect(source, _describe(query), provider.find(query, limit=LOCAL_LIMIT))
-                    answered = answered or found is not None
+                    heard = heard or found is not None
                     if found != LOCAL_LIMIT:
                         break
+                return heard
+
+            # An episode's two queries (its files, its season's packs) run side by side: no slower than one.
+            heard = await asyncio.gather(*(pages(p) for p in local_queries(self.title, self.season, self.episode)))
+            answered = any(heard)
             if answered and not any(
                 e.source == source.key and isinstance(e.verdict, Match) for e in self.entries.values()
             ):
@@ -789,8 +835,83 @@ class Search:
                 if url and isinstance(provider, CatalogProvider):
                     # Tokenize once, only for verified matches, so rejects never evict valid download tokens.
                     result = result.model_copy(update={"torrent_url": provider.register_download(url)})
-            self.entries[key] = Entry(source.key, provider, result, verdict)
+            kept_url = None if isinstance(verdict, Match) else url  # a rejected copy's link, for Search.rejudge
+            self.entries[key] = Entry(source.key, provider, result, verdict, kept_url)
         return len(found)
+
+    async def rejudge(self) -> None:
+        """Day 50 (docs/GET-AND-PLAY.md "Day 50: a provisional answer becomes final"): the catalog's title landed while
+        this film's lookup was still out. Everything judged on the title index's title is judged again with it: the
+        namesakes with the real popularity, every copy (a dropped one may come back) with the full name, year and
+        country, and a settled local answer. Only then is ``provisional`` cleared, so the next ask can play from it.
+        Anything that can't be redone, any doubt or error, and the search stays provisional, as before day 50."""
+        # The stand-in's own check is in (it can't overwrite this one afterwards), or the lookup ended without it.
+        waits = [asyncio.ensure_future(self.judged.wait()), asyncio.ensure_future(self.done.wait())]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        if not self.judged.is_set():
+            return
+        ASKING.set(self.account)  # a copy that comes back is tokenized as the member's own (this task's context only)
+        try:
+            ambiguous, sure = await asyncio.wait_for(
+                self.finder._namesake_verdict(self.title, self.account), NAMESAKE_WAIT if self.account else None
+            )
+        except asyncio.TimeoutError:
+            return
+        # From here on, no await: nothing is judged in between.
+        title = self.title
+        if (
+            not sure
+            or not self.provisional
+            or self.done.is_set()
+            or self.season is not None
+            or self.episode is not None
+            or title.kind != "movie"
+            or (title.kind, title.id, title.title, title.year) != self.asked  # other queries: they can't be asked again
+            or (self.previous is not None and self.previous.provisional)  # its rows stand in for slow sources
+            or (self.ambiguous and not ambiguous and self._skipped_retry())
+        ):
+            return
+        target = target_for(title, self.season, self.episode, ambiguous)
+        entries: dict[str, Entry] = {}
+        for key, entry in self.entries.items():
+            result, provider = entry.result, entry.provider
+            verdict = match_release(_named(result, provider), target, imdb_id=result.imdb_id)
+            if isinstance(verdict, Match) and not isinstance(entry.verdict, Match):
+                # Dropped on the stand-in, a match now: tokenized as _collect does, or left out without a link.
+                if not (entry.url or result.torrent_url or result.magnet_url):
+                    entries[key] = entry  # nothing to take: it stays a "Different titles" example, as it was
+                    continue
+                if entry.url and isinstance(provider, CatalogProvider):
+                    result = result.model_copy(update={"torrent_url": provider.register_download(entry.url)})
+                entries[key] = Entry(entry.source, provider, result, verdict)
+            else:
+                url = None if isinstance(verdict, Match) else (entry.url or None)
+                entries[key] = Entry(entry.source, provider, result, verdict, url)
+        before, after = self._local_match(self.entries), self._local_match(entries)
+        if before and not after and self.local_state is not None:
+            return  # the local index's by-name query was skipped on a stand-in match: it can't be asked again
+        old = self.entries, self.ambiguous, self.target
+        self.entries, self.ambiguous, self.target = entries, ambiguous, target
+        viable = self._viable()
+        if self.public == "skipped" and viable < LOCAL_ENOUGH:
+            self.entries, self.ambiguous, self.target = old
+            return  # the public sources were skipped on the stand-in's answer
+        if self.local_state == "answered" and viable:
+            self.settled.set()
+        else:
+            self.settled.clear()  # a stand-in local answer that turns out wrong: wait for the rest, as any lookup
+        self.provisional = False
+
+    def _local_match(self, entries: dict[str, Entry]) -> bool:
+        return any(e.source == self.local_key and isinstance(e.verdict, Match) for e in entries.values())
+
+    def _skipped_retry(self) -> bool:
+        """A finished public query found nothing and, the stand-in looking ambiguous, its by-name retry was skipped."""
+        return any(q["provider"] != self.local_name and not q["results"] and not q["error"] for q in self.queries)
 
     def snapshot(self) -> dict[str, Any]:
         """Best verified choices right now. While a source is still answering, its results from the previous
@@ -819,7 +940,8 @@ class Search:
             primary += dedupe(self._pack_episode(e) for e in entries.values() if self._derivable(e))
         title, season, episode = self.title, self.season, self.episode
         episode_title = next((e.title for e in title.episodes if e.season == season and e.episode == episode), "")
-        choices = group(primary, country=title.country, runtime=title.runtime)
+        film = title.id if title.kind == "movie" else None  # docs/GET-AND-PLAY.md "Still only in cinemas"
+        choices = group(primary, country=title.country, runtime=title.runtime, film=film, title=title)
         # The local index failing is the administrator's business (queries, Connections) once the public sources
         # stood in for it; members would read it as "some sources didn't answer".
         stood_in = self.public in {"searching", "done", "cut"}
@@ -857,6 +979,7 @@ class Search:
                      "cut": "available"}.get(self.public or ""),
             "confident": confident(choices),
             "local": self.local_state,
+            "cinema": cinema.note(choices),  # {"title", "note", "anyway"} while the film is still only in cinemas
         }
 
 
@@ -872,6 +995,11 @@ def confident(choices: list[dict[str, Any]]) -> bool:
         and rec["english"]
         and rec["tier"] != "cam"
     )
+
+
+def _logged(task: asyncio.Future[Any]) -> None:
+    if (exc := task.exception()) is not None:
+        log.warning("re-judge with the catalog's title failed; the answer stays provisional", exc_info=exc)
 
 
 class ReleaseFinder:
@@ -1011,6 +1139,13 @@ class ReleaseFinder:
         search = self._inflight.get(key)
         if search is not None and search.provisional:
             self._adopt(search, title)
+            if not search.rejudging and title.kind == "movie":
+                # Day 50: judged again with it, so the next ask can play from this lookup (Search.rejudge)
+                search.rejudging = True
+                check = asyncio.ensure_future(search.rejudge())
+                going: set[asyncio.Future[Any]] = self.__dict__.setdefault("_checks", set())  # held while it runs
+                going.add(check)
+                check.add_done_callback(lambda c: going.discard(c) or c.cancelled() or _logged(c))
         cached = self._cache.get(key)
         if cached is not None and cached.provisional:
             self._cache.pop(key)
@@ -1052,6 +1187,9 @@ class ReleaseFinder:
         return sources
 
     async def _ambiguous(self, title: Title, account: str | None = None, keep: bool = True) -> bool:
+        return (await self._namesake_verdict(title, account, keep))[0]
+
+    async def _namesake_verdict(self, title: Title, account: str | None = None, keep: bool = True) -> tuple[bool, bool]:
         """Does a *notable* catalog title share this exact name? Then a bare release name proves nothing.
 
         Obscure namesakes (no popularity, or under 5% of this title's) don't take the bare name away:
@@ -1069,10 +1207,10 @@ class ReleaseFinder:
                                                                                                     OrderedDict())
         kept = cache.get(key)
         if kept is not None and kept[0] > time.time() - NAMESAKE_SECONDS:
-            return kept[1]
+            return kept[1], True
         verdict = await self._judge_namesakes(title, account)
         if verdict is None:
-            return False  # the catalog search failed: lenient this once, asked again next time
+            return False, False  # the catalog search failed: lenient this once, asked again next time
         if verdict[1] and keep:
             cache[key] = (time.time(), verdict[0])
             cache.move_to_end(key)
@@ -1080,7 +1218,7 @@ class ReleaseFinder:
             mine = [k for k in cache if k[0] == account]
             for old in mine[:max(0, len(mine) - (NAMESAKE_ENTRIES if account is None else NAMESAKE_MEMBER))]:
                 del cache[old]
-        return verdict[0]
+        return verdict  # (ambiguous, sure): not sure when a failure decided it
 
     async def _judge_namesakes(self, title: Title, account: str | None = None) -> tuple[bool, bool] | None:
         """(ambiguous, keep): ``keep`` is False when a failure decided it. None when the catalog search failed.
@@ -1134,6 +1272,12 @@ PHASES = {
 }
 
 
+# Error-ends-press (docs/OPENING-ENGINE.md "A full drive ends the press"): a copy stopped because the drive is full is
+# not a broken copy. Another copy would fail the same way and start more downloads, so Play stops with these words
+# (no paths or sizes) instead of trying the next one.
+DRIVE_FULL = "The drive is full"
+
+
 def _item(row: Any) -> Any:
     from app.routers.media import _item as media_item
 
@@ -1157,7 +1301,7 @@ def _local_match(rel_path: str, target: Target) -> Match | None:
         if isinstance(verdict, Match) and (target.kind == "movie" or verdict.episodes):
             return verdict
     # Common library layout: Show/Season 2/E03 - Episode title.mkv.
-    season = re.fullmatch(r"(?i)(?:season|s)[ ._-]*(\d{1,2})", path.parent.name)
+    season = _SEASON_DIR.fullmatch(path.parent.name)
     episode = re.match(r"(?i)^(?:e(?:pisode)?[ ._-]*)?(\d{1,3})(?:\D|$)", path.stem)
     if target.kind == "series" and season and episode:
         candidate = f"{path.parent.parent.name} S{int(season.group(1)):02d}E{int(episode.group(1)):02d}"
@@ -1165,6 +1309,24 @@ def _local_match(rel_path: str, target: Target) -> Match | None:
         if isinstance(verdict, Match):
             return verdict
     return None
+
+
+def row_match(row: Any, target: Target) -> Match | None:
+    """``_local_match`` for a library row: a title an administrator chose for it ("Wrong title?") decides instead of
+    its name. The season and episode still come from the file."""
+    pick = titlepick.of(row)
+    if pick is None:
+        return _local_match(row["rel_path"], target)
+    if (pick.title_id, pick.kind) != (target.imdb_id, target.kind):
+        return None
+    reason = "Title chosen by the administrator"
+    if pick.kind == "movie":
+        return Match("movie", [], [], "id", reason, Quality())
+    path = library_path(row["rel_path"])
+    season, episodes = _file_episodes(path.with_name(_SPLIT_SE.sub(r"\1\2", path.name)))
+    if season is None or not episodes:
+        return Match("series", [], [], "id", reason, Quality())
+    return Match("episode" if len(episodes) == 1 else "multi", [season], sorted(episodes), "id", reason, Quality())
 
 
 def _key_token(title: str) -> str | None:
@@ -1202,7 +1364,16 @@ def _played(row: Any) -> dict[str, Any]:
 
 
 def local_matches(db: Any, title: Title, target: Target, username: str, *,
-                  roots: list[Path] | None = None) -> list[dict[str, Any]]:
+                  roots: list[Path] | None = None, unfinished: list[dict[str, Any]] | None = None,
+                  held: list[dict[str, Any]] | None = None, complete: Collection[int] = (),
+                  ) -> list[dict[str, Any]]:
+    """This account's library copies of ``title`` (``target``: one season or episode). Day 47 PR B (docs/PLAY-NOW.md
+    "Day 47: an unfinished copy isn't yours yet"): a copy that never finished downloading (``health.unfinished``) is
+    not one of them, so nothing counts it as owned and Get & play fetches it again; ``unfinished``, when given,
+    collects where those copies were (``{"season", "episodes"}``) for the title page's words, and ``held`` their
+    rows' ``id``, ``root_index`` and ``rel_path`` (``owned_copies`` asks qBittorrent about them). ``complete``: ids
+    qBittorrent reports complete, never left out. Round 2 of #1053: a left-out copy still hands its place to a healthy
+    copy of the same title first (``healthy_first``), as a bad copy does: the replacement kept no resume point."""
     token = _key_token(title.title)
     with db.connect() as conn:
         sql = (
@@ -1212,16 +1383,30 @@ def local_matches(db: Any, title: Title, target: Target, username: str, *,
             "WHERE media.kind='video'"
         )
         rows = (
-            conn.execute(sql + " AND media.rel_path LIKE ? LIMIT 2000", (username, f"%{token}%")).fetchall()
+            conn.execute(sql + " AND (media.rel_path LIKE ? OR media.id IN "  # noqa: S608
+                         "(SELECT media_id FROM title_pick WHERE title_id=?)) LIMIT 2000",
+                         (username, f"%{token}%", target.imdb_id)).fetchall()
             if token
             else (conn.execute(sql + " LIMIT 2000", (username,)).fetchall())
         )
-        matched = [(row, verdict) for row in rows if (verdict := _local_match(row["rel_path"], target)) is not None]
+        matched = [(row, verdict) for row in rows if (verdict := row_match(row, target)) is not None]
+        gone = health.unfinished(conn, [row["id"] for row, _ in matched]) - set(complete)
+        if gone:
+            if unfinished is not None:
+                unfinished.extend({"season": v.seasons[0] if v.seasons else None,
+                                   "episodes": catalog_episodes(title, v.seasons[0] if v.seasons else None,
+                                                                v.episodes, row["rel_path"])}
+                                  for row, v in matched if row["id"] in gone)
+            if held is not None:
+                held.extend({"id": row["id"], "root_index": row["root_index"], "rel_path": row["rel_path"]}
+                            for row, _ in matched if row["id"] in gone)
         # Day 31 P0 (docs/PLAY-NOW.md "Day 31: a copy that can't play"): a copy the server knows can't start, so Play
         # fetches a fresh one instead of opening it. Spots as this account's Library health shows them.
         broken = health.wont_start(conn, [row["id"] for row, _ in matched], username)
-        bad = bad_copies(conn, [row["id"] for row, _ in matched])  # healthy copies first (bugfinder #156)
+        # healthy copies first (bugfinder #156); a left-out unfinished copy is a bad one (its read failed)
+        bad = bad_copies(conn, [row["id"] for row, _ in matched]) | gone
         pending = pending_prunes(conn) if roots and matched else set()
+        chosen = kept_copies(conn) if len(matched) > 1 else set()
     found = []
     for row, verdict in matched:
         # A slow move can have landed while the row is still needed for Undo. Only stat pending copies.
@@ -1240,6 +1425,10 @@ def local_matches(db: Any, title: Title, target: Target, username: str, *,
             }
         )
     found = healthy_first(found, bad)
+    if gone:  # round 2 of #1053: after the hand-over, so a healthy copy keeps the unfinished one's place
+        found = [m for m in found if m["media"]["id"] not in gone]
+    if chosen:
+        share_place(found, chosen)
     found.sort(key=lambda m: (m["season"] or 0, (m["episodes"] or [0])[0], bool(m.get("health_behind")),
                               -m["media"]["size"]))
     return found
@@ -1337,6 +1526,53 @@ def parked_local(row: Any, torrents: list[dict[str, Any]], save_root: str, finis
         return False
     holder = _fetching(torrents, save_root).holder(row, finished)
     return holder is not None and parked(holder[1])
+
+
+def qbit_complete(row: Any, torrents: list[dict[str, Any]], save_root: str, done: Collection[str]) -> bool:
+    """Round 2 of #1053 (docs/PLAY-NOW.md "Day 47: an unfinished copy isn't yours yet"): qBittorrent's own word that
+    this library file is complete, which no health verdict overrules. A finished file of a download still fetching
+    others or cut down (``done``: ``finished_files`` without its ``uncertain`` guesses), or any file of a finished
+    whole download."""
+    if row["root_index"] != 0:
+        return False
+    path = str(row["rel_path"])
+    if path in done:
+        return True
+    for raw in torrents:
+        if float(raw.get("progress", 0) or 0) < 1 or parked(raw):
+            continue
+        rel = _relative(str(raw.get("content_path") or ""), save_root, str(raw.get("name", ""))).rstrip("/")
+        if rel and (path == rel or path.startswith(rel + "/")):
+            return True
+    return False
+
+
+async def owned_copies(state: Any, title: Title, target: Target, username: str, torrents: list[dict[str, Any]], *,
+                       roots: list[Path] | None = None, wait: float | None = None,
+                       ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int]]:
+    """``local_matches`` with qBittorrent's word on the copies it would leave out (``qbit_complete``): the title's
+    copies, the title page's words about the unfinished ones, and the ids left out. The title page's two answers
+    (``availability``, the quick ``library_answer``) decide once with it, so a download qBittorrent reports complete
+    is never also called unfinished. ``wait``: seconds for qBittorrent's file lists (late: no word, left out)."""
+    unfinished: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
+    local = await asyncio.to_thread(local_matches, state.db, title, target, username, roots=roots,
+                                    unfinished=unfinished, held=held)
+    if not held:
+        return local, unfinished, set()
+    save = state.settings.qbit_save_path
+    uncertain: set[str] = set()
+    done: set[str] = set()
+    with contextlib.suppress(asyncio.TimeoutError):
+        done = await asyncio.wait_for(
+            finished_files(state, torrents, {str(h["rel_path"]) for h in held if h["root_index"] == 0}, uncertain),
+            wait)
+    complete = {int(h["id"]) for h in held if qbit_complete(h, torrents, save, done - uncertain)}
+    if complete:
+        unfinished, held = [], []
+        local = await asyncio.to_thread(local_matches, state.db, title, target, username, roots=roots,
+                                        unfinished=unfinished, held=held, complete=complete)
+    return local, unfinished, {int(h["id"]) for h in held}
 
 
 _FETCHING_KEEP = 4  # lists of downloads whose index is kept (callers in worker threads may interleave a few)
@@ -2543,7 +2779,9 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     # Read torrents first, then snapshot in-flight delete-with-files paths before local_matches so a concurrently
     # deleted partial download (e.g. an orphaned race partner) is never returned as a finished library file.
     deleting = deleting_snapshot(state)
-    local = await asyncio.to_thread(local_matches, state.db, title, target, username, roots=state.settings.media_roots)
+    # day 47 PR B: copies that never finished stay out (``hidden``), named for the title page's words
+    local, unfinished, hidden = await owned_copies(state, title, target, username, torrents,
+                                                   roots=state.settings.media_roots)
     owners = await asyncio.to_thread(Attribution.load, state.db, torrents, state.settings.qbit_save_path)
     uncertain: set[str] = set()
     paths = {m["media"]["rel_path"] for m in local if m["root_index"] == 0}
@@ -2585,13 +2823,19 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             if removed is not None:
                 local = [m for m in local if m["media"]["id"] != removed]
                 continue  # neither a playable row nor an unindexed download waiting to finish
-            for row in rows:
+            ours = [row for row in rows if (pick := titlepick.of(row)) is None
+                    or (pick.title_id, pick.kind) == (target.imdb_id, target.kind)]
+            if rows and not ours:
+                continue  # all of it is another title ("Wrong title?")
+            for row in ours:
                 if is_deleting({"root_index": 0, "rel_path": row["rel_path"]}, deleting):
                     continue
                 if fetched and row["rel_path"] not in fetched:
                     continue
+                if row["id"] in hidden:  # round 2 of #1053: the same decision as ``owned_copies``, never both
+                    continue
                 if row["id"] not in known:
-                    parsed = _local_match(row["rel_path"], target) or (verdict if isinstance(verdict, Match) else None)
+                    parsed = row_match(row, target) or (verdict if isinstance(verdict, Match) else None)
                     known[row["id"]] = {
                         "media": _item(row).model_dump(),
                         "season": parsed.seasons[0] if parsed and parsed.seasons else None,
@@ -2609,6 +2853,8 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
                 # Play cancels an "error" copy and starts the next one at once, instead of after PLAY_SWAP_AFTER
                 # (45 s), longer than the family waited in production (12-45 s, docs/PLAY-NOW.md).
                 phase, label = "error", "Nobody is sharing this copy right now"
+            elif phase == "error" and diskguard.drive_full(state, raw):
+                phase, label = "error", DRIVE_FULL  # not this copy's fault: Play stops instead of trying the next
         season = verdict.seasons[0] if isinstance(verdict, Match) and verdict.seasons else None
         seasons = verdict.seasons if isinstance(verdict, Match) else []
         episodes = verdict.episodes if isinstance(verdict, Match) else []
@@ -2666,6 +2912,8 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
                 "wait": None if phase in {"ready", "finishing"} else wait_facts(raw),  # what Play's wait says
             }
         )
+        if label == DRIVE_FULL:
+            downloads[-1]["wait"]["dead"] = "disk_full"  # app.js pressPlay ends the press with these words
         if lacks:
             # Day 30, Riptide round 5 (docs/GET-AND-PLAY.md): said apart from the label, so Play doesn't count this
             # copy as one of its tries (app.js pressPlay, ``free``), as a copy nobody shares at 20 s (``no_peers``)
@@ -2798,6 +3046,7 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
                                      if m))
     return {
         "local": local,
+        **({"unfinished": unfinished} if unfinished else {}),
         "downloads": downloads,
         "downloads_error": downloads_error,
         "network": await network_facts(state, downloads, admin),
@@ -3298,6 +3547,17 @@ def _note_play_candidates(state: Any, username: str, info_hash: str, body: dict[
         return
 
 
+def _stamp_ready(entry: dict[str, Any], at: float) -> None:
+    """Riptide 25: the server's ready moment on the stages line. ``ready_s``: seconds from the add to the first answer
+    that offered Play; it happened after ``prev_ask_s`` (the ask before, when there was one), so the press's own
+    diagnostic (press -> ready -> picture) can be read against the server's side. ``ready_wall``: the same moment on
+    the server's clock, to the tenth of a second, to line up with the page's diagnostic line."""
+    if "asked_s" in entry and entry["asked_s"] != at:
+        entry["prev_ask_s"] = entry["asked_s"]
+    entry["asked_s"] = entry["ready_s"] = at
+    entry["ready_wall"] = round(time.time(), 1)
+
+
 def note_race_won(state: Any, handle: str, winner: str) -> None:
     """Day 30 (docs/GET-AND-PLAY.md "Day 30: Riptide round 4"): the race decided for a partner of the press's copy
     (``handle``): the press is ready, on ``winner``'s opening. Its stages line is logged "ready" now, with ``won_by``
@@ -3310,7 +3570,7 @@ def note_race_won(state: Any, handle: str, winner: str) -> None:
         entry = _play_stages(state).pop(handle.lower(), None)
         if entry is None:
             return
-        entry["asked_s"] = round(time.monotonic() - entry["added"], 1)
+        _stamp_ready(entry, round(time.monotonic() - entry["added"], 1))
         entry["won_by"] = winner.lower()[:8]
         _log_stages(state, handle.lower(), entry, "ready")
     except Exception:  # noqa: BLE001 - a log line never fails the press
@@ -3332,6 +3592,8 @@ def note_play_stages(state: Any, downloads: list[dict[str, Any]], asked: Collect
         entry = stages.get(d["hash"])
         if entry is None:
             continue
+        if "asked_s" in entry:
+            entry["prev_ask_s"] = entry["asked_s"]
         at = entry["asked_s"] = round(now - entry["added"], 1)
         if d["hash"] in asked and not entry.get("forced") and d["phase"] not in {"ready", "finishing", "error"} \
                 and not (entry.get("released") and d["phase"] == "paused"):
@@ -3355,6 +3617,8 @@ def note_play_stages(state: Any, downloads: list[dict[str, Any]], asked: Collect
         entry["speed"] = d["dlspeed"]  # the last ask's: an "unfinished" line (a copy Play gave up) has it too
         outcome = ("ready" if stream.get("ready") else "finished" if d["phase"] in {"ready", "finishing"}
                    else "dead" if d["phase"] == "error" else None)
+        if outcome == "ready":
+            _stamp_ready(entry, at)
         if outcome:
             _log_stages(state, d["hash"], stages.pop(d["hash"]), outcome)
 
@@ -3473,17 +3737,6 @@ def behind(rows: list[Any], bad: Collection[int]) -> set[int]:
     well = [(i, c) for i, c in seen if i not in bad and c is not None]
     return {i for i, c in seen if i in bad and c is not None
             and any(same_title(c, w) and may_swap(c, w) for _j, w in well)}
-
-
-# Words that make a different cut of one film under the same title and year.
-EDITION_WORDS = re.compile(r"\b(extended|directors?|unrated|uncut|theatrical|ultimate|final cut|special edition|"
-                           r"imax|redux|(?:part|pt|vol|volume|chapter) ?[0-9ivx]+)\b")
-
-
-def edition_words(name: str) -> frozenset[str]:
-    """The edition words in a file or release name, so Extended never shares a place with the plain film."""
-    words = re.sub(r"[^a-z0-9]+", " ", name.rsplit("/", 1)[-1].lower().replace("'", ""))
-    return frozenset(" ".join(m.group(0).split()) for m in EDITION_WORDS.finditer(words))
 
 
 PAL_SPEEDUP = (0.040, 0.045)  # 25 / 23.976 fps: a PAL copy runs about 4.1-4.3 % shorter
@@ -3652,3 +3905,195 @@ def healthy_first(items: list[dict[str, Any]], bad: Collection[int], *, drop: bo
 
 
 __all__ =["ReleaseFinder", "availability", "local_matches", "torznab_queries"]
+
+
+# ----- another copy (bugfinder #87, docs/ANOTHER-COPY.md)
+#
+# Someone asks for a sharper, smaller or better-subtitled copy of a film from its page. The two copies share one place:
+#
+# - ``keep_both_copies``: the title's copy key (``copy_key``) goes into the ``kept_copies`` table when the download is
+#   added, before it finishes, so the caretaker's nightly duplicate pass never sets either copy aside.
+# - ``shared_point``: a copy this account never played starts at its newest place in the title's other copy.
+# - ``tidy_copy_points``: after a save on one copy, this account's older point on the title's other copies goes, so
+#   Continue watching, Next and the Library list the title once, and finishing either copy finishes the title.
+#
+# Round 1 of the desk's review (M2): one key can name two cuts (Extended and the plain film, Part 1 and Part 2 of a
+# year; a production pair ran 300 s apart). Copies share a place only when their names carry the same edition words
+# (``edition_words``) and, where both lengths are known, they agree (``same_length``); ``tidy_copy_points`` removes a
+# place only when both lengths are known and agree. Otherwise each copy keeps its own place, as before #87.
+#
+# No account is stored in ``kept_copies``. Off (``CLEARSTREAM_ANOTHER_COPY=false``): nothing is recorded, and the page
+# offers nothing; copies already kept stay kept, since forgetting would let the caretaker set one aside.
+#
+# This lives here, not in a module of its own. The playback router and ``local_matches`` use it, so a new module would
+# promote to the full suite and push the app's count past the cap (scripts/ci/testmap.py, tests/test_ci_antirot.py).
+
+
+def copy_key(rel_path: str, kind: str) -> tuple[str, str, int | None, tuple[int, ...]] | None:
+    """Which film or episode a library file is: ("movie", name, None, ()) with its year in the name, or ("series",
+    show, season, episodes). None when the name doesn't say enough to be sure (a film without a year, a film only its
+    folder names, an episode of no known show)."""
+    from app.routers.library import identity_source, nameless
+
+    sort, name, year, own = identity_source({"rel_path": rel_path, "kind": kind})
+    if sort == "audio" or not own or nameless(sort, name, year):
+        return None
+    if sort == "movie":
+        return ("movie", f"{normalize(name)} {year}", None, ()) if year else None
+    season, episodes = file_episodes(rel_path)
+    if season is None or not episodes:
+        return None
+    return ("series", normalize(name), season, tuple(sorted(episodes)))
+
+
+def another_copy_on(state: Any) -> bool:
+    return bool(getattr(state.settings, "another_copy", True))
+
+
+def _copy_key_json(rel_path: str, kind: str) -> str | None:
+    found = copy_key(rel_path, kind)
+    return None if found is None else json.dumps(found)
+
+
+def copy_key_of(conn: sqlite3.Connection, media_id: int) -> str | None:
+    row = conn.execute("SELECT rel_path, kind FROM media WHERE id=?", (media_id,)).fetchone()
+    return None if row is None or row[1] != "video" else _copy_key_json(row[0], row[1])
+
+
+def keep_both_copies(db: Any, media_id: int) -> bool:
+    """Keep both copies of ``media_id``'s title. False when the file's name doesn't say which title it is (the
+    caretaker never pairs such a file either). Always kept whatever the new download's edition words (round 2): the
+    caretaker's key ignores them, so another cut needs the mark too; sharing a place is what ``edition_words`` blocks
+    (``kept_siblings``, ``share_place``, ``tidy_copy_points``). Blocking."""
+    with db.connect() as conn:
+        key = copy_key_of(conn, media_id)
+        if key is None:
+            return False
+        conn.execute("INSERT INTO kept_copies(key, media_id, at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE "
+                     "SET at=excluded.at", (key, media_id, time.time()))
+    return True
+
+
+# Words that make a different cut of one film under the same title and year (M2).
+EDITION_WORDS = re.compile(r"\b(extended|directors?|unrated|uncut|theatrical|ultimate|final cut|special edition|"
+                           r"imax|redux|(?:part|pt|vol|volume|chapter) ?[0-9ivx]+)\b")
+
+
+def edition_words(name: str) -> frozenset[str]:
+    """The edition words in a file or release name, so Extended never shares a place with the plain film."""
+    words = re.sub(r"[^a-z0-9]+", " ", name.rsplit("/", 1)[-1].lower().replace("'", ""))
+    return frozenset(" ".join(m.group(0).split()) for m in EDITION_WORDS.finditer(words))
+
+
+def same_length(a: float | None, b: float | None) -> bool:
+    """Two known lengths within 2% or 60 s of each other: one cut."""
+    return bool(a and b and a > 0 and b > 0 and abs(a - b) <= max(60.0, 0.02 * max(a, b)))
+
+
+def kept_copies(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT key FROM kept_copies")}
+
+
+def kept_siblings(conn: sqlite3.Connection, media_id: int) -> list[int]:
+    """The other library files of ``media_id``'s title, only when someone asked to keep two copies of it."""
+    if conn.execute("SELECT 1 FROM kept_copies LIMIT 1").fetchone() is None:
+        return []  # the common case: one cheap read per save
+    key = copy_key_of(conn, media_id)
+    if key is None or conn.execute("SELECT 1 FROM kept_copies WHERE key=?", (key,)).fetchone() is None:
+        return []
+    mine = edition_words(str(conn.execute("SELECT rel_path FROM media WHERE id=?", (media_id,)).fetchone()[0]))
+    rows = conn.execute("SELECT id, rel_path, kind FROM media WHERE kind='video' AND id<>?", (media_id,))
+    return [int(r[0]) for r in rows if _copy_key_json(r[1], r[2]) == key and edition_words(r[1]) == mine]
+
+
+def shared_point(conn: sqlite3.Connection, username: str, media_id: int,
+                 duration: float | None = None) -> tuple[float, float, float] | None:
+    """This account's newest (position, duration, updated_at) on the title's other copies, for a copy it has no
+    point in. ``duration`` is this copy's length (a save's), else the one a player reported (``copy_length``). A place
+    on a copy of another length is never shared (M2). While this copy's length isn't known yet (nobody played it) the
+    place is still offered as where to start; nothing is replaced or removed on it (``tidy_copy_points`` needs both
+    lengths)."""
+    try:
+        others = kept_siblings(conn, media_id)
+        if not others:
+            return None
+        mine = duration or copy_length(conn, media_id)
+        marks = ",".join("?" * len(others))
+        rows = conn.execute(f"SELECT position, duration, updated_at FROM user_playback WHERE username=? "  # noqa: S608
+                            f"AND media_id IN ({marks}) AND hidden=0 ORDER BY updated_at DESC", (username, *others))
+        for row in rows:
+            if mine is None or same_length(mine, row[1]):
+                return float(row[0]), float(row[1]), float(row[2])
+    except sqlite3.Error as exc:  # never fails a resume
+        log.warning("another copy: no shared place", extra={"error": repr(exc)[:200]})
+    return None
+
+
+def tidy_copy_points(conn: sqlite3.Connection, username: str, media_id: int) -> int:
+    """After a save on ``media_id``: this account's points on the title's other copies that are no newer than it go,
+    so the title has one place. Never fails the save it follows. Round 1 (M1, M2): only a point of the same length
+    goes, and never a point on the Continue watching line (or finished) for a place short of it: a few seconds on the
+    other copy (Start over, an old client, a resume that failed) never removes a long place."""
+    from app.routers.playback import _continue_line
+
+    try:
+        others = kept_siblings(conn, media_id)
+        if not others:
+            return 0
+        here = conn.execute("SELECT position, duration, updated_at FROM user_playback WHERE username=? AND media_id=?",
+                            (username, media_id)).fetchone()
+        if here is None:
+            return 0
+        short = float(here[0]) < _continue_line(float(here[1]))
+        marks = ",".join("?" * len(others))
+        gone = [int(r[0]) for r in conn.execute(
+            f"SELECT media_id, position, duration, updated_at FROM user_playback WHERE username=? "  # noqa: S608
+            f"AND media_id IN ({marks})", (username, *others))
+            if float(r[3]) <= float(here[2]) and same_length(float(here[1]), float(r[2]))
+            and not (short and float(r[1]) >= _continue_line(float(r[2])))]
+        for other in gone:
+            conn.execute("DELETE FROM user_playback WHERE username=? AND media_id=?", (username, other))
+        return len(gone)
+    except sqlite3.Error as exc:
+        log.warning("another copy: the other copy's place stayed", extra={"error": repr(exc)[:200]})
+        return 0
+
+
+PARTWAY_DAYS = 90  # a place older than this no longer holds a copy back from the caretaker
+
+
+def partway(conn: sqlite3.Connection, media_id: int) -> bool:
+    """Whether any account is partway through ``media_id`` (the caretaker never sets such a copy aside): past the
+    Continue watching line, short of finished, and played within ``PARTWAY_DAYS``. A few seconds' look, or a place
+    left for months, doesn't hold a copy forever (desk round 1)."""
+    from app.routers.playback import CONTINUE_AFTER, CONTINUE_SHARE, FINISHED_AT
+
+    return conn.execute("SELECT 1 FROM user_playback WHERE media_id=? AND duration > 0 AND position < duration * ? "
+                        "AND position >= MIN(?, duration * ?) AND updated_at >= ? LIMIT 1",
+                        (media_id, FINISHED_AT, CONTINUE_AFTER, CONTINUE_SHARE,
+                         time.time() - PARTWAY_DAYS * 86400)).fetchone() is not None
+
+
+def share_place(items: list[dict[str, Any]], chosen: set[str]) -> None:
+    """A title page's copies (``local_matches`` items) of a title kept in two copies all show the account's
+    newest place in any of them, so Resume and the screen's pick agree whichever copy plays; each is marked
+    ``kept_copy``."""
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        key = _copy_key_json(str(item["media"]["rel_path"]), "video")
+        if key in chosen:
+            by_key.setdefault(key, []).append(item)
+    for copies in by_key.values():
+        if len(copies) < 2:
+            continue
+        for item in copies:
+            item["kept_copy"] = True  # the page says which screen plays which (app.js localFor)
+        newest = max(copies, key=lambda m: m["played_at"] or 0)
+        if not newest["played_at"]:
+            continue
+        cut = edition_words(str(newest["media"]["rel_path"]))
+        for item in copies:
+            if item is not newest and edition_words(str(item["media"]["rel_path"])) == cut and (
+                    not item["played_at"] or same_length(item["duration"], newest["duration"])):
+                item.update(position=newest["position"], duration=newest["duration"], played_at=newest["played_at"],
+                            hidden=newest["hidden"], shared_place=True)

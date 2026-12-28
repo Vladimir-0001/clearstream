@@ -4,7 +4,7 @@
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d24_waits.cjs
 // F1  U23-5: the iPhone app's feed on a held link (its download answered, then its bytes stop): words QUIET_SAY_MS
 //     after nothing moved, as Chrome's nasWait says, and the wait's state is "nas" (before: 16.75 s of spinner alone,
-//     until the 15 s rule's "Reconnecting…", which still comes as before)
+//     until the 15 s rule's "Reconnecting…"; the 15 s reconnect still comes, and since 12-28 keeps the words)
 // F2  guards: a slow link whose bytes keep moving says no such words; a held link while the picture still plays says
 //     nothing
 // K1  the download not known (unknownWait): a seek's new load takes its words away (before: they stayed over the new
@@ -20,23 +20,25 @@ const QUIET = 'Nothing is arriving. Waiting for the connection…';
 // ---------- F: the greedy feed on a held link (sandbox wslow: `net slow 1500`, a 90 s hold 60 s in)
 
 // The iPhone app at 5:00 with 30 s ahead, 6 s parts of 825 kB (1.1 Mbit/s) over 1.5 Mbit/s; the link holds from
-// `dieAt` s (mid-body: the part's headers came, its bytes stop). Returns the run, when the picture stopped (s) and the
-// wait's state at each note.
+// `dieAt` s (mid-body: the part's headers came, its bytes stop). Returns the run, when the picture stopped (s), the
+// wait's state at each note and when the page asked the NAS for a new session (s).
 async function heldFeed({ dieAt = 4, kbps = 1500, seconds = 50 } = {}) {
   const { t, v } = await harness.greedyApp({ position: 300 });
-  const began = t.now(), states = [];
-  let stopAt = null;
+  const began = t.now(), states = [], asked = [];
+  const hlsAsks = () => t.requests.filter((r) => /\/hls\?/.test(String(r.path))).length;
+  let stopAt = null, asks = hlsAsks();
   const run = await harness.greedyLink(t, { kbps, bytes: 825_000, ahead: 30, seconds, dieAt,
     onTick: () => {
       if (stopAt === null && v.readyState === 2) stopAt = (t.now() - began) / 1000;
       const s = t.ctx.state.player.waitState?.();
       if (states.at(-1)?.state !== s) states.push({ s: (t.now() - began) / 1000, state: s, note: t.note() });
+      if (hlsAsks() > asks) { asks = hlsAsks(); asked.push((t.now() - began) / 1000); }
     } });
-  return { t, run, stopAt, states };
+  return { t, run, stopAt, states, asked };
 }
 
 test('F1. U23-5: a held link on the iPhone app says so QUIET_SAY_MS after its bytes stopped, as Chrome does (before: 16.75 s of spinner alone)', async () => {
-  const { run, stopAt, states } = await heldFeed();
+  const { run, stopAt, states, asked } = await heldFeed();
   assert.ok(stopAt > 25 && stopAt < 35, `the buffer runs out: ${stopAt} s`);
   const words = run.notes.find((n) => n.s > stopAt && n.note);
   assert.ok(words, JSON.stringify(run.notes));
@@ -44,8 +46,11 @@ test('F1. U23-5: a held link on the iPhone app says so QUIET_SAY_MS after its by
   const after = words.s - stopAt;
   assert.ok(after <= 3.5, `words ${after.toFixed(2)} s after the stop (before: 16.75 s, the 15 s rule's)`);
   assert.ok(states.some((x) => x.state === 'nas' && x.note === QUIET), `the wait's state: ${JSON.stringify(states)}`);
-  // The 15 s rule still reconnects, as before.
-  assert.ok(run.notes.some((n) => n.s > stopAt + 15 && n.note === 'Reconnecting…'), JSON.stringify(run.notes));
+  // The 15 s rule still reconnects (a new session asked for), but since 12-28 (q4c, docs/IOS-PLAYBACK.md "12-28: a jump while the line is gone")
+  // it keeps the connection's words: one calm message for the whole wait (before: "Reconnecting…" after 15 s).
+  const later = run.notes.filter((n) => n.s > words.s && n.note).map((n) => n.note);
+  assert.deepEqual(later.filter((n) => n !== QUIET), [], JSON.stringify(run.notes));
+  assert.ok(asked.some((s) => s > stopAt + 15), `a reconnect after the 15 s rule: new session asks at ${JSON.stringify(asked)} s, stop at ${stopAt} s`);
 });
 
 test('F2. guards: a slow link whose bytes keep moving says no "Nothing is arriving"; a held link while the picture plays on says nothing', async () => {
@@ -102,7 +107,11 @@ test('T1. the waits\' words table: none of its words is written anywhere else in
   const say = vm.runInNewContext(`${harness.between('const SLOW_SAY = ', '\n')}\n(${src.slice('const SAY = '.length)}\n})`); // day 32: the calm sentences it starts with
   const words = [];
   for (const [state, reasons] of Object.entries(say)) {
-    for (const [why, word] of Object.entries(reasons)) words.push([`${state}.${why}`, typeof word === 'function' ? word('{x}', '{y}') : word]);
+    for (const [why, word] of Object.entries(reasons)) {
+      if (word && typeof word === 'object') { // #150: words by cause (SAY.edge.stall.peers)
+        for (const [cause, w] of Object.entries(word)) words.push([`${state}.${why}.${cause}`, w]);
+      } else words.push([`${state}.${why}`, typeof word === 'function' ? word('{x}', '{y}') : word]);
+    }
   }
   assert.ok(words.length >= 20, `${words.length} words`);
   const app = harness.between('async function openPlayer(', '\n$("#reindex-library")').replace(src, '') // its code, not its comments

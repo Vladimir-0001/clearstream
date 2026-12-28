@@ -445,7 +445,8 @@ def matched(monkeypatch):
 
 @pytest.mark.parametrize(("position", "age", "expected"), [
     (1800.0, 60.0, (SHOW, 1, 3)),  # past halfway, saved a minute ago: watching now
-    (900.0, 60.0, None),  # not past halfway yet
+    (120.0, 60.0, None),  # two minutes in (next-ready: BINGE_FROM, 180 s; tests/test_next_ready.py)
+    (900.0, 60.0, (SHOW, 1, 3)),  # next-ready: not halfway, but well in
     (1800.0, 960.0, None),  # BINGE_WINDOW (900 s) + 60: watched earlier, not now
 ])
 def test_the_binge_target_is_the_episode_after_the_one_being_watched_now(authed, matched, monkeypatch, position, age,

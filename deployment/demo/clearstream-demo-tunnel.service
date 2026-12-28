@@ -1,0 +1,20 @@
+# The review demo's own Cloudflare tunnel (docs/APP-STORE-DEMO.md, "The public door"). Never the family's tunnel.
+# demo.sh install copies it and starts nothing; without its token it can't start at all.
+[Unit]
+Description=Static App Store review demo: its own tunnel
+After=network-online.target clearstream-demo.service
+Wants=network-online.target
+ConditionPathExists=%h/.config/clearstream-demo/tunnel.token
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:49315 run --token-file %h/.config/clearstream-demo/tunnel.token
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

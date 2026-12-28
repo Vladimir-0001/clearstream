@@ -114,6 +114,45 @@ function csResumePoint(position as dynamic, duration as dynamic) as float
     return 0
 end function
 
+' Lost place (apps/roku/README.md "Lost place"; the web's rule, docs/PHONE-REOPEN.md "Unknown place"): the saved
+' point is never guessed. GET /api/playback/ID answers 200 with zeros for a film never played, so only an answer that
+' failed leaves the point unknown.
+function csSavedKnown(r as dynamic) as boolean
+    return r <> invalid and r.ok = true and type(r.data) = "roAssociativeArray"
+end function
+
+' The seconds before asking for the saved point again after `tries` failed asks (0 or 1), or -1 after the third
+' failure: the card then says so. The wait the server names (Retry-After, any status), else 0.5 s then 1 s; at most 2 s.
+function csSavedRetryWait(tries as integer, headers as dynamic) as float
+    if tries >= 2 then return -1
+    wait = Val(csHeaderNamed(headers, "retry-after"))
+    if wait <= 0 then wait = 0.5 * (tries + 1)
+    if wait > 2 then wait = 2
+    return wait
+end function
+
+' The card's words and its choices, in order (the TV app's and the web player's).
+function csLostPlaceWords() as object
+    return {
+        title: "Couldn’t find where you left off",
+        text: "Your place is kept. Try again in a moment, or play from the start.",
+        choices: ["Play from the start", "Try again", "Close"]
+    }
+end function
+
+' A header's value by its lower-case name from GetResponseHeadersArray(), or "".
+function csHeaderNamed(headers as dynamic, wanted as string) as string
+    if type(headers) <> "roArray" then return ""
+    for each header in headers
+        if type(header) = "roAssociativeArray" then
+            for each name in header
+                if LCase(name) = wanted then return csText(header[name]).Trim()
+            end for
+        end if
+    end for
+    return ""
+end function
+
 function csEpisodeLabel(season as dynamic, episode as dynamic) as string
     if season = invalid or episode = invalid then return ""
     return "S" + season.ToStr() + " · E" + episode.ToStr()

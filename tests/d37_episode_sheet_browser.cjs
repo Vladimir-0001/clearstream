@@ -94,7 +94,7 @@ test('E3. every row says where its episode is; the ▶ alone does not', { skip }
       const s = li.querySelector('.episode-state');
       return { state: s && getComputedStyle(s).display !== 'none' ? s.textContent : null, color: s && getComputedStyle(s).color };
     }));
-    assert.deepEqual(rows.map((r) => r.state), ['Ready', 'Downloading', ...Array(8).fill('Not downloaded')],
+    assert.deepEqual(rows.map((r) => r.state), ['Ready', 'Downloading · 40%', ...Array(8).fill('Not downloaded')],
       'before: the eight rows not here said nothing, so every row was the same grey ▶');
     const quiet = await b.evaluate(() => getComputedStyle(document.querySelector('.episode-state:not(.is-downloading)')).color);
     assert.equal(rows[2].color, quiet, '"Not downloaded" is the quiet grey, not a warning on eight rows');

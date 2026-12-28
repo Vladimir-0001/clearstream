@@ -11,8 +11,9 @@ The rules (the lead's brief, the same as the app's ``_vacant``):
   after libtorrent said that delete failed;
 - only ``os.rmdir``, which removes nothing but an empty folder: a file is never deleted here;
 - only a real folder (never a symlink) whose tree holds nothing but real folders; a regular ``.fuse_hidden<hex>`` file
-  means a reader still holds a deleted file: wait for it; anything else (a file, a symlink, a fifo, too many entries,
-  a tree it can't read) means something else is there now: give up and leave it;
+  means a reader still holds a deleted file: wait for it; so does an entry or subfolder that vanished while it was
+  looked at (bugfinder #76: the look is not trusted, the next one decides); anything else (a file, a symlink, a fifo,
+  too many entries, a tree it can't read) means something else is there now: give up and leave it;
 - not while a live copy of the engine's is in, or moving to or from, that folder (asked under the engine's lock,
   the one its adds and adoptions take, right before the rmdirs); qBittorrent's copies are not looked at;
 - retried every RETRY_EVERY s, given up after GIVE_UP s (a long film watched to its end); not kept over a restart;
@@ -59,18 +60,33 @@ def folder_of(save_path: str, first_file: str, downloads: str) -> str | None:
 
 def look(path: str) -> str:
     """EMPTY: a real folder holding only real folders. WAITING: also regular ``.fuse_hidden<hex>`` files (a reader
-    still holds a deleted file). OTHER: anything else, or it can't be told."""
+    still holds a deleted file), or something in it vanished while it was looked at. OTHER: anything else, or it
+    can't be told.
+
+    Bugfinder #76: an entry listed and gone before its stat (the reader let go of its ``.fuse_hidden`` file just
+    then), or a subfolder gone before its listing, raises FileNotFoundError. That is not "something else is there":
+    the look is not trusted as EMPTY either, so the folder waits for the next look. Before, it was OTHER and the
+    folder was left for good. Any other error is still OTHER."""
     try:
         if not stat.S_ISDIR(os.lstat(path).st_mode):
             return OTHER
-        folders, seen, hidden = [path], 0, False
+        folders, seen, hidden, vanished = [path], 0, False, False
         while folders:
-            with os.scandir(folders.pop()) as listing:
+            try:
+                listing = os.scandir(folders.pop())
+            except FileNotFoundError:
+                vanished = True
+                continue
+            with listing:
                 for item in listing:
                     seen += 1
                     if seen > WALK:
                         return OTHER
-                    mode = item.stat(follow_symlinks=False).st_mode
+                    try:
+                        mode = item.stat(follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        vanished = True
+                        continue
                     if stat.S_ISDIR(mode):
                         folders.append(item.path)
                     elif stat.S_ISREG(mode) and _FUSE_HIDDEN.fullmatch(item.name):
@@ -79,7 +95,7 @@ def look(path: str) -> str:
                         return OTHER
     except OSError:
         return OTHER
-    return WAITING if hidden else EMPTY
+    return WAITING if hidden or vanished else EMPTY
 
 
 def identity(path: str) -> tuple[int, int] | None:

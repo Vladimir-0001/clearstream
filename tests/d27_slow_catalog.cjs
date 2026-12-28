@@ -47,12 +47,14 @@ test('F2: while the full details load, the sheet says nothing of a synopsis, the
   }
 });
 
-test('F2: a title whose full details have no synopsis still says so', { skip }, async () => {
+// Bugfinder #266 (fewer words): full details without a synopsis show no synopsis line at all; before, the sheet said
+// "No synopsis is available for this title.".
+test('F2: a title whose full details have no synopsis shows no line for it', { skip }, async () => {
   const b = await launch({ answers: {
     '/api/entertainment/catalog': (req) => ({ items: /kind=movie/.test(req.query) ? [PREVIEW] : [], has_more: false,
       total: /kind=movie/.test(req.query) ? 1 : 0, total_exact: true, errors: [], corrected: null }),
     '/api/entertainment/suggest': { movie: [], series: [], library: [], ready: true },
-    [`/api/entertainment/title/movie/${ID}`]: PREVIEW,
+    [`/api/entertainment/title/movie/${ID}`]: { ...FULL, description: '' },
     [`/api/entertainment/availability/movie/${ID}`]: { local: [], downloads: [], downloads_error: null, indexing: false,
       checked_at: 0 },
   } });
@@ -60,8 +62,14 @@ test('F2: a title whose full details have no synopsis still says so', { skip }, 
     await b.open('#/search?q=collateral');
     await b.waitFor(() => !!document.querySelector('#search-results .search-group .card:not(.is-skeleton)'), { what: 'the result' });
     await b.click(CARD);
-    await b.waitFor(() => /No synopsis is available/.test(document.querySelector('#title-dialog[open] .title-main')?.textContent ?? ''),
-      { what: 'the true “no synopsis”' });
+    // The director comes only with the full details: once it shows, the sheet drew them.
+    await b.waitFor(() => /Michael Mann/.test(document.querySelector('#title-dialog[open]')?.textContent ?? ''),
+      { what: 'the full details' });
+    const sheet = await b.evaluate(() => ({ text: document.querySelector('#title-dialog[open]').textContent,
+      line: !!document.querySelector('#title-dialog[open] .title-main .synopsis') }));
+    assert.doesNotMatch(sheet.text, /No synopsis/, 'before #266: “No synopsis is available for this title.”');
+    assert.equal(sheet.line, false);
+    assert.deepEqual(await b.errors(), []);
   } finally {
     await b.close();
   }
@@ -82,9 +90,10 @@ test('F3: Settings shows the server’s sentence for ready-ahead, a pause for fr
 });
 
 // Review (m3): details that failed to load aren't details without a synopsis. The toast says they are unavailable;
-// the sheet says nothing of a synopsis. A 404 (the catalog has no such title) still says "No synopsis is available".
-for (const [status, words] of [[502, null], [404, 'No synopsis is available']]) {
-  test(`m3: a title whose details answer ${status} ${words ? 'says so' : 'says nothing of a synopsis'}`, { skip }, async () => {
+// the sheet says nothing of a synopsis. Bugfinder #266: nor does a 404 (the catalog has no such title); before, it said
+// "No synopsis is available".
+for (const status of [502, 404]) {
+  test(`m3: a title whose details answer ${status} says nothing of a synopsis`, { skip }, async () => {
     const b = await launch({ answers: {
       '/api/entertainment/catalog': (req) => ({ items: /kind=movie/.test(req.query) ? [PREVIEW] : [], has_more: false,
         total: /kind=movie/.test(req.query) ? 1 : 0, total_exact: true, errors: [], corrected: null }),
@@ -100,8 +109,7 @@ for (const [status, words] of [[502, null], [404, 'No synopsis is available']]) 
       await b.waitFor(() => /details|catalog/i.test(document.querySelector('#toasts')?.textContent ?? ''), { what: 'the toast' });
       await b.waitFor(() => !!document.querySelector('#title-dialog[open] .primary-slot button'), { what: 'Get & play' });
       const main = await b.evaluate(() => document.querySelector('#title-dialog[open] .title-main')?.textContent ?? '');
-      if (words) assert.match(main, /No synopsis is available/);
-      else assert.doesNotMatch(main, /No synopsis/, 'before the review: “No synopsis is available” after a failed load');
+      assert.doesNotMatch(main, /No synopsis/, 'before the review (502) and #266 (404): “No synopsis is available”');
     } finally {
       await b.close();
     }

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from app import gpu, transcode, vod
+from tests.test_d10_server import _until
 
 HEVC10_4K = {"copy_video": False, "audio": [{"codec": "ac3", "channels": 6, "profile": None}],
              "video": {"codec": "hevc", "pix_fmt": "yuv420p10le", "width": 3840, "height": 1606}}
@@ -234,10 +235,15 @@ def test_vod_run_uses_the_fragment_grid_with_any_encoder(gpu_on: None, tmp_path:
     assert set(built) == {gpu.CUDA, gpu.NVENC, gpu.CPU}
     for args in built.values():
         assert _value(args, "-ss") == "18.000" and _value(args, "-start_number") == "3"
-        assert _value(args, "-hls_time") == "6" and _value(args, "-force_key_frames") == "expr:gte(t,n_forced*6)"
+        assert _value(args, "-hls_time") == "6" and _value(args, "-force_key_frames") == "expr:if(lt(t,39.000),gte(t,n_forced*6),0)"  # #250: to 54 s
         assert _value(args, transcode.segment_options_flag()) == "movflags=+skip_sidx:use_editlist=0"  # day 13
         assert _value(args, "-maxrate") == "8M"
     assert _value(built[gpu.CPU], "-preset") == "ultrafast" and _value(built[gpu.CPU], "-crf") == "23"
+    # #250: only the grid's keyframes, on every encoder; h264_nvenc ignores -sc_threshold, so it also gets -no-scenecut
+    for encoder, args in built.items():
+        assert _value(args, "-sc_threshold") == "0" and _value(args, "-g") == "9999"
+        assert ("-no-scenecut" in args) == (encoder != gpu.CPU) == ("h264_nvenc" in args), encoder
+        assert "-no-scenecut" not in args or _value(args, "-no-scenecut") == "1"
 
 
 # ----- fallback
@@ -311,6 +317,124 @@ def test_repeated_failures_switch_the_gpu_off_until_a_recheck(gpu_on: None, devi
     monkeypatch.setattr(gpu, "_recheck_at", 0.5)  # monotonic time long past
     asyncio.run(gpu.ready())
     assert fake.calls  # re-detected
+
+
+@pytest.fixture
+def intel_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A detected Intel GPU (VA-API), without running anything."""
+    monkeypatch.setenv("CLEARSTREAM_GPU", "auto")
+    monkeypatch.setattr(gpu, "_status", gpu.Status(encode=True, decode=True, reason="test", vendor=gpu.INTEL,
+                                                   node="/dev/dri/renderD129"))
+    monkeypatch.setattr(gpu, "_deaths", 0, raising=False)
+
+
+VAAPI_HANG = "[h264_vaapi @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\nvaapi_encode: GPU HANG"
+
+
+def test_intel_repeated_failures_switch_it_off_until_restart(intel_on: None, tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch,
+                                                             caplog: pytest.LogCaptureFixture) -> None:
+    """Intel (lead 2026-12-27): repeated failures keep the iGPU off until the server restarts, with an admin line;
+    no re-check after RECHECK_SECONDS puts each new film back on a GPU that hangs."""
+    assert gpu.status()["vendor"] == gpu.INTEL
+    for _ in range(gpu.FAILURE_LIMIT):
+        _encode([gpu.VAAPI, gpu.CPU], {gpu.VAAPI: _script(1, "vaInitialize failed"), gpu.CPU: _script(0)}, tmp_path)
+    found = gpu.status()
+    assert not found["encode"] and "switched off" in found["reason"] and found["vendor"] == gpu.INTEL
+    assert gpu.absent()
+    assert any("ADMIN: Intel GPU encoding switched off until the server restarts" in r.message for r in caplog.records)
+    fake = FakeRun()
+    monkeypatch.setattr(gpu.subprocess, "run", fake)
+    asyncio.run(gpu.ready())
+    assert not fake.calls  # never re-detected while the server runs
+
+
+def test_nvidia_switch_off_still_rechecks(gpu_on: None, device: None, tmp_path: Path) -> None:
+    for _ in range(gpu.FAILURE_LIMIT):
+        _encode([gpu.NVENC, gpu.CPU], {gpu.NVENC: _script(1, "CUDA_ERROR_NO_DEVICE"), gpu.CPU: _script(0)}, tmp_path)
+    assert gpu.status()["vendor"] == gpu.NVIDIA and not gpu.absent() and gpu._recheck_at > 0
+
+
+def test_mid_film_gpu_death_asks_for_a_cpu_resume(intel_on: None, tmp_path: Path) -> None:
+    """A GPU run that dies after its first output never restarts the chain (two encoders in one run): it ends with
+    ``gpu_lost`` so the caller resumes the film on the CPU where it stopped."""
+    proc, code, tried = _encode([gpu.VAAPI, gpu.CPU], {
+        gpu.VAAPI: _script(1, VAAPI_HANG, write=tmp_path / "seg00000.m4s"),
+    }, tmp_path)
+    assert tried == [gpu.VAAPI] and code == 1 and proc.gpu_lost
+    assert gpu.status()["encode"] and gpu.status()["active"] == 0  # one death is not enough to switch it off
+
+
+def test_mid_film_deaths_in_a_row_switch_intel_off(intel_on: None, tmp_path: Path) -> None:
+    for i in range(gpu.FAILURE_LIMIT):
+        out = tmp_path / str(i)
+        out.mkdir()
+        proc, _code, _tried = _encode([gpu.VAAPI, gpu.CPU], {
+            gpu.VAAPI: _script(1, VAAPI_HANG, write=out / "seg00000.m4s"),
+        }, out)
+        assert proc.gpu_lost
+    assert not gpu.status()["encode"] and gpu.absent()
+
+
+def test_a_clean_gpu_run_resets_the_mid_film_deaths(intel_on: None, tmp_path: Path) -> None:
+    for i in range(gpu.FAILURE_LIMIT * 2):
+        out = tmp_path / str(i)
+        out.mkdir()
+        script = _script(0, write=out / "seg00000.m4s") if i % 2 else _script(1, VAAPI_HANG, write=out / "seg00000.m4s")
+        _encode([gpu.VAAPI, gpu.CPU], {gpu.VAAPI: script}, out)
+    assert gpu.status()["encode"]
+
+
+def test_our_own_stop_after_output_resets_the_mid_film_deaths(intel_on: None, tmp_path: Path) -> None:
+    """Desk review #1106 r1: most sessions end killed (a seek, a stop), never with exit 0, so only a clean end reset
+    the count: FAILURE_LIMIT named deaths days apart switched Intel off until a restart. A GPU run that wrote output
+    and was stopped by us worked; it resets the count as a clean end does."""
+
+    async def stopped(out: Path) -> None:
+        seg = out / "seg00000.m4s"
+        proc = await gpu.Encoder([gpu.VAAPI, gpu.CPU], lambda _e: [
+            sys.executable, "-c", f"import pathlib, time; pathlib.Path({str(seg)!r}).write_bytes(b'x'); time.sleep(30)"],
+            lambda: seg.exists()).start()
+        await _until(seg.exists)
+        proc.kill()
+        await proc.wait()
+
+    for i in range(gpu.FAILURE_LIMIT * 2):
+        out = tmp_path / str(i)
+        out.mkdir()
+        if i % 2:
+            asyncio.run(stopped(out))
+        else:
+            proc, _code, _tried = _encode([gpu.VAAPI, gpu.CPU], {
+                gpu.VAAPI: _script(1, VAAPI_HANG, write=out / "seg00000.m4s")}, out)
+            assert proc.gpu_lost
+    assert gpu.status()["encode"], "before: the deaths added up across killed runs and Intel was switched off"
+
+
+def test_a_mid_film_death_the_file_caused_does_not_count(intel_on: None, tmp_path: Path) -> None:
+    for i in range(gpu.FAILURE_LIMIT):
+        out = tmp_path / str(i)
+        out.mkdir()
+        proc, _code, _tried = _encode([gpu.VAAPI, gpu.CPU], {
+            gpu.VAAPI: _script(1, "Invalid data found when processing input", write=out / "seg00000.m4s"),
+        }, out)
+        assert not proc.gpu_lost  # the file's fault: the restart keeps the GPU (Playback review, 2026-12-27)
+    assert gpu.status()["encode"]
+
+
+def test_killed_after_output_is_not_a_lost_gpu(intel_on: None, tmp_path: Path) -> None:
+    seg = tmp_path / "seg00000.m4s"
+
+    async def run() -> gpu.Encoder:
+        proc = await gpu.Encoder([gpu.VAAPI, gpu.CPU], lambda _e: [
+            sys.executable, "-c", f"import pathlib, time; pathlib.Path({str(seg)!r}).write_bytes(b'x'); time.sleep(30)"],
+            lambda: seg.exists()).start()
+        await _until(seg.exists)  # its first output
+        proc.kill()
+        await proc.wait()
+        return proc
+
+    assert not asyncio.run(run()).gpu_lost
 
 
 def test_kill_during_startup_stops_the_chain(gpu_on: None, tmp_path: Path) -> None:
@@ -397,3 +521,121 @@ def test_real_nvenc_cuts_segments_where_libx264_does(tmp_path: Path, monkeypatch
                                 "-of", "csv=p=0", str(out / "init.mp4")], capture_output=True, text=True, check=True)
         assert width.stdout.split()[0] == "1920,810"
     assert len(set(map(tuple, durations.values()))) == 1, durations
+
+
+def test_the_gpu_overlay_leaves_the_setting_in_env_in_charge():
+    """`environment:` beats `env_file:`, so a fixed value there made CLEARSTREAM_GPU=off in .env do nothing."""
+    overlay = Path(__file__).resolve().parents[1] / "deployment/gpu/docker-compose.gpu.yml"
+    assert re.findall(r"^\s+CLEARSTREAM_GPU: (.+)$", overlay.read_text(), re.M) == ["${CLEARSTREAM_GPU:-auto}"]
+
+
+def test_the_intel_overlay_starts_the_app_without_the_node():
+    """`devices:` refuses to start the whole container when the node is missing ("error gathering device information",
+    measured 2026-12-27); a mounted /dev/dri with a cgroup rule for the one render minor starts, and the CPU converts."""
+    overlay = (Path(__file__).resolve().parents[1] / "deployment/gpu/docker-compose.intel.yml").read_text()
+    keys = re.findall(r"^    (\w+):", overlay, re.M)
+    assert "devices" not in keys, "before: a missing render node stops the app"
+    assert re.findall(r"^      - (/dev/dri:/dev/dri)$", overlay, re.M) == ["/dev/dri:/dev/dri"]
+    assert re.findall(r'^      - "c 226:\$\{INTEL_RENDER_MINOR:\?[^}]*\} rmw"$', overlay, re.M)
+    assert re.findall(r"^\s+CLEARSTREAM_GPU: (.+)$", overlay, re.M) == ["${CLEARSTREAM_GPU:-auto}"]
+
+
+def _fake_drm(tmp_path: Path, vendors: dict[str, str]) -> dict[str, str]:
+    drm, dev = tmp_path / "drm", tmp_path / "dri"
+    dev.mkdir()
+    for name, vendor in vendors.items():
+        (drm / name / "device").mkdir(parents=True)
+        (drm / name / "device" / "vendor").write_text(vendor + "\n")
+        (dev / name).write_text("")
+    return {"PATH": "/usr/bin:/bin", "DRM_CLASS": str(drm), "DEV_DRI": str(dev)}
+
+
+def test_find_intel_node_prints_the_intel_minor_by_vendor(tmp_path: Path) -> None:
+    """renderD128 is NVIDIA's here: the script names the Intel one (129) and the cgroup rule's minor, never 128."""
+    script = Path(__file__).resolve().parents[1] / "deployment/gpu/find-intel-node.sh"
+    env = _fake_drm(tmp_path, {"renderD128": "0x10de", "renderD129": "0x8086"})
+    done = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)  # noqa: S603,S607
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == ["# the Intel render node: /dev/dri/renderD129", "INTEL_RENDER_MINOR=129",
+                                        f"RENDER_GID={(tmp_path / 'dri' / 'renderD129').stat().st_gid}"]
+    (tmp_path / "none").mkdir()
+    env = _fake_drm(tmp_path / "none", {"renderD128": "0x10de"})
+    done = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)  # noqa: S603,S607
+    assert (done.returncode, done.stdout) == (1, "")
+
+
+def test_intel_chain_stays_on_the_cpu_until_transcode_has_vaapi_args(intel_on: None,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """transcode._video_args has no VA-API branch yet: a VAAPI chain would get NVENC's flags and die every run."""
+    assert asyncio.run(gpu.chain(HEVC10_4K)) == [gpu.CPU]
+    monkeypatch.setattr(gpu, "VAAPI_WIRED", True)
+    assert asyncio.run(gpu.chain(HEVC10_4K)) == [gpu.VAAPI, gpu.CPU]
+
+
+def _intel_media_layer() -> str:
+    """The Dockerfile's INTEL_MEDIA RUN as one shell line (continuations joined)."""
+    text = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    start = text.index("ARG INTEL_MEDIA=\n")
+    run = text.index("RUN ", start)
+    end = text.index("\nRUN ", run + 1)
+    return text[run + 4 : end].replace("\\\n", " ")
+
+
+def test_the_intel_driver_is_opt_in_and_after_the_apt_layer() -> None:
+    """The default image is unchanged (no driver), and the ARG sits after the ffmpeg apt layer so a driver choice
+    never re-runs that layer."""
+    text = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    assert re.search(r"^ARG INTEL_MEDIA=$", text, re.M), "before: no opt-in"
+    assert text.index("apt-get install -y --no-install-recommends ffmpeg") < text.index("ARG INTEL_MEDIA=")
+
+
+def _fake_layer_tools(tmp_path: Path, log: Path, arch: str) -> None:
+    for tool in ("apt-get", "sed", "rm"):
+        fake = tmp_path / tool
+        fake.write_text(f'#!/bin/sh\necho "{tool} $*" >> "{log}"\n')
+        fake.chmod(0o755)
+    dpkg = tmp_path / "dpkg"
+    dpkg.write_text(f"#!/bin/sh\necho {arch}\n")
+    dpkg.chmod(0o755)
+
+
+@pytest.mark.parametrize("value", ["free", "non-free"])
+def test_the_intel_media_layer_refuses_other_architectures(tmp_path: Path, value: str) -> None:
+    """iHD is x86-64 only: an arm64 build that asks for it stops with a clear message before any apt call, instead
+    of installing and then failing on a missing amd64 path."""
+    log = tmp_path / "calls"
+    _fake_layer_tools(tmp_path, log, "arm64")
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "INTEL_MEDIA": value}
+    done = subprocess.run(["sh", "-c", _intel_media_layer()], env=env, capture_output=True, text=True)  # noqa: S603,S607
+    calls = log.read_text() if log.exists() else ""
+    assert done.returncode == 1
+    assert "apt-get" not in calls
+    assert "needs an amd64 build" in done.stderr
+    # an empty INTEL_MEDIA never asks for the architecture: the default arm64 image builds as before
+    empty = subprocess.run(["sh", "-c", _intel_media_layer()], env={**env, "INTEL_MEDIA": ""},  # noqa: S603,S607
+                           capture_output=True, text=True)
+    assert empty.returncode == 0, empty.stderr
+
+
+@pytest.mark.parametrize(("value", "rc", "package"), [
+    ("", 0, None),
+    ("free", None, "intel-media-va-driver"),
+    ("non-free", None, "intel-media-va-driver-non-free"),
+    ("nonfree", 1, None),
+])
+def test_the_intel_media_layer_installs_only_what_was_asked(tmp_path: Path, value: str, rc: int | None,
+                                                           package: str | None) -> None:
+    """Runs the layer's own shell with fake apt-get/sed: empty installs nothing, free/non-free install their
+    package, anything else fails the build."""
+    log = tmp_path / "calls"
+    _fake_layer_tools(tmp_path, log, "amd64")
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "INTEL_MEDIA": value}
+    done = subprocess.run(["sh", "-c", _intel_media_layer()], env=env, capture_output=True, text=True)  # noqa: S603,S607
+    calls = log.read_text() if log.exists() else ""
+    if rc is not None:
+        assert done.returncode == rc, done.stderr
+    if package is None:
+        assert "apt-get" not in calls
+    else:
+        assert f"apt-get install -y --no-install-recommends {package}\n" in calls
+        assert ("non-free" in calls.split("apt-get update")[0]) == (value == "non-free")

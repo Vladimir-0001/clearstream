@@ -380,12 +380,15 @@ test('R1. a repair\'s re-encode fails while hidden: the same step loads again, p
   await t.advance(120000);
   assert.equal(t.requests.length, 4, 'the step timer waits while hidden and while it waits paused');
   await show(t);
-  await t.advance(60000);
-  assert.equal(t.requests.length, 4, 'back, still paused: the viewer\'s to play, no next step');
+  // Day 47, #231 (docs/IOS-PLAYBACK.md "Day 47: back, it plays on"): it was playing as the page went, so the step's
+  // load plays on once the page is back (before: paused, the viewer's to play).
+  assert.equal(t.video().paused, false, '#231: playing as it went, it plays on');
   await t.plays(SPOT);
-  t.video().currentTime = SPOT + 5;
+  t.video().currentTime = SPOT + 5; // the re-encode plays past the spot: repaired
   t.video().emit('timeupdate');
   await t.flush();
+  await t.advance(60000);
+  assert.equal(t.requests.length, 4, 'back and played past the spot: no next step');
   assert.deepEqual(t.events('damaged'), [], 'repaired with no report');
   assert.equal(t.card(), undefined);
 });

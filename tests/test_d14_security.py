@@ -64,7 +64,7 @@ class FakeRunConversion:
 
     def __init__(self, encoders: list[str], build: Any, produced: Any, label: str = "",
                  stages: tuple[str, ...] = transcode.AUDIO_STAGES[:1], sound: Any = None, gpu_out: Any = None,
-                 held: Any = None, picture_out: Any = None) -> None:
+                 held: Any = None, picture_out: Any = None, gpu_lost_out: Any = None) -> None:
         self.label = label
 
     async def start(self) -> FakeProc:

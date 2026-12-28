@@ -14,6 +14,7 @@ const slice = (from, to) => {
 const ctx = vm.createContext({});
 vm.runInContext(slice('function resumeLeft(', '// Hiding keeps the resume point'), ctx);
 vm.runInContext(slice('function isResumable(', 'function playButton('), ctx);
+vm.runInContext(slice('const RESUME_FROM = ', '\n'), ctx); // #298: a row is started from the player's own point
 vm.runInContext(slice('function primaryTarget(', 'function tag('), ctx);
 
 // Larkspur: 4 seasons of 8, all aired.
@@ -96,13 +97,16 @@ test('a scene after the credits: no card over it, the episode still marked watch
 test('an episode row says watched, or how much is left', () => {
   assert.deepEqual({ ...ctx.episodeSeen({ position: 1800, duration: 1850 }) }, { status: 'watched', label: 'Watched' });
   assert.deepEqual({ ...ctx.episodeSeen({ position: 600, duration: 1800 }) }, { status: 'ready', label: '20 min left' });
-  assert.equal(ctx.episodeSeen({ position: 30, duration: 1800 }), null); // a peek
+  // #298 (real-iPhone walk): started from RESUME_FROM, where the player picks up; a minute in said "Ready".
+  assert.deepEqual({ ...ctx.episodeSeen({ position: 60, duration: 1500 }) }, { status: 'ready', label: '24 min left' });
+  assert.equal(ctx.episodeSeen({ position: 5, duration: 1800 }), null); // a peek, as the player's own start over
   assert.equal(ctx.episodeSeen({ position: 0, duration: 0 }), null);
   const list = slice('    renderEpisodes = () => {', 'select.value = String(seasons.find');
   assert.match(list, /const seen = have \? episodeSeen\(have\) : null;/);
   // Day 3 (docs/PLAY-NOW.md "Day 3: per-episode buttons"): "Not available right now" comes before the follow label.
-  // Day 16, web 2 (U16-7): a damaged copy's words come first (tests/d16_web2.cjs).
-  assert.match(list, /const stateLabel = (?:damaged \?\? )?seen\?\.label \?\? unavailable \?\? followed\?\.label \?\? labels\[status\];/);
+  // Day 16, web 2 (U16-7): a damaged copy's words come first (tests/d16_web2.cjs). Day 47 PR B: "Didn't finish. Get it
+  // again." (half) after "Not available right now", before the follow label (tests/d16_web2.cjs renders it).
+  assert.match(list, /const stateLabel = (?:damaged \?\? )?seen\?\.label \?\? unavailable \?\? (?:half \?\? )?followed\?\.label \?\? labels\[status\];/);
 });
 test('the season list opens on the season Play is in, until the viewer picks one', () => {
   const list = slice('    renderEpisodes = () => {', 'filter.addEventListener("change", renderEpisodes);');
@@ -124,9 +128,11 @@ test('Continue watching shows one card per show, its newest episode', async () =
   // Day 16 (owner P0): loadContinue asks next-up too and builds its cards with continueCards (none from next-up here).
   const c = vm.createContext({ $: () => root, cachedApi: async (url) => (url.endsWith('/next-up') ? [] : home),
     hintContinue: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
+    whenFree: (draw) => draw(), // day 48: no press is down here (tests/d48_home_keep_tap_browser.cjs)
     keepHomeSnapshot: () => {}, SNAPSHOT_CARDS: 12, // day 17 (tests/d17_relaunch.cjs)
     state: { csrf: 'signed-in' }, // day 18 (PT-59): loadContinue keeps only its own sign-in's answer
     routeSignal: () => null, HOME_TTL: 60000, isAbort: () => false, shelf: () => ({}),
+    continueLead: () => null, rememberShelf() {}, // 4b: no point with a position here (docs/STREAMING.md)
     continueCard: (media) => { shown.push(media.id); return {}; } });
   vm.runInContext(slice('function continueCards(', '\n}\n') + '\n}\n', c);
   vm.runInContext(slice('async function loadContinue(', '\n}\n') + '\n}\n', c);

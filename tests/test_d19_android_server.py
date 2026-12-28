@@ -89,9 +89,15 @@ def test_the_hand_off_plan_still_calls_playback_info_by_name() -> None:
 
     params = list(inspect.signature(media.playback_info).parameters)
     # Day 27 review (M1): ``play``, a player's ask after a press. The plan is a look and leaves it at its default.
-    assert params == ["media_id", "request", "state", "session", "hevc", "play"]
-    assert params == list(inspect.signature(media._playback_info).parameters)
+    # Bugfinder #257 (docs/CHANNELS.md): ``channel``, last and off by default, only marks the file for a TV channel;
+    # the answer itself (``_playback_info``) never sees it, so a caller that doesn't know it gets the same answer and
+    # saves its place as before (test_257_channels.py::test_a_caller_that_never_sends_channel_plays_and_saves_as_before).
+    assert params == ["media_id", "request", "state", "session", "hevc", "play", "channel"]
+    assert params[:-1] == list(inspect.signature(media._playback_info).parameters)
     assert inspect.signature(media.playback_info).parameters["play"].default is False
+    assert inspect.signature(media.playback_info).parameters["channel"].default is False
     from app.routers import entertainment
 
-    assert "play=" not in inspect.getsource(entertainment.handoff_plans), "Get & play's plan says it plays"
+    plan = inspect.getsource(entertainment.handoff_plans)
+    assert "play=" not in plan, "Get & play's plan says it plays"
+    assert "channel=" not in plan, "Get & play's plan says it is a channel"

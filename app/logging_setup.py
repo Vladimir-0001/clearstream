@@ -101,7 +101,10 @@ PERSISTED_DROPPED_KEYS = frozenset({
     "query", "q",
     # Day 32 (the desk's re-check): a line logged inside a request shares its request_id with the access line (the
     # client address), so a media id there joins to a viewing history; ffmpeg's stderr often names its input file.
-    "media_id", "media", "media_ids", "stderr"})
+    "media_id", "media", "media_ids", "stderr",
+    # Still in cinemas only (docs/GET-AND-PLAY.md "Counted, never named"): the films the rule fired for are what the
+    # household searched; stdout keeps the id for `docker logs`, the file never does. The free films' lines lose it too.
+    "film"})
 _ID_RUN = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{24,}(?![0-9A-Za-z])")  # an info hash, an HLS session id, a token
 _NOT_SCRUBBED = frozenset({"ts", "level", "logger", "request_id"})
 

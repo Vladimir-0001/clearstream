@@ -29,6 +29,8 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from app import titlepick
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -119,6 +121,14 @@ CREATE TABLE IF NOT EXISTS user_tracks (  -- day 28 round 2: the soundtrack and 
     audio TEXT, subtitle TEXT, updated_at REAL NOT NULL,
     PRIMARY KEY(username, media_id)
 );
+CREATE TABLE IF NOT EXISTS user_awake (  -- #110, app/asleep.py: "Go back to where I fell asleep", two rows at most
+    username TEXT NOT NULL, offered INTEGER NOT NULL,  -- 0: the viewing followed; 1: the offer
+    media_id INTEGER REFERENCES media(id) ON DELETE CASCADE, position REAL,  -- the place of the last press
+    pressed_at REAL NOT NULL, chain INTEGER NOT NULL DEFAULT 0, last_at REAL NOT NULL,
+    end_media_id INTEGER REFERENCES media(id) ON DELETE CASCADE, woke_at REAL,
+    asked INTEGER NOT NULL DEFAULT 0,  -- the chain reached "Still watching?" (only an unanswered one is offered)
+    PRIMARY KEY(username, offered)
+);
 CREATE TABLE IF NOT EXISTS ready_ahead (
     username TEXT NOT NULL, kind TEXT NOT NULL, title_id TEXT NOT NULL, season INTEGER, episode INTEGER,
     info_hash TEXT, state TEXT NOT NULL, created_at REAL NOT NULL,  -- state: fetching | primed | failed
@@ -160,6 +170,10 @@ CREATE TABLE IF NOT EXISTS media_damage (  -- app/health.py: spots a player coul
     reporters TEXT NOT NULL DEFAULT '[]', confirmed INTEGER NOT NULL DEFAULT 0,
     sound INTEGER NOT NULL DEFAULT 0,  -- day 7: every report of this spot was the sound's (trigger "sound")
     PRIMARY KEY(media_id, at_seconds)
+);
+CREATE TABLE IF NOT EXISTS media_print (  -- app/moved.py: a file's fingerprint, to know it again when it's renamed
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    size INTEGER NOT NULL, mtime REAL NOT NULL, print TEXT NOT NULL  -- print '': this file can't be told by one
 );
 CREATE TABLE IF NOT EXISTS user_follows (  -- app/follow.py: shows an account follows, with its quality choice
     username TEXT NOT NULL, title_id TEXT NOT NULL, title TEXT NOT NULL, poster TEXT,
@@ -229,14 +243,30 @@ CREATE TABLE IF NOT EXISTS caretaker_actions (
     label TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', stamp TEXT, at REAL NOT NULL, done_at REAL
 );
 CREATE INDEX IF NOT EXISTS caretaker_actions_at ON caretaker_actions(at);
+-- Bugfinder #87 (docs/ANOTHER-COPY.md): a title someone asked for another copy of, so both copies stay. ``key`` is the
+-- caretaker's copy key (JSON); written when the download is added, before it finishes. No account is kept.
+CREATE TABLE IF NOT EXISTS kept_copies (
+    key TEXT PRIMARY KEY, media_id INTEGER NOT NULL, at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS caretaker_pending_prune ON caretaker_actions(state, at)
     WHERE kind='prune' AND state IN ('moving','failed');
 CREATE INDEX IF NOT EXISTS caretaker_prune_path ON caretaker_actions(rel_path)
     WHERE kind='prune' AND root_index=0 AND state IN ('moving','failed','held','purging');
+-- app/titlepick.py: the title an administrator chose for a file ("Wrong title?"); title_id '' = none of these.
+-- root_index..read_kind: what we read there. A row stays when its file goes, so the show's next episode and the film's
+-- next copy still take its title. copies: for a film, which files count as its copy ('' = none but this one, NULL =
+-- not decided yet or a show's row); passed 1 = taken over from another copy.
+CREATE TABLE IF NOT EXISTS title_pick (
+    id INTEGER PRIMARY KEY, media_id INTEGER UNIQUE REFERENCES media(id) ON DELETE SET NULL,
+    root_index INTEGER NOT NULL, folder TEXT NOT NULL, name TEXT NOT NULL, read_year TEXT NOT NULL,
+    read_kind TEXT NOT NULL, kind TEXT NOT NULL, title_id TEXT NOT NULL, title TEXT NOT NULL, title_year TEXT NOT NULL,
+    copies TEXT, passed INTEGER NOT NULL DEFAULT 0
+);
 """
 
 # Columns added after the first release; ALTER TABLE keeps existing rows.
 _COLUMNS = {
+    "title_pick": {"copies": "TEXT", "passed": "INTEGER NOT NULL DEFAULT 0"},
     # generation: day 41 (docs/SECURITY.md "Day 41: a queued save belongs to one account's lifetime"): each
     # created account gets a number never used before; 0 for every account made before it
     "users": {"disabled": "INTEGER NOT NULL DEFAULT 0", "generation": "INTEGER NOT NULL DEFAULT 0"},
@@ -472,6 +502,7 @@ class Database:
                         "SELECT ?,media_id,position,duration,updated_at FROM playback", (owner,))
                     conn.execute("INSERT INTO settings(key,value) VALUES('per_account_data','1')")
                     conn.execute("COMMIT")
+                titlepick.refresh(conn)
 
     def _open(self) -> _Connection:
         # check_same_thread=False: a pooled connection is used by one borrower at a time, but the borrower's

@@ -387,3 +387,174 @@ def test_screens_privacy_scope_is_the_member() -> None:
     assert hub.public_id("a" * 32) != hub.public_id("b" * 32)
     assert screens_mod.ScreenRelay().public_id("a" * 32) != hub.public_id("a" * 32), "a key per app"
     assert hub.of_member(("cousin", 1), 0.0) == []
+
+
+# ----- #245: "near", for the phone's one-tap send to a TV at the same place (docs/SCREENS-API.md "near")
+
+HOME_IP, AWAY_IP = "93.184.216.34", "151.101.1.140"
+LAN_TV, LAN_PHONE = "192.168.1.17", "192.168.1.19"
+
+
+def _request(listener: str | None, door: str | None, client_ip: str) -> Any:
+    from starlette.requests import Request
+
+    from app.middleware import DOOR_KEY, LISTENER_KEY
+
+    scope: dict[str, Any] = {"type": "http", "method": "POST", "path": URL, "headers": [], "query_string": b"",
+                             "client": (client_ip, 50000)}
+    if listener is not None:
+        scope[LISTENER_KEY] = listener
+    if door is not None:
+        scope[DOOR_KEY] = door
+    return Request(scope)
+
+
+def _known_home(home_ip: str | None = HOME_IP, *, age: float = 0.0) -> tuple[Any, Any, float]:
+    from types import SimpleNamespace
+
+    hub = screens_mod.ScreenRelay()
+    now = 10_000.0
+    hub.home_ip, hub.home_at, hub.home_tried = home_ip, now - age, now - age
+    return hub, SimpleNamespace(settings=SimpleNamespace(direct_allow=[]), http=None), now
+
+
+@pytest.mark.parametrize(("listener", "door", "ip", "want"), [
+    ("direct", "lan", LAN_TV, "home"),  # the LAN port from the LAN: the TV, a phone on the home Wi-Fi
+    ("direct", "lan", "100.64.9.9", None),  # the LAN port from a tailnet address: can't tell
+    ("proxy", "cloudflare", HOME_IP, "home"),  # the public address from the home's own: a phone at home
+    ("proxy", "cloudflare", AWAY_IP, f"public:{AWAY_IP}"),  # the public address from anywhere else: away
+    ("proxy", "cloudflare", "192.168.1.15", None),  # a private address on the public door: can't tell
+    ("proxy", "cloudflare", "100.64.9.9", None),
+    ("proxy", "tailnet", HOME_IP, None),  # Tailscale Serve / Funnel: can't tell
+    ("proxy", "local", "127.0.0.1", None),  # the host's own probes
+    (None, None, LAN_TV, None),  # untagged (not app.serve): can't tell
+    ("proxy", "cloudflare", "2a00:1450:4001:80b::200e", "public:2a00:1450:4001:80b::/64"),
+])
+def test_245_place_says_home_only_when_the_server_can_tell(listener: str | None, door: str | None, ip: str,
+                                                         want: str | None) -> None:
+    hub, state, now = _known_home()
+    assert screens_mod._place(_request(listener, door, ip), state, hub, now) == want
+
+
+def test_245_a_stale_or_unknown_home_address_never_makes_the_public_door_home() -> None:
+    for hub, state, now in (_known_home(None), _known_home(age=screens_mod.HOME_KEEP + 1)):
+        assert screens_mod._place(_request("proxy", "cloudflare", HOME_IP), state, hub, now) == f"public:{HOME_IP}"
+    hub, state, now = _known_home(age=screens_mod.HOME_KEEP - 1)  # old but kept: still home
+    assert screens_mod._place(_request("proxy", "cloudflare", HOME_IP), state, hub, now) == "home"
+
+
+def test_245_the_home_address_is_read_in_the_background_once_per_retry_and_only_a_public_ipv4_counts(
+        client: TestClient, upstream: Any) -> None:
+    import httpx
+
+    answers = iter([httpx.Response(500), httpx.Response(200, text="fl=1\nip=192.168.1.1\nts=1\n"),
+                    httpx.Response(200, text=f"fl=1\nh=1.1.1.1\nip={HOME_IP}\nts=1\n")])
+    upstream.routes["1.1.1.1/cdn-cgi/trace"] = lambda request: next(answers)
+    reads = lambda: [r for r in upstream.requests if r.url.host == "1.1.1.1"]  # noqa: E731
+    http = client.app.state.cs.http
+
+    async def scenario(r: AppRequests) -> None:
+        hub = screens_mod.ScreenRelay()
+        # _read_home stamps the real clock: start two retries back so the third read lands at real now on any uptime
+        now = screens_mod.time.monotonic() - 2 * screens_mod.HOME_EVERY
+        for attempt, want in ((1, None), (2, None), (3, HOME_IP)):
+            assert hub.home(http, now) is None or want == HOME_IP
+            assert hub.home(http, now) in (None, HOME_IP), "a second ask while one runs starts no second read"
+            await hub._home_task
+            assert len(reads()) == attempt
+            assert hub.home(http, now + screens_mod.HOME_EVERY - 1) == want, "nothing new for HOME_EVERY, failed or not"
+            assert len(reads()) == attempt
+            now += screens_mod.HOME_EVERY
+        assert hub.home(http, now - 1) == HOME_IP and len(reads()) == 3, "fresh: no read"
+
+    on_app_loop(client, scenario)
+
+
+def _ways_in(client: TestClient, scenario: Callable[[AppRequests], Any]) -> Any:
+    """``on_app_loop`` with the way in app.serve would tag: an ``x-test-way: listener,door,client`` header sets
+    the listener, the door and the client address of that request."""
+    import httpx
+
+    from app.middleware import DOOR_KEY, LISTENER_KEY
+    from tests.helpers import AppRequests as Requests
+
+    async def tagged(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        way = dict(scope.get("headers") or []).get(b"x-test-way")
+        if scope["type"] == "http" and way:
+            listener, door, ip = way.decode().split(",")
+            scope[LISTENER_KEY], scope[DOOR_KEY], scope["client"] = listener, door, (ip, 50000)
+        await client.app(scope, receive, send)
+
+    async def run() -> Any:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=tagged), base_url=str(client.base_url)) as h:
+            return await asyncio.wait_for(scenario(Requests(h, client)), 30)
+
+    return client.portal.call(run)
+
+
+def test_245_a_phone_hears_near_only_for_a_tv_at_its_place(client: TestClient) -> None:
+    phone, tv = signed_in(client, ua=MAC), signed_in(client)
+    phone_id, tv_id = sid(), sid()
+    hub = relay(client.app.state.cs)
+
+    async def scenario(r: AppRequests) -> None:
+        hub.home_ip, hub.home_at = HOME_IP, screens_mod.time.monotonic()  # the home's address, read just now
+        hub.home_tried = hub.home_at
+        waits = r.start("POST", URL, json=listen(tv_id, tv=True), as_=tv,
+                        headers={"x-test-way": f"direct,lan,{LAN_TV}"})
+        await until(waiting(client, tv_id))
+
+        async def near(way: str | None) -> list[tuple[bool, bool]]:
+            listed = await r.post(URL, json={"screen": phone_id, "action": "list"}, as_=phone,
+                                  headers={"x-test-way": way} if way else None)
+            assert listed.status_code == 200, listed.text
+            return [(s["tv"], s["near"]) for s in listed.json()["screens"]]
+
+        assert await near(f"direct,lan,{LAN_PHONE}") == [(True, True)], "on the home Wi-Fi"
+        assert await near(f"proxy,cloudflare,{HOME_IP}") == [(True, True)], "at home through the public address"
+        assert await near(f"proxy,cloudflare,{AWAY_IP}") == [(True, False)], "away: never"
+        assert await near("proxy,tailnet,100.64.9.9") == [(True, False)], "can't tell: no"
+        assert await near(None) == [(True, False)], "untagged: no"
+        hub.home_at -= screens_mod.HOME_KEEP + 1  # every read since failed: the public door is no longer home
+        hub.home_tried = screens_mod.time.monotonic()
+        assert await near(f"proxy,cloudflare,{HOME_IP}") == [(True, False)]
+        end(client, tv_id)
+        await waits
+
+    _ways_in(client, scenario)
+
+
+def test_245_no_cloudflare_door_means_no_outside_call(client: TestClient, upstream: Any) -> None:
+    """SECURITY.md "How requests reach the app": the home's address is asked of Cloudflare only while a signed-in
+    request is coming in by the Cloudflare door. The LAN, the tailnet, the host's own probes, untagged requests and
+    addresses that can't be the home's never make the call, listing or listening, however stale the answer."""
+    import httpx
+
+    upstream.routes["1.1.1.1/cdn-cgi/trace"] = lambda request: httpx.Response(200, text=f"ip={HOME_IP}\n")
+    reads = lambda: [r for r in upstream.requests if r.url.host == "1.1.1.1"]  # noqa: E731
+    phone, tv = signed_in(client, ua=MAC), signed_in(client)
+    phone_id, tv_id = sid(), sid()
+    hub = relay(client.app.state.cs)
+
+    async def scenario(r: AppRequests) -> None:
+        assert hub.home_tried == float("-inf"), "never read: the first Cloudflare visit would read it"
+        waits = r.start("POST", URL, json=listen(tv_id, tv=True), as_=tv, headers={"x-test-way": f"direct,lan,{LAN_TV}"})
+        await until(waiting(client, tv_id))
+        for way in (f"direct,lan,{LAN_PHONE}", "proxy,tailnet,100.64.9.9", "proxy,local,127.0.0.1",
+                    "proxy,cloudflare,192.168.1.15", "proxy,cloudflare,2a00:1450:4001:80b::200e", None):
+            listed = await r.post(URL, json={"screen": phone_id, "action": "list"}, as_=phone,
+                                  headers={"x-test-way": way} if way else None)
+            assert listed.status_code == 200, listed.text
+        assert reads() == [] and hub._home_task is None, "no Cloudflare door: no outside call"
+        listed = await r.post(URL, json={"screen": phone_id, "action": "list"}, as_=phone,
+                              headers={"x-test-way": f"proxy,cloudflare,{HOME_IP}"})
+        assert listed.status_code == 200 and hub._home_task is not None
+        await hub._home_task
+        assert len(reads()) == 1 and hub.home_ip == HOME_IP, "by the Cloudflare door: one read"
+        await r.post(URL, json={"screen": phone_id, "action": "list"}, as_=phone,
+                     headers={"x-test-way": f"proxy,cloudflare,{HOME_IP}"})
+        assert len(reads()) == 1, "and none again for hours"
+        end(client, tv_id)
+        await waits
+
+    _ways_in(client, scenario)

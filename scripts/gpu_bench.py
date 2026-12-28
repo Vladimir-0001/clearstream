@@ -31,11 +31,13 @@ It only reads the media files and writes under a scratch directory (``--out``), 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -130,6 +132,28 @@ def container_argv(args: argparse.Namespace, image: str, name: str, gate_dir: Pa
     return cmd, inside
 
 
+def finish_watcher(watcher: subprocess.Popen, state: Path) -> dict:
+    """Join a stop already in flight at container exit. Never wait out an idle poll."""
+    def snapshot() -> dict:
+        try:
+            return json.loads(state.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    before = snapshot()
+    if not before.get("stopping"):
+        watcher.terminate()
+    try:
+        watcher.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        # The watcher owns a new session. Bound its docker child as well.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(watcher.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            watcher.wait(timeout=1)
+    return snapshot() if before.get("stopping") else before
+
+
 def on_host(args: argparse.Namespace) -> int:
     """``--image``: the gate, then the bench in a container the gate's watcher can stop (see the module's note)."""
     gate = gate_module()
@@ -171,16 +195,10 @@ def on_host(args: argparse.Namespace) -> int:
             waited = subprocess.run([*docker, "wait", name], capture_output=True, text=True, check=False)  # noqa: S603
             rc = int(waited.stdout.strip() or 1) if waited.stdout.strip().lstrip("-").isdigit() else 1
         finally:
-            subprocess.run([*docker, "rm", "-f", name], capture_output=True, check=False)  # noqa: S603
-            watcher.terminate()
             try:
-                watcher.wait(10)
-            except subprocess.TimeoutExpired:
-                watcher.kill()
-        try:
-            stopped = json.loads(state.read_text())
-        except (OSError, ValueError):
-            stopped = {}
+                stopped = finish_watcher(watcher, state)
+            finally:
+                subprocess.run([*docker, "rm", "-f", name], capture_output=True, check=False)  # noqa: S603
         if stopped.get("stopped"):
             say(stopped.get("message", "GPU GATE: the watcher stopped the bench"))
             return STREAMING

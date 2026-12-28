@@ -19,6 +19,18 @@ const vm = require('node:vm');
 const { clockLimit } = require('./virtual_clock.js');
 
 const SOURCE = fs.readFileSync(process.env.D21P_APP || 'app/static/app.js', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = (process.env.D21P_APP || 'app/static/app.js').replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync((process.env.D21P_APP || 'app/static/app.js'), 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
+// updateDownloads asks downloads.js beside the list (downloadsView): here, the functions already run in the context.
+const DL_VIEW = 'var downloadsJs = null; var downloadsView = async () => ({ showRemoved: (l, r) => showRemoved(l, r), '
+  + 'renderTorrents: (l, t) => renderTorrents(l, t) });';
 const between = (from, to) => {
   const at = SOURCE.indexOf(from);
   assert.ok(at >= 0, `app.js has ${from}`);
@@ -393,7 +405,7 @@ function libraryPage(items) {
   vm.runInContext(`${between('function plural(', '// A season pack')}
     ${between('function libraryFiltersActive(', 'function clearLibraryFilters(')}
     ${between('function librarySummary(', 'function libraryFiltersActive(')}
-    ${between('const LIBRARY_NEXTS_MS', 'async function openCompletionPlan(')}
+    ${between(SOURCE.includes('const LIBRARY_CLOSE_WAIT_MS') ? 'const LIBRARY_CLOSE_WAIT_MS' : 'const LIBRARY_NEXTS_MS', 'async function openCompletionPlan(')} // 4b: its helpers sit above
     ${between('function continueCards(', 'async function loadContinue(')}
     this.loadLibrary = loadLibrary;`, ctx);
   return { ids, ctx, load: async () => { await ctx.loadLibrary(); await flush(); } };
@@ -418,11 +430,21 @@ test('L. U21-8: no layout shift on a cold Library or Settings (Chrome measured 0
   assert.match(system, /finally \{\s*root\.setAttribute\("aria-busy", "false"\);/);
 });
 
-test('L. U21-8: a resume card whose words name the episode doesn\'t name it again; one without words still does', async () => {
+// 4b (docs/STREAMING.md "4b: the Library's Continue watching"): the Library no longer names resume cards from its page's
+// groups (U21-8's "Sandbox Show / Next: S2 E4"); its shelf is Home's, drawn by Home's continueCard from /api/playback.
+test('L. U21-8 / 4b: the page\'s resume points draw no cards of their own; the shelf is Home\'s (nothing watched here)', async () => {
   const p = libraryPage([SHOW, LARKSPUR]);
   await p.load();
-  const cards = p.ids['#library-grid'].querySelectorAll('.cw-card').map((c) => c.textContent);
-  assert.deepEqual(cards, ['Sandbox Show / Next: S2 E4', 'Larkspur · S1 E2'], 'before: "Sandbox Show · S2 E4 / Next: S2 E4"');
+  const cards = () => p.ids['#library-grid'].querySelectorAll('.cw-card').map((c) => c.textContent);
+  assert.deepEqual(cards(), [], 'before 4b: "Sandbox Show / Next: S2 E4", "Larkspur · S1 E2" from the page alone');
+  // #1125 r1 (the desk's nit 6): what Home's answers say is drawn, each show once, named by Home's card: Larkspur's
+  // resume point from /api/playback, Sandbox Show's next episode from next-up (its words, not the page's).
+  p.ctx.cachedApi = (url) => Promise.resolve(url === '/api/playback'
+    ? [{ media: { id: 20, title: 'Larkspur S01E02' }, position: 300, duration: 1800, played_at: 5, display: { kind: 'series', title_id: 'tt-larkspur' } }]
+    : [{ title: { id: 'tt-sandbox' }, after_media_id: 7, show: 'Sandbox Show · S2 E4', played_at: 9, up_next: { words: 'Next: S2 E4' } },
+      { title: { id: 'tt-larkspur' }, after_media_id: 19, show: 'Larkspur · S1 E2', played_at: 4 }]);
+  await p.load();
+  assert.deepEqual(cards(), ['Larkspur S01E02', 'Sandbox Show · S2 E4 / Next: S2 E4'], 'Larkspur once (its resume point leads), Sandbox Show\'s next episode');
 });
 
 function showCard(group) {
@@ -455,7 +477,7 @@ test('L. U21-8: "23 missing" is said once, beside the meter; a show up to date k
 
 // ---------- S: Settings → Devices (the real devicesPanel)
 
-function devices(rows) {
+function devices(rows, page = []) {
   const { document, h } = dom();
   const asked = [], toasts = [];
   const ctx = vm.createContext({
@@ -464,6 +486,7 @@ function devices(rows) {
     panel: (_icon, title, ...kids) => h('section', { class: 'panel' }, h('h2', {}, title), ...kids),
     toast: (m) => toasts.push(m), formDialog: (o) => { dialogs.push(o); }, signOut() {},
     state: { generation: 0, username: 'sbx' }, ours: () => () => true, // day 32 r5: settings.js's account guard
+    pageHas: (name) => page.includes(name),
   });
   const dialogs = [];
   vm.runInContext(`${between('const DATE_FORMAT = ', '// A small modal form')}
@@ -473,6 +496,13 @@ function devices(rows) {
 }
 const T0 = Date.now() / 1000;
 const signIn = (id, client, kind, ago, current = false) => ({ id, kind, client, created_at: T0 - ago - 3600, last_seen_at: T0 - ago, expires_at: T0 + 9e6, current });
+
+test('S. the public demo: Connect your phone only, and the list its accounts may not read is never asked for', () => {
+  const { panel, asked } = devices([], ['demo']);
+  assert.match(words(panel), /Connect your phone/);
+  assert.doesNotMatch(words(panel), /Link a TV|Sign out|unavailable/);
+  assert.deepEqual(asked, []);
+});
 
 test('S. U21-8: one row per browser, with how many sign-ins; a group signs out its older sign-ins, or all of them after a confirmation', async () => {
   const rows = [signIn(1, 'Chrome on Windows', 'web', 10, true)];
@@ -544,6 +574,8 @@ function downloadsPage(answers) {
     api: () => Promise.resolve(JSON.parse(JSON.stringify(answers[Math.min(i++, answers.length - 1)]))),
   });
   vm.runInContext(`let downloadsRequest = null, downloadsDelay = 0;\n${between('async function updateDownloads(', '\nfunction ')}
+    ${dlBetween('// Day 21 (PT-71', '// Rows are keyed by hash')}
+    ${DL_VIEW}
     globalThis.run = (request) => { downloadsRequest = request; return updateDownloads(false, request); };`, ctx);
   return { run: () => ctx.run({ controller: new AbortController() }), page, box: () => page.querySelector('.downloads-removed') };
 }

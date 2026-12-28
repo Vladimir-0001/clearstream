@@ -3,6 +3,9 @@
 // 1  a stopped session (404 with X-Clearstream-Stopped) starts again at once, never "Reconnecting…": hls.js reports it,
 //    and Apple's own player is asked every 10 s while it plays; the start's 409 then shows as the card.
 // 2  a start that stopped another screen says which, for 12 s once the picture plays.
+// 3  day 50 (docs/IOS-PLAYBACK.md "Day 50: two screens"): a paused or hidden player that hears it was stopped starts
+//    nothing by itself (it stopped the screen in use, with no tap); a quiet line, and Play takes the place back. Not for
+//    another account's re-encode ("share"), nor a hidden film still watched in Picture in Picture or over AirPlay.
 // 3  a 409 for a conversion another account needed isn't called "too many screens".
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -116,7 +119,7 @@ function player({ apple = false, stats = () => ({ status: 200, headers: {} }) } 
   const alert = () => elements.find((e) => e.attrs?.role === 'alert');
   const notes = [];
   const t = {
-    requests, clients, alert, fetched, retries, notes,
+    requests, clients, alert, fetched, retries, notes, document,
     video: () => elements.find((e) => e.tag === 'video' && e.attrs.preload === 'auto'),
     client: () => clients.at(-1),
     note: () => ($('#player-note').shown ?? []).map(text).join(''),
@@ -154,7 +157,8 @@ function player({ apple = false, stats = () => ({ status: 200, headers: {} }) } 
   return t;
 }
 
-const STOPPED_404 = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-stopped' ? 'account' : null) };
+const STOPPED_404 = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-stopped' ? 'share' : null) };
+const ACCOUNT_404 = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-stopped' ? 'account' : null) };
 const PLAIN_404 = { status: 404, getResponseHeader: () => null };
 const LIMIT = 'Your account is already playing on 2 other screens, as many as one account can at once. Playback here stopped when one of them started; stop one to watch here. A screen closed without stopping frees its place within about 1–3 minutes.';
 
@@ -186,7 +190,7 @@ test('1. hls.js: a plain 404 (a deploy, the idle reaper) still says "Reconnectin
 
 test('1. Apple\'s player: while it plays, a stopped session is noticed within 10 s and the reason shown', async () => {
   let gone = false;
-  const t = player({ apple: true, stats: () => (gone ? { status: 404, headers: { 'x-clearstream-stopped': 'account' } } : { status: 200, headers: {} }) });
+  const t = player({ apple: true, stats: () => (gone ? { status: 404, headers: { 'x-clearstream-stopped': 'share' } } : { status: 200, headers: {} }) });
   await t.open();
   await t.answer({ timeline: 'vod' });
   await t.playing();
@@ -241,3 +245,72 @@ test('review fix: while the picture moves, the 10 s check says playing=1 (the se
   for (let i = 0; i < 11; i++) await t.tick();
   assert.equal(t.fetched.filter((u) => u.includes('/stats')).at(-1), '/api/media/hls/s0/stats');
 });
+
+const ELSEWHERE = /Playing on another screen\. Press Play to watch here\./;
+
+test('3. day 50: paused, a stopped session starts nothing by itself; a quiet line, and Play takes the place back', async () => {
+  const t = player();
+  await t.open();
+  await t.answer();
+  await t.playing();
+  const v = t.video();
+  v.pause();
+  v.emit('pause'); // the viewer's Pause (an element an error paused is no viewer's: day 3 still restarts it)
+  t.client().raise({ fatal: true, type: 'networkError', details: 'levelLoadError', response: { code: 404 }, networkDetails: ACCOUNT_404 });
+  for (let i = 0; i < 30; i++) await t.tick();
+  assert.equal(t.requests.length, 1, 'no start without a tap (before: one at once, which stopped the screen in use)');
+  assert.match(t.note(), ELSEWHERE);
+  assert.ok(!t.notes.some((n) => /Reconnecting|Trying again/.test(n)), JSON.stringify(t.notes));
+  v.paused = false;
+  v.emit('play');
+  await t.tick();
+  assert.equal(t.requests.length, 2, 'Play starts the session where it stands');
+  await t.answer();
+  await t.playing();
+  assert.doesNotMatch(t.note(), ELSEWHERE);
+});
+
+test('3. day 50: Apple\'s player on a hidden page (playing) is stopped quietly too, and paused', async () => {
+  let gone = false;
+  const t = player({ apple: true, stats: () => (gone ? { status: 404, headers: { 'x-clearstream-stopped': 'account' } } : { status: 200, headers: {} }) });
+  await t.open();
+  await t.answer({ timeline: 'vod' });
+  await t.playing();
+  Object.assign(t.document, { visibilityState: 'hidden', hidden: true });
+  gone = true;
+  for (let i = 0; i < 25; i++) await t.tick();
+  assert.ok(t.fetched.some((u) => u.endsWith('/stats')), 'it was asked');
+  assert.equal(t.requests.length, 1, 'no start from a page nobody sees');
+  assert.equal(t.video().paused, true);
+  assert.match(t.note(), ELSEWHERE);
+});
+
+// #1083 review: another account's re-encode ("share") starts again at once, as the copy. The newest press wins (#1119,
+// after #1083) took the rest of day 50's wait over: another screen of the account (`account`) pushed this one out, so
+// even a film watched in Picture in Picture or over AirPlay waits for a Play there and never takes the film back.
+for (const [name, why, watched] of [
+  ['another account\'s re-encode ("share") on a hidden page: starts again at once, as the copy', 'share', null],
+  ['in Picture in Picture on a hidden page (a locked phone): the newest press wins, it waits', 'account', (v) => { v.webkitPresentationMode = 'picture-in-picture'; }],
+  ['over AirPlay on a hidden page: the newest press wins, it waits', 'account', (v) => { v.webkitCurrentPlaybackTargetIsWireless = true; }],
+]) {
+  test(`3. day 50: Apple's player, ${name}`, async () => {
+    let gone = false;
+    const t = player({ apple: true, stats: () => (gone ? { status: 404, headers: { 'x-clearstream-stopped': why } } : { status: 200, headers: {} }) });
+    await t.open();
+    await t.answer({ timeline: 'vod' });
+    await t.playing();
+    watched?.(t.video());
+    Object.assign(t.document, { visibilityState: 'hidden', hidden: true });
+    gone = true;
+    for (let i = 0; i < 25; i++) await t.tick();
+    assert.ok(t.fetched.some((u) => u.endsWith('/stats')), 'it was asked');
+    if (why === 'share') {
+      assert.equal(t.requests.length, 2, 'a new start at once (day 3)');
+      assert.doesNotMatch(t.note() ?? '', ELSEWHERE);
+    } else {
+      assert.equal(t.requests.length, 1, 'no start: the other screen pressed last');
+      assert.equal(t.video().paused, true);
+      assert.match(t.note(), ELSEWHERE);
+    }
+  });
+}

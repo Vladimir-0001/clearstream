@@ -88,7 +88,10 @@ function setup({ releases, copy }) {
   };
   const failed = () => {
     const body = nodes['#player-slot'].children[0]?.children.at(-1);
-    return body?.children?.[0]?.props?.class === 'prep-caption' && !body.children[0].props.role ? body.children[0].children[0] : null;
+    if (!(body?.children?.[0]?.props?.class === 'prep-caption' && !body.children[0].props.role)) return null;
+    // Texts pass (batch 6): the caption is one short line, the reason behind "Details": read both, as a person would.
+    const more = body.children.find((k) => k?.props?.class === 'prep-more')?.children?.[1]?.children?.[0];
+    return [body.children[0].children[0], more].filter(Boolean).join(' ');
   };
   const adds = () => calls.filter(([, c]) => c.includes('from-result')).map(([at, c]) => [Math.round(at / 1000), c.split(' ').pop()]);
   // The give-up screen's buttons (day 38)

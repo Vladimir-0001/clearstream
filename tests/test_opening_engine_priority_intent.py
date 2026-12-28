@@ -46,6 +46,8 @@ class PriorityIntentTests(unittest.TestCase):
         self.engine.lock = threading.RLock()
         self.engine._stop, self.engine._stopping = threading.Event(), False  # (round 10: ``_readd`` reads both)
         self.engine._alerts_lock = threading.Lock()
+        # (#84: ``_pump`` counts alert batches; ``_held`` reads the queue and keeps written.py's state)
+        self.engine._pops, self.engine._wake, self.engine._written_lock = 0, threading.Event(), threading.Lock()
         self.engine.cfg = NS(state=self.root, downloads=str(self.root))
         self.engine.ses = NS(remove_torrent=self.remove, add_torrent=self.add)
         self.engine._save_meta = lambda key, entry: None
@@ -60,8 +62,13 @@ class PriorityIntentTests(unittest.TestCase):
 
         self.mod._with_info = boundary
 
+    @staticmethod
+    def files():  # (bugfinder #167: the engine reads every file's name, as libtorrent's file_storage has it)
+        return NS(num_files=lambda: 2, file_flags=lambda _i: 0, file_size=lambda _i: 1024,
+                  file_offset=lambda i: i * 1024, file_path=lambda i: f"synthetic/part{i}.mkv")
+
     def params(self):
-        return NS(ti=NS(num_files=lambda: 2), flags=0, save_path=str(self.root),
+        return NS(ti=NS(num_files=lambda: 2, files=self.files), flags=0, save_path=str(self.root),
                   file_priorities=[4, 4], trackers=[])
 
     def handle(self, priorities, flags=0, delayed=False):
@@ -87,6 +94,8 @@ class PriorityIntentTests(unittest.TestCase):
                 control.trace.append(("accepted", index, priority))
 
             def prioritize_files(self, values):
+                if self.reject_priority:  # (bugfinder #167: ``set_file_priority`` sends the whole list in one call)
+                    raise RuntimeError("synthetic setter refused")
                 self.pending = list(values)
                 control.trace.append(("accepted_vector", list(values)))
 
@@ -107,7 +116,11 @@ class PriorityIntentTests(unittest.TestCase):
             def status(self, flags=0):
                 return NS(has_metadata=self.metadata, flags=self.flags, errc=NS(value=lambda: 0),
                           is_finished=False, save_path=str(control.root), download_rate=0,
-                          total_wanted_done=0, total_payload_download=0, num_peers=0, pieces=[False, False])
+                          total_wanted_done=0, total_payload_download=0, num_peers=0, pieces=[False, False],
+                          is_seeding=False)
+
+            def get_download_queue(self):  # (#84: nothing downloading)
+                return []
 
             def is_valid(self):
                 return self.valid
@@ -122,9 +135,8 @@ class PriorityIntentTests(unittest.TestCase):
                 return "synthetic"
 
             def torrent_file(self):
-                fs = NS(num_files=lambda: 2, file_flags=lambda _i: 0, file_size=lambda _i: 1024,
-                        file_offset=lambda i: i * 1024)
-                return NS(num_files=lambda: 2, num_pieces=lambda: 2, piece_length=lambda: 1024, files=lambda: fs)
+                return NS(num_files=lambda: 2, num_pieces=lambda: 2, piece_length=lambda: 1024,
+                          files=control.files)
 
             def pause(self):
                 self.flags |= 1
@@ -172,7 +184,7 @@ class PriorityIntentTests(unittest.TestCase):
     def test_lost_write_does_not_let_an_ordinary_save_confirm_a_failed_flush(self):
         e, entry, lt = self.engine, self.entry, self.mod.lt
         for name in ("metadata_received", "save_resume_data", "save_resume_data_failed",
-                     "storage_moved", "storage_moved_failed", "torrent_finished"):
+                     "storage_moved", "storage_moved_failed", "torrent_finished", "file_prio"):
             setattr(lt, name + "_alert", type(name, (), {"handle": entry.handle, "params": self.params()}))
         entry.handle.save_resume_data = Mock()
         lt.write_resume_data_buf = Mock(return_value=b"ok")

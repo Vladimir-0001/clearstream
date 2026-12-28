@@ -90,10 +90,13 @@ function setup({ releases = choices(1, 2, 3), server, admin = false, dl = null }
   const failed = () => {
     const body = nodes['#player-slot'].children[0]?.children.at(-1);
     return body?.children?.[0]?.tag === 'p' && body.children[0].props?.class === 'prep-caption' && !body.children[0].props.role
-      ? { text: body.children[0].children[0], buttons: body.children.slice(1).map(b => b.children.at(-1)) } : null;
+      ? { text: [body.children[0].children[0], detail(body)].filter(Boolean).join(' '), caption: body.children[0].children[0],
+        buttons: body.children.slice(1).filter(b => b.props?.class !== 'prep-more').map(b => b.children.at(-1)) } : null;
   };
-  return { context, calls, played, timeline, added, dialog, play, failed, now: () => clock };
+  return { context, calls, played, timeline, added, dialog, play, failed, made, now: () => clock };
 }
+// Texts pass (batch 6): the caption is one short line; the reason sits behind "Details". Read both, as a person would.
+const detail = (body) => body.children.find(k => k?.props?.class === 'prep-more')?.children?.[1]?.children?.[0] ?? '';
 const steps = timeline => timeline.map(x => x.step).filter((s, i, all) => s && s !== all[i - 1]);
 const cancels = calls => calls.filter(([, c]) => c.endsWith('/cancel'));
 const SWITCH = /Trying copy|didn’t work|another copy/;
@@ -143,6 +146,37 @@ test('day 32: the numbers sit behind "Details"; after about 45 s the one clear a
   assert.equal(early.action, 'Choose a different version', 'quiet and plain while the wait is young');
   assert.equal(t.timeline.filter(x => x.at < 44000).map(x => x.action).filter(a => a && a !== 'Choose a different version').length, 0);
   assert.equal(t.timeline.filter(x => x.at > 50000).at(-1).action, 'Taking a while — try another version');
+});
+
+test('#297: under best quality the slow big 4K copy stays first; "Taking a while — try 1080p" starts the quick copy the sheet named, in one tap', async () => {
+  const big = { ...release(1), tier: '2160', member_label: '4K Ultra HD' };
+  const quick = { ...release(2), tier: '1080' };
+  const releases = { complete: true, sources: 1, errors: [], choices: [
+    { recommended: true, release: big, alternates: [], quick_other: quick.title }, { recommended: false, release: quick, alternates: [] }] };
+  const slow = (d, age) => row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 20 * 1024, stream: opening(Math.min(age, 80) * 20 * 1024),
+    wait: { stage: 'downloading', metadata: true, connected: true, peers: 3, seeds: 1, age } });
+  let t, tapped = null, chose = 0;
+  t = setup({ releases, server: ({ clock, added, age }) => {
+    const way = t.made.find(n => n.tag === 'button' && n.textContent.startsWith('Taking a while'));
+    if (clock > 50000 && tapped === null && way) { tapped = [clock, way.textContent]; way.props.onclick(); }
+    return { downloads: [...added.keys()].map(d => slow(d, age(d))) };
+  } });
+  await t.play(70000, () => { chose += 1; });
+  assert.deepEqual(tapped?.[1], 'Taking a while — try 1080p', 'the way out names the quick copy\'s quality');
+  assert.equal(chose, 0, 'the tap did not open the chooser');
+  const adds = t.calls.filter(([, c]) => c.startsWith('POST /api/torrents/from-result'));
+  assert.deepEqual(adds.map(([, c]) => c.split(' ').at(-1)), ['tok-1', 'tok-2'], 'the quick copy, and only after the tap');
+  assert.ok(adds[1][0] >= tapped[0]);
+  assert.ok(t.calls.some(([at, c]) => at >= tapped[0] && c === `POST /api/torrents/${'a'.repeat(40)}/keep`), 'the big copy is let go, its bytes kept');
+  assert.ok(t.timeline.some(x => x.step === 'Trying a quicker copy…'));
+  // Without a named quick copy the same button opens the chooser, as before.
+  const plain = setup({ releases: choices(1), server: ({ clock, added, age }) => {
+    const way = plain.made.find(n => n.tag === 'button' && n.textContent === 'Taking a while — try another version');
+    if (clock > 50000 && way && !chose) way.props.onclick();
+    return { downloads: [...added.keys()].map(d => slow(d, age(d))) };
+  } });
+  await plain.play(70000, () => { chose += 1; });
+  assert.equal(chose, 1);
 });
 
 test('day 32 round 2: past 45 s the way out stays quiet while the copy is coming along (moving, fast enough, its opening seconds away)', async () => {
@@ -222,6 +256,7 @@ test('every copy dead: "No working copy found", why each failed, and what to do'
   // Day 27 (user team F4): the reason both copies share, once. Was "Copy 1: nobody was sharing it (none found in 20 s).
   // Copy 2: nobody was sharing it (none found in 20 s)." (three times over with three copies).
   assert.equal(end.text, 'No working copy found. Nobody was sharing it (none found in 20 s). Try again later or choose a different version.');
+  assert.equal(end.caption, 'No working copy found.', 'one short line; the reason behind Details');
   assert.deepEqual(end.buttons, ['Try again']);
   assert.equal(cancels(t.calls).length, 2);
 });

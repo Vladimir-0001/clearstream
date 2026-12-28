@@ -85,8 +85,10 @@ def test_forced_starts_of_a_tiny_file_leave_nvenc_on_for_the_house(gpu_on: None,
             chain = await transcode.encoders(info, tmp_path / "tiny.mkv")
             conv = await transcode.Conversion(chain, _tiny_build(out), lambda o=out: any(o.glob("*.m4s")),
                                               label="tiny.mkv").start()
+            # The CPU child can write its segment while _spawn is still awaiting its start, before conv.encoder
+            # names it (a loaded host, issue #170): wait for both, so a lagging field can't read as a kept NVENC.
             for _ in range(200):
-                if any(out.glob("*.m4s")):
+                if any(out.glob("*.m4s")) and conv.encoder == gpu.CPU:
                     break
                 await asyncio.sleep(0.025)
             ran.append(conv.encoder)

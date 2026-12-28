@@ -1,0 +1,28 @@
+/* TV channels (#257, docs/CHANNELS.md): the picture fills the screen, and a short name tag fades in on a flip.
+   Its own file, not a <style> from channels.js: the TV page's CSP is style-src 'self', so an injected <style>
+   is dropped and the channel screen showed a small picture in the corner with a tag that never faded. */
+.channels { background: #000; }
+.channels video {
+  position: absolute; left: 0; top: 0; width: 1920px; height: 1080px;
+  background: #000; object-fit: contain;
+}
+.ch-tag {
+  position: absolute; left: 96px; bottom: 88px; padding: 18px 76px 18px 30px; border-radius: 18px;
+  background: rgba(11, 11, 15, .72); opacity: 0; transition: opacity .4s;
+}
+.ch-tag.on { opacity: 1; }
+.ch-tag b { display: block; color: var(--aqua); font-size: 28px; font-weight: 600; letter-spacing: .04em; }
+.ch-tag span { font-size: 40px; font-weight: 600; }
+/* Up/Down flips: two small marks at the tag's right edge, no words. Drawn with borders, so no glyph leaves Inter. */
+.ch-flip {
+  position: absolute; right: 30px; top: 50%; transform: translateY(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+}
+.ch-flip i { display: block; width: 0; height: 0; border-left: 9px solid transparent; border-right: 9px solid transparent; }
+.ch-flip i:first-child { border-bottom: 11px solid var(--dim); }
+.ch-flip i:last-child { border-top: 11px solid var(--dim); }
+.ch-note { position: absolute; left: 0; right: 0; top: 500px; text-align: center; color: var(--dim); }
+/* The Channels tab is the top row's seventh: at tv.css's spacing "My List" wrapped and the clock ran off the right
+   edge. Tighter pills keep every label on one line and the clock on screen (checked on the 1920x1080 sandbox shot). */
+.topbar .tab { padding: 0 22px; margin-right: 6px; white-space: nowrap; flex: none; }
+.topbar .clock { flex: none; padding-left: 16px; }

@@ -79,6 +79,12 @@ async function tvPlayer(scenario) {
     '/api/playback': [], '/api/entertainment/watchlist': [], '/api/entertainment/recommendations': { rows: [] },
   };
   if (scenario === 'intro') answers['/api/media/11/intro'] = { start: 0, end: 50 };
+  // #109: the viewer's own point in each episode, as the server's inventory now carries it (docs/EPISODES.md).
+  if (scenario === 'watch marks') {
+    const eps = answers['/api/library/series/tt0000002/episodes'].episodes;
+    Object.assign(eps[0], { position: 1300, duration: 1320, overview: 'Unspoken words' });
+    Object.assign(eps[1], { position: 528, duration: 1320, overview: 'Unspoken words' });
+  }
   for (const ep of SHOW.files) {
     const id = ep.media.id;
     answers[`/api/media/${id}/playback-info`] = exits ? { ...INFO, downloading: { playable_seconds: 30 } } : INFO;
@@ -96,7 +102,9 @@ async function tvPlayer(scenario) {
     };
     answers[`/api/media/hls/s${id}/seg0.ts`] = never;
     const saved = scenario === 'resume episode' && id === 12;
-    answers[`/api/playback/${id}`] = scenario === 'fast clock' ? reply(503) : () => ({
+    // 'fast clock': the place answers without the server's clock, so the TV's clock is unverified. (Not a 503: a failed
+    // ask is an unknown place, apps/tv-web/README.md "Unknown place on the TV", and the player says so.)
+    answers[`/api/playback/${id}`] = scenario === 'fast clock' ? { position: 0, duration: 0 } : () => ({
       position: saved ? 600 : 0, duration: saved ? INFO.duration : 0, server_time: Date.now() / 1000,
     });
   }
@@ -143,7 +151,8 @@ async function shot(b, name) {
   const { data } = await b.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(data, 'base64'));
 }
-const ROW = ['Pause', 'Back 10 seconds', 'Forward 10 seconds', 'Start over', 'Episodes', 'Audio', 'Subtitles', 'Quality', 'Next episode'];
+// Subtitles first (docs/TV-FINDING-AND-PLAYER.md): Subtitles one Right from Play, Start over away from Audio.
+const ROW = ['Pause', 'Subtitles', 'Audio', 'Back 10 seconds', 'Forward 10 seconds', 'Start over', 'Episodes', 'Quality', 'Next episode'];
 // The row's names as the page gives them (Pause may read Play: the video never starts here).
 const named = (f) => (f ? f.name.replace(/^Play$/, 'Pause').replace(/^Back 10$/, 'Back 10 seconds').replace(/^Forward 10$/, 'Forward 10 seconds') : null);
 
@@ -365,6 +374,41 @@ test('Episodes opens on the current row, changes season and hands Back to the ro
       { what: 'E2 session request' });
     const request = b.requests.find(r => r.path === '/api/media/12/hls');
     assert.equal(new URLSearchParams(request.query).get('start'), '597.00', 'resume three seconds before the saved point');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// #109 at TV size: someone back after months opens Episodes to see where they were. E1 (playing) is past 95%, E2 is
+// 40% in. The rows keep their one fixed height; E2's bar sits inside its row, the focus ring still clears the text,
+// and no summary is drawn on the TV (docs/EPISODES.md "Bugfinder #109: watch marks in the player's list").
+test('TV Episodes shows the show page\'s watch marks and progress inside the fixed rows', { skip }, async () => {
+  const b = await tvPlayer('watch marks');
+  try {
+    await press(b, 'ArrowDown');
+    for (let i = 0; i < ROW.indexOf('Episodes'); i++) await press(b, 'ArrowRight');
+    await press(b, 'Enter');
+    await b.waitFor(() => document.querySelector('.menu [aria-current].is-focus'));
+    assert.match((await press(b, 'ArrowDown')).name, /S1 E2.*\d+ min left/);
+    await checkEpisodeFocus(b, 2);
+    await shot(b, 'tv-watch-marks');
+    const got = await b.evaluate(() => {
+      const rows = [...document.querySelectorAll('.player .menu .menu-item')];
+      return { texts: rows.map(r => r.textContent.replace(/\s+/g, ' ').trim()), menu: document.querySelector('.player .menu').textContent,
+        bars: rows.map((r) => {
+          const bar = r.querySelector('.episode-bar');
+          if (!bar) return null;
+          const a = bar.getBoundingClientRect(), f = bar.firstChild.getBoundingClientRect(), row = r.getBoundingClientRect();
+          return { share: f.width / a.width, height: Math.round(a.height), fill: getComputedStyle(bar.firstChild).backgroundColor,
+            inside: a.top >= row.top && a.bottom <= row.bottom && a.left >= row.left && a.right <= row.right };
+        }) };
+    });
+    assert.match(got.texts[1], /S1 E1.*Now playing/);
+    assert.match(got.texts[2], /S1 E2.*14 min left/);
+    assert.deepEqual(got.bars.map(Boolean), [false, false, true, false, false], 'a bar only on the started episode');
+    const bar = got.bars[2];
+    assert.ok(Math.abs(bar.share - 0.4) < 0.02 && bar.height >= 6 && bar.inside, JSON.stringify(bar));
+    assert.equal(bar.fill, 'rgb(11, 11, 15)', 'on the focused (white) row the fill turns dark, like the tick');
+    assert.ok(!got.menu.includes('Unspoken'), 'no summary on the TV');
     assert.deepEqual(await b.errors(), []);
   } finally { await b.close(); }
 });

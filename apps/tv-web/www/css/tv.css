@@ -152,6 +152,15 @@ img { display: block; }
 .grid-page h1 { font-size: 56px; font-weight: 800; margin-bottom: 30px; }
 .cards-grid { display: flex; flex-wrap: wrap; margin-right: -28px; }
 .cards-grid .card { margin-bottom: 34px; }
+/* 12-26: the focused poster of a grid says its name (app.js posterCard). Over the art's foot, after the art has drawn,
+   fading in with the focus; nothing else moves. Home's rails have the hero for that, so only grids. */
+.card .name-tag { position: absolute; left: 0; bottom: 0; width: 100%; padding: 56px 18px 16px; white-space: normal; opacity: 0;
+  background: linear-gradient(0deg, rgba(11, 11, 15, .94) 30%, rgba(11, 11, 15, 0)); transition: opacity .2s ease-out; pointer-events: none; }
+.card .name-tag .n { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+  font-size: 26px; font-weight: 700; line-height: 1.15; }
+.card .name-tag .year { display: block; margin-top: 4px; font-size: 21px; color: var(--dim); }
+.cards-grid .card.is-focus img.art.loaded ~ .name-tag { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .card .name-tag { transition: none; } }
 .grid-note { color: var(--dim); font-size: 30px; margin: 10px 0 30px; }
 .section-label { width: 100%; font-size: 32px; font-weight: 700; margin: 6px 0 22px; color: var(--dim); }
 .section-label.fixed { font-weight: 500; color: var(--text); }
@@ -295,6 +304,9 @@ img { display: block; }
 .search-box { width: 760px; height: 96px; padding: 22px 28px; border-radius: 14px; background: var(--panel); margin-bottom: 26px;
   font-size: 40px; white-space: nowrap; overflow: hidden; box-shadow: inset 0 0 0 3px var(--aqua); }
 .search-box .placeholder { color: var(--faint); }
+/* TV team December 26: "Easier on your phone", one quiet line under the box; its room is always kept so the keyboard never moves */
+.search-hint { height: 36px; margin: -12px 0 18px 28px; font-size: 28px; line-height: 36px; color: var(--dim); visibility: hidden; }
+.search-hint.on { visibility: visible; }
 /* day 40 (P0, on a projector: the result by the keyboard was cut off when selected). The pane clipped at its own left
    edge with no room, so the left column's card lost 8 px of its grown picture and its ring. The pane now starts 50 px
    sooner with 50 px of room (ring plus glow); the cards stay at x 930 and the keyboard's column ends at 876. */
@@ -322,7 +334,9 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
 .subs { position: absolute; left: 240px; right: 240px; bottom: 80px; text-align: center; font-size: 50px; font-weight: 500; line-height: 1.2;
   letter-spacing: .01em; color: #fff; text-shadow: 0 0 1px #000, 0 0 2px #000, 0 1px 3px rgba(0,0,0,.9), 0 0 12px rgba(0,0,0,.5);
   white-space: pre-line; transition: bottom .2s; }
-.player.osd-on .subs { bottom: 330px; }
+/* 12-26 (clearstream-nas/docs/TV-FINDING-AND-PLAYER.md, "Subtitles stay readable over the peek"): ◀/▶ with the controls
+   off shows the bar alone; the words left at 80 px sat under its 92 % black. They lift as for the open controls. */
+.player.osd-on .subs, .player.osd-peek .subs { bottom: 330px; }
 /* Day 30 (clearstream-nas/docs/UI.md "Day 30: the TV catches up"): the account's look from Settings, on <html data-sub="l-box">
    as the web: small or large, a crisp edge only, or one box behind the words (as wide as they are, centred). */
 [data-sub^=s] .subs { font-size: 40px; }
@@ -332,15 +346,29 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
   background: rgba(0, 0, 0, .75); text-shadow: none; }
 .osd-top, .osd-bottom { position: absolute; left: 0; width: 1920px; opacity: 0; transition: opacity .25s; }
 .player.osd-on .osd-top, .player.osd-on .osd-bottom, .player.osd-peek .osd-bottom { opacity: 1; }
-.osd-top { top: 0; height: 220px; padding: 56px 96px 0; background: linear-gradient(180deg, rgba(0, 0, 0, .85), rgba(0, 0, 0, 0)); }
+/* Day 44: the episode line ("S1 E1") under the title vanished on a bright scene: it sat where the old 220 px scrim had
+   faded to almost nothing, in grey. The scrim now reaches lower and holds its dark further down, and the line is a
+   lighter grey; no text shadow. */
+.osd-top { top: 0; height: 280px; padding: 56px 96px 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, .85), rgba(0, 0, 0, .7) 55%, rgba(0, 0, 0, 0)); }
 .osd-top h1 { font-size: 52px; font-weight: 800; }
-.osd-top .sub { color: var(--dim); font-size: 32px; margin-top: 6px; }
-.osd-bottom { bottom: 0; height: 330px; padding: 60px 96px 0; background: linear-gradient(0deg, rgba(0, 0, 0, .92) 40%, rgba(0, 0, 0, 0)); }
-.player.osd-peek:not(.osd-on) .osd-buttons, .player.osd-peek:not(.osd-on) .osd-status { visibility: hidden; }
+.osd-top .sub { color: #d6d6de; font-size: 32px; margin-top: 6px; }
+/* Day 44: the same on the bottom: the time line over the bar sat where this scrim had faded out, grey on a bright
+   scene. The scrim keeps its dark to the box's top and fades out in a band above it, so nothing in the box moves. */
+.osd-bottom { bottom: 0; height: 330px; padding: 60px 96px 0; background: linear-gradient(0deg, rgba(0, 0, 0, .92) 40%, rgba(0, 0, 0, .68)); }
+.osd-bottom::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 150px; pointer-events: none;
+  background: linear-gradient(0deg, rgba(0, 0, 0, .68), rgba(0, 0, 0, 0)); }
+.player.osd-peek:not(.osd-on) .osd-buttons { visibility: hidden; }
 .scrub { position: relative; height: 70px; margin-bottom: 18px; }
 .scrub .track { position: absolute; left: 0; right: 0; top: 30px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, .22); }
 .scrub.f.is-focus { box-shadow: none; }
-.scrub.f.is-focus .track { top: 27px; height: 16px; border-radius: 8px; box-shadow: 0 0 0 4px rgba(255, 255, 255, .9); }
+/* Day 44: the scrubber's focus has to read from the couch over any picture. Focused, the unplayed part turns a solid
+   grey, the bar gets a dark line inside the white ring the focused buttons wear (a white ring alone vanished on a bright
+   scene), and the knob grows and wears the buttons' own focus: the white ring and the soft teal glow. No glow on the bar. */
+.scrub.f.is-focus .track { top: 27px; height: 16px; border-radius: 8px; background: #8c8c98;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, .85), 0 0 0 9px var(--focus); }
+.scrub.f.is-focus .knob { top: 11px; width: 48px; height: 48px; margin-left: -24px; border-radius: 24px;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, .85), 0 0 0 9px var(--focus), 0 0 34px 8px rgba(94, 234, 212, .45); }
 .scrub .cached { position: absolute; top: 0; height: 100%; background: rgba(255, 255, 255, .42); border-radius: 5px; }
 /* #153: what has downloaded of an episode still downloading (s.limit): the part that plays. */
 .scrub .have { position: absolute; top: 0; height: 100%; background: rgba(94, 234, 212, .38); border-radius: 5px; }
@@ -357,7 +385,7 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
 /* Day 39 (docs/TV-FINDING-AND-PLAYER.md): the clock and the download's words share one line above the bar; the row
    below is only buttons. */
 .osd-meta { position: absolute; right: 96px; top: 20px; display: flex; align-items: baseline; }
-.times { font-size: 30px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.times { font-size: 30px; color: #d6d6de; font-variant-numeric: tabular-nums; }
 .osd-buttons { display: flex; align-items: center; }
 .osd-btn { height: 80px; min-width: 80px; padding: 0 26px; margin-right: 18px; border-radius: 40px; display: flex; align-items: center;
   justify-content: center; font-size: 28px; font-weight: 600; background: rgba(255, 255, 255, .12); white-space: nowrap; }
@@ -372,14 +400,21 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
   color: var(--text); text-shadow: 0 1px 4px #000; display: none; }
 .osd-btn.round.is-focus .cap { display: block; }
 .osd-btn.on { box-shadow: inset 0 0 0 3px var(--aqua); } /* day 9: Quality (Lower) */
-.osd-status { margin-right: 28px; color: var(--dim); font-size: 26px; }
-.osd-status b { color: var(--aqua); font-weight: 600; }
+/* Subtitles first (docs/TV-FINDING-AND-PLAYER.md): Subtitles keeps its place from the first moment, quiet until its list
+   comes or when the title has none; it still opens and says why. */
+.osd-btn.quiet .ico { opacity: .45; }
 .menu { position: absolute; right: 96px; bottom: 300px; width: 560px; max-height: 640px; padding: 18px; border-radius: 18px;
   background: rgba(22, 22, 29, .97); box-shadow: 0 10px 40px #000; overflow: hidden; }
 .menu h3 { font-size: 26px; color: var(--dim); padding: 6px 18px 14px; }
 .menu-item { display: flex; align-items: center; height: 74px; padding: 0 22px; border-radius: 12px; font-size: 30px; }
 .menu-item .tick { width: 36px; margin-right: 12px; color: var(--aqua); }
 .menu-item.f.is-focus .tick { color: #0b0b0f; }
+/* Bug 109 (docs/EPISODES.md): the player's Episodes list shows the show page's progress bar (.ep .thumb .progress) under the
+   status line, inside the fixed 96 px row and clear of the focus ring; on the focused (white) row it turns dark like the tick. */
+.menu-item .episode-bar { display: block; height: 6px; border-radius: 3px; overflow: hidden; background: rgba(255, 255, 255, .25); }
+.menu-item .episode-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--aqua), var(--sky)); }
+.menu-item.f.is-focus .episode-bar { background: rgba(11, 11, 15, .2); }
+.menu-item.f.is-focus .episode-bar i { background: #0b0b0f; }
 /* day 12: Lower the NAS can never give this film: greyed out, its words under the menu */
 .menu-item.off { color: var(--dim); }
 /* day 12 apps 2 (D12-15): focused, it still looks greyed out (the white fill of a working item was winning), readable,

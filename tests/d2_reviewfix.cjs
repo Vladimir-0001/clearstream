@@ -61,7 +61,7 @@ test('2. the redrawn main action keeps the focus there, and the hint is announce
   const none = primary.slice(primary.indexOf('none.label), none.choose ? '));
   assert.match(none.slice(0, 400), /if \(hadFocus\) again\.focus\(\{ preventScroll: true \}\);/, '"Not available": focus on Check again');
   assert.match(primary, /content\.contains\(primarySlot\)\) renderPrimary\(true\);/, 'Check again redraws with its focus');
-  assert.match(primary, /\), \(\) => pressing\(btn, \(\) => pressPlay\(sheet, target, btn, openChooser\)\)\);\n\s*if \(hadFocus\) btn\.focus\(/, 'a copy found: Get & play takes it');
+  assert.match(primary, /\), \(\) => pressing\(btn, \(\) => pressPlay\(sheet, target, btn, openChooser, undefined, broke \? \{ skip: \[broke\] \} : null\)\)\);\n\s*if \(hadFocus\) btn\.focus\(/, 'a copy found: Get & play takes it');
   assert.match(between('function renderTitle(', 'const local = h('), /h\("p", \{ class: "play-hint", role: "status", hidden: true \}\)/);
 });
 

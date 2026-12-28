@@ -24,7 +24,7 @@ test("a film resumes at its saved point: one session ask, hls.js on its playlist
   assert.equal(t.screen(), "player");
   assert.equal(t.title(), "Sandbox Test Film");
   assert.ok(t.spinner(), "the spinner shows while the session is prepared");
-  assert.deepEqual(t.sessions.map((r) => r.query), ["start=597.00&audio=0&native_vod=true"], "3 s before the point");
+  assert.deepEqual(t.sessions.map((r) => r.query), ["start=597.00&audio=0&native_vod=true&keep=1"], "3 s before the point");
   await t.answer();
   assert.equal(t.client().source, "/api/media/hls/s0/index.m3u8");
   assert.equal(t.asked(/index\.m3u8$/).length, 1, "the playlist is checked once before hls.js gets it");
@@ -189,7 +189,7 @@ test("Back after a save that failed sends the point again, once", async () => {
 test("a download in progress starts 10 s before what is on disk and stops there with the words", async () => {
   const t = await tv({ library: [film(1)], position: 600, info: { downloading: { playable_seconds: 120 } } });
   await t.open(1);
-  assert.deepEqual(t.sessions.map((r) => r.query), ["start=110.00&audio=0"], "capped, and not the VOD timeline");
+  assert.deepEqual(t.sessions.map((r) => r.query), ["start=110.00&audio=0&keep=1"], "capped, and not the VOD timeline");
   await t.answer();
   await t.manifest();
   await t.plays(0);

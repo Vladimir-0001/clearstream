@@ -200,7 +200,7 @@ def test_a_fresh_handle_s_errors_never_leave_a_dead_handle(tmp_path: Path, monke
         run.engine._fresh(key, entry, b"not bencoded", str(run.downloads))
         assert entry.handle is old and old.is_valid() and run.engine.entries[key] is entry, "refused: the old handle"
 
-        def refuse(_atp: Any) -> Any:
+        def refuse(_atp: Any, warm: bool = False) -> Any:
             raise RuntimeError("add refused")
 
         monkeypatch.setattr(run.engine, "_add_handle", refuse)

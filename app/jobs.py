@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import logging
+import os
 import shutil
 import threading
 from collections.abc import Callable
@@ -18,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 T = TypeVar("T")
+log = logging.getLogger(__name__)
 
 NICE = 10  # background encoders (artwork, previews) yield the CPU to playback transcodes and requests
 THREADS = 4  # each job kind already runs one at a time; this leaves room for all of them at once
@@ -33,13 +36,30 @@ _probe_pool = ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_prefix="
 # Made when first used and ended by ``close_fit`` (the app's lifespan), so a later start makes a fresh one.
 _fit_pool: ThreadPoolExecutor | None = None
 _fit_lock = threading.Lock()
+# #900 follow-up (the desk's Round 1 and the lead): the fit's own Python work runs for minutes, so its thread runs
+# at the lowest priority. On Linux a thread's nice value is its own (os.nice in a thread lowers only that thread),
+# so playback transcodes, requests and the job threads keep theirs. The ffmpeg decoder was already low priority
+# (health._low_priority).
+FIT_NICE = 19
+
+
+def lower_thread() -> None:
+    """Lower the calling thread (and the processes it starts) to ``FIT_NICE``, its disk reads with it: the fit
+    thread's initializer, and the indexer's fingerprint reader. It can't be raised again."""
+    try:
+        now = os.getpriority(os.PRIO_PROCESS, 0)
+        if now < FIT_NICE:
+            os.nice(FIT_NICE - now)
+    except (AttributeError, OSError) as exc:  # not Linux, or a sandbox that forbids it: the work still runs
+        log.warning("%s thread keeps its priority: %s", threading.current_thread().name, exc)
 
 
 def _fit_executor() -> ThreadPoolExecutor:
     global _fit_pool
     with _fit_lock:
         if _fit_pool is None:
-            _fit_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clearstream-fit")
+            _fit_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clearstream-fit",
+                                           initializer=lower_thread)
         return _fit_pool
 
 

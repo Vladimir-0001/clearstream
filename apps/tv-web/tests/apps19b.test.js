@@ -1,5 +1,6 @@
 // Day 19, apps 2 team (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps 2"). U19-9: the player's "0:06 ahead on this TV"
-// is written at most once a second, and only when it changes (it counted up ~20 times a second). U19-10: Hide's tile
+// was written at most once a second, and only when it changed (it counted up ~20 times a second); owner 12-25 took the
+// words and their 1 s refresh away. U19-10: Hide's tile
 // narrows away over 250 ms while the row closes up, with the focus already on its neighbour (the cards jumped 448 px).
 "use strict";
 const test = require("node:test");
@@ -15,7 +16,12 @@ const VOD = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:4\n" + Arr
   `#EXT-X-MAP:URI="init${i}.mp4?playback_token=t"\n#EXTINF:4.000000,\nseg${i}.m4s?playback_token=t\n`).join("") + "#EXT-X-ENDLIST\n";
 const vod = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`, start: 0, timeline: "vod" });
 
-test("U19-9: the corner's 'ahead on this TV' is written at most once a second while the feed fetches fast (before: every fetch)", async () => {
+// Since 12-25 the corner and its 1 s refresh are gone (only trouble is worth words).
+// Nothing is written beside the clock while the feed fetches fast, and no film starts a 1 s timer of its own (cheap TVs
+// paid for one each second); the one 1 s timer is linkWatch's, set once when the player first starts.
+const perSecond = (t) => t.timers.filter((x) => x.every === 1000).map((x) => x.fn.name || "anonymous").join(",");
+
+test("U19-9, owner 12-25: nothing beside the clock while the feed fetches fast, and no 1 s refresh for it", async () => {
   const t = await tv({ library: [film(1)], info: { duration: SEGS * 4, mode: "remux" }, session: vod, playlist: () => ({ status: 200, body: VOD }) });
   Object.assign(t.H.cache, { store: new t.ctx.CS.MemoryStore(1e9), budget: 1e9 });
   // A fast link: every fragment arrives 50 ms after its ask (rb-tv: the feed's onChange ~20 times a second).
@@ -24,29 +30,21 @@ test("U19-9: the corner's 'ahead on this TV' is written at most once a second wh
   await t.answer();
   await t.manifest();
   await t.plays(1);
-  await t.key("pause"); // paused: the OSD stays up, with its corner
+  await t.key("pause"); // paused: the OSD stays up
   if (!t.H.screens.player.el.classList.contains("osd-on")) await t.key("info");
   assert.ok(t.H.screens.player.el.classList.contains("osd-on"));
-  const corner = t.H.screens.player.el.querySelector(".osd-status");
-  const writes = [];
-  const append = corner.appendChild.bind(corner);
-  corner.appendChild = (n) => { writes.push({ at: t.now(), text: n.textContent }); return append(n); };
   await t.advance(8000);
-  assert.ok(writes.length >= 5, `it still moves: ${writes.length} writes`);
-  assert.ok(writes.length <= 9, `at most once a second over 8 s: ${writes.length} writes (rb-tv: 96)`);
-  for (let i = 1; i < writes.length; i++) {
-    assert.ok(writes[i].at - writes[i - 1].at >= 1000, `writes ${i - 1} and ${i} ${writes[i].at - writes[i - 1].at} ms apart`);
-    assert.notEqual(writes[i].text, writes[i - 1].text, "only when the words change");
-  }
-  assert.match(corner.textContent, /^\d+:\d\d ahead on this TV$|^Whole film on this TV$/);
+  assert.ok(t.H.screens.player.el.querySelector(".osd-status") === null, "no corner");
+  const text = String(t.H.screens.player.el.textContent);
+  assert.doesNotMatch(text, /ahead on this TV|on this TV/, text);
+  assert.equal(perSecond(t), "linkWatch", "no 1 s timer of the player's own");
 });
 
-test("U19-9 guard: the OSD coming up writes the corner at once, and the refresh comes back for the next film", async () => {
+test("U19-9 guard, owner 12-25: the OSD coming up writes nothing, and no film leaves a 1 s timer behind", async () => {
   const t = await tv({ library: [film(1), film(2, "Second Film")], info: { duration: SEGS * 4, mode: "remux" }, session: vod,
     playlist: () => ({ status: 200, body: VOD }) });
   Object.assign(t.H.cache, { store: new t.ctx.CS.MemoryStore(1e9), budget: 1e9 });
-  t.ctx.CS.xhrFetch = () => new Promise(() => {}); // nothing arrives: the words never change by themselves
-  const corner = () => t.H.screens.player.el.querySelector(".osd-status").textContent;
+  t.ctx.CS.xhrFetch = () => new Promise(() => {}); // nothing arrives: nothing ahead
   for (const id of [1, 2]) {
     await t.open(id, { startAt: 0 });
     await t.answer();
@@ -54,9 +52,9 @@ test("U19-9 guard: the OSD coming up writes the corner at once, and the refresh 
     await t.plays(1);
     await t.key("pause");
     if (!t.H.screens.player.el.classList.contains("osd-on")) await t.key("info");
-    assert.equal(corner(), "0:00 ahead on this TV", `film ${id}: written when the OSD came up`);
-    // Film 2's refresh too (before, teardown left statusTimer set, so `statusTimer ||` never started it again).
-    assert.equal(t.timers.filter((x) => x.every === 1000 && /renderStatus/.test(String(x.fn))).length, 1, `film ${id}: the 1 s corner refresh runs`);
+    assert.ok(t.H.screens.player.el.querySelector(".osd-status") === null, `film ${id}: no corner`);
+    assert.doesNotMatch(String(t.H.screens.player.el.textContent), /ahead on this TV/, `film ${id}`);
+    assert.equal(perSecond(t), "linkWatch", `film ${id}: no 1 s timer of its own`);
     await t.key("back");
   }
 });

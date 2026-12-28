@@ -349,13 +349,15 @@ test('G3. the feed\'s fetches get no answer while the picture waits: "Reconnecti
   assert.equal(t.note(), '', 'the NAS answered: the words go');
 });
 
-test('G3. at 15 s a dropped feed reconnects ("Reconnecting…"), never "The film stopped arriving here"', async () => {
+test('G3. at 15 s a dropped feed reconnects, never "The film stopped arriving here"', async () => {
   const t = await greedyPlayer();
   t.down(true);
   await waits(t, 610);
   for (let s = 0; s < 22; s++) { await t.fragment(102).catch(() => {}); await t.advance(1000); }
   assert.equal(t.requests.length, 2, 'a new start');
-  assert.equal(t.note(), 'Reconnecting…');
+  // 12-28 (q4c, docs/IOS-PLAYBACK.md "12-28: a jump while the line is gone"): one message for the whole wait, so the
+  // reconnect keeps the dropped feed's words (before: "Reconnecting…").
+  assert.equal(t.note(), 'Nothing is arriving. Waiting for the connection…');
   // Before day 8 the feed's retries were silent and this said "The film stopped arriving here. Trying again…".
 });
 

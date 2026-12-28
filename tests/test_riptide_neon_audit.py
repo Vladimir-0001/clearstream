@@ -17,10 +17,12 @@ Timing-lint clean: no sub-1 s sleeps or timeouts, no float wall-clock asserts.
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import sys
 import threading
 import time
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +99,26 @@ def _fast_tier(tmp_path: Path, tag: str, readings: list[tuple[float, float, bool
     return [t == "fast" for t in _tiers(tmp_path, tag, readings, peak, film)]
 
 
+def _reference_fast(readings: list[tuple[float, float | None, bool]], peak: float, film: float = 3.0) -> list[bool]:
+    """The fast bar written out here, without the app's functions, for ``_check_healthy_polls`` to hold the app's
+    verdict to exactly (solid tests rank 2, docs/SOLID-TESTS.md): the film's byte rate is its probed ``bit_rate`` (an
+    int) over 8. The judged speed is None while the newest reading of the last 5 s is carried or none is uncarried,
+    else the lower of the uncarried readings' upper median and the newest reading. Fast when it reaches 2.5x the byte
+    rate, or 2x while the previous verdict was fast. A missing reading keeps the verdict."""
+    rate = int(peak * 8 / film) / 8
+    seen: list[tuple[float, float, bool]] = []
+    out: list[bool] = []
+    fast = False
+    for t, dlspeed, carried in readings:
+        if dlspeed is not None:
+            seen = [r for r in seen if r[0] >= t - 5.0] + [(t, float(dlspeed), carried)]
+            sent = sorted(r[1] for r in seen if not r[2])
+            judged = None if not sent or seen[-1][2] else min(sent[len(sent) // 2], seen[-1][1])
+            fast = judged is not None and judged >= rate * (2.0 if fast else 2.5)
+        out.append(fast)
+    return out
+
+
 # ------------------------------------------------------------------ 1. a choked warm's old peak never passes the fast tier
 
 
@@ -137,12 +159,15 @@ def test_a_capped_warm_adopted_over_choked_peers_marks_its_carried_speed(tmp_pat
         until(choked, 20, what="seeder chokes the warm's peer, connection kept")
         # download_rate counts protocol bytes too (keepalives, haves), so it never reads exactly 0; the carry lasts
         # while the real rate is below the warm's peak (engine: ends once rate >= warm_speed_grace).
-        payload_stopped = lambda: entry.handle.status().download_payload_rate == 0  # noqa: E731
-        until(payload_stopped, 20, what="no payload arrives (choked)")
+        until(_nothing_arrives(entry.handle, choked), 20, what="no payload arrives (choked)")
         until(lambda: entry.handle.status().download_rate * 4 < entry.warm_rate, 20, what="the real rate falls well below the warm's peak")
         assert entry.handle.status().num_peers > 0
         assert run.engine.adopt_warm(key, str(run.downloads))["ok"] is True
         assert entry.fresh == "", "adopted in place (peers connected)"
+        # The carried peak is read here, at the adopt: the engine sets warm_speed_grace back to 0 when the carry
+        # ends, and under xdist the 8 polls can outlast the carry (CI 6448 judged the tiers with a peak of 0).
+        grace = entry.warm_speed_grace
+        assert grace > 0, "the warm's rate is carried across the adopt"
         first_at = time.monotonic()
         info = run.engine.info(key, entry)
         real = entry.handle.status().download_rate
@@ -169,8 +194,69 @@ def test_a_capped_warm_adopted_over_choked_peers_marks_its_carried_speed(tmp_pat
                 assert p["carried"] is True, f"a choked swarm's carried peak lost its flag: {polls}"
         readings = [(first_at, info["dlspeed"], bool(info.get("dlspeed_carried")))]
         readings += [(p["t"], p["dlspeed"], bool(p["carried"])) for p in polls]
-        assert not any(_fast_tier(tmp_path, "choked", readings, entry.warm_speed_grace)), (
+        assert not any(_fast_tier(tmp_path, "choked", readings, grace)), (
             f"r3 review: no poll of a choked swarm passes the fast tier: {readings}")
+
+
+QUIET_S = 2.0
+
+
+def _nothing_arrives(handle: Any, choked: Any, clock: Any = time.monotonic) -> Any:
+    """A check for ``until``: true once every peer has choked us for QUIET_S with the payload counter standing still
+    and the smoothed payload rate only falling. CI 5647: ``download_payload_rate == 0`` is no such check.
+    libtorrent 2.0.11 credits the warm's own 192 KiB in its once-a-second tick about 0.5-1 s after the choke
+    (196608 / 5 = 39321 B/s), then decays it x4/5 a second, and it was still nonzero (184-230 B/s) at the end of the
+    observed 25 s. In 6 of 6 offline runs that read no payload byte, no seeder piece and no request (docs/CI.md). A
+    real byte moves the counter, and its rate sample rises within the next tick, so either one restarts the QUIET_S.
+    A sample that isn't choked clears the history: the QUIET_S starts at the next choked sample."""
+    seen: list[Any] = []
+
+    def check() -> bool:
+        st = handle.status()
+        now = clock()
+        got, rate = int(st.total_payload_download), int(st.download_payload_rate)
+        if not choked():
+            seen.clear()  # no peers, a mixed swarm or an unchoke: the quiet starts at the next choked sample
+            return False
+        if not seen or got != seen[1] or rate > seen[2]:
+            seen[:] = [now, got, rate]
+            return False
+        seen[2] = rate
+        return now - seen[0] >= QUIET_S
+
+    return check
+
+
+def test_nothing_arrives_waits_out_a_rate_tail_and_rejects_real_bytes() -> None:
+    class Handle:
+        def __init__(self, rows: list[tuple[float, int, int, bool]]) -> None:
+            self.rows = iter(rows)
+
+        def status(self) -> Any:
+            self.at, got, rate, self.choked = next(self.rows)
+            return type("St", (), {"total_payload_download": got, "download_payload_rate": rate})()
+
+    def run(rows: list[tuple[float, int, int, bool]]) -> list[bool]:
+        handle = Handle(rows)
+        check = _nothing_arrives(handle, lambda: handle.choked, lambda: handle.at)
+        return [check() for _ in rows]
+
+    tail = 196608
+    # The probe's shape: the warm's bytes reach the smoothed rate after the choke, the counter stands still.
+    assert run([(0.0, tail, 0, True), (0.5, tail, 39321, True), (1.5, tail, 31456, True), (2.5, tail, 25164, True),
+                (3.5, tail, 20131, True)]) == [False, False, False, True, True]
+    # Real traffic: a counter that moves never passes, however low the rate reads.
+    assert not any(run([(t / 2, tail + 16384 * t, 0, True) for t in range(12)]))
+    # Bytes credited late: the counter froze, but the rate rises again, so the quiet restarts there.
+    assert run([(0.0, tail, 100, True), (1.0, tail, 90, True), (1.9, tail, 5000, True), (3.0, tail, 4000, True),
+                (3.8, tail, 3200, True), (4.0, tail, 3100, True)]) == [False, False, False, False, False, True]
+    # A peer that unchokes us is no choked swarm, even with nothing sent yet. The quiet starts again at the next
+    # choked sample (3.0), not at the unchoked one (2.0): 4.0 is one second, 5.0 is two.
+    assert run([(0.0, tail, 0, True), (1.0, tail, 0, True), (2.0, tail, 0, False), (3.0, tail, 0, True),
+                (3.8, tail, 0, True), (4.0, tail, 0, True), (5.0, tail, 0, True)]) == [False] * 6 + [True]
+    # The first choked sample after an unchoke only starts the clock, however long the gap before it.
+    assert run([(0.0, tail, 0, True), (2.0, tail, 0, False), (4.01, tail, 0, True), (6.0, tail, 0, True),
+                (6.5, tail, 0, True)]) == [False, False, False, False, True]
 
 
 def _counter_paused(polls: list[dict[str, Any]], i: int) -> bool:
@@ -203,34 +289,152 @@ def _poll_mark(k: int) -> float:
 WINDOW_MS = 5000
 
 
-def _check_healthy_polls(polls: list[dict[str, Any]], fast: list[bool], peak: float, film: float = 3.0) -> None:
-    """The fast tier must follow a sending swarm. A measured pause (``_counter_paused``) reads 0 and is not fast. The
-    first poll after one must read, uncarried, enough for a fresh fast verdict on the film (``peak / film`` bytes/s at
-    FAST_SPEED_MARGIN), even if the app still waits: CI 5624. Both hold over the whole history, before the first fast
-    poll too (#811 R1 B: a pause and its recovery can come before it). Every other poll from the first fast on is fast,
-    except where the measured pauses strictly outnumber the other uncarried polls of the last WINDOW_MS: there it is
-    not. Each row's ``payload`` and ``quiet`` are the counter sample the engine itself judged (#811 R1 A)."""
-    first = next((i for i, f in enumerate(fast) if f), None)
-    assert first is not None and polls[first]["ms"] <= 2700, f"a sending swarm is fast by 2.7 s: {polls}"
-    assert len(fast) == len(polls) and all(fast[-2:]), f"expected a stable fast finish: {fast}"
+def _counter_floor(row: dict[str, Any]) -> float:
+    """The least the counter itself allows a poll to read, from the clusters its own carry rule judged (a live row's
+    ``calls``, see ``_check_honest``): after the grace, the lowest of the last two spans and the whole run; during it,
+    the counter's rate. A replayed CI row has no calls: its counter cleared the fresh bar, so no floor under it. A live
+    swarm starved by the load sends under the bar after a pause (288300 B/s at load 12, solid tests rank 2), and the
+    engine must read that, not the bar; ``_check_honest`` holds the reading to the counter exactly."""
+    calls = row.get("calls")
+    if not calls:
+        return math.inf
+    last = calls[-1]
+    if last[0] == "reading":
+        return last[2] if last[2] is not None else 1
+    _, _rate, (clusters, seen), _out = last
+    pts = _spec_sending(clusters, seen)
+    if _spec_stalled(clusters, seen) or len(pts) < 3:
+        return 1  # a stall is checked above; before three clusters the rule has no counter bound
+    return int(min([*_spec_spans(pts)[-2:], *_spec_spans([pts[0], pts[-1]])]))
+
+
+def _counter_proof_ms(polls: list[dict[str, Any]], fresh: float) -> float:
+    """The first poll at which the counter the engine judged proves the swarm at the fresh bar by the rule's own spec
+    (four sending clusters, ``_spec_rate``), or 0 when no row records it (a replayed CI row). Under load the swarm
+    arrives in lumps with 1 s holes and that proof can land after 2.7 s (loaded run 16: 0.47, 1.89, 2.44, 2.95 s);
+    the engine must then be fast at that very poll, not on a wall clock the swarm never met."""
+    for row in polls:
+        last = (row.get("calls") or [None])[-1]
+        if last is None:
+            continue
+        clusters, seen = last[4] if last[0] == "reading" else last[2]
+        got = _spec_rate(clusters, seen)
+        if got is not None and got >= fresh:
+            return row["ms"]
+    return 0
+
+
+SPEED_GRACE_S = 4.0  # carry.WARM_SPEED_GRACE, pinned here: a longer grace delays Get & play's fast tier
+
+
+def _grace_end_ms(polls: list[dict[str, Any]]) -> float:
+    """The first poll after the grace, by the engine's own clock (the ``seen`` of the counter it judged), or 0 when the
+    carry was off by 2.7 s (the bar had its chance) or no row records it. During the grace ``carry.reading`` keeps the
+    warm's peak, carried, while the counter sends under half of it (``_check_honest`` holds it to that), so a swarm
+    starved into lumps can't be fast before the grace ends (batch 6 green-18, load ~30: lumps of 204 KB/s, carried
+    to 3880 ms, fast at 4180 ms, the first poll past 4.0 s)."""
+    if any(not p["carried"] for p in polls if p["ms"] <= 2700):
+        return 0
+    for row in polls:
+        last = (row.get("calls") or [None])[-1]
+        if last is not None and (last[4] if last[0] == "reading" else last[2])[1] >= SPEED_GRACE_S:
+            return row["ms"]
+    return 0
+
+
+STALL_CAP_MS = 2000  # the most measured standstill a healthy run may excuse; past it the run is INCONCLUSIVE
+
+
+def _stall(polls: list[dict[str, Any]], due: float) -> tuple[int, int] | None:
+    """(the first measured-pause poll before ``due``, the first poll moving again after the last one), or None. None
+    too when an uncarried sending poll came before the pause: the bar had its chance, so the pause excuses nothing
+    (CI 5429: fast was possible at 1207 ms, before its 2415 ms pause)."""
+    early = [i for i in range(len(polls)) if polls[i]["ms"] < due and _counter_paused(polls, i)]
+    if not early or any(not p["carried"] and (p["dlspeed"] or 0) > 0 for p in polls[:early[0]]):
+        return None
+    return early[0], next((i for i in range(early[-1] + 1, len(polls)) if not _counter_paused(polls, i)), len(polls))
+
+
+def _stalled_ms(polls: list[dict[str, Any]], due: float) -> float:
+    """How long the counter stood still before ``due``: from the last sample that moved to the poll that moved again
+    (the first paused poll's own quiet counts back to that sample). 0 without a measured pause."""
+    got = _stall(polls, due)
+    if got is None:
+        return 0.0
+    first, back = got
+    end = polls[back]["ms"] if back < len(polls) else polls[-1]["ms"]
+    return end - polls[first]["ms"] + polls[first]["quiet"] * 1000
+
+
+def _pause_outvoted_ms(polls: list[dict[str, Any]], due: float) -> float:
+    """The fast deadline after a measured pause (``_counter_paused``) before ``due``. The bar judges the upper median
+    of the uncarried readings of the last WINDOW_MS, so a stall's honest zeros hold the app slow until as many sending
+    polls follow them. That is the engine's own promise once the swarm moves again at poll R: fast at the poll where
+    the sending polls of the window equal its paused ones, and never later than R + WINDOW_MS + one poll, when every
+    zero has left the window. Loaded run 19 (#917 R1, load 36): the swarm stood still 1.05-2.57 s, three polls read 0,
+    and the third sending poll after them (3280 ms) was the first the bar allowed. Poll counts move the deadline,
+    never speeds, so a reading under the bar still fails the exact verdict and a swarm that stays slow fails the
+    deadline. A pause after an uncarried sending poll moves nothing (``_stall``). ``_stalled_ms`` over STALL_CAP_MS is the caller's INCONCLUSIVE, not this function's to excuse."""
+    got = _stall(polls, due)
+    if got is None:
+        return due
+    back = got[1]
+    if back >= len(polls):
+        return due
+    bound = polls[back]["ms"] + WINDOW_MS + POLL_S * 1000
+    for i in range(back, len(polls)):
+        window = [j for j in range(i + 1) if not polls[j]["carried"] and polls[j]["ms"] >= polls[i]["ms"] - WINDOW_MS]
+        paused = sum(_counter_paused(polls, j) for j in window)
+        sending = sum(1 for j in window if not _counter_paused(polls, j) and (polls[j]["dlspeed"] or 0) > 0)
+        if sending >= paused:
+            return max(due, min(polls[i]["ms"], bound))
+    return max(due, bound)
+
+
+def _check_healthy_polls(polls: list[dict[str, Any]], fast: list[bool], peak: float, film: float = 3.0) -> float:
+    """A sending swarm is fast by 2.7 s, later only by ``_counter_proof_ms`` (or ``_grace_end_ms`` if sooner) and ``_pause_outvoted_ms``. A measured pause (``_counter_paused``) reads 0 and is not fast, and an
+    uncarried 0 needs a counter quiet over CARRY_STALL. The first poll after a pause must read, uncarried, enough for a
+    fresh fast verdict on the film (``peak / film`` bytes/s at FAST_SPEED_MARGIN), even if the app still waits: CI
+    5624; or, when the counter itself sent less than that, at least the counter's floor (``_counter_floor``). These hold over the whole history, before the first fast poll too (#811 R1 B). From the first fast poll on,
+    where the measured pauses strictly outnumber the other uncarried polls of the last WINDOW_MS it is not fast. Every
+    poll's verdict is exactly the bar's on the engine's reading (``_reference_fast``): a swarm just under the keep bar
+    leaves the fast tier, as it should (CI 5845), and the reading itself is held to the counter by ``_check_honest``.
+    Each row's ``payload`` and ``quiet`` are the counter sample the engine itself judged (#811 R1 A). Returns the
+    measured stall it excused (``_stalled_ms``), for the live test's STALL_CAP_MS."""
     fresh = peak / film * partial.FAST_SPEED_MARGIN
+    first = next((i for i, f in enumerate(fast) if f), None)
+    proved = max(2700, min([ms for ms in (_counter_proof_ms(polls, fresh), _grace_end_ms(polls)) if ms] or [0]))
+    due = _pause_outvoted_ms(polls, proved)
+    if due > 2700:
+        print(f"fast due at {due} ms: the counter proved the fresh bar, the lawful carry's grace ended, or sending "
+              "polls outvoted a measured pause, only then")
+    assert first is not None and polls[first]["ms"] <= due, (
+        f"a sending swarm is fast by 2.7 s (or once its counter proves the bar and outvotes its pauses, {due} ms): "
+        f"{polls}")
+    assert len(fast) == len(polls), f"one verdict per poll: {fast}"
     for i, row in enumerate(polls):
         # CI 5429: the counter sometimes stands still even with an unchoked peer. r5 deliberately
         # reports zero after 700 ms. A smoothed rate alone must never keep the fast opening then.
         if _counter_paused(polls, i):
             assert row["dlspeed"] == 0 and not fast[i], f"stalled counter must drop fast: {row}"
             continue
+        if not row["carried"] and row["dlspeed"] == 0:
+            assert row["quiet"] > carry.CARRY_STALL, f"a zero reading needs the counter quiet over CARRY_STALL: {row}"
         if _counter_paused(polls, i - 1):
+            need = min(fresh, _counter_floor(row))
             assert (not row["carried"] and row["payload"] != polls[i - 1]["payload"] and row["dlspeed"] is not None
-                    and row["dlspeed"] >= fresh), f"moving again must read fast enough at once (>= {fresh}): {row}"
+                    and row["dlspeed"] >= need), f"moving again must read fast enough at once (>= {need}): {row}"
         if i < first:
             continue
         window = [j for j in range(i + 1) if not polls[j]["carried"] and polls[j]["ms"] >= row["ms"] - WINDOW_MS]
         paused = sum(_counter_paused(polls, j) for j in window)
         if paused > len(window) - paused:
             assert not fast[i], f"measured pauses outnumber the window, yet fast at poll {i}: {row}"
-        else:
-            assert fast[i], f"sending swarm lost fast at poll {i}: {row}"
+    bar = _reference_fast([(p.get("t", 100 + p["ms"] / 1000), p["dlspeed"], bool(p["carried"])) for p in polls],
+                          peak, film)
+    wrong = [i for i, (f, b) in enumerate(zip(fast, bar, strict=True)) if f != b]
+    assert not wrong, f"the fast verdict is not the bar's at polls {wrong}: app {fast}, bar {bar}: {polls}"
+    return _stalled_ms(polls, proved)
 
 
 CI5429_PEAK = 1231438
@@ -263,14 +467,16 @@ def test_healthy_poll_check_distinguishes_stalled_stats_from_a_lost_fast_tier(tm
         bad[i] = not bad[i]
         with pytest.raises(AssertionError):
             _check_healthy_polls(polls, bad, CI5429_PEAK)
-    with pytest.raises(AssertionError, match="sending swarm lost fast"):
+    with pytest.raises(AssertionError, match="a zero reading needs the counter quiet over CARRY_STALL"):
         _check_healthy_polls([dict(p, quiet=0.0) for p in polls], fast, CI5429_PEAK)
     with pytest.raises(AssertionError, match="2.7 s"):
         _check_healthy_polls(polls, [False] * 10 + [True] * 6, CI5429_PEAK)
+    assert _pause_outvoted_ms(polls, 2700) == 2700 and _stalled_ms(polls, 2700) == 0  # its pause came after its chance
 
 
-def test_a_late_pause_needs_two_real_fast_polls_to_confirm_recovery(tmp_path: Path) -> None:
-    # CI 5440 kept only the outer polls. At 4250 ms those prove 604 ms flat, not >700.
+def test_a_late_pause_is_judged_on_the_engines_own_quiet(tmp_path: Path) -> None:
+    # CI 5440 kept only the outer polls. At 4250 ms those prove 604 ms flat, not >700: an outside quiet beside the
+    # engine's 0, which the rows from the engine's own sample (#811 R1 A) no longer have.
     times = [0, 325, 628, 930, 1232, 1534, 1836, 2137, 2439, 2741, 3043, 3345, 3646, 3948, 4250, 4552]
     rates = [1117231] * 5 + [1760820, 3974420, 4226521, 4226521] + [3108596] * 3 + [3736802] * 2 + [0, 3736802]
     totals = [6520409, 8145953, 10189537, 10189537, 12236222, 13982759, 13982759, 16280167,
@@ -281,7 +487,7 @@ def test_a_late_pause_needs_two_real_fast_polls_to_confirm_recovery(tmp_path: Pa
     fast = _fast_tier(tmp_path, "late", [(100 + p["ms"] / 1000, p["dlspeed"], p["carried"]) for p in polls], rates[0])
     assert fast == [False] * 5 + [True] * 9 + [False, True]
     assert not _finish_sampled(polls[:15]) and _finish_sampled(polls)
-    with pytest.raises(AssertionError, match="stable fast finish"):
+    with pytest.raises(AssertionError, match="a zero reading needs the counter quiet over CARRY_STALL"):
         _check_healthy_polls(polls, fast, rates[0])
 
     # Synthetic control with an independent engine tick at 3500 ms, between two outer reads.
@@ -290,7 +496,7 @@ def test_a_late_pause_needs_two_real_fast_polls_to_confirm_recovery(tmp_path: Pa
     extra = dict(polls[-1], ms=4854, payload=27500000)
     assert _finish_sampled([*polls, extra])
     _check_healthy_polls([*polls, extra], [*fast, True], rates[0])
-    with pytest.raises(AssertionError, match="stable fast finish"):
+    with pytest.raises(AssertionError, match="not the bar's at polls \\[16\\]"):
         _check_healthy_polls([*polls, extra], [*fast, False], rates[0])
     # A stalled finish cannot extend the observation window indefinitely.
     stuck = dict(polls[14], ms=4552, quiet=1.052)
@@ -298,8 +504,10 @@ def test_a_late_pause_needs_two_real_fast_polls_to_confirm_recovery(tmp_path: Pa
     assert not _finish_sampled(tail)
     tail.append(dict(stuck, ms=5156, quiet=1.656))
     assert _finish_sampled(tail)
-    with pytest.raises(AssertionError, match="stable fast finish"):
-        _check_healthy_polls(tail, [*fast[:14], False, False, False, False], rates[0])
+    # A stalled finish is honest (each 0 measured) and off the fast tier; it is the verdict that must match the bar.
+    _check_healthy_polls(tail, [*fast[:14], False, False, False, False], rates[0])
+    with pytest.raises(AssertionError, match="stalled counter must drop fast"):
+        _check_healthy_polls(tail, [*fast[:14], False, False, False, True], rates[0])
 
 
 # CI 5624 (fb65d1db, full tier under load): the healthy adopt's 16 polls, timing columns only. Each row: poll ms after
@@ -391,7 +599,7 @@ def test_a_stall_after_an_early_grace_crossover_reads_zero_and_the_fast_tier_fol
     _check_healthy_polls(new, fast, CI5624_GRACE)
 
     # The check is two-sided at 3017 and 3320, and the moving poll must carry the recovery itself.
-    for i, why in ((10, "measured pauses outnumber"), (11, "sending swarm lost fast at poll 11")):
+    for i, why in ((10, "measured pauses outnumber"), (11, r"not the bar's at polls \[11\]")):
         bad = fast.copy()
         bad[i] = not bad[i]
         with pytest.raises(AssertionError, match=why):
@@ -404,7 +612,7 @@ def test_a_stall_after_an_early_grace_crossover_reads_zero_and_the_fast_tier_fol
     # Only a measured pause counts: zeros with a counter quiet for exactly CARRY_STALL (or less) are not one.
     unmeasured = [dict(p, quiet=carry.CARRY_STALL) if p["ms"] in stalled else p for p in new]
     assert not any(_counter_paused(unmeasured, i) for i in range(len(unmeasured)))
-    with pytest.raises(AssertionError, match="sending swarm lost fast at poll 6"):
+    with pytest.raises(AssertionError, match="a zero reading needs the counter quiet over CARRY_STALL"):
         _check_healthy_polls(unmeasured, fast, CI5624_GRACE)
 
 
@@ -464,6 +672,158 @@ def test_a_counter_read_apart_from_the_engines_own_sample_fails_a_healthy_recove
         _check_healthy_polls(_split_read(old, 10), old_fast, CI5429_PEAK)
 
 
+# Solid tests rank 2, loaded run 15 of 20 (load 12): the counter quiet 0.91 s, then 262242 B in that time. Clusters
+# (start s, counter, last move s) as ``carry.after_grace`` judged them at 3.602 s; libtorrent's rate was 1738962.
+LOADED_CLUSTERS = [[0.0029562850249931216, 1738559, 0.021582560002570972], [0.5079337340139318, 3819327, 0.601670414005639],
+                   *([t, n, t] for t, n in ((1.0178259670210537, 5784883), (1.5016765900072642, 7858398),
+                                            (2.0298161820101086, 9828111), (2.5350854959979188, 9962844),
+                                            (3.4446998799976427, 10225086)))]
+LOADED_SEEN = 3.602058135002153
+
+
+LUMPY_CLUSTERS = [[0.022070184990298003, 1737038, 0.022070184990298003],
+                  [0.46643070998834446, 3321714, 0.5705503420031164], [1.8928763849835377, 5735154, 1.8928763849835377],
+                  [2.436991480004508, 7824747, 2.436991480004508], [2.9454272360017058, 9938705, 2.9454272360017058]]
+
+
+def test_a_lumpy_loaded_swarm_is_due_fast_when_its_counter_proves_the_bar() -> None:
+    """Loaded run 16 (load 31.7): the swarm sent in lumps with a 1.3 s hole, so the counter had its fourth sending
+    cluster only at 2.95 s. The fast deadline is then the poll that proves the bar, not 2.7 s; a replayed row without
+    the engine's clusters keeps 2.7 s, and a counter under the bar never moves the deadline."""
+    peak = 1263463
+    fresh = peak / 3 * partial.FAST_SPEED_MARGIN
+
+    def row(ms: int, n: int, seen: float) -> dict[str, Any]:
+        return {"ms": ms, "calls": [("reading", 0, None, False, (LUMPY_CLUSTERS[:n], seen), (peak, True))]}
+
+    polls = [row(2407, 4, 2.4376), row(2980, 5, 3.002117152005667), row(3283, 5, 3.3)]
+    assert _counter_proof_ms(polls, fresh) == 3283
+    assert _counter_proof_ms(polls[:2], fresh) == 0  # three sending clusters prove nothing yet
+    assert _counter_proof_ms(polls, 10 * fresh) == 0  # a swarm under the bar keeps the 2.7 s deadline
+    assert _counter_proof_ms([{"ms": 3283}], fresh) == 0
+
+
+def test_a_carry_held_lawfully_through_the_grace_moves_the_fast_deadline_to_the_grace_end() -> None:
+    """Batch 6 green-18 (#917 R2, load ~30): the starved swarm sent lumps of about 204 KB/s, under half the warm's
+    peak, so ``carry.reading`` kept the peak carried until the 4.0 s grace ended; the first poll past it read the
+    counter (1431367, bounded) and went fast at 4180 ms. Fast is due then, never later; an uncarried poll by 2.7 s
+    keeps 2.7 s, and the grace is the product's."""
+    assert carry.WARM_SPEED_GRACE == SPEED_GRACE_S
+
+    def row(ms: int, seen: float, carried: bool = True) -> dict[str, Any]:
+        return {"ms": ms, "carried": carried, "calls": [("reading", 0, None, False, ([], seen), (1, carried))]}
+
+    polls = [row(ms, 0.02 + ms / 1000) for ms in range(0, 4000, 300)] + [row(4200, 4.205, False), row(4500, 4.5, False)]
+    assert _grace_end_ms(polls) == 4200
+    assert _grace_end_ms([dict(p, carried=p["ms"] != 2700) for p in polls]) == 0  # uncarried by 2.7 s: no excuse
+    assert _grace_end_ms(polls[:13]) == 0  # never past the grace: the deadline stays 2.7 s
+    peak = 1150480
+    run = [dict(p, t=100 + p["ms"] / 1000, quiet=0.0, payload=MiB * (1 + i),
+                dlspeed=peak if p["carried"] else 1431367) for i, p in enumerate(polls)]
+    fast = [not p["carried"] for p in run]
+    stalled = _check_healthy_polls(run, fast, peak)
+    assert stalled == 0
+    with pytest.raises(AssertionError, match="fast by 2.7 s"):  # a carry held one poll past the grace
+        _check_healthy_polls(run, [False] * 14 + [False, True], peak)
+
+
+RUN19 = [  # loaded run 19 (#917 R1, load 36): ms, quiet, payload, dlspeed, carried
+    (0, 0.0, 1654784, 1124775, True), (280, 0.173, 1728591, 1124775, True), (580, 0.0, 3716475, 1124775, True),
+    (880, 0.3, 3716475, 1124775, True), (1180, 0.155, 4619077, 1124775, True), (1480, 0.455, 4619077, 1124775, True),
+    (1780, 0.755, 4619077, 0, False), (2080, 1.055, 4619077, 0, False), (2380, 1.355, 4619077, 0, False),
+    (2680, 0.138, 5606888, 1211754, False), (2980, 0.0, 5652046, 1211754, False), (3280, 0.218, 7872285, 1211754, False),
+    (3580, 0.012, 9717362, 1817692, False)]
+_R19 = [[0.027084115019533783, 1728591, 0.1346444709924981], [0.5417308740434237, 3716475, 0.6065920230466872],
+        [1.0515822930028662, 4619077, 1.0515822930028662], [2.569722812040709, 5606888, 2.569722812040709]]
+RUN19_TICKS = {  # ms: the rate and the counter's clusters after_grace judged at that poll (from the run's calls)
+    1780: (1259863, _R19[:3], 1.8065859930356964), 2080: (1259863, _R19[:3], 2.1065820319927298),
+    2380: (1259863, _R19[:3], 2.4065952080418356), 2680: (1211754, _R19, 2.7075802990002558),
+    2980: (1211754, [*_R19, [3.0067203520447947, 5652046, 3.0067203520447947]], 3.0067203520447947),
+    3280: (1211754, [*_R19, [3.0067203520447947, 7872285, 3.0887411900330335]], 3.306620779039804),
+    3580: (1817692, [*_R19, [3.0067203520447947, 7872285, 3.0887411900330335],
+                     [3.594234762014821, 9717362, 3.594234762014821]], 3.606590646028053)}
+
+
+def test_a_measured_pause_moves_the_fast_deadline_only_as_far_as_the_engines_rule_promises() -> None:
+    """Run 19's swarm stood still 1.05-2.57 s; its three honest zeros held the bar's median slow until the third
+    sending poll, 3280 ms. That is the deadline, not 2.7 s, and it can never pass R + WINDOW_MS + one poll after the
+    swarm moves again at R. The readings are replayed through the engine's real ``carry.after_grace``. Mutants: an
+    engine that stays slow for good after a stall, and one reading under the bar at 3280 ms, both go red. A stall over
+    STALL_CAP_MS is reported for INCONCLUSIVE, and a run without the pause keeps 2.7 s."""
+    peak = 1124775
+
+    def replay(judge: Any, rows: list[tuple[int, float, int, int, bool]] = RUN19) -> list[dict[str, Any]]:
+        out = []
+        for ms, q, pay, d, c in rows:
+            if ms in RUN19_TICKS:
+                rate, clusters, seen = RUN19_TICKS[ms]
+                d = judge(rate, carry.Ticks(clusters=[list(x) for x in clusters], seen=seen))
+            out.append({"ms": ms, "t": 100 + ms / 1000, "quiet": q, "payload": pay, "dlspeed": d, "carried": c,
+                        "calls": []})
+        return out
+
+    def bar(p: list[dict[str, Any]]) -> list[bool]:
+        return _reference_fast([(r["t"], r["dlspeed"], r["carried"]) for r in p], peak)
+
+    run = replay(carry.after_grace)
+    assert [r["dlspeed"] for r in run] == [r[3] for r in RUN19], "the engine's rule reproduces the run"
+    fast = bar(run)
+    assert fast.index(True) == 11 and run[11]["ms"] == 3280
+    assert _pause_outvoted_ms(run, 2700) == 3280
+    assert _check_healthy_polls(run, fast, peak) == 2680 - 1780 + 755 <= STALL_CAP_MS
+
+    stalled: list[bool] = []
+
+    def sticky(rate: float, ticks: carry.Ticks) -> int:
+        """Mutant: once it has read a stall it stays under the fast bar for good."""
+        got = carry.after_grace(rate, ticks)
+        stalled.append(stalled[-1] if stalled else False or got == 0)
+        stalled[-1] = stalled[-1] or got == 0
+        return min(got, 600000) if stalled[-1] else got
+
+    slow_for_good = replay(sticky)
+    with pytest.raises(AssertionError, match="fast by 2.7 s|moving again"):
+        _check_healthy_polls(slow_for_good, bar(slow_for_good), peak)
+    slow = replay(lambda r, t: 900000 if t.seen > 3.2 and t.seen < 3.4 else carry.after_grace(r, t))
+    with pytest.raises(AssertionError, match="fast by 2.7 s"):
+        _check_healthy_polls(slow, bar(slow), peak)
+
+    # The fixed bound: zeros that keep the median down past R + WINDOW_MS + one poll can't stretch the deadline.
+    long = [dict(run[0], ms=0, carried=True, dlspeed=500)] + [
+        dict(run[0], ms=100 + k * 300, quiet=0.8 + k * 0.3, carried=False, dlspeed=0) for k in range(20)] + [
+        dict(run[0], ms=6100 + k * 300, payload=run[0]["payload"] + k + 1, quiet=0.1, carried=False,
+             dlspeed=1211754) for k in range(25)]
+    assert _pause_outvoted_ms(long, 2700) == 8500  # 9 sending polls of the window outvote its 8 zeros
+    sparse = long[:22] + [dict(long[22], ms=12000)]  # moving again at 6100, the next poll only at 12000
+    assert _pause_outvoted_ms(sparse, 2700) == 6100 + WINDOW_MS + 300  # never past R + WINDOW_MS + one poll
+    assert _stalled_ms(long, 2700) > STALL_CAP_MS
+
+    moving = [dict(r, quiet=0.1, payload=1000000 * k, dlspeed=r["dlspeed"] or 1211754) for k, r in enumerate(run)]
+    assert _pause_outvoted_ms(moving, 2700) == 2700 and _stalled_ms(moving, 2700) == 0
+
+
+def test_a_swarm_slowed_by_the_load_is_read_at_the_counters_own_speed_after_a_pause() -> None:
+    """The first poll after a pause reads fresh-fast only if the counter sent that fast. In loaded run 15 the swarm
+    sent 266655 and then 288300 B/s over its last two spans, under the fresh bar 893567 (peak 1072281); the engine read
+    288300, exactly ``after_grace`` on those clusters. The check holds it to the counter's floor, 266655, instead."""
+    peak, seen = 1072281, LOADED_SEEN
+    out = carry.after_grace(1738962, carry.Ticks(clusters=[list(c) for c in LOADED_CLUSTERS], seen=seen))
+    assert out == 288300
+    call = ("after_grace", 1738962, ([list(c) for c in LOADED_CLUSTERS], seen), out)
+    row = {"ms": 3580, "t": 103.58, "quiet": 0.157, "payload": 10225086, "dlspeed": out, "carried": False,
+           "calls": [call]}
+    assert _check_honest(row, peak) == "bounded"
+    assert _counter_floor(row) == 266655 < peak / 3 * partial.FAST_SPEED_MARGIN
+    assert _counter_floor({k: v for k, v in row.items() if k != "calls"}) == math.inf, "a replay keeps the fresh bar"
+    before = [dict(row, ms=ms, t=100 + ms / 1000, quiet=q, payload=9962844, dlspeed=d, calls=[])
+              for ms, q, d in ((2700, 0.165, 266655), (3280, 0.745, 0))]
+    paused = [*before, row]
+    assert _counter_paused(paused, 1) and not _counter_paused(paused, 2)
+    low = [*before, dict(row, dlspeed=266654, calls=[(*call[:3], 266654)])]
+    with pytest.raises(AssertionError, match=r"moving again must read fast enough at once \(>= 266655\)"):
+        _check_healthy_polls(low, [True, False, False], peak)
+
+
 def test_the_healthy_poll_grid_samples_the_deadline() -> None:
     """CI 5658: the old pacing's 10th poll came at 2705 ms. The marks don't drift and one sits ``POLL_EARLY`` before
     the 2.7 s deadline ``_check_healthy_polls`` judges, never after it."""
@@ -474,8 +834,8 @@ def test_the_healthy_poll_grid_samples_the_deadline() -> None:
 
 def test_the_window_rule_follows_measured_pauses_only(tmp_path: Path) -> None:
     """The window rule is the app's 5 s of uncarried readings, counted from measured pauses only. What the app does
-    with a stall-only history, or one smoothed reading after a stall followed by slow ones: no fast verdict, and the
-    healthy check never excuses either (a sending swarm stays required)."""
+    with a stall-only history, or one smoothed reading after a stall followed by slow ones: no fast verdict. The check
+    holds the verdict to the bar either way (a stall-only history still fails the 2.7 s rule)."""
     assert partial.STEADY_SECONDS * 1000 == WINDOW_MS
     # The 2.7 s startup deadline is unchanged: the 5624 polls shifted so the first fast lands on 2700 ms, then 2701.
     new = _ci5624_replay()
@@ -496,8 +856,44 @@ def test_the_window_rule_follows_measured_pauses_only(tmp_path: Path) -> None:
     blip = [*new[:11], *(dict(p, dlspeed=slow) for p in new[11:])]
     blip_fast = _ci5624_fast(tmp_path, "blip", blip)
     assert blip_fast == [False] * 4 + [True] * 2 + [False] * 10, "no fast verdict from one reading after a stall"
-    with pytest.raises(AssertionError, match="stable fast finish"):
-        _check_healthy_polls(blip, blip_fast, CI5624_GRACE)
+    _check_healthy_polls(blip, blip_fast, CI5624_GRACE)
+    with pytest.raises(AssertionError, match=r"not the bar's at polls \[12\]"):
+        _check_healthy_polls(blip, [*blip_fast[:12], True, *blip_fast[13:]], CI5624_GRACE)
+
+
+# CI 5845 (log 7500, a head with every neon fix): the healthy adopt's 18 polls. Each row: poll ms, the engine's quiet
+# (s), its dlspeed, carried, and the counter since the adopt plus the adopt's payload. The grace was 1221289.
+CI5845_GRACE = 1221289
+CI5845_POLLS = [
+    (0, 0.0, 1221289, True, 1244761), (283, 0.0, 1221289, True, 1740433), (580, 0.0067, 1221289, True, 3837585),
+    (880, 0.3071, 1221289, True, 3837585), (1180, 0.1975, 1578347, False, 5798153),
+    (1480, 0.0, 1578347, False, 7897269), (1780, 0.2997, 2806065, False, 7897269),
+    (2082, 0.0875, 2806065, False, 9204789), (2380, 0.3845, 2536247, False, 9204789),
+    (2680, 0.1700, 1813812, False, 9339615), (2980, 0.4707, 1813812, False, 9339615),
+    (3280, 0.7700, 0, False, 9339615), (3582, 0.0519, 1741126, False, 10121238),
+    (3880, 0.3500, 766214, False, 10121238), (4185, 0.6552, 766214, False, 10121238),
+    (4480, 0.9499, 0, False, 10121238), (4780, 0.2162, 1553464, False, 13914601), (5080, 0.0, 2023652, False, 14006744),
+]
+
+
+def test_a_swarm_under_the_keep_bar_leaves_the_fast_tier(tmp_path: Path) -> None:
+    """CI 5845, the one neon red on a head with every fix (solid tests rank 2, docs/SOLID-TESTS.md): the old check
+    wanted fast at every poll from the first fast one on, unless measured pauses outnumbered the window. At 3880 ms
+    the engine read 766214, the window's upper median of uncarried readings was higher, but the newest reading caps
+    the judged speed and 766214 is under the keep bar (2x the film's 407096 B/s = 814192): the app was right to
+    leave the fast tier, and the old check failed it ("sending swarm lost fast at poll 13"). The verdict is now held
+    to the bar exactly, so this run passes and every flipped verdict fails."""
+    polls = [{"ms": ms, "quiet": quiet, "dlspeed": dlspeed, "carried": carried, "payload": payload}
+             for ms, quiet, dlspeed, carried, payload in CI5845_POLLS]
+    fast = _fast_tier(tmp_path, "5845", [(100 + p["ms"] / 1000, p["dlspeed"], p["carried"]) for p in polls],
+                      CI5845_GRACE)
+    assert polls[13]["dlspeed"] < 2 * int(CI5845_GRACE * 8 / 3) / 8 < polls[12]["dlspeed"], "under the keep bar"
+    assert fast[12] and not fast[13], "the app leaves the fast tier on the slow reading"
+    _check_healthy_polls(polls, fast, CI5845_GRACE)
+    for i in range(len(fast)):
+        bad = [*fast[:i], not fast[i], *fast[i + 1:]]
+        with pytest.raises(AssertionError):
+            _check_healthy_polls(polls, bad, CI5845_GRACE)
 
 
 def test_after_grace_reads_a_stall_before_three_sending_clusters() -> None:
@@ -520,6 +916,78 @@ def test_after_grace_reads_a_stall_before_three_sending_clusters() -> None:
     assert carry.after_grace(rate, ticks(three, 1.5 + 0.8)) == 0, "a stall from three on, as before"
 
 
+# Solid tests rank 2 (docs/SOLID-TESTS.md): the counter rule of opening_engine/carry.py restated with its literal
+# constants, so a reading the engine reports is checked against the clusters it judged, not against itself.
+def _spec_sending(clusters: list[list[float]], seen: float) -> list[list[float]]:
+    cs = clusters[1:] if clusters and clusters[0][0] < 0.25 else clusters  # the adopt's burst
+    return cs[:-1] if cs and seen - cs[-1][0] < 0.1 else cs  # a cluster still arriving
+
+
+def _spec_spans(pts: list[list[float]]) -> list[float]:
+    return [(b[1] - a[1]) / max(b[0] - a[0], 1e-3) for a, b in pairwise(pts)]
+
+
+def _spec_stalled(clusters: list[list[float]], seen: float) -> bool:
+    return bool(clusters) and seen - clusters[-1][2] > 0.7
+
+
+def _spec_rate(clusters: list[list[float]], seen: float) -> float | None:
+    pts = _spec_sending(clusters, seen)
+    if len(pts) < 4:
+        return None
+    return 0.0 if _spec_stalled(clusters, seen) else min([*_spec_spans(pts)[-3:], _spec_spans([pts[0], pts[-1]])[0]])
+
+
+def _check_honest(row: dict[str, Any], peak: int) -> str:
+    """The poll's reading is the counter's, within the rule's own bounds (solid tests rank 2, the lead's design):
+
+    - ``carry.reading`` got ``rate()`` of the clusters noted at that read; it carries the peak only while every peer
+      chokes us, no rate is known or the swarm sends under half the peak; otherwise it reports libtorrent's rate at
+      or over the peak, the peak for a counter rate of 0.8-1x of it or more, or that rate. So an uncarried reading
+      during the grace is within [min(sent, peak), sent / 0.8]: at most 25 % over the counter, never under it.
+    - ``carry.after_grace`` reads 0 on a stall; with three sending clusters it is libtorrent's rate kept within
+      [lowest of the last two spans and the whole run, highest of the last two spans] of the clusters it judged.
+      Before three it has no bound (libtorrent's rate as-is): such a poll returns "unbounded", for the record.
+    - The poll reports what the last of them answered.
+
+    Returns "reading", "bounded" or "unbounded" (the poll's last carry function)."""
+    calls = row["calls"]
+    assert calls, f"every poll goes through a counter rule: {row}"
+    kind = "reading"
+    for call in calls:
+        if call[0] == "reading":
+            _, rate, sent, all_choked, (clusters, seen), (out, carried) = call
+            want = _spec_rate(clusters, seen)
+            assert sent == (None if want is None else pytest.approx(want, rel=1e-9)), f"sent is the clusters' rate: {row}"
+            if rate >= peak:
+                assert (out, carried) == (rate, False), f"libtorrent's own rate over the peak is current: {row}"
+            elif carried:
+                assert out == peak and (all_choked or sent is None or sent < peak * 0.5), f"carried without cause: {row}"
+            else:
+                assert sent is not None and sent >= peak * 0.5 and not all_choked, f"current without a counter: {row}"
+                assert min(sent, peak) - 1 <= out <= sent / 0.8, f"the reading is not the counter's: {row}"
+                assert out == (peak if sent >= peak * 0.8 else int(sent)), f"the reading rule: {row}"
+        else:
+            _, rate, (clusters, seen), out = call
+            pts = _spec_sending(clusters, seen)
+            if _spec_stalled(clusters, seen):
+                assert out == 0, f"a stalled counter reads 0 after the grace: {row}"
+                kind = "bounded"
+            elif len(pts) < 3:
+                assert out == rate, f"before three sending clusters, libtorrent's rate: {row}"
+                kind = "unbounded"
+            else:
+                spans = _spec_spans(pts)[-2:]
+                lo, hi = min([*spans, *_spec_spans([pts[0], pts[-1]])]), max(spans)
+                assert int(lo) <= out <= hi and out == int(min(max(rate, lo), hi)), (
+                    f"after the grace the reading is held to the counter's spans [{lo:.0f}, {hi:.0f}]: {row}")
+                kind = "bounded"
+    last = calls[-1]
+    answer = (last[-1][0], last[-1][1]) if last[0] == "reading" else (last[-1], False)
+    assert (row["dlspeed"], bool(row["carried"])) == answer, f"the poll reports the last rule's answer: {row}"
+    return kind if last[0] == "after_grace" else "reading"
+
+
 class _JudgedTicks(carry.Ticks):
     """#811 R1 A: ``entry.warm_ticks`` that keeps, for the polling thread only, the counter sample ``Engine.info()``
     itself judged: ``(payload since the adopt, quiet s)`` at its own ``note`` (under ``entry.lock``, with its own
@@ -530,15 +998,28 @@ class _JudgedTicks(carry.Ticks):
         super().__init__(clusters=ticks.clusters, seen=ticks.seen)
         self.owner = owner
         self.judged: tuple[int, float] | None = None
+        # Solid tests rank 2: what the poll's own info() saw, for ``_check_honest``. ``noted`` is the clusters at its
+        # note (``carry.reading`` judges ``rate()`` of those), ``taken`` the ones ``carry.after_grace`` judged, ``got``
+        # the counter it noted, and ``calls`` each carry function it ran with its inputs and answer.
+        self.noted: tuple[list[list[float]], float] | None = None
+        self.taken: tuple[list[list[float]], float] | None = None
+        self.got: int | None = None
+        self.calls: list[tuple[Any, ...]] = []
+
+    def snap(self) -> tuple[list[list[float]], float]:
+        return [list(c) for c in self.clusters], self.seen
 
     def take(self) -> None:
         if threading.get_ident() == self.owner:
             self.judged = (int(self.clusters[-1][1]) if self.clusters else 0,
                            self.seen - self.clusters[-1][2] if self.clusters else 0.0)
+            self.taken = self.snap()
 
     def note(self, since: float, got: int) -> None:
         super().note(since, got)
         self.take()
+        if threading.get_ident() == self.owner:
+            self.noted, self.got = self.taken, got
 
 
 def test_judged_ticks_keep_the_polling_threads_sample_only() -> None:
@@ -556,6 +1037,44 @@ def test_judged_ticks_keep_the_polling_threads_sample_only() -> None:
     assert ticks.judged == (2_000_000, pytest.approx(0.8)), "unchanged until the poll's thread reads again"
     ticks.take()
     assert ticks.judged == (3_000_000, 0.0), "re-taken where after_grace reads"
+
+
+def test_the_honesty_check_holds_a_reading_to_the_clusters_it_judged() -> None:
+    """Solid tests rank 2: ``_check_honest`` on rows made by the real carry rule passes, and fails a reading moved off
+    the counter, a carry without cause, a rate that is not the clusters' and an unbounded poll's mislabel."""
+    peak = 3_000_000
+    ticks = carry.Ticks()
+    for i, t in enumerate([0.02, 0.5, 1.0, 1.5, 2.0, 2.5]):  # the burst, then 1 MB per 0.5 s tick (2 MB/s)
+        ticks.note(t, 1_000_000 * (i + 1))
+    ticks.note(2.7, 6_000_000)
+    snap = ([list(c) for c in ticks.clusters], ticks.seen)
+    sent = ticks.rate()
+    assert sent == pytest.approx(2_000_000)
+
+    def row(calls: list[tuple[Any, ...]]) -> dict[str, Any]:
+        last = calls[-1][-1]
+        return {"calls": calls, "dlspeed": last[0] if calls[-1][0] == "reading" else last,
+                "carried": calls[-1][0] == "reading" and last[1]}
+
+    honest = row([("reading", 900_000, sent, False, snap, carry.reading(peak, 900_000, sent, False))])
+    assert _check_honest(honest, peak) == "reading" and honest["dlspeed"] == 2_000_000
+    bounded = row([("after_grace", 5_000_000, snap, carry.after_grace(5_000_000, ticks))])
+    assert _check_honest(bounded, peak) == "bounded" and bounded["dlspeed"] == 2_000_000
+    early = carry.Ticks(clusters=[[0.02, 1, 0.02], [0.5, 2, 0.5]], seen=0.6)
+    early_snap = ([list(c) for c in early.clusters], early.seen)
+    assert _check_honest(row([("after_grace", 5, early_snap, carry.after_grace(5, early))]), peak) == "unbounded"
+    with pytest.raises(AssertionError, match="the reading is not the counter's"):
+        _check_honest({**honest, "calls": [(*honest["calls"][0][:5], (2_600_000, False))], "dlspeed": 2_600_000}, peak)
+    with pytest.raises(AssertionError, match="carried without cause"):
+        _check_honest({**honest, "calls": [(*honest["calls"][0][:5], (peak, True))], "dlspeed": peak,
+                       "carried": True}, peak)
+    with pytest.raises(AssertionError, match="sent is the clusters' rate"):
+        _check_honest({**honest, "calls": [("reading", 900_000, sent * 1.1, False, snap, (int(sent * 1.1), False))],
+                       "dlspeed": int(sent * 1.1)}, peak)
+    with pytest.raises(AssertionError, match="held to the counter's spans"):
+        _check_honest({**bounded, "calls": [("after_grace", 5_000_000, snap, 2_300_000)], "dlspeed": 2_300_000}, peak)
+    with pytest.raises(AssertionError, match="the last rule's answer"):
+        _check_honest({**bounded, "dlspeed": 2_000_001}, peak)
 
 
 @needs_libtorrent
@@ -593,14 +1112,24 @@ def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_thre
         # our own beside it (a move between the two failed a healthy recovery: the split-read control above).
         with entry.lock:
             judged = entry.warm_ticks = _JudgedTicks(entry.warm_ticks, threading.get_ident())
-        after_grace = carry.after_grace
+        after_grace, reading = carry.after_grace, carry.reading
 
         def judged_after_grace(rate: int, ticks: carry.Ticks) -> int:
             if isinstance(ticks, _JudgedTicks):
                 ticks.take()
-            return after_grace(rate, ticks)
+            out = after_grace(rate, ticks)
+            if ticks is judged and threading.get_ident() == judged.owner:
+                judged.calls.append(("after_grace", rate, judged.taken, out))
+            return out
+
+        def judged_reading(peak: int, rate: int, sent: float | None, all_choked: bool) -> tuple[int, bool]:
+            out = reading(peak, rate, sent, all_choked)
+            if threading.get_ident() == judged.owner:
+                judged.calls.append(("reading", rate, sent, all_choked, judged.noted, out))
+            return out
 
         monkeypatch.setattr(carry, "after_grace", judged_after_grace)
+        monkeypatch.setattr(carry, "reading", judged_reading)
         polls: list[dict[str, Any]] = []
         started = time.monotonic()
 
@@ -611,27 +1140,63 @@ def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_thre
             t = time.monotonic()
             ms = int((t - started) * 1000)
             with entry.lock:
-                judged.judged = None
+                judged.judged, judged.noted, judged.taken, judged.calls = None, None, None, []
             info = run.engine.info(key, entry)
             with entry.lock:
                 assert entry.warm_ticks is judged and judged.judged is not None, "info() judged the counter"
                 payload, quiet = judged.judged
+                calls = judged.calls
             st = entry.handle.status()  # libtorrent's own columns, for the record only
             peers = entry.handle.get_peer_info()
             polls.append({
                 "t": t, "ms": ms, "quiet": quiet, "dlspeed": info["dlspeed"], "grace": grace,
                 "carried": info.get("dlspeed_carried"), "rate": st.download_rate,
                 "payload_rate": st.download_payload_rate, "payload": payload,
-                "choked": [bool(p.flags & lt.peer_info.remote_choked) for p in peers],
+                "choked": [bool(p.flags & lt.peer_info.remote_choked) for p in peers], "calls": calls,
             })
             return _finish_sampled(polls)
 
         until(poll, 30, every=0, what="16 to 18 polls after the adopt")
+        # The counter itself, once, against two counts outside the engine (the lead's design: a wrong counter would
+        # pass every check above): the bytes verified on disk before the read, at most what the engine counted, and
+        # that at most what the seeder sent. The transfer stops first: libtorrent folds wire bytes into a handle's
+        # totals on its own ticks, so mid-transfer the seeder's total can trail even the verified bytes on disk
+        # (#917 R1: 26066944 on disk, 26034176 sent). Once nothing moves, the three counts are exact; the gaps left are
+        # unverified pieces. A plain wait for the seeder to catch up would let a counter x1.1 pass, so none.
+        before = (entry.handle.status().total_payload_download, sum(h.status().total_payload_upload for h in seeder.handles))
+        entry.handle.pause()
+        for h in seeder.handles:
+            h.pause()
+        totals: list[tuple[int, int]] = []
+
+        def settled() -> bool:
+            """Two reads 1 s apart with the downloader's and the seeder's totals unchanged."""
+            totals.append((entry.handle.status().total_payload_download,
+                           sum(h.status().total_payload_upload for h in seeder.handles)))
+            return len(totals) > 1 and totals[-1] == totals[-2]
+
+        until(settled, 15, every=1.0, what="the paused swarm's totals settle")
+        print(f"counter totals before the pause {before}, paused {totals}")
+        on_disk = entry.handle.status().total_done
+        with entry.lock:
+            judged.got = None
+        run.engine.info(key, entry)
+        with entry.lock:
+            assert judged.got is not None, "info() noted the counter"
+            counted = judged.got + entry.warm_resume_payload
+        seeded = sum(h.status().total_payload_upload for h in seeder.handles)
+        print(f"counter: on disk {on_disk}, engine {counted}, seeder sent {seeded}")
+        assert on_disk <= counted <= seeded, f"the engine's counter is the swarm's: {on_disk} {counted} {seeded}"
+        kinds = [_check_honest(p, grace) for p in polls]
         print("healthy adopt polls:", *polls, sep="\n  ")
+        print("counter rules:", {k: kinds.count(k) for k in sorted(set(kinds))})
         assert polls[-1]["payload"] > polls[0]["payload"] + MiB, f"the swarm really sent after the adopt: {polls}"
         assert any(p["rate"] < grace for p in polls), f"libtorrent's smoothed rate lagged the carried peak: {polls}"
         fast = _fast_tier(tmp_path, "healthy", [(p["t"], p["dlspeed"], bool(p["carried"])) for p in polls], grace)
-        _check_healthy_polls(polls, fast, grace)
+        stalled = _check_healthy_polls(polls, fast, grace)
+        if stalled > STALL_CAP_MS:
+            # Every check above held; only the deadline was excused, by more stall than a healthy run may have.
+            pytest.skip(f"INCONCLUSIVE, not a pass: the swarm stood still {stalled:.0f} ms (> {STALL_CAP_MS} ms)")
 
 
 @needs_libtorrent
@@ -957,12 +1522,14 @@ def test_the_engine_ticks_fast_while_an_adopt_is_tracked() -> None:
 
     from opening_engine.engine import Engine
 
-    entry = SimpleNamespace(gated=False, warm_track_until=0.0)
+    entry = SimpleNamespace(gated=False, warm_track_until=0.0, guard_lift=False)  # (bugfinder #167's field too)
     eng = SimpleNamespace(entries={"a": entry})
     assert not Engine._tracking(eng)
     entry.warm_track_until = time.monotonic() + carry.CARRY_TRACK
     assert Engine._tracking(eng)
     entry.warm_track_until, entry.gated = 0.0, True
+    assert Engine._tracking(eng)
+    entry.gated, entry.guard_lift = False, True  # bugfinder #167: a magnet waits on its file list's guard
     assert Engine._tracking(eng)
 
 

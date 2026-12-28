@@ -222,3 +222,25 @@ def test_only_this_accounts_generation_and_title_can_supply_a_pending_point(auth
     assert authed.get(path).json()["position"] == 10
     pending[(name, mid)] = saves.Point(420, 5400, stamp - 1, lambda conn: None)
     assert authed.get(path).json()["position"] == 10  # a delayed save cannot undo a newer committed rewind
+
+
+@pytest.mark.parametrize("phone_then", [600.0, 610.0, 120.0], ids=["same-place", "played-on", "jumped-back"])
+def test_paused_screen_back_never_undoes_a_newer_place(authed, video, phone_then):
+    """Bugfinder #237: a phone paused at 10:00, the laptop (another sign-in) watches on to 40:00; the phone comes back
+    and saves its 10:00 again with a fresh stamp. The newer 40:00 stays. A move of the phone's own still wins."""
+    path, mid = video
+    state = authed.app.state.cs
+    laptop = screen(authed)
+    login(laptop)
+    now = time.time()
+
+    def saved():
+        assert playback._saves(state).flush(5)
+        return authed.get(path).json()["position"]
+
+    assert authed.put(path, json={"position": 600, "duration": 5400, "observed_at": now - 120}).status_code == 204
+    assert saved() == 600
+    assert laptop.put(path, json={"position": 2400, "duration": 5400, "observed_at": now - 60}).status_code == 204
+    assert saved() == 2400
+    assert authed.put(path, json={"position": phone_then, "duration": 5400, "observed_at": now}).status_code == 204
+    assert saved() == (2400 if phone_then == 600 else phone_then)

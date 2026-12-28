@@ -53,7 +53,7 @@ from tests.test_d18_security import (  # noqa: F401 - fixture
     pack,
 )
 from tests.test_d18_security import _put as _put_torrent
-from tests.test_d18_server import P720, P1080, P2160, _load, no_gpu  # noqa: F401 - fixture
+from tests.test_d18_server import P720, P1080, P4320, _load, no_gpu  # noqa: F401 - fixture
 from tests.test_episodes_library import net  # noqa: F401 - fixture
 from tests.test_transcode import MKV, _probe, mkv_client  # noqa: F401 - fixture
 
@@ -215,7 +215,7 @@ def test_route_a_cpu_low_that_falls_behind_steps_down_to_the_copy(mkv_client, no
 
 def test_native_vod_gets_the_cpu_low_with_a_slot_of_its_own(no_gpu) -> None:  # noqa: F811
     assert transcode.low_refused(P720, event=False) is None, "before day 19: no_gpu"
-    assert transcode.low_refused(P2160, event=False) == transcode.LOW_NO_GPU, "4K still needs a graphics card"
+    assert transcode.low_refused(P4320, event=False) == transcode.LOW_NO_GPU, "8K still needs a graphics card"
     assert transcode.low_plan(P720).get(transcode.CPU_LOW)
     held = transcode.hold_cpu("movie")
     assert isinstance(held, transcode.CpuHold) and transcode.encodes_in_use() == 1 and gpu._active == 0
@@ -250,11 +250,11 @@ def test_route_an_apple_client_s_hls_and_playback_info_agree(mkv_client, no_gpu,
     assert movie.id not in transcode._gpu_holds, "its slot goes back with it"
 
 
-def test_route_an_apple_client_hears_no_gpu_for_a_4k_copy_from_both(mkv_client, no_gpu, monkeypatch) -> None:  # noqa: F811
-    client, mid = mkv_client
+def test_route_an_apple_client_hears_no_gpu_for_an_8k_copy_from_both(mkv_client, no_gpu, monkeypatch) -> None:  # noqa: F811
+    client, mid = mkv_client  # #229: 4K at 30 frames/s fits the CPU now
     apple = {"User-Agent": IPHONE}
-    monkeypatch.setattr(transcode, "_run_ffprobe", lambda _p: _probe(MKV, height=2160) | {"streams": [
-        {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 3840, "height": 2160}]})
+    monkeypatch.setattr(transcode, "_run_ffprobe", lambda _p: _probe(MKV, height=4320) | {"streams": [
+        {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 7680, "height": 4320}]})
     transcode._probe_cache.clear()
     up_front = client.get(f"/api/media/{mid}/playback-info", headers=apple).json()
     asked = client.get(f"/api/media/{mid}/hls", headers=apple,

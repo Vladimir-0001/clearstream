@@ -10,6 +10,18 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.env.D22P_APP || 'app/static/app.js', 'utf8');
 const css = fs.readFileSync(process.env.D22P_CSS || 'app/static/styles.css', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = (process.env.D22P_APP || 'app/static/app.js').replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync((process.env.D22P_APP || 'app/static/app.js'), 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
+// updateDownloads asks downloads.js beside the list (downloadsView): here, the functions already run in the context.
+const DL_VIEW = 'var downloadsJs = null; var downloadsView = async () => ({ showRemoved: (l, r) => showRemoved(l, r), '
+  + 'renderTorrents: (l, t) => renderTorrents(l, t) });';
 const between = (from, to) => {
   const at = source.indexOf(from);
   assert.ok(at >= 0, `app.js has ${from}`);
@@ -37,8 +49,9 @@ function rows() {
   const context = vm.createContext({ state: { admin: false, username: 'ana' }, Date, document: dom.doc, h: dom.h, $: dom.$, $$: dom.$$ });
   context.icon = (name) => dom.h('svg', { class: `icon-${name}` });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), context);
-  vm.runInContext(between('const STATE_LABEL = {', 'async function loadDownloads('), context);
-  vm.runInContext(between('// Rows are keyed by hash and updated in place', 'function playDownload('), context);
+  vm.runInContext(dlBetween('const STATE_LABEL = {', '// Day 21 (PT-71'), context);
+  vm.runInContext(dlBetween('// Rows are keyed by hash and updated in place', 'function playDownload(')
+    + between('// Writes only what changed', '// Day 30: the administrator'), context);
   return (t) => {
     const el = context.buildTorrentRow('a'.repeat(40));
     context.updateTorrentRow(el, { hash: 'a'.repeat(40), name: 'Alien 1979', title: 'Alien (1979)', progress: 0.4, size: 3e9,
@@ -71,7 +84,8 @@ test('D. U22-6: a removed magnet\'s line goes above the list, not under Finished
   const node = () => ({ setAttribute() {}, getAttribute: () => null, replaceChildren() {} });
   const list = { parentElement: { insertBefore: (n, ref) => placed.push(ref) } };
   const ctx = vm.createContext({ h: node, icon: node });
-  vm.runInContext(`${between('const removedDismissed = new Set();', '// Rows are keyed by hash')}; this.showRemoved = showRemoved;`, ctx);
+  vm.runInContext(`${between('const removedDismissed = new Set();', '\n')}
+    ${dlBetween('// Day 21 (PT-71', '// Rows are keyed by hash')}; this.showRemoved = showRemoved;`, ctx);
   ctx.showRemoved(list, []);
   assert.deepEqual(placed, [list], 'before: inserted after the list (list.nextSibling)');
 });
@@ -106,6 +120,7 @@ test('D. U22-6: the page\'s line says how many are waiting, not "2 downloading" 
     api: () => Promise.resolve({ torrents, transfer: { dl_info_speed: 2e6, up_info_speed: 0 } }),
   });
   vm.runInContext(`let downloadsRequest = null, downloadsDelay = 0;\n${between('async function updateDownloads(', '\n// Day 21 (PT-71')}
+    ${DL_VIEW}
     globalThis.run = (request) => { downloadsRequest = request; return updateDownloads(false, request); };`, ctx);
   await ctx.run({ controller: new AbortController() });
   assert.equal(el['#downloads-status'].textContent, '1 downloading · 2 waiting · 1 paused', 'before: "3 downloading · 1 paused"');

@@ -20,6 +20,10 @@ test('the header hides the client\'s words only for the VPN, never behind diskgu
   const say = (extra) => [...ctx.serviceIssues({ qbittorrent: 'qBittorrent unreachable: ConnectError', sources: { failing: [], checked: 1 }, ...extra })];
   assert.deepEqual(say({ downloads_stopped: 'Downloads are off until a VPN is set up', vpn_off: true }),
     ['Downloads are off until a VPN is set up']);
+  // Fail-before: a server that never had a VPN showed "!" and "Service problem" for good. A failing source still shows.
+  const never = { downloads_stopped: 'Downloads are off until a VPN is set up', vpn_off: true, no_vpn: true };
+  assert.deepEqual(say(never), []);
+  assert.deepEqual(say({ ...never, sources: { failing: ['Archive'], checked: 2 } }), ['Archive isn’t answering']);
   // Fail-before (c89f0791): only "1 download stopped on an error", the outage hidden.
   assert.deepEqual(say({ downloads_stopped: '1 download stopped on an error' }),
     ['Downloads are offline', '1 download stopped on an error']);

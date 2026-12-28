@@ -553,7 +553,7 @@ test("a server that doesn't answer is named, with Try again, and the other saved
     beta = { name: "Beta", origin: OTHER };
   assert.deepEqual(unreachable(beta, main), {
     title: "Can’t reach Beta",
-    text: "Check that Tailscale is connected (if you use it) and the server is on, then try again.",
+    text: "Check that Tailscale is connected (if you use it) and the server is on. This opens by itself once it’s back.",
     action: "Try again",
     switchTo: main,
   });

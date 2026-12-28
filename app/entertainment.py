@@ -18,6 +18,7 @@ import time
 import unicodedata
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
@@ -526,6 +527,91 @@ def typo_of(query: str, name: str) -> bool:
                difflib.SequenceMatcher(None, typed, plain[: len(typed)]).ratio()) >= NEAR_NAME
 
 
+# #130 (docs/PLAY-NOW.md "#130: a name spelled as it sounds"): a name typed the way it sounds, "blooey" for Bluey, "fone
+# booth" for Phone Booth, "2 fast" for Two Fast. Each word is read aloud the rough English way (_sound) and the words
+# must sound the same, or nearly (SOUND_NEAR, from the same first sound): "harry" still isn't "larkspur", "lost" isn't
+# "last". Numbers are said as words, so "seven" finds "7" and "2" finds "Two".
+_SPELLED = (("igh", "i"), ("ph", "f"), ("ck", "k"), ("qu", "kw"), ("q", "k"), ("x", "ks"), ("wh", "w"), ("dg", "j"))
+_VOWELS = (("oo", "u"), ("ou", "u"), ("ew", "u"), ("ue", "u"), ("u", "u"), ("ee", "i"), ("ea", "i"), ("ie", "i"),
+           ("ey", "i"), ("i", "i"), ("y", "i"), ("ai", "a"), ("ay", "a"), ("a", "a"), ("oa", "o"), ("ow", "o"),
+           ("o", "o"), ("e", "e"))
+SOUND_NEAR = 0.85
+_ONES = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen")
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+
+
+def _said(n: int) -> str:
+    """A number in words, a year as people say it: 1984 "nineteen eighty four", 2001 "two thousand one"."""
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + (f" {_ONES[n % 10]}" if n % 10 else "")
+    if n < 1000:
+        return f"{_ONES[n // 100]} hundred" + (f" {_said(n % 100)}" if n % 100 else "")
+    if n < 10000:
+        if 1100 <= n < 2000 or n >= 2100:
+            return f"{_said(n // 100)} " + (_said(n % 100) if n % 100 else "hundred")
+        return f"{_ONES[n // 1000]} thousand" + (f" {_said(n % 1000)}" if n % 1000 else "")
+    return str(n)
+
+
+def _sound(word: str) -> str:
+    """A word as it roughly sounds: "blooey" and "bluey" are both "blu", "fone" and "phone" both "fon". A word with a
+    letter outside a-z left after folding ("łódź", "ørsted") has none (""), like a non-Latin one: read without that
+    letter it would sound like another word ("odds")."""
+    if re.search(r"[^\x00-\x7f]", word):
+        return ""
+    w = re.sub(r"[^a-z]", "", word)
+    for spelled, said in _SPELLED:
+        w = w.replace(spelled, said)
+    w = re.sub(r"c(?=[eiy])", "s", w).replace("c", "k").replace("z", "s")
+    # A silent first letter ("knight", "wrong") and doubled consonants; vowel pairs stay for the runs below.
+    w = re.sub(r"([^aeiouy])\1+", r"\1", re.sub(r"^(?:kn|wr|gn)", lambda m: m[0][1], w))
+    w = re.sub(r"(?<=..[^aeiouy])e$", "", w)  # a silent last "e": "fone" is "phone", "nite" is "night"
+    # Each run of vowels by how it starts ("y" after a letter is one): "oo"/"ou"/"ue" all "u", "ee"/"ea"/"ey" all "i".
+    out = re.sub(r"(?<=.)[aeiouy]+|^[aeiou][aeiouy]*", lambda m: next(s for v, s in _VOWELS if m[0].startswith(v)), w)
+    return re.sub(r"(.)\1+", r"\1", out)
+
+
+def _aloud(text: str) -> tuple[tuple[str, str], ...]:
+    """``text``'s words as said (numbers in words), each with its sound."""
+    said = same_name(re.sub(r"\d+", lambda m: f" {_said(int(m[0]))} ", fold(text))).split()
+    return tuple((w, _sound(w)) for w in said)
+
+
+@functools.lru_cache(maxsize=1 << 17)
+def _title_aloud(name: str) -> tuple[tuple[str, str], ...]:
+    """A library title's words as said, read once per title. Titles only: a search is never kept (privacy_manifest).
+    Every title is read on each search, so the cache holds a whole library: one smaller than it misses every time."""
+    return _aloud(name)
+
+
+def _sounds_near(typed: tuple[str, str], have: tuple[str, str], near: bool) -> bool:
+    (t, a), (h, b) = typed, have
+    # A word with no Latin letters has no sound (""): only its own spelling matches it, never another such word.
+    return t == h or (len(t) >= 3 and a != "" and (a == b or (near and a[:1] == b[:1] and len(b) >= 4
+                                                  and difflib.SequenceMatcher(None, a, b).ratio() >= SOUND_NEAR)))
+
+
+def hearing(query: str) -> Callable[[str], bool]:
+    """Whether a title's name sounds like what was typed, word for word (four letters typed at least), the search read
+    once for all titles and kept nowhere. A one-word name must sound the same: "nearly" one word matched 7 of 5,073
+    ordinary searches that meant something else (#130)."""
+    said = _aloud(query) if len(same_name(query)) >= 4 else ()
+
+    def sounds(name: str) -> bool:
+        have = _title_aloud(name)
+        return bool(said) and len(said) == len(have) and all(
+            _sounds_near(t, h, len(have) > 1) for t, h in zip(said, have, strict=True))
+    return sounds
+
+
+def sounds_like(query: str, name: str) -> bool:
+    """``hearing`` for one title."""
+    return hearing(query)(name)
+
+
 def _one_off(a: str, b: str) -> bool:
     """Whether ``a`` is ``b`` with one letter changed, added, dropped, or two neighbours swapped."""
     if abs(len(a) - len(b)) > 1:
@@ -551,6 +637,41 @@ def by_standing(titles: list[Title], matches: dict[str, str | None]) -> list[Tit
             for place, t in zip(places, members, strict=True):
                 ordered[place] = t
     return ordered
+
+
+# Bugfinder #108 (docs/KNOWN-TITLES.md): well-known films Cinemeta's search can't find by their exact name ("A Trip to
+# the Moon", "Big Buck Bunny", "M"), though its meta-by-id has them. Built by hand with scripts/known_titles.py; read
+# once, matched in memory, never fetched at runtime.
+KNOWN_TITLES = Path(__file__).with_name("known_titles.json")
+
+
+@functools.cache
+def known_titles() -> dict[str, tuple[dict[str, Any], ...]]:
+    """The bundled titles by name and other names (same_name()), each as a Cinemeta search preview."""
+    try:
+        rows = json.loads(KNOWN_TITLES.read_text(encoding="utf-8"))["titles"]
+    except (OSError, ValueError, KeyError, TypeError):
+        log.warning("Known titles unreadable: %s", KNOWN_TITLES.name)
+        return {}
+    names: dict[str, list[dict[str, Any]]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not (isinstance(row, list) and len(row) == 5 and isinstance(row[1], str) and isinstance(row[4], list)):
+            continue
+        identity, name, year, poster, aliases = row
+        raw = {"id": identity, "imdb_id": identity, "name": name, "releaseInfo": year, "poster": poster}
+        for key in {same_name(n) for n in [name, *aliases] if isinstance(n, str)} - {""}:
+            names.setdefault(key, []).append(raw)
+    return {key: tuple(found) for key, found in names.items()}
+
+
+def known_named(query: str) -> list[dict[str, Any]]:
+    """The bundled titles named exactly what was typed (or one of their other names), as match() reads a name: a year
+    typed at the end ("m 1931") must agree."""
+    typed, known = same_name(query), known_titles()
+    found = list(known.get(typed, ()))
+    if dated := re.fullmatch(r"(.+) ((?:19|20)\d\d)", typed):
+        found += [raw for raw in known.get(dated[1], ()) if str(raw["releaseInfo"]).startswith(dated[2])]
+    return found
 
 
 def words(value: str) -> list[str]:
@@ -831,6 +952,8 @@ class EntertainmentCatalog:
         for field in ("poster", "backdrop", "logo"):
             if picks and artwork(picks.get(field)) and (field if field != "logo" else "backdrop") in out:
                 out[field] = picks[field]
+        if picks and picks.get("overview") and "description" in out and not str(out["description"] or "").strip():
+            out["description"] = text(picks["overview"], 6000)  # bugfinder #266: TMDB's, where Cinemeta had none
         hidden = self._hidden.get(identity) if isinstance(identity, str) and "kind" in out else None
         for field in hidden or ():
             if field in out:
@@ -864,6 +987,8 @@ class EntertainmentCatalog:
 
         stills = picks.get("stills") or {}
         update: dict[str, Any] = {k: artwork(picks.get(k)) or getattr(title, k) for k in ("poster", "backdrop", "logo")}
+        if not title.description.strip() and isinstance(picks.get("overview"), str) and picks["overview"].strip():
+            update["description"] = text(picks["overview"], 6000)  # bugfinder #266: TMDB's, where Cinemeta had none
         if stills and title.episodes:
             update["episodes"] = [ep.model_copy(update={"still": still_url(stills[f"{ep.season}:{ep.episode}"])})
                                   if f"{ep.season}:{ep.episode}" in stills else ep for ep in title.episodes]
@@ -1400,15 +1525,19 @@ class EntertainmentCatalog:
 
     async def _disambiguate(
         self, kind: TitleKind, titles: list[Title], elsewhere: set[str] | None = None, query: str = "",
-        account: str | None = None,
+        account: str | None = None, bundled: set[str] | None = None,
     ) -> tuple[list[Title], dict[str, str]]:
         """Full metadata for search results that share a name, with each other or with a result of the other kind
         (``elsewhere``; search previews carry no genres or description), bounded to DISAMBIGUATE_LOOKUPS titles
         and DISAMBIGUATE_SECONDS; stubs move behind real titles. With the ``query``, a result whose full name
-        matches it less well than its preview's moves back among the matches of its name's kind (match())."""
+        matches it less well than its preview's moves back among the matches of its name's kind (match()).
+        ``bundled`` (#108, browse()'s _known() films) are never looked up and twin nothing: the bundled data has
+        their year, so they're told apart by it (disambiguator()) and "saw" costs Saw (2004) no lookup either."""
+        bundled = bundled or set()
         groups: dict[str, list[Title]] = {}
         for t in titles:
-            groups.setdefault(same_name(t.title), []).append(t)
+            if t.id not in bundled:
+                groups.setdefault(same_name(t.title), []).append(t)
 
         def twinned(name: str) -> bool:
             return len(groups.get(name, ())) > 1 or name in (elsewhere or ())
@@ -1434,7 +1563,7 @@ class EntertainmentCatalog:
         # was the third film shown for "teh office" (day 2, F7). Stable: match order and relevance otherwise kept.
         merged.sort(key=lambda t: (stub(t), MATCH_ORDER[match(t, query)] if query else 0))
         # A detail's name can differ from its search preview's, so a name that isn't a group key has no twin.
-        return merged, {t.id: disambiguator(t) for t in merged if twinned(same_name(t.title))}
+        return merged, {t.id: disambiguator(t) for t in merged if t.id not in bundled and twinned(same_name(t.title))}
 
     def _parse_detail(self, kind: TitleKind, identity: str, payload: Any) -> Title:
         raw = payload.get("meta") if isinstance(payload, dict) else None
@@ -1458,6 +1587,7 @@ class EntertainmentCatalog:
         wanted_genre = genre
         other: asyncio.Future[dict[str, Any]] | None = None
         twin: TitleKind = "series" if kind == "movie" else "movie"
+        bundled: set[str] = set()  # #108: the ids _known() added, which the search itself didn't return
         if query:
             extras = "search=" + quote(query, safe="")
             if disambiguate:
@@ -1471,15 +1601,22 @@ class EntertainmentCatalog:
                 for raw in payload.get("metas", [])[:500]
                 if isinstance(raw, dict) and (t := self._normal(raw, kind)) is not None
             ]
+            # #108: the bundled films its search leaves out, from memory (never a wait); after its own, which win.
+            known = self._known(kind, query, titles, disambiguate)
+            titles += known
+            bundled.update(t.id for t in known)
             # Review of #355 (docs/PLAY-NOW.md "Day 30: clean suggestions"): not while the other kind found a title
             # named like what was typed (a show with no films: Movies respelled "pondly" as "pond" and the page
             # headlined that above TV Shows' exact show). Its other titles don't count: "the ofice" finds ice titles
             # in both kinds and is still "the office" (round 3). The same wait as its namesakes' below
             # (NAMESAKE_SECONDS), asked only when a respell may follow.
-            if respell and not any(match(t, query) for t in titles if not t.adult) and not named_like(
+            if respell and not known and not any(match(t, query) for t in titles if not t.adult) and not named_like(
                     await self._namesakes(other, twin), query) and (
                     retry := await self._respell(kind, query, titles, account, preferred)) is not None:
                 query, titles = retry
+                known = self._known(kind, query, titles, disambiguate)
+                titles += known
+                bundled.update(t.id for t in known)
                 corrected = query
                 if disambiguate:
                     extras = "search=" + quote(query, safe="")
@@ -1517,7 +1654,7 @@ class EntertainmentCatalog:
         labels: dict[str, str] = {}
         if disambiguate and query:
             titles, labels = await self._disambiguate(kind, titles, await self._namesakes(other, twin), query,
-                                                       account)
+                                                       account, bundled)
             matches = {t.id: match(t, query) for t in titles}  # the names shown, after any full-metadata rename
             titles = by_standing(titles, matches)
         if wanted_genre:
@@ -1548,6 +1685,22 @@ class EntertainmentCatalog:
             "errors": errors,
             "corrected": corrected or None,
         }
+
+    def _known(self, kind: TitleKind, query: str, found: list[Title], namesakes: bool) -> list[Title]:
+        """#108: the bundled films named ``query`` (known_named()), as previews with the admin's artwork marks, for
+        browse() to add after the search's own. Left out when the search ``found`` the film itself: its id, or its
+        name and year under another id. With ``namesakes`` (the search page, which tells same-name titles apart) a
+        namesake of another year joins too: Cinemeta's search answers "A Trip to the Moon" with three films of that
+        name (2017, 2021, 2021) and never the 1902 one (lead, #919). Without it (the library's and the player's
+        name resolvers, which want the one film of a name) it doesn't: a yearless "Saw.mkv" stays Saw (2004), never
+        two "Saw" films and no answer (review of #919)."""
+        if kind != "movie":
+            return []
+        own = {t.id for t in found} | {(same_name(t.title), t.year[:4]) for t in found}
+        names = {same_name(t.title) for t in found if not t.adult}
+        return [t for raw in known_named(query) if (t := self._normal(raw, kind)) is not None
+                and t.id not in own and (same_name(t.title), t.year[:4]) not in own
+                and (namesakes or same_name(t.title) not in names)]
 
     async def _respell(self, kind: TitleKind, query: str, titles: list[Title],
                        account: str | None = None, preferred: str | None = None) -> tuple[str, list[Title]] | None:

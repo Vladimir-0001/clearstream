@@ -35,7 +35,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.entertainment import Title, artwork, fold, is_adult, match, name_has, same_name, text, typo_of, words
+from app.entertainment import (
+    Title,
+    artwork,
+    fold,
+    hearing,
+    is_adult,
+    match,
+    name_has,
+    same_name,
+    text,
+    typo_of,
+    words,
+)
 from app.family import adult_name
 
 log = logging.getLogger(__name__)
@@ -297,16 +309,28 @@ class TitleIndex:
 
         hits.sort(key=rank)
         # Round 13 (docs/PLAY-NOW.md "Round 13"): no library title starts as typed: the library's titles a typo away
-        # (entertainment.typo_of), so "the matirx" still offers your own copy, as the catalog's search does.
+        # (entertainment.typo_of), so "the matirx" still offers your own copy, as the catalog's search does. #130: or
+        # one that sounds like it ("blooey" for Bluey), unless a title has exactly the name typed: a sound-alike of
+        # yours would go above it (the box lists yours first).
         if not any(e.library for e in hits):
+            like = None if any(e.plain == wanted for e in hits) else hearing(query)
             hits += sorted((e for e in (*self.entries.values(), *self.unmatched.values())
-                            if e.library and (keep is None or keep(e.id)) and typo_of(query, e.title)), key=rank)
+                            if e.library and (keep is None or keep(e.id))
+                            and (typo_of(query, e.title) or (like is not None and like(e.title)))), key=rank)
         for e in hits:
             # An unmatched title has no catalog page to open: only the library lists it.
             for group in ("library",) if e.id in self.unmatched else ("library", e.kind) if e.library else (e.kind,):
                 if len(found[group]) < per_group:
                     found[group].append(e)
         return found
+
+    def names(self, query: str, keep: Callable[[str], bool] | None = None) -> bool:
+        """#130: whether a known title (shared or unmatched) has exactly the name typed, so no sound-alike of a library
+        title goes above it (the results page lists your library first). ``keep`` (a person with a ratings level, as
+        ``owns``): only titles it allows count, so a title that person never sees hides nothing from them."""
+        wanted = same_name(query)
+        return any(e.plain == wanted and (keep is None or keep(e.id))
+                   for e in (*self.entries.values(), *self.unmatched.values()))
 
     def owns(self, query: str, keep: Callable[[str], bool] | None = None) -> bool:
         """Day 34: a library title (matched or not) whose name holds what was typed, the way the Library's own search

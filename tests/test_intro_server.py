@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app import diskguard, ffjail, health, intro, subtitle_warm, transcode
+from app import diskguard, ffjail, health, intro, qbit, subtitle_warm, transcode
 from tests import test_intro_chapters as audio
 from tests.helpers import screen
 
@@ -390,6 +390,24 @@ def test_one_bad_file_backs_off_alone_and_the_season_goes_on(authed, media_root,
     assert seen == [ids[f"Show.S01E0{i}"] for i in (1, 2, 3, 4)], "the files after a bad one still run"
     assert set(worker.failed) == {ids["Show.S01E02"], ids["Show.S01E03"]}, "a vanished file is done, not retried"
     assert worker.stop is None
+
+
+@pytest.mark.parametrize("library", [True, False])
+def test_qbittorrent_down_gives_way_and_keeps_the_season(authed, media_root, monkeypatch, library):
+    state = authed.app.state.cs
+    monkeypatch.setattr(transcode, "cpu_spare", lambda: 2)
+    monkeypatch.setattr(state.qbit, "torrents", AsyncMock(side_effect=qbit.QbitUnavailable("down")))
+    ids = season(state, media_root, [f"Show.S01E0{i}" for i in range(1, 5)])
+    worker = intro.Service(state)
+    child = AsyncMock()
+    monkeypatch.setattr(intro, "_run", child)
+    plan = [ids[f"Show.S01E0{i}"] for i in range(1, 5)]
+    worker.library = [plan, [ids["Show.S01E04"]]]
+    gap, seed = (intro.LIBRARY_GAP, plan) if library else (0.0, None)
+    assert asyncio.run(worker._season(plan[0], gap, seed)) is False, "no verdict while qBittorrent is down"
+    assert not worker.failed, "no file backs off: nothing about the files is known"
+    assert worker.library[0] is plan, "the season stays first, for the next quiet moment"
+    child.assert_not_called()
 
 
 def test_worker_gets_no_app_environment(show, monkeypatch, tmp_path):

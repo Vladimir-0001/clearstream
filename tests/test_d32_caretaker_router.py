@@ -530,17 +530,17 @@ def test_undo_gives_the_resume_points_back_to_the_restored_copy(tmp_path: Path,
     accounts(state, "a", "b", "c")
     through_router(state)
     big_rel = "Arrival.2016.1080p.mkv"
-    progress(state, small["id"], "a", 1234.0, 1000.0)
-    progress(state, small["id"], "b", 3000.0, 2000.0)
+    progress(state, small["id"], "a", 5734.0, 1000.0)
+    progress(state, small["id"], "b", 5800.0, 2000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
-    assert points(state, big_rel) == {"a": (1234.0, 1000.0), "b": (3000.0, 2000.0)}  # moved to the copy kept
+    assert points(state, big_rel) == {"a": (5734.0, 1000.0), "b": (5800.0, 2000.0)}  # moved to the copy kept
     action = caretaker.lately(state.db)[0][0]["id"]
     with state.db.connect() as conn:
         kept_id = conn.execute("SELECT id FROM media WHERE rel_path = ?", (big_rel,)).fetchone()[0]
     progress(state, kept_id, "c", 10.0, 3000.0)  # someone who only ever watched the kept copy
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"a": (1234.0, 1000.0), "b": (3000.0, 2000.0)}
-    assert points(state, big_rel) == {"a": (1234.0, 1000.0), "b": (3000.0, 2000.0), "c": (10.0, 3000.0)}
+    assert points(state, small["rel"]) == {"a": (5734.0, 1000.0), "b": (5800.0, 2000.0)}
+    assert points(state, big_rel) == {"a": (5734.0, 1000.0), "b": (5800.0, 2000.0), "c": (10.0, 3000.0)}
 
 
 def fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: Any, status: str = "ok",
@@ -692,9 +692,9 @@ def test_an_account_deleted_before_undo_gets_no_resume_point_back_nor_does_a_nam
     state, small, got = finished_pair(tmp_path, monkeypatch)
     auth = accounts(state, "kid", "mum")
     through_router(state)
-    progress(state, small["id"], "kid", 1234.0, 1000.0)
-    progress(state, small["id"], "mum", 3000.0, 2000.0)
-    progress(state, small["id"], "admin", 77.0, 1500.0)
+    progress(state, small["id"], "kid", 5734.0, 1000.0)
+    progress(state, small["id"], "mum", 5800.0, 2000.0)
+    progress(state, small["id"], "admin", 5777.0, 1500.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     action = caretaker.lately(state.db)[0][0]["id"]
     auth.delete_user("kid")
@@ -703,7 +703,7 @@ def test_an_account_deleted_before_undo_gets_no_resume_point_back_nor_does_a_nam
     assert sorted(point[0] for point in stamp["resume"]) == ["admin", "mum"]  # nothing of "kid" is kept
     auth.create_user("kid", "another long password")
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"admin": (77.0, 1500.0), "mum": (3000.0, 2000.0)}
+    assert points(state, small["rel"]) == {"admin": (5777.0, 1500.0), "mum": (5800.0, 2000.0)}
 
 
 def test_undo_gives_a_point_only_to_accounts_that_exist_even_if_the_stamp_still_names_a_deleted_one(
@@ -713,12 +713,12 @@ def test_undo_gives_a_point_only_to_accounts_that_exist_even_if_the_stamp_still_
     state, small, got = finished_pair(tmp_path, monkeypatch)
     accounts(state, "mum")
     through_router(state)
-    progress(state, small["id"], "ghost", 500.0, 1000.0)
-    progress(state, small["id"], "mum", 3000.0, 2000.0)
+    progress(state, small["id"], "ghost", 5750.0, 1000.0)
+    progress(state, small["id"], "mum", 5800.0, 2000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     action = caretaker.lately(state.db)[0][0]["id"]
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"mum": (3000.0, 2000.0)}
+    assert points(state, small["rel"]) == {"mum": (5800.0, 2000.0)}
 
 
 def stamps(state: Any) -> list[dict[str, Any]]:
@@ -732,7 +732,7 @@ def test_one_unreadable_stamp_never_stops_an_accounts_deletion(tmp_path: Path, m
     state, small, got = finished_pair(tmp_path, monkeypatch)
     auth = accounts(state, "kid")
     through_router(state)
-    progress(state, small["id"], "kid", 100.0, 1000.0)
+    progress(state, small["id"], "kid", 5710.0, 1000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     with state.db.connect() as conn:
         conn.execute("INSERT INTO caretaker_actions(kind, state, root_index, rel_path, label, stamp, at) "
@@ -751,12 +751,12 @@ def test_the_resume_points_leave_the_stamp_once_given_back_or_when_no_undo_is_le
     state, small, got = finished_pair(tmp_path, monkeypatch)
     accounts(state, "a")
     through_router(state)
-    progress(state, small["id"], "a", 100.0, 1000.0)
+    progress(state, small["id"], "a", 5710.0, 1000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     action = caretaker.lately(state.db)[0][0]["id"]
     assert stamps(state)[0]["resume"]  # kept while Undo is possible
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"a": (100.0, 1000.0)} and "resume" not in stamps(state)[0]
+    assert points(state, small["rel"]) == {"a": (5710.0, 1000.0)} and "resume" not in stamps(state)[0]
     with state.db.connect() as conn:  # a set-aside that is purged: the same
         conn.execute("UPDATE caretaker_actions SET state = 'held', stamp = ? WHERE id = ?",
                      (json.dumps({"resume": [["a", 1.0, 2.0, 3.0, 0]]}), action))
@@ -771,15 +771,15 @@ def test_undo_gives_the_newer_of_the_snapshot_and_the_point_on_the_kept_copy(
     state, small, got = finished_pair(tmp_path, monkeypatch)
     accounts(state, "a", "b")
     through_router(state)
-    progress(state, small["id"], "a", 100.0, 1000.0)
-    progress(state, small["id"], "b", 900.0, 2000.0)
+    progress(state, small["id"], "a", 5710.0, 1000.0)
+    progress(state, small["id"], "b", 5790.0, 2000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     action = caretaker.lately(state.db)[0][0]["id"]
     with state.db.connect() as conn:
         conn.execute("UPDATE user_playback SET position = 4000, updated_at = 5000 WHERE username = 'a'")
         conn.execute("UPDATE user_playback SET position = 5, updated_at = 10 WHERE username = 'b'")
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"a": (4000.0, 5000.0), "b": (900.0, 2000.0)}
+    assert points(state, small["rel"]) == {"a": (4000.0, 5000.0), "b": (5790.0, 2000.0)}
 
 
 def test_the_empty_hold_folder_undo_cannot_remove_is_used_again_not_left_to_pile_up(

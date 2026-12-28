@@ -14,6 +14,15 @@
 // E4  U22-4: held at the edge while frozen, a seek forward that lands inside the session keeps the spinner (before:
 //     `seeked` took it, and the controls slept with the words: a still picture, no word)
 // E5  the family's path: a finished film never holds and an edge hold with qBittorrent answering is as before
+// E6  error-ends-press (docs/OPENING-ENGINE.md "A full drive ends the press"): the drive fills mid-film; the viewer
+//     plays on to what is here, then is told "The drive is full" (no path, no size), and plays on by itself once there
+//     is room again and the download moves
+// E7  #150 B (docs/STREAMING.md "A stalled download says so"): nobody shares the download: the limit line and the edge
+//     say so (before: "Still downloading", then "Waiting for the download"), and it plays on by itself once peers come
+// E8  #150 B: the engine restarts mid-film (drill B1): its answers say the start is not readable yet; the refresh
+//     carries on, the edge holds with "The download is restarting" (before: the limit line went blank, the refresh
+//     stopped for good), and it plays on by itself once the download moves again
+// E9  #150 B: a film that finishes says nothing new: its finished answer ends the refresh at once, as before
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
@@ -22,6 +31,7 @@ const LEVEL = 'hlsLevelLoaded';
 const APPLE = { vendor: 'Apple Computer, Inc.', userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 clearstream-app' };
 const range = (a, b) => ({ length: 1, start: () => a, end: () => b });
 const SLOW = 'Held at what has downloaded · your library is slow to answer right now';
+const FULL = 'The drive is full · it plays on once there is room';
 const ESTIMATE = /^Waiting for the download · playing on in (?:about (\d+) (s|min)|a moment)$/;
 const stageClasses = (t) => t.classesOf(t.elements.filter((e) => t.classesOf(e).includes('player-stage')).find((e) => t.classesOf(e).includes('is-active')));
 const bar = (t) => t.elements.find((e) => e.tag === 'input' && e.attrs?.type === 'range');
@@ -32,7 +42,8 @@ const IGNORE = ['audioCheck', 'slowStart', 'hideResumed', 'deferredFallback', 'h
 // the listing reaches what has downloaded, reloaded every 250 ms. `w.freeze()`: qBittorrent stops answering (the
 // answer is `download_unknown` with the download as last known; nothing arrives). `w.endList()`: this session's
 // playlist ends where it is listed. `w.thaw(rate)`: qBittorrent answers again. `webkit`: the element ends itself at
-// the end of its buffer. A new session the player asks for is answered and plays from its start.
+// the end of its buffer. A new session the player asks for is answered and plays from its start. `w.reply()`, when
+// set, is the NAS's playback-info answer (an engine restart's); `w.asks` counts the refreshes asked.
 async function world({ position = 100, edge = 134, rate = 0.6, motion = {}, webkit = false, downloading = true } = {}) {
   const t = harness.player({ watchdog: true, mediaEvents: true, recordClasses: true, position, limit: 7200, ignore: IGNORE,
     intervals: (fn) => /stuckSince|playback-info/.test(fn.toString()),
@@ -41,13 +52,15 @@ async function world({ position = 100, edge = 134, rate = 0.6, motion = {}, webk
   t.Hls.Events.LEVEL_LOADED = LEVEL;
   t.saves = [];
   const w = { t, edge, rate, motion, stops: 0, notes: [], said: [], stalled: false, finished: !downloading, ran: 0,
-    frozen: null, ended: -1 };
+    frozen: null, ended: -1, asks: 0, reply: null };
   w.server = () => (!w.finished ? { fraction: Math.min(1, w.edge / 270), playable_seconds: Math.min(270, w.edge), ...w.motion } : null);
   const api = t.ctx.api;
   let opened = false;
   t.ctx.api = (url, opts = {}) => {
     if (opts.method === 'PUT' && /^\/api\/playback\//.test(url)) t.saves.push(opts.json?.position);
     if (opened && url.split('?')[0].endsWith('/playback-info')) {
+      w.asks += 1;
+      if (w.reply) return Promise.resolve(w.reply());
       return Promise.resolve(w.frozen ? { ...t.info, downloading: w.frozen, download_unknown: true } : { ...t.info, downloading: w.server() });
     }
     return api(url, opts);
@@ -249,4 +262,86 @@ test('E5. the family\'s path: a finished film never holds; with qBittorrent answ
   await w.run(40000);
   assert.ok(w.at() > held + 15, `it plays on by itself (${w.at()})`);
   assert.equal(w.t.requests.length, 1, 'the same session');
+});
+
+// ---------- E6: error-ends-press, a full drive mid-film
+
+test('E6. the drive fills mid-film: it plays on to what is here, then says the drive is full (no path or size), and plays on by itself once there is room (before: "nothing is arriving right now" for 30 min)', async () => {
+  const w = await world({ position: 190, edge: 213.5, rate: 0, motion: { speed: 0, arriving: false, stopped: 'disk_full' } });
+  await w.run(30000);
+  const held = w.at();
+  assert.ok(held > 209 && held < 213.5, `played on to the edge (${held})`);
+  assert.ok(stageClasses(w.t).includes('is-loading'), 'held at the edge');
+  assert.equal(w.t.note(), FULL);
+  const first = w.said.find((s) => s.note === FULL);
+  assert.ok(first && first.ms > 15000, `the words come at the edge, not while it plays (${JSON.stringify(w.said)})`);
+  assert.ok(!w.notes.some((n) => /\/|GiB|MiB|bytes/.test(n || '')), JSON.stringify(w.notes));
+  await w.run(20000);
+  assert.equal(w.t.note(), FULL, 'still said while held');
+  w.rate = 1.5; // room again: the engine heals, the download moves, the flag is gone
+  w.motion = { speed: 900000, arriving: true };
+  await w.run(40000);
+  assert.ok(w.at() > held + 15, `it plays on by itself (${w.at()})`);
+  assert.notEqual(w.t.note(), FULL);
+  assert.equal(w.t.requests.length, 1, 'the same session');
+  assert.ok(!w.t.logs.some((l) => l.level === 'error'), JSON.stringify(w.t.logs));
+});
+
+// ---------- E7-E9: #150 B, a stalled download says so
+
+const PEERS = 'Waiting for the download · nobody sharing it is connected';
+const RESTARTING = 'The download is restarting · it plays on by itself';
+
+test('E7. nobody shares the download: the limit line and the edge say so (before: "Still downloading", "Waiting for the download"), and it plays on by itself once peers come', async () => {
+  const w = await world({ position: 190, edge: 213.5, rate: 0, motion: { speed: 0, arriving: false, stall: 'peers' } });
+  await w.run(2000);
+  assert.match(w.t.note(), /^Nobody sharing it is connected · you can watch up to 3:33$/, 'the limit line says why');
+  await w.run(30000);
+  const held = w.at();
+  assert.ok(held > 209 && held < 213.5, `played on to the edge (${held})`);
+  assert.ok(stageClasses(w.t).includes('is-loading'), 'held at the edge');
+  assert.equal(w.t.note(), PEERS);
+  assert.equal(w.stops, 0, 'held before the buffer ran out: no stop, no jump back');
+  w.rate = 1.5; // peers again: the download moves, the stall is gone
+  w.motion = { speed: 900000, arriving: true };
+  await w.run(40000);
+  assert.ok(w.at() > held + 15, `it plays on by itself (${w.at()})`);
+  assert.notEqual(w.t.note(), PEERS);
+  assert.equal(w.t.requests.length, 1, 'the same session');
+});
+
+test('E8. the engine restarts mid-film: the refresh carries on through its answers, the edge holds with "The download is restarting" (before: the limit line went blank and the refresh stopped for good), and it plays on by itself once the download moves', async () => {
+  const w = await world({ position: 190, edge: 213.5, rate: 0, motion: { speed: 900000, arriving: true } });
+  w.reply = () => ({ mode: 'unreadable', still_downloading: true }); // the engine's copy: its start not readable yet
+  await w.run(11000);
+  assert.match(w.t.note(), /^The download is restarting · you can watch up to 3:33$/, 'the limit line stays, and says why');
+  const asked = w.asks;
+  await w.run(20000);
+  const held = w.at();
+  assert.ok(held > 209 && held < 213.5, `held at what is here, not played past it (${held})`);
+  assert.ok(stageClasses(w.t).includes('is-loading'), 'held at the edge');
+  assert.equal(w.t.note(), RESTARTING);
+  assert.ok(w.asks >= asked + 2, `the refresh carries on (${asked} → ${w.asks})`);
+  w.reply = null; // the download moves again
+  w.rate = 1.5;
+  w.motion = { speed: 900000, arriving: true };
+  await w.run(40000);
+  assert.ok(w.at() > held + 15, `it plays on by itself (${w.at()})`);
+  assert.notEqual(w.t.note(), RESTARTING);
+  assert.equal(w.t.requests.length, 1, 'the same session');
+  assert.ok(!w.t.logs.some((l) => l.level === 'error'), JSON.stringify(w.t.logs));
+});
+
+test('E9. a film that finishes says nothing new: its finished answer ends the refresh at once, as before', async () => {
+  const w = await world({ position: 100, edge: 260, rate: 0, motion: { speed: 900000, arriving: true } });
+  await w.run(10500);
+  const before = w.asks;
+  w.finished = true;
+  await w.run(10000);
+  assert.equal(w.asks, before + 1, 'the finished answer');
+  await w.run(40000);
+  assert.equal(w.asks, before + 1, 'it ends the refresh');
+  assert.ok(!w.notes.some((n) => /restarting|nobody is sharing|Nobody is sharing/.test(n || '')), JSON.stringify(w.notes));
+  assert.ok(!/you can watch up to/.test(w.t.note() || ''), `no limit line once finished (${w.t.note()})`);
+  assert.equal(w.stops, 0);
 });

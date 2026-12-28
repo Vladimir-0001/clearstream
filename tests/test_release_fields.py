@@ -1,5 +1,5 @@
 """Field boundaries: a colon heading closes its list, or the name keeps the old reading."""
-import time
+import re
 
 import pytest
 
@@ -92,19 +92,66 @@ def test_the_field_pass_accepts_only_what_the_bracket_reader_keeps():
     assert found == ["#[audio: eng, ita / dts 5.1]#", " ~| ", " | "], closed
 
 
-def test_long_lists_are_not_closed_and_long_names_stay_linear():
+class _CountedPattern:
+    """Counts the characters a compiled pattern is asked to scan: a failed search or any full match covers its whole
+    range, a match covers what it matched. A match on a copied rest of the name is charged the whole rest."""
+
+    def __init__(self, pattern):
+        self.pattern, self.covered = pattern, 0
+
+    def _range(self, text, pos, endpos):
+        return pos, len(text) if endpos is None else min(endpos, len(text))
+
+    def search(self, text, pos=0, endpos=None):
+        a, b = self._range(text, pos, endpos)
+        m = self.pattern.search(text, a, b)
+        self.covered += (m.end() if m else b) - a
+        return m
+
+    def match(self, text, pos=0, endpos=None):
+        a, b = self._range(text, pos, endpos)
+        m = self.pattern.match(text, a, b)
+        self.covered += m.end() - a if m else 1
+        return m
+
+    def fullmatch(self, text, pos=0, endpos=None):
+        a, b = self._range(text, pos, endpos)
+        self.covered += b - a
+        return self.pattern.fullmatch(text, a, b)
+
+    def finditer(self, text, pos=0, endpos=None):
+        a, b = self._range(text, pos, endpos)
+        self.covered += b - a
+        return self.pattern.finditer(text, a, b)
+
+    def findall(self, text, pos=0, endpos=None):
+        a, b = self._range(text, pos, endpos)
+        self.covered += b - a
+        return self.pattern.findall(text, a, b)
+
+    def __getattr__(self, name):
+        return getattr(self.pattern, name)
+
+
+def test_long_lists_are_not_closed_and_long_names_stay_linear(monkeypatch):
     long_list = "subs: " + ", ".join(["eng"] * (_MAX_FIELD // 4))
     assert _explicit_fields(long_list) == []
-    # Each shape below took quadratic time while a match copied the rest of
-    # the name: ~400 KB each now reads in tens of milliseconds.
+    # Each shape below took quadratic time while a match copied the rest of the name. The bound counts the
+    # characters every pattern of app.releases scans, not the clock (#289: 3849 ms against 3000 once, under load).
+    # Measured 2026-12-28: at most 3.4 characters per character of the name; a pattern that searched back to the
+    # start of the name for each field would scan ~200,000 per character of the first shape.
+    import app.releases as releases
+    counted = {k: _CountedPattern(v) for k, v in vars(releases).items() if isinstance(v, re.Pattern)}
+    for k, v in counted.items():
+        monkeypatch.setattr(releases, k, v)
     names = ["audio: eng, ita subs: ger / " * 15000, "subs: " + "eng, " * 80000, "subs: eng [" * 40000,
              "audio x " * 50000, "subs: ger, " + "—" * 400000]
-    started = time.perf_counter()
     for name in names:
+        for c in counted.values():
+            c.covered = 0
         _close_fields(name)
-    ms = round((time.perf_counter() - started) * 1000)
-    assert ms < 3_000, ms
-
+        scanned = sum(c.covered for c in counted.values())
+        assert scanned <= 5 * len(name), (name[:20], scanned, len(name))
 
 
 class _CountedJoiner:

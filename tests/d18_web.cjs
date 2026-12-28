@@ -209,6 +209,7 @@ function home({ snap }) {
     renderFeature() {}, picksShelf: () => new El('', 'shelf'), heroLoading: () => { calls.heroLoading++; },
     // One card per entry, in the order given (the real continueCards is run by tests/d17_relaunch.cjs).
     continueCards: (data) => data.map(card),
+    continueLead: () => null, rememberShelf() {}, // 4b: no point with a position here (docs/STREAMING.md)
     shelf: (label, cards) => {
       const section = new El('', 'shelf'), head = new El('', 'shelf-head'), h2 = new El('', 'h2');
       h2.append(label); head.append(h2); section.append(head, ...cards);

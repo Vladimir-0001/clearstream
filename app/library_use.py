@@ -10,14 +10,16 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 from typing import Any
 
-from app import caretaker, health
+from app import caretaker, health, readyahead, titlepick
 from app.entertainment import Title
 from app.releases import COUNTRIES, normalize
 from app.routers import library, media, playback
-from app.watch import _local_match, catalog_episodes, library_episodes, target_for
+from app.watch import catalog_episodes, library_episodes, row_match, target_for
 
 DAY = 86400
 QUIET = 183 * DAY
+# qBittorrent's words for a finished download it still shares; a paused or stopped one is not shared.
+SHARING = frozenset({"uploading", "stalledUP", "queuedUP", "forcedUP"})
 Row = dict[str, Any]
 
 
@@ -41,7 +43,7 @@ def _titles(state: Any, only: int | None) -> list[Row]:
             merged[identity]["rows"].extend(group["rows"])
         else:
             merged[identity] = group
-    return [g for g in library.split_unmatched(merged).values()
+    return [{**g, "name": titlepick.shown(g["name"])} for g in library.split_unmatched(merged).values()
             if only is None or any(row["id"] == only for row in g["rows"])]
 
 
@@ -76,7 +78,8 @@ def _facts(state: Any, rows: list[Row], unsure: dict[str, dict[int, Any]]) -> se
     """One indexed read by media id. Viewer keys stay local for distinct counts across episodes."""
     by_id = {r["id"]: r for r in rows}
     for row in rows:
-        row.update(points={}, last=0, following=False, dismissed=set(), supports_next=False)
+        row.update(points={}, last=0, following=False, dismissed=set(), supports_next=False,
+                   halfway=set())
     ids = json.dumps(list(by_id))
     since = time.time() - playback.NEXT_UP_SECONDS
     with state.db.connect() as conn:
@@ -92,6 +95,8 @@ def _facts(state: Any, rows: list[Row], unsure: dict[str, dict[int, Any]]) -> se
                 done = duration > 0 and pos >= duration * playback.FINISHED_AT
                 continuing = not hidden and playback.continuing_at(pos, duration)
                 row["points"][who] = (done, at, continuing)
+                if continuing and readyahead._past_halfway(pos, duration):
+                    row["halfway"].add(who)
                 if done:
                     row.setdefault("ends", {})[who] = pos < duration
                 if provisional and at >= since and (done or continuing) and row["series"]:
@@ -112,12 +117,13 @@ def _facts(state: Any, rows: list[Row], unsure: dict[str, dict[int, Any]]) -> se
 
 
 def _episodes(rows: list[Row], title: Title | None, now: float) -> None:
-    """Latest visible finish within Continue's window protects the next local episode, including alternate copies."""
+    """Latest visible finish within Continue's window protects the next local episode, including alternate copies.
+    So does watching past halfway now: autoplay opens the next one soon."""
     latest: dict[str, tuple[float, bool, Row]] = {}
     target = target_for(title) if title else None
     for row in rows:
         season, numbers = library_episodes(row["rel_path"])
-        match = _local_match(row["rel_path"], target) if target else None
+        match = row_match(row, target) if target else None
         if title and match and match.seasons and match.episodes:
             season = match.seasons[0]
             numbers = set(catalog_episodes(title, season, match.episodes, row["rel_path"]))
@@ -136,7 +142,10 @@ def _episodes(rows: list[Row], title: Title | None, now: float) -> None:
                 latest[who] = (at, done, row)
     local = sorted((r["season"], r["numbers"][0]) for r in rows if r["season"] and r["numbers"])
     for who, (at, done, source) in latest.items():
-        if not playback.next_from_finish(at, who in source["dismissed"], not done, now - playback.NEXT_UP_SECONDS):
+        # Watching now and past halfway: autoplay opens the next episode in minutes, the same rule that fetches it.
+        soon = who in source["halfway"] and who not in source["dismissed"] and at >= now - readyahead.BINGE_WINDOW
+        if not soon and not playback.next_from_finish(
+                at, who in source["dismissed"], not done, now - playback.NEXT_UP_SECONDS):
             continue
         after = source["season"], max(source["numbers"])
         following, _ = media.next_regular(title, after, local)
@@ -182,6 +191,7 @@ def _line(name: str, rows: list[Row], listed: bool) -> Row:
     return dict(name=name, size=sum(r["size"] for r in rows), last=int(last // DAY) if last else None,
                 partway=len(partial), finished=len(watched.keys() - partial), listed=listed, next=following,
                 active=active, downloading=downloading, pack=pack,
+                sharing=any(r.get("sharing") for r in rows),
                 in_use=bool(partial or following or supports_next or active or recent or downloading or listed))
 
 
@@ -302,6 +312,10 @@ def _project(state: Any, torrents: list[Row] | None, groups: list[Row], listed: 
     with state.db.connect() as conn:
         moving = set(map(tuple, conn.execute("SELECT root_index, rel_path FROM caretaker_actions "
                                              "WHERE state IN ('moving','restoring','purging')")))
+        # Episodes fetched ahead for somebody (app/readyahead.py), before they have opened one.
+        ahead = {str(got).lower() for (got,) in conn.execute(
+            "SELECT info_hash FROM ready_ahead WHERE info_hash IS NOT NULL AND state IN "
+            "(SELECT value FROM json_each(?))", (json.dumps(readyahead.AHEAD),))}
     writable = {i for i, root in enumerate(state.settings.media_roots) if caretaker._writable(root)}
     for row in rows:
         mid = row["id"]
@@ -323,6 +337,9 @@ def _project(state: Any, torrents: list[Row] | None, groups: list[Row], listed: 
         if downloads is not None:
             path = PurePosixPath(caretaker.download_relative(state, row) or row["rel_path"])
             holders = [t for p in [path, *path.parents] for t in downloads.get(str(p), ())]
+            row["sharing"] = any(t.get("state") in SHARING for t in holders)
+            if any(str(t.get("hash", "")).lower() in ahead for t in holders):
+                row["following"] = True
         row["reason"] = caretaker.kept_because(state, row, holders, alone, active=active) or row.get("blocked")
         if not row["reason"] and row["root_index"] not in writable and not (row["root_index"] == 0 and holders):
             row["reason"] = "read only"

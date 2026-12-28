@@ -85,10 +85,13 @@ function setup({ releases = choices(1, 2, 3), server, dl = null, joins = {}, rig
   const failed = () => {
     const body = nodes['#player-slot'].children[0]?.children.at(-1);
     return body?.children?.[0]?.tag === 'p' && body.children[0].props?.class === 'prep-caption' && !body.children[0].props.role
-      ? { at: clock, text: body.children[0].children[0], buttons: body.children.slice(1).map(b => b.children.at(-1)) } : null;
+      ? { at: clock, text: [body.children[0].children[0], detail(body)].filter(Boolean).join(' '), caption: body.children[0].children[0],
+        buttons: body.children.slice(1).filter(b => b.props?.class !== 'prep-more').map(b => b.children.at(-1)) } : null;
   };
   return { calls, played, timeline, added, bodies, play, failed, now: () => clock };
 }
+// Texts pass (batch 6): the caption is one short line; the reason sits behind "Details". Read both, as a person would.
+const detail = (body) => body.children.find(k => k?.props?.class === 'prep-more')?.children?.[1]?.children?.[0] ?? '';
 const named = (calls, re) => calls.filter(([, c]) => re.test(c));
 const adds = calls => named(calls, /from-result/);
 const touching = (calls, digest) => calls.filter(([, c]) => c.includes(`/api/torrents/${digest}/`) && !c.endsWith('/front'));
@@ -153,6 +156,7 @@ test('3. a dead swarm (Dune: every copy connected to one peer, no file details e
   assert.ok(end, 'it ends');
   assert.ok(end.at < 180000, `ended at ${end.at} ms`);
   assert.equal(adds(t.calls).length, 3, 'three copies at most');
+  assert.equal(end.caption, 'No working copy found.', 'one short line; the reason behind Details');
   assert.match(end.text, /^No working copy found\. Copy 1: its file details hadn’t arrived after 45 s. Copy 2: its file details hadn’t arrived after 45 s. Copy 3: connected, but nothing arrived in 7\d s\. Try again later or choose a different version\.$/);
   assert.deepEqual(end.buttons, ['Try again']);
   // Nothing of theirs was on the NAS: each is cancelled, none kept.

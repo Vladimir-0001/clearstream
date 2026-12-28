@@ -302,7 +302,7 @@ test("item 3: the rules (CS.upNextDue, CS.watchPoint) with and without credits",
   assert.equal(CS.creditsUsable(100, 90), false, "a 100 s episode never uses credits (the web's 120 s)");
 });
 
-// #103 (no Up next card on a show without credits marks; docs/EPISODES.md "#103: the last 10 s"): with no credits
+// #103 (no Up next card on a show without credits marks, docs/EPISODES.md "#103: the last 10 s"): with no credits
 // found the card comes for the last 10 s only, its ring filled by the video's own time to the real end (a pause or a
 // stall cuts nothing, no wall-clock countdown), Keep watching holds the end, and a scene after the credits gets none.
 const tailFill = (t) => {

@@ -24,7 +24,8 @@ import app.entertainment as entertainment
 from app.config import Settings
 from app.db import Database
 from app.entertainment import EntertainmentCatalog
-from app.security import AuthService
+from app.security import SEEN_WAIT_MS, AuthService
+from tests.last_seen import last_seen_writes_done
 try:
     from tests.test_recommend import install_pool, keys
 except ImportError:  # public export: private test tooling, see private_only.txt
@@ -243,31 +244,55 @@ def test_a_burst_of_requests_makes_one_last_seen_attempt(settings: Settings, cap
     with db.connect() as conn:  # make the last-seen write due
         conn.execute("UPDATE account_activity SET last_seen_at = 0")
         conn.execute("UPDATE sessions SET last_seen_at = 0")
+    # Bugfinder #178: judged by order, not by arrival within 250 ms. A request that came after the first write had
+    # given up claimed again and logged a second skip (CI run 6123, a loaded xdist worker). The first write now starts
+    # only once all 8 requests have claimed, and one request is made late on purpose, so the burst is one claim.
+    claims, all_claimed = [0], threading.Event()
+    claim_seen, write_seen = auth._claim_seen, auth._write_seen
+
+    def counted_claim(*args):
+        try:
+            return claim_seen(*args)
+        finally:
+            claims[0] += 1  # under the GIL; only the 8 burst threads call it before all_claimed is set
+            if claims[0] >= 8:
+                all_claimed.set()
+
+    def write_after_all_claimed(*args):
+        all_claimed.wait(30)  # bounded: a request that never claims fails the count below, it doesn't hang
+        return write_seen(*args)
+
+    auth._claim_seen, auth._write_seen = counted_claim, write_after_all_claimed
     blocker = sqlite3.connect(settings.db_path, isolation_level=None)
     blocker.execute("BEGIN IMMEDIATE")
     barrier = threading.Barrier(8)
     times: list[float] = []
 
-    def request() -> None:
+    def request(late: bool) -> None:
         barrier.wait()
+        if late:
+            time.sleep(SEEN_WAIT_MS / 1000 + 0.05)  # arrives after a write that did not wait would have given up
         started = time.monotonic()
         assert auth.get_session(token) is not None
         times.append(time.monotonic() - started)
 
     try:
         with caplog.at_level(logging.WARNING, logger="app.security"):
-            threads = [threading.Thread(target=request) for _ in range(8)]
+            threads = [threading.Thread(target=request, args=(i == 7,)) for i in range(8)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
+            assert last_seen_writes_done()  # the one write gives up while the lock is still held (counted below)
     finally:
         blocker.execute("ROLLBACK")
         blocker.close()
-    assert len(times) == 8
+        auth._claim_seen, auth._write_seen = claim_seen, write_seen
+    assert len(times) == 8 and all_claimed.is_set()
     assert sum(r.getMessage() == "skipped last-seen update" for r in caplog.records) == 1
     assert sorted(times)[6] < 0.2  # only the one that tried waited for the lock
     assert auth.get_session(token) is not None  # lock free: the failed claim was dropped, so this one writes
+    assert last_seen_writes_done()  # its write, not the request's SEEN_ANSWER_WAIT (Bugfinder #178)
     with db.connect() as conn:
         assert conn.execute("SELECT last_seen_at FROM account_activity").fetchone()[0] > 0
         assert conn.execute("SELECT last_seen_at FROM sessions").fetchone()[0] > 0
@@ -287,6 +312,7 @@ def test_last_seen_writes_both_rows_or_neither(settings: Settings, busy: bool) -
         blocker.execute("BEGIN IMMEDIATE")
     try:
         assert auth.get_session(token) is not None
+        assert last_seen_writes_done()  # landed or gave up before the lock is let go (Bugfinder #178)
     finally:
         if busy:
             blocker.execute("ROLLBACK")

@@ -42,6 +42,28 @@ sub init()
     m.takenTimer.observeField("fire", "onTakenAgain")
     m.dropTimer = m.top.findNode("dropTimer") ' day 23: the next NAS-drop probe (onReach)
     m.dropTimer.observeField("fire", "onDropProbe")
+    ' Lost place (apps/roku/README.md "Lost place"): a failed ask for the saved point is asked again (savedTimer), then
+    ' the card says so (lostPlace) instead of starting at 0:00 and saving that over the place.
+    m.savedTimer = m.top.findNode("savedTimer")
+    m.savedTimer.observeField("fire", "onSavedAgain")
+    m.lostPlace = m.top.findNode("lostPlace")
+    m.lostList = m.top.findNode("lostList")
+    m.lostName = m.top.findNode("lostName") ' the film, as the loading view named it (which the card covers)
+    words = csLostPlaceWords()
+    m.top.findNode("lostTitle").text = words.title
+    m.top.findNode("lostText").text = words.text
+    choices = CreateObject("roSGNode", "ContentNode")
+    for each choice in words.choices
+        item = choices.createChild("ContentNode")
+        item.title = choice
+    end for
+    m.lostList.content = choices
+    m.lostList.observeField("itemSelected", "onLostChoice")
+    m.savedTries = 0 ' failed asks for the saved point in a row
+    m.lostShown = false
+    m.keepSaved = false ' Play from the start on the card: this viewing never saves a point
+    m.nasFailed = false ' fail() showed the NAS's error: the lost-place card stays away (round 1, #835)
+    m.SAVED_WITHIN = 6000 ' ms each ask for the saved point waits (csRequestWithin), not csHttp's 30 s
     m.DROP_PROBE_MS = 4000 ' a probe's own limit (csRequestWithin); errcheckTimer (5 s) is the backstop
     m.probeClock = CreateObject("roTimespan")
     m.drops = 0 ' probes unanswered in this outage
@@ -118,7 +140,7 @@ sub onParams()
     csRequest("info", "GET", "/api/media/" + id + "/playback-info" + hevc, invalid)
     csRequest("subs", "GET", "/api/media/" + id + "/subtitles", invalid)
     if p.position = invalid or p.position < 0 then
-        csRequest("saved", "GET", "/api/playback/" + id, invalid)
+        askSavedPlace()
     else
         m.position = p.position
         if m.position > 0 then m.unattended = 0
@@ -141,6 +163,7 @@ function teardown(_params as object) as object
     m.saveTimer.control = "stop"
     m.takenTimer.control = "stop"
     m.dropTimer.control = "stop"
+    m.savedTimer.control = "stop" ' lost place: no ask after the player has gone
     saveProgress(true)
     m.video.control = "stop"
     stopSession()
@@ -204,9 +227,7 @@ sub onApiResponse(event as object)
         m.waiting = m.waiting - 1
         maybeAttach()
     else if r.id = "saved" then
-        if r.ok then m.position = csResumePoint(r.data.position, r.data.duration)
-        if m.position > 0 then m.unattended = 0
-        startSession(m.position)
+        onSavedPlace(r)
     else if r.id = "episodes" then
         if r.ok then m.ready = csReadyEpisodes(r.data.episodes, invalid)
         return
@@ -269,6 +290,82 @@ sub onApiResponse(event as object)
         else
             onReach(csReach(r.ok, r.status)) ' day 23
         end if
+    end if
+end sub
+
+' ---------- lost place ----------
+
+' Lost place (apps/roku/README.md "Lost place", the web's and the TV app's rule since 2026-12-22): Search and a deep
+' link open with no point of their own and ask for the saved one. A failed ask started the film at 0:00, and the
+' saves from then on wrote over the real place. Now a failed ask is asked again twice (csSavedRetryWait), then the card
+' says so, and nothing plays or saves until the viewer chooses.
+sub onSavedPlace(r as object)
+    if m.nasFailed then return ' round 1 (#835): the NAS's error is up (fail); the place no longer matters
+    if csSavedKnown(r) then
+        m.savedTries = 0
+        m.position = csResumePoint(r.data.position, r.data.duration)
+        if m.position > 0 then m.unattended = 0
+        startSession(m.position)
+        return
+    end if
+    wait = csSavedRetryWait(m.savedTries, r.headers)
+    if wait < 0 then
+        showLostPlace()
+        return
+    end if
+    m.savedTries = m.savedTries + 1
+    m.savedTimer.duration = wait
+    m.savedTimer.control = "start"
+end sub
+
+sub onSavedAgain()
+    if m.closing or m.lostShown or m.nasFailed then return
+    askSavedPlace()
+end sub
+
+' Round 1 (#835): each ask gives up after SAVED_WITHIN ms (status 0, asked again as any failure), not csHttp's 30 s,
+' so a NAS that hangs shows the card in ~20 s instead of ~91 s of spinner.
+sub askSavedPlace()
+    csRequestWithin("saved", "/api/playback/" + m.mediaId.ToStr(), m.SAVED_WITHIN)
+end sub
+
+sub showLostPlace()
+    if m.nasFailed then return
+    m.savedTries = 0
+    m.lostName.text = csText(m.p.title)
+    m.lostShown = true
+    m.loading.visible = false
+    m.lostPlace.visible = true
+    m.lostList.jumpToItem = 0 ' Play from the start, focused
+    m.lostList.setFocus(true)
+end sub
+
+sub hideLostPlace()
+    m.lostShown = false
+    m.lostPlace.visible = false
+    m.loading.visible = true
+    m.spinner.visible = true
+    m.spinner.control = "start"
+end sub
+
+sub onLostChoice()
+    lostChoose(m.lostList.itemSelected)
+end sub
+
+' 0 Play from the start, 1 Try again, 2 Close (csLostPlaceWords' choices).
+sub lostChoose(choice as integer)
+    if not m.lostShown or m.closing or m.nasFailed then return
+    if choice = 2 then
+        csNavigate({ type: "back" })
+        return
+    end if
+    hideLostPlace()
+    if choice = 0 then
+        m.keepSaved = true
+        m.position = 0
+        startSession(0)
+    else
+        askSavedPlace()
     end if
 end sub
 
@@ -847,6 +944,7 @@ end sub
 ' sends one at a time and keeps a point until the server takes it. Before, m.lastSaved moved as the request left, a
 ' failed save was never sent again, and in a stall saves went out side by side with no `observed_at`.
 sub saveProgress(force as boolean)
+    if m.keepSaved then return ' lost place: started blind from the start, so the saved place stays as it is
     if m.duration = invalid or m.duration <= 0 or m.mediaId = invalid then return
     if not m.started then return
     if not force and Abs(m.position - m.lastOffered) < m.SAVE_EVERY then return
@@ -940,6 +1038,12 @@ end sub
 
 sub fail(text as string)
     stopSession()
+    ' Round 1 (#835): the NAS's error wins over the lost-place card. With the card left up it covered the error and took
+    ' its keys, and Play from the start or Try again waited on an answer (m.waiting) that had already failed.
+    m.nasFailed = true
+    m.savedTimer.control = "stop"
+    m.lostShown = false
+    m.lostPlace.visible = false
     m.loading.visible = true
     m.spinner.control = "stop"
     m.spinner.visible = false
@@ -1111,6 +1215,7 @@ end sub
 function onKeyEvent(key as string, press as boolean) as boolean
     if not press then return false
     m.unattended = 0
+    if m.lostShown then return key <> "back" ' the card's list takes OK and Up/Down; Back leaves the player
     if m.takenText <> "" then
         if key = "OK" or key = "play" then
             takeBack()

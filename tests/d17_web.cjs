@@ -127,7 +127,7 @@ function sheetPage({ title, local, downloads = [], display = () => ({ title: tit
     },
     h, icon: () => h('svg'), document, $: (sel) => nodes[sel] ?? new El('div'),
     navigator: { vendor: 'Google Inc.', userAgent: 'Chrome test' }, greedyWanted: () => false, ensureHls: () => Promise.resolve(), hevcParam: () => '',
-    openChooser() {}, renderEpisodes() {}, warmReleases() {},
+    openChooser() {}, renderEpisodes() {}, lateEpisodes() {}, warmReleases() {},
     openPlayer: (media, opener, series) => { played.push({ id: media.id, series: series && `S${series.season}E${series.episode}` }); },
     showOverlay() {}, toast() {}, requestAnimationFrame() {}, stopCardPreview() {}, presentPlayer: (d) => d.showModal(),
     fmtSpeed: (n) => `${n} B/s`, preloadPlayerEngine() {},
@@ -400,6 +400,7 @@ function continueRow() {
     icon: () => new Node('svg'),
     libraryCard: () => { const c = new Node('button', { class: 'card' }); c.append(new Node('span', { class: 'card-meta' })); return c; },
     nextUpCard: () => new Node('button', { class: 'card' }),
+    goBackButton: () => null, // #110: no fell_asleep on these cards
     cardMenu: () => ({ more: new Node('button'), close() {} }),
     api: async () => {}, toast() {}, document: { activeElement: null }, sessionGeneration: 1, asAccount: () => () => true, // Day 41 r4 + day 32 r5
     setTimeout: (fn, ms) => { timers.push({ fn, due: clock + ms }); return timers.length; },

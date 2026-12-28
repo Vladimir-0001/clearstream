@@ -17,7 +17,8 @@ class TvShellTest {
 
     @Test
     fun firstLaunchUsesOnlyTheBuildsSuggestionAndAChangeOffersTheOneInUse() {
-        val expected = if (BuildConfig.PUBLIC_TV) "" else "http://192.168.1.12:8002"
+        // #154: public TV builds and debug (lab) copies start empty; only the household release suggests the server
+        val expected = if (BuildConfig.PUBLIC_TV || BuildConfig.DEBUG) "" else "http://192.168.1.12:8002"
         assertEquals(expected, ShellAddress.suggestion(""))
         assertEquals(expected, ShellAddress.SUGGESTION)
         assertEquals("https://nas.tail.ts.net", ShellAddress.suggestion("https://nas.tail.ts.net"))
@@ -71,10 +72,13 @@ class TvShellTest {
     }
 
     @Test
-    fun aServerThatDoesntAnswerGetsOnePlainLine() {
-        assertEquals("Static isn't answering at 192.168.1.12:8002. Check the address.", ShellAddress.notAnswering("http://192.168.1.12:8002"))
-        assertEquals("Static isn't answering at https://nas.tail.ts.net. Check the address.",
-            ShellAddress.notAnswering("https://nas.tail.ts.net"))
+    fun aServerThatDoesntAnswerGetsOnePlainLineWithNoAddress() {
+        assertEquals("Static isn't answering. Check that your server is on, then retry.", ShellAddress.NOT_ANSWERING)
+        assertEquals("Static stopped on this TV. Retry.", ShellAddress.STOPPED)
+        // The family sees these over the player and Home: no address, no scheme, no port (bugfinder list #9).
+        for (line in listOf(ShellAddress.NOT_ANSWERING, ShellAddress.STOPPED)) {
+            assertFalse(line, Regex("""\d+\.\d+\.\d+\.\d+|:\d{2,5}\b|https?://|\.local\b|\.ts\.net""").containsMatchIn(line))
+        }
     }
 
     @Test

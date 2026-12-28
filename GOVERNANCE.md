@@ -86,8 +86,8 @@ reviews work:
 
 - **Independent review.** The agent that wrote a change doesn't approve it. A separate reviewer, with no stake in the
   change and none of its author's assumptions, reads the diff. Risky areas get a deeper review.
-- **CI must pass.** Tests, the source-boundary scan and a seeded fuzzer run on
-  every pull request. A deeper, coverage-guided fuzz run happens on the maintainers' own machine every night.
+- **CI must pass.** Tests, the source-boundary scan and a seeded fuzzer run on every
+  pull request. A deeper, coverage-guided fuzz run happens on the maintainers' own machine every night.
 - **The merge result is tested.** Before a change ships we test it merged into the current code, not only on its own
   branch, because two good changes can break each other.
 - **Outside pull requests are never auto-merged.** A maintainer reads every one, treats it as untrusted, and merges

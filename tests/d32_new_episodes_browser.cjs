@@ -12,6 +12,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { launch, chrome } = require('./sheet_browser.js');
+const { TRACE, READ, lines } = require('./press_trace.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const PHONE = { viewport: { width: 390, height: 844 }, mobile: true };
@@ -127,6 +128,7 @@ test('T. a tap opens the show\'s sheet with Play on the first new episode', { sk
   const b = await launch({ ...PHONE, answers: a });
   try {
     await b.open('#/home');
+    await b.evaluate(TRACE); // Day 48: a red run prints what happened to the tap (tests/press_trace.js)
     await steady(b, '#new-shelf .card');
     await b.click('#new-shelf .card');
     await b.waitFor(() => document.querySelector('#title-dialog[open]'), { what: 'the sheet' });
@@ -136,6 +138,9 @@ test('T. a tap opens the show\'s sheet with Play on the first new episode', { sk
     }, { what: 'Play naming S1 E3' });
     assert.match(play, /S1 E3/);
     assert.deepEqual(await b.errors(), []);
+  } catch (e) {
+    console.log(`# test T trace:\n${lines(await b.evaluate(READ).catch(() => null))}`);
+    throw e;
   } finally { await b.close(); }
 });
 

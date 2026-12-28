@@ -44,6 +44,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import tempfile
 import time
@@ -52,7 +53,7 @@ from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from app import health, jobs, releases, saves
+from app import health, jobs, releases, saves, titlepick
 from app.indexer import FAILED_RECHECK, HOLD_FOLDER
 from app.qbit import QbitUnavailable
 
@@ -76,6 +77,8 @@ DECAY = 27 / 28  # once a day: the last four weeks count most
 SEED_DAYS = 28  # history read once at the first start
 
 TICK = 300.0  # how often the loop looks (seconds)
+LOCKED_RETRY = 30.0  # #102: a pass a busy database stopped looks again this soon, not a whole TICK later
+LOCKED_STREAK = 3  # #102 R1: this many locked passes in a row: back to TICK, one ERROR a pass (static-dev health)
 STARTUP_DELAY = 180.0
 RECENT_SECONDS = 6 * 3600.0  # a copy played this recently is left for another night
 PAUSE_SECONDS = 5.0
@@ -91,7 +94,8 @@ REMUX_FORMATS = {".mkv": "matroska", ".mp4": "mp4", ".m4v": "mp4", ".webm": "web
 REMUX_MB_PER_SECOND = 20  # a remux copies the file: its timeout grows with it
 
 # Why a copy stayed that may pass by tomorrow: its group is looked at again (round 3, S-d).
-PASSING = {"playing", "downloads unknown", "still downloading", "changed since its check", "not downloaded yet"}
+PASSING = {"playing", "downloads unknown", "still downloading", "changed since its check", "not downloaded yet",
+           "someone is partway through"}
 NOT_DOWNLOADED = "not downloaded yet"  # day 31 (the merge desk): ``health.not_downloaded``, never acted on
 
 # Library health's issue codes: picture or sound that isn't in the file (another copy), and what a remux can fix.
@@ -321,19 +325,11 @@ _YEAR = re.compile(r"(?:19|20)\d\d")
 
 def copy_key(rel_path: str, kind: str) -> tuple[str, str, int | None, tuple[int, ...]] | None:
     """Which film or episode a library file is: ("movie", name, None, ()) with its year in the name, or ("series",
-    show, season, episodes). None when the name doesn't say enough to be sure (a film without a year)."""
-    from app.routers.library import file_identity
-    from app.watch import file_episodes
+    show, season, episodes). None when the name doesn't say enough to be sure (a film without a year, a film only its
+    folder names, an episode of no known show)."""
+    from app.watch import copy_key as key  # bugfinder #87: it lives where the copies are matched
 
-    sort, name, year = file_identity({"rel_path": rel_path, "kind": kind})
-    if sort == "audio":
-        return None
-    if sort == "movie":
-        return ("movie", f"{releases.normalize(name)} {year}", None, ()) if year else None
-    season, episodes = file_episodes(rel_path)
-    if season is None or not episodes:
-        return None
-    return ("series", releases.normalize(name), season, tuple(sorted(episodes)))
+    return key(rel_path, kind)
 
 
 def tier(width: int, height: int) -> int:
@@ -460,10 +456,11 @@ def doubted(result: dict[str, Any], timestamps_bad: bool = False) -> bool:
 
 
 def groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """The library's rows by film or episode (``copy_key``), only those with more than one copy."""
+    """The library's rows by film or episode (``copy_key``), only those with more than one copy. A file whose title
+    somebody corrected is nobody's copy: its name says one thing and the person another, so none is ever offered."""
     found: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for row in rows:
-        key = copy_key(str(row["rel_path"]), str(row["kind"]))
+        key = None if titlepick.of(row) else copy_key(str(row["rel_path"]), str(row["kind"]))
         if key is not None:
             found.setdefault(key, []).append(row)
     return [g for g in found.values() if len(g) > 1]
@@ -663,6 +660,7 @@ def _route(state: Any, row: dict[str, Any], torrents: list[dict[str, Any]] | Non
     download keeps pointing at the file); any other file is renamed by the app ("rename"), only on a writable root and
     the root's own disk. Returns (route, the stamp to keep). Raises Leave."""
     root = _root(state, int(row["root_index"]))
+    _own_folder(root / HOLD_FOLDER)
     rel = download_relative(state, row)
     holders = _holders(state, rel, torrents or []) if rel is not None else []
     if rel is not None and (rel == "." or torrents is None or (holders and int(row["root_index"]) != 0)):
@@ -696,9 +694,17 @@ async def _qbit_move(state: Any, info_hash: str, location: str, arrives: Path, l
     raise TimeoutError("qBittorrent didn’t move the file in time")
 
 
+def _own_folder(*folders: Path) -> None:
+    """A copy set aside stays inside its library: a holding folder that is a link leads somewhere else."""
+    if any(folder.is_symlink() for folder in folders):
+        raise Leave("The holding folder is a link to somewhere else, so this copy can’t be set aside here.")
+
+
 async def _move(state: Any, stamp: dict[str, Any], src: Path, dst: Path, location: str,
                 wait: float | None = None) -> None:
     """Move one copy from ``src`` to ``dst`` by its route; ``location``: qBittorrent's folder for ``dst``."""
+    if dst.parent.parent.name == HOLD_FOLDER:  # into the holding folder; an Undo goes back to the library
+        await asyncio.to_thread(_own_folder, dst.parent.parent, dst.parent)
     if stamp.get("via") == "qbit":
         await _qbit_move(state, str(stamp["hash"]), location, dst, src, wait)
     else:
@@ -750,6 +756,21 @@ def _skip_once(db: Any, row: dict[str, Any], why: str) -> None:
                         "AND detail = ?", (int(row["root_index"]), str(row["rel_path"]), why)).fetchone():
             return
     _record(db, "dedupe", "skipped", row, detail=why)
+
+
+def _kept_by_person(db: Any, row: dict[str, Any]) -> str | None:
+    """Bugfinder #87 (docs/ANOTHER-COPY.md): a copy is never set aside while anyone has a place partway through it,
+    whichever copy they chose; nor any copy of a title someone asked to keep two copies of
+    (``watch.keep_both_copies``)."""
+    from app import watch
+
+    with db.connect() as conn:
+        if watch.partway(conn, int(row["media_id"])):
+            return "someone is partway through"
+        key = copy_key(str(row["rel_path"]), str(row.get("kind") or "video"))
+        if key is not None and json.dumps(key) in watch.kept_copies(conn):
+            return "kept by choice"
+    return None
 
 
 def _move_progress(db: Any, old: int, new: int) -> int:
@@ -853,7 +874,8 @@ def free_slot(state: Any, action_id: int) -> int:
     the lowest such empty folder no live action uses is used again instead of making a folder per action."""
     root = _root(state, 0) / HOLD_FOLDER
     try:
-        empty = {int(p.name) for p in root.iterdir() if p.name.isdigit() and p.is_dir() and not any(p.iterdir())}
+        empty = {int(p.name) for p in root.iterdir() if p.name.isdigit() and not p.is_symlink()
+                 and p.is_dir() and not any(p.iterdir())}
     except OSError:
         return action_id
     if not empty:
@@ -1777,6 +1799,8 @@ class Caretaker:
         self._skip: dict[int, float] = {}  # media id -> time.time() before which it isn't looked at again
         self._night: float | None = None  # round 7: the quiet window's end the budgets were counted for
         self.probed_tonight = 0
+        self._missed_hour: int | None = None  # #102: the hour whose presence a locked database kept from note
+        self._locked_passes = 0  # #102 R1: passes in a row a busy database stopped
         self._offset = 0.0  # the clock a tick was given, against time.time() (tests run a night at noon)
         self._cfg: dict[str, Any] | None = None
         self.moves = asyncio.Lock()  # round 3 (N2): Undo, the purge and settle in turn (``_moves``)
@@ -1927,6 +1951,7 @@ class Caretaker:
                         break
                     why = await asyncio.to_thread(kept_because, self.state, loser, torrents, alone)
                     why = why or await asyncio.to_thread(_identity, best, loser)
+                    why = why or await asyncio.to_thread(_kept_by_person, self.state.db, loser)
                     if why is not None:
                         settled = settled and why not in PASSING
                         if why in PASSING:
@@ -2195,7 +2220,7 @@ class Caretaker:
         present = not await self._calm()
         with contextlib.suppress(Exception):
             present = present or await asyncio.to_thread(_seen_lately, self.state.db, now)
-        await asyncio.to_thread(note, self.state.db, present, now)
+        await self._note(present, now)
         cfg = await asyncio.to_thread(config, self.state.db)
         # Manual moves and Undo must finish even with automatic care disabled. Purge stays off.
         await settle(self.state, manual_only=not cfg["enabled"], now=now)
@@ -2215,6 +2240,20 @@ class Caretaker:
             # round 7 (S4): no look at copies is claimed while "Remove extra copies" is off
             return done + (await self.dedupe_pass(cfg, plan=look_copies) if cfg["auto_dedupe"] else 0)
 
+    async def _note(self, present: bool, now: float) -> None:
+        """#102: presence is bookkeeping. A database another writer holds past the busy timeout skips this sample and
+        the pass goes on; someone seen is noted with the hour's next sample."""
+        hour = int(now // 3600)
+        try:
+            await asyncio.to_thread(note, self.state.db, present or self._missed_hour == hour, now)
+        except sqlite3.OperationalError as exc:
+            if not locked(exc):
+                raise
+            self._missed_hour = hour if present else self._missed_hour
+            log.warning("caretaker skipped a presence note: the database is busy")
+        else:
+            self._missed_hour = None
+
     async def run_forever(self) -> None:
         await asyncio.sleep(STARTUP_DELAY)
         with contextlib.suppress(Exception):
@@ -2222,11 +2261,35 @@ class Caretaker:
         with contextlib.suppress(Exception):
             await reconcile(self.state)
         while True:
+            pause = TICK
             try:
                 await self.tick()
+            except sqlite3.OperationalError as exc:
+                if not locked(exc):
+                    log.exception("caretaker pass failed")
+                else:
+                    pause = self._locked_pause()
             except Exception:  # keep the background loop alive
                 log.exception("caretaker pass failed")
-            await asyncio.sleep(TICK)
+            else:
+                self._locked_passes = 0
+            await asyncio.sleep(pause)
+
+    def _locked_pause(self) -> float:
+        """#102: what a busy database stopped waits LOCKED_RETRY, not a whole TICK. R1: a lock that never clears
+        isn't retried every 30 s for ever under a WARNING; from LOCKED_STREAK passes in a row the loop waits TICK and
+        logs an ERROR a pass, which ``static-dev health`` reports. A pass that gets through resets the count."""
+        self._locked_passes += 1
+        if self._locked_passes >= LOCKED_STREAK:
+            log.error("caretaker pass stopped: the database has been busy for %d passes in a row", self._locked_passes)
+            return TICK
+        log.warning("caretaker pass stopped: the database is busy; looking again in %.0f s", LOCKED_RETRY)
+        return LOCKED_RETRY
+
+
+def locked(exc: sqlite3.OperationalError) -> bool:
+    """True for "database is locked" (or a table): another writer held the lock past the busy timeout."""
+    return "locked" in str(exc)
 
 
 def _identity(best: dict[str, Any], loser: dict[str, Any]) -> str | None:

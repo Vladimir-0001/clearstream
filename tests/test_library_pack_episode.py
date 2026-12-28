@@ -165,7 +165,7 @@ def test_health_checks_a_finished_pack_episode_and_waits_for_the_one_downloading
     monitor = health.service(client.app.state.cs)
     checked: list[int] = []
 
-    async def check(media_id: int) -> dict[str, Any]:
+    async def check(media_id: int, **_: Any) -> dict[str, Any]:
         checked.append(media_id)
         monitor._retry[media_id] = math.inf  # stands in for the stored result
         return {}

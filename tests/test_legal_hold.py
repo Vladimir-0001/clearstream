@@ -216,7 +216,7 @@ def test_beta_prune_keeps_logs_and_ledger_under_the_hold(tmp_path: Path, hold: b
 
     def docker(*args: str) -> SimpleNamespace:
         calls.append(args)
-        out = "clearstream-nas:beta-1111111\n" if args[:2] == ("image", "ls") else ""
+        out = "clearstream-nas:beta-1111111 sha256:1111aaaa\n" if args[:2] == ("image", "ls") else ""
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
 
     monkeypatch.setattr(prune, "_docker", docker)

@@ -117,7 +117,8 @@ test("player: a held → seeks once, 10 s steps then 30 s, also when the TV's re
 test("a held OK on a card never watched opens its title page once; Play isn't pressed (before: home → title → player)", async () => {
   const t = await tv({ library: [film(1), film(2, "Other Film")] });
   await t.advance(100);
-  assert.equal(t.focused().text, "Sandbox Test Film");
+  // 12-26 (names26): a poster card also carries its name tag, so the card is told by its label, not its text.
+  assert.equal(t.H.nav.current.getAttribute("aria-label"), "Sandbox Test Film (2024)");
   await hold(t, "ok", 1500);
   assert.equal(t.screen(), "title");
   assert.equal(t.focused().text, "Play");

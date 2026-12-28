@@ -243,6 +243,9 @@ def _looks_like_ripper_tag(text: str) -> bool:
 OUT_OF_SYNC = "may appear too early or too late"
 
 
+_UNNAMED = re.compile(r"Subtitles(?: \((?:Forced|SDH|Forced, SDH)\))?")
+
+
 def _label(language: str, title: str | None, forced: bool, hearing: bool) -> str:
     """"French (SDH)", "English (Forced)", or a short descriptive title such as "Spanish (Latin America)". A title that
     reads like a release name or ripper handle is left out; with no language either, the track is just "Subtitles"."""
@@ -321,13 +324,33 @@ def _found_id(side: Path) -> str:
 def _source(path: Path, track: str, media_root: Path | None) -> Path:
     """The subtitle file behind a sidecar (``s<n>``) or found (``f<code>``) track id. Raises LookupError."""
     if track[0] == "f":
-        side = next((p for p in subfinder.fetched(path) if _found_id(p) == track), None)
+        side = next((p for p in subfinder.shown(path) if _found_id(p) == track), None)
     else:
         sides = _sidecars(path, media_root)
         side = sides[int(track[1:])] if int(track[1:]) < len(sides) else None
     if side is None:
         raise LookupError(track)
     return side
+
+
+TIMING_NOTE = "NOTE clearstream-timing"  # bug #3: also said in the body, after the cues (no parser reads it as one)
+
+
+def timing(path: Path, track: str) -> tuple[str, str] | None:
+    """Bug #3 (docs/SUBTITLE-LIVE-FIT.md): a found track's timing version (the file's identity, so a fit that replaces
+    it changes it) and whether a fit may still replace it ("fitting") or not ("settled"). It never says the timing is
+    right: an unverified fit leaves the file, so the version, as it was. None for other tracks or an unreadable file.
+    Blocking (stat and the fit record): run it in a worker thread."""
+    if track[0] != "f":
+        return None
+    try:
+        side = _source(path, track, None)
+        st = side.stat()
+        fitting = subsync.needs_fit(side)
+    except (LookupError, OSError):
+        return None
+    version = hashlib.sha256(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:12]
+    return ("fitting" if fitting else "settled"), version
 
 
 _NAME_SEPARATORS = frozenset("._- [(")
@@ -439,7 +462,7 @@ def tracks(path: Path, stored: list[dict[str, Any]] | None = None, stamp: tuple[
         st = path.stat()
     except OSError:
         st = None
-    fetched = subfinder.fetched(path)
+    fetched = subfinder.shown(path)  # 12-24: never one still waiting for its audio check
     # Refresh a legacy playback summary only when a download could be
     # displaced. A fresh probe also updates both variants of the stored plan.
     if fetched and not transcode.current_subtitle_summary(stored):
@@ -501,6 +524,13 @@ def menu(path: Path, st: os.stat_result | None, streams: list[dict[str, Any]] | 
                 track["prefer"] = other["id"]
             else:
                 track["warning"] = f"Subtitles {OUT_OF_SYNC}."
+    for track in out:
+        # Batch 7 (the real-iPhone walk): a track the file names in no way (no language, no usable title) reads only
+        # "Subtitles". Marked, so a menu can put them all behind one line instead of 45 "Subtitles N" (never guessed).
+        # Only the bare fallback (and the Forced/SDH tags _label adds): a title such as "Subtitles for commentary"
+        # names the track (desk round 1).
+        if not track["language"] and _UNNAMED.fullmatch(track["label"]):
+            track["unnamed"] = True
     return _distinct(out + pictures)
 
 

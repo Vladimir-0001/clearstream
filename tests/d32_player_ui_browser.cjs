@@ -24,7 +24,9 @@ async function phone(viewport, { touch = true, scenario, webm = WEBM, answers = 
   const info = ['seek in flight', 'fast clock'].includes(scenario) ? { ...INFO, audio: [...INFO.audio, { codec: 'aac', language: 'fr' }] } : INFO;
   const b = await launch({ viewport, mobile: touch, answers: {
     '/api/media/42': MEDIA, '/api/media/42/playback-info': info,
-    '/api/playback/42': scenario === 'fast clock' ? reply(503) : () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }), ...answers } });
+    // 'fast clock': the place answers without the server's clock, so the device's clock is unverified. (Not a 503: a
+    // failed ask is an unknown place since #827, docs/PHONE-REOPEN.md "Unknown place", and the player says so.)
+    '/api/playback/42': scenario === 'fast clock' ? { position: 0, duration: 0 } : () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }), ...answers } });
   try {
     if (touch) await b.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await b.send('Page.addScriptToEvaluateOnNewDocument', { source: streamScript(webm) });
@@ -320,9 +322,9 @@ test('Shift+Tab from Subtitles skips both Up next actions until the menu closes'
 });
 
 // 12-23 (docs/EPISODES.md "12-23: no Up next over the story"): with no credits found the card covered the last 20 s
-// (or from the server's guess) of a cartoon whose credits roll over colour. #103: since then nothing said what came
-// next, so the card now shows for the last 10 s only (never at the guess, never earlier), and the real end plays the
-// next episode.
+// (or from the server's guess) of a cartoon whose credits roll over colour. #103 (no Up next card on a show without
+// credits marks): since then nothing said what came next, so the card now shows for the last 10 s only (never at the
+// guess, never earlier), and the real end plays the next episode.
 test('#103 no credits found: Up next only in the last 10 s, and the real end plays the next episode', { skip }, async () => {
   const b = await phone({ width: 1440, height: 900 }, { touch: false, webm: EPISODE,
     answers: { ...episodes, '/api/media/42/credits': { start: null, duration: 180, guess: 102 } } });

@@ -4,6 +4,15 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('app/static/app.js', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = 'app/static/app.js'.replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync('app/static/app.js', 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
 const between = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 
 const { makeDocument } = require('./downloads_dom.js');
@@ -16,8 +25,9 @@ function setup({ admin = false, username = 'ana', advanced = false } = {}) {
   const context = vm.createContext({ state: { admin, username, advanced }, Date, document: dom.doc, h: dom.h, $: dom.$, $$: dom.$$ });
   context.icon = name => dom.h('svg', { class: `icon-${name}` });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), context);
-  vm.runInContext(between('const STATE_LABEL = {', 'async function loadDownloads('), context);
-  vm.runInContext(between('// Rows are keyed by hash and updated in place', 'function playDownload('), context);
+  vm.runInContext(dlBetween('const STATE_LABEL = {', '// Day 21 (PT-71'), context);
+  vm.runInContext(dlBetween('// Rows are keyed by hash and updated in place', 'function playDownload(')
+    + between('// Writes only what changed', '// Day 30: the administrator'), context);
   vm.runInContext(`${between('const startedReleases = new Map();', 'function progressStrip(')}\nglobalThis.startedReleases = startedReleases;`, context);
   // The real row (buildTorrentRow), read through the old test's selector map.
   const row = () => {

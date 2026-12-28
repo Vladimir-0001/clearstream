@@ -135,7 +135,7 @@ test('L5. a tab left open across an update (the new system.js throws on the old 
   const { b } = await app({ file: 'export default function draw(app) { app.aHelperThisTabLacks(); }\n' });
   try {
     await b.open('#/system');
-    await plainCard(b, /^Couldn’t load SettingsClearstream was updated while this page was open\. Try again reloads it\.Try again$/);
+    await plainCard(b, /^Couldn’t load SettingsStatic was updated while this page was open\. Try again reloads it\.Try again$/);
     assert.equal(await b.evaluate(() => document.querySelector('#system-cards').getAttribute('aria-busy')), 'false');
     assert.deepEqual(await b.errors(), [], 'said on the page, not thrown');
     assert.deepEqual(await b.evaluate(() => window.__warned), ['Clearstream: Settings failed to draw TypeError'], 'the throw, in the console');

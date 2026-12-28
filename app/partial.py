@@ -36,6 +36,7 @@ CHUNK = 256 * 1024
 PIECES_TTL = 1.0  # seconds a piece map is reused
 WAIT_POLL = 0.25  # a reader waiting on a missing piece looks again this often, with a piece map this fresh
 WAIT_SECONDS = 1800.0  # a reader waits this long for a missing piece before giving up
+ENGINE_AWAY_SECONDS = 120.0  # day 47: a playing read waits this long for an engine that stopped answering mid-film
 TOKENS_MAX = 64
 # Get & play reserves READY_BYTES (or the entire shorter file), plus any larger known first segment and the
 # index. The adaptive engine estimate below is for warm-up and diagnostics. See docs/GET-AND-PLAY.md.
@@ -2037,6 +2038,8 @@ class Gate:
             deadline = time.monotonic() + WAIT_SECONDS
             age = PIECES_TTL
             qbit_errors = 0
+            first = position  # a playing read that served bytes waits out an engine restart (see below)
+            away_since = None  # when the engine stopped answering this read (reset by any answer)
             while position < end:
                 if playing:
                     self._refocus(pf, position)
@@ -2050,16 +2053,24 @@ class Gate:
                     try:
                         ready = contiguous(pf, await self.pieces.get(pf.info_hash, pf.piece(0), age), position, end)
                         qbit_errors = 0
+                        away_since = None
                     except QbitTorrentGone:
                         # The holder may have changed during the ask. The old map is already invalid.
                         # Ask through the router again, with the same two retries as other transient misses.
                         qbit_errors += 1
-                        if qbit_errors > 2 or time.monotonic() > deadline:
+                        # Day 47: a qBittorrent that just came back answers 404 until it has loaded its torrents
+                        # again. Mid-film, right after it stopped answering (``away_since``), that is the restart,
+                        # not a removal: it waits within the same ENGINE_AWAY_SECONDS. A 404 from an engine that
+                        # was answering (the torrent removed) still ends the read after two retries.
+                        restarting = (playing and position > first and away_since is not None
+                                      and time.monotonic() - away_since <= ENGINE_AWAY_SECONDS)
+                        if not restarting and (qbit_errors > 2 or time.monotonic() > deadline):
                             log.info("partial-file gate: torrent removed (pieceStates 404)")
                             return
                         self._wait_at(pf, position)
                         age = WAIT_POLL
-                        await asyncio.sleep(WAIT_POLL)
+                        await asyncio.sleep(min(2.0, WAIT_POLL * 2 ** min(qbit_errors - 1, 3)) if restarting
+                                            else WAIT_POLL)
                         continue
                     except QbitError as exc:
                         # Day-21 review (docs/STREAMING.md "Day 21: review fixes"): qBittorrent didn't answer (a host
@@ -2077,10 +2088,30 @@ class Gate:
                             )
                             qbit_errors += 1
                             self._wait_at(pf, position)
-                            if non_retryable or qbit_errors > 2 or time.monotonic() > deadline:
+                            # Day 47 (docs/STREAMING.md "Day 47: engine restart mid-play"): a playing read that has
+                            # already served bytes is mid-film. Closing it ended ffmpeg's input early: it wrote
+                            # ENDLIST, the browser's MediaSource ended and the player froze on a still picture. The
+                            # engine restarting (a release, a crash) is not the film's end: wait for it as for a
+                            # missing piece, for at most ENGINE_AWAY_SECONDS (a release's recreate answers again in
+                            # 3-4 s). Start and probe reads, and refused logins, keep the fast failure. A person who
+                            # closes or seeks away ends the wait at once (``_serve`` cancels this read).
+                            mid_play = (playing and position > first
+                                        and not isinstance(exc, QbitAuthError | QbitReadOnly))
+                            now = time.monotonic()
+                            if away_since is None:
+                                away_since = now
+                            if mid_play and now - away_since > ENGINE_AWAY_SECONDS:
+                                log.warning("partial-file gate: qBittorrent still away mid-play; ending the read",
+                                            extra={"at": position, "waited": round(now - away_since)})
                                 raise
+                            if now > deadline or (not mid_play and (non_retryable or qbit_errors > 2)):
+                                raise
+                            if mid_play and qbit_errors == 3:
+                                log.info("partial-file gate: qBittorrent away mid-play; waiting for it",
+                                         extra={"at": position})
                             age = WAIT_POLL
-                            await asyncio.sleep(WAIT_POLL)
+                            await asyncio.sleep(min(2.0, WAIT_POLL * 2 ** min(qbit_errors - 1, 3)) if mid_play
+                                                else WAIT_POLL)
                             continue
                 if ready <= 0:
                     self._wait_at(pf, position)

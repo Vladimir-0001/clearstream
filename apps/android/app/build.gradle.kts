@@ -66,6 +66,9 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
+            // Bugfinder #154: a debug copy is the lab's (docs/TV-LAB.md), installed beside the family's app on a family
+            // TV. It starts with an empty address, so a stray OK on the first screen can't connect it to production.
+            buildConfigField("String", "TV_SUGGESTION", "\"\"")
         }
     }
     compileOptions {

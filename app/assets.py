@@ -133,10 +133,12 @@ STATIC_NAMES = ["fonts/InterVariable.woff2", "fonts/InterLatin.woff2", "fonts/In
                 # other pages in their own files, served versioned, compressed and stripped like it, not as written;
                 # settings.js imports phone.js (Connect your phone), so that comes before it
                 "grain.png", "base.css", "styles.css", "boot.js", "intro.js", "phone.js",
-                "library-use.js", "caretaker.js", "settings.js", "accounts.js",
+                "library-use.js", "caretaker.js", "wrongtitle.js", "settings.js", "accounts.js",
                 # day 37: app.js imports system.js (Settings' page), which imports connectors.js, and completion.js
                 "connectors.js", "sources.js", "link.js", "firstrun.js", "system.js", "completion.js",
-                "player-stats.js", "episodes.js", "app.js"]
+                "player-stats.js", "episodes.js",
+                # day 47: Downloads' rows (app.js imports it when Downloads opens)
+                "downloads.js", "app.js"]
 
 
 class LookupFiles(StaticFiles):
@@ -198,11 +200,11 @@ class ShellWorker:
 
     PRECACHE = ("base.css", "styles.css", "boot.js", "app.js", "fonts/InterLatin.woff2", "favicon.svg")
 
-    def __init__(self, template: str, shell: Shell, assets: Assets) -> None:
+    def __init__(self, template: str, shell: Shell, assets: Assets, skip: frozenset[str] = frozenset()) -> None:
         # Not the icon, the manifest or the startup images (1.4 MB): iOS reads those when the icon is added, never
         # through the page, so the worker never answers them (day 18: the manifest was listed, against the docs).
-        urls = [assets.url(name) for name in assets.versions
-                if name not in {"apple-touch-icon.png", "manifest.webmanifest"} and not name.startswith("launch/")]
+        skip = {"apple-touch-icon.png", "manifest.webmanifest", *skip}
+        urls = [assets.url(name) for name in assets.versions if name not in skip and not name.startswith("launch/")]
         body = (template.replace('"__BUILD__"', json.dumps(shell.version))
                 .replace("[/*__PRECACHE__*/]", json.dumps(["/", *(assets.url(name) for name in self.PRECACHE)]))
                 .replace("[/*__ASSETS__*/]", json.dumps(urls)))

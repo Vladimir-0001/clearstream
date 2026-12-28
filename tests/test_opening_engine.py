@@ -534,13 +534,27 @@ def test_the_server_refuses_to_start_without_a_token():
         api.UnixServer("/nonexistent/api.sock", FakeEngine(), "")
 
 
-def test_the_production_api_is_a_unix_socket_only_its_group_can_open(tmp_path):
+def test_the_production_api_is_a_unix_socket_only_its_group_can_open():
+    import os
+    import shutil
+    import tempfile
+
+    # A short folder of its own: a socket path holds at most 107 characters, and pytest's tmp_path under xdist
+    # (pytest-NNN/popen-gwN/...) made it 109 on the desktop. Removed again below, that exact folder only.
+    folder = tempfile.mkdtemp(prefix="cs-api-", dir="/tmp")
+    try:
+        _the_unix_socket_only_its_group_can_open(os.path.join(folder, "api.sock"))
+    finally:
+        shutil.rmtree(folder)
+
+
+def _the_unix_socket_only_its_group_can_open(path: str) -> None:
     import os
     import socket
     import stat
 
-    path = str(tmp_path / "api.sock")
-    (tmp_path / "api.sock").write_text("left by the last run")
+    with open(path, "w") as f:
+        f.write("left by the last run")
     server = api.UnixServer(path, FakeEngine(), TOKEN)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:

@@ -129,11 +129,11 @@ class Settings(BaseSettings):
     # Origin when it names the request's Host or one of these (PT-18, day 7 review): a proxy that rewrites Host
     # (cloudflared's httpHostHeader) would otherwise refuse every browser sign-in through it with 403. Only list
     # origins that serve nothing but this app; another port on the same host is another origin. Empty: Host only.
-    # The public door is the Cloudflare tunnel (owner, 2026-11-28 ~06:00 UTC); the tailnet-only route :8451 stays.
-    # The Tailscale Funnel root (https://nas.example.ts.net, :443) is OFF since then: not listed.
+    # The public door is the Cloudflare tunnel (owner, 2026-11-28 ~06:00 UTC). No machine's own address is a default
+    # (server move, 2026-12-25: the old default named the machine production left): production's Compose file lists
+    # its tailnet route itself (CLEARSTREAM_PUBLIC_ORIGINS), like beta, the demo and every sandbox.
     public_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [
         "https://clearstream.example.com",
-        "https://nas.example.ts.net:8451",
     ])
 
     # --- qBittorrent Web API ---
@@ -179,13 +179,28 @@ class Settings(BaseSettings):
     # Day 27 (docs/GET-AND-PLAY.md "Day 27: racing copies from the press"): CLEARSTREAM_RACE=true lets a Get & play
     # race up to 2 more copies from the press (app/race.py). Off by default: off, nothing of the race runs at all.
     race: bool = False
+    # Bugfinder #87 (docs/ANOTHER-COPY.md): a title's page offers another copy of a film already on the server, kept
+    # beside the first (the caretaker leaves both). CLEARSTREAM_ANOTHER_COPY=false hides the offer and the record.
+    another_copy: bool = True
     # The library probe-ahead (app/warmup.py: probes, keyframe indexes, credits). Beta: false, it would read the NAS
     # drive while the family streams, for a copy that is replaced every night.
     warmup_enabled: bool = True
+    # Next-ready (docs/EPISODES.md "The next episode is ready"): an account's Smart Auto-get yes for a show also lets
+    # binge-ahead fetch that show's next episode whole, and binge-ahead starts 3 minutes into the episode being
+    # watched instead of at halfway. false (CLEARSTREAM_NEXT_READY=false): binge-ahead's own yes only, from halfway.
+    next_ready: bool = True
+    # #256 (docs/STREAMING.md "Automatic quality steps"): Auto may step a film down to 1080 or 720 on a line that
+    # can't carry it, and back up when the line is good again. CLEARSTREAM_AUTO_STEPS=false: playback-info says
+    # ``auto_steps: false`` and the player steps exactly as before (Lower only).
+    auto_steps: bool = True
     skip_intro: bool = False  # opt-in cache and read API only (docs/INTRO-MATCH.md)
     # Day 41 (docs/PLAY-NOW.md): found subtitles checked against the episode's speech onsets, wrong ones withheld.
     # Off: day 30's fit only, exactly as before.
     subtitle_onset_fit: bool = True
+    # docs/GET-AND-PLAY.md "Still only in cinemas": a film that opened in cinemas under 120 days ago with no digital
+    # date anywhere has its WEB/BluRay-labelled copies pushed down (never hidden); Get & play asks before taking one.
+    # CLEARSTREAM_CINEMA_ONLY=false: no marks, no words, exactly as before.
+    cinema_only: bool = True
     # With skip_intro on: the slow pass over the library's seasons (docs/INTRO-MATCH.md); false = opened shows only
     skip_intro_library: bool = True
     # Cold search (docs/COLD-SEARCH.md): an episode's name in a caption finds its show. A background index of the
@@ -386,6 +401,9 @@ class Settings(BaseSettings):
         self.local_index_url = ""
         self.public_domain_list = None
         self.qbit_url = "http://demo.invalid:9"  # the demo transport refuses it before any lookup
+        # Its one password is long, random and kept from everybody but the reviewer. A stranger guessing at it must not
+        # lock the reviewer out, so the account as a whole never locks; an address still does, and the door is slower.
+        self.login_failures_per_client, self.login_failures_per_account = 20, 100_000
         for name in ("opensubtitles_api_key", "opensubtitles_password", "tmdb_api_key", "fanarttv_api_key",
                      "mediux_api_key", "host_helper_token"):
             setattr(self, name, None)

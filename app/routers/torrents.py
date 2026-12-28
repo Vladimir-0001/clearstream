@@ -16,7 +16,7 @@ import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 from urllib.parse import unquote, urlsplit
 
@@ -28,7 +28,15 @@ from pydantic import BaseModel, Field, field_validator
 from app import diskguard, family, greedy, legalhold, partial, race, ratings
 from app.attribution import record, record_done, shown_owner
 from app.deps import CsrfDep, SessionDep, StateDep
-from app.display import catalog_names, download_match, download_poster, download_title, library_files
+from app.display import (
+    catalog_names,
+    download_poster,
+    download_title,
+    download_titles,
+    library_files,
+    named_title,
+    titled,
+)
 from app.indexer import set_aside_download
 from app.providers import host_allowed
 from app.providers.base import ProviderError
@@ -48,7 +56,9 @@ from app.watch import (
     FORCED_TAG,
     STAGES,
     _relative,
+    another_copy_on,
     forcing,
+    keep_both_copies,
     library_episodes,
     note_add_steps,
     note_asked_again,
@@ -75,8 +85,25 @@ class EpisodeRetry(BaseModel):
     episode: int
 
 
+# Bugfinder #322: a name that says a season ("S01", "Season 1", "S01-S03") is a pack, never a film, even unmatched.
+SEASON_NAME = re.compile(r"(?i)\bS\d{1,2}(?!\d)|\bseasons?\b")
+
+
+class TitleLink(BaseModel):
+    """Bugfinder #322 (docs/DOWNLOADS.md "Day 51: Play in the row"): the title a row's name opens (``openTitle``)."""
+    kind: str
+    id: str
+    title: str
+    year: str = ""
+    poster: str | None = None  # the row's own poster (``download_poster``): the sheet opens with it, not blank
+
+
 class Torrent(BaseModel):
     retry: EpisodeRetry | None = None
+    page: TitleLink | None = None  # bugfinder #322: a tap on the row's name opens this title's page
+    # Bugfinder #322: still downloading, and its opening is here (``partial.stream_option``'s ``ready``, what the title
+    # sheet's row reads): the library file Play plays now. Never for a pack, a stuck or a failed copy.
+    ready_id: int | None = None
     hash: str
     name: str
     state: str
@@ -141,6 +168,10 @@ class FromResultRequest(BaseModel):
     attest_rights: bool = False
     # Day 27b: Get & play's own add (app.js ``pressPlay``), never a chooser Download: force-started in the add itself
     play: bool = False
+    # Bugfinder #87 (docs/ANOTHER-COPY.md): another copy of this library file's title, kept beside it; its size is
+    # checked against the drive's room before the download starts
+    another_of: int | None = Field(default=None, ge=1, le=2**62)
+    size_bytes: int | None = Field(default=None, ge=0, le=2**50)
 
 
 class Submitted(BaseModel):
@@ -407,6 +438,94 @@ async def active_count(state: Any, username: str) -> int:
     )
 
 
+READY_SECONDS = 12.0  # #1194 r1: a row's answer is reused this long (the page polls every 3 s)
+READY_LOOKS = 6  # new looks one poll starts; the rest start on the next polls
+READY_WAIT = 0.5  # the list waits this long for its looks; a slower one lands on a later poll, never stalls it
+
+
+async def _opening_here(state: Any, raw: dict[str, Any], film: bool) -> int | None:
+    """Bugfinder #322 (docs/DOWNLOADS.md "Day 51: Play in the row"): the library id the title sheet's Play would
+    stream for this download still coming in, when its opening is here, else None. The sheet's own pieces read only
+    (``partial.stream_option``'s file, ``partial.readiness`` with its full-cache rule, and ``watch._film_rate``'s
+    wrong-colour drop), without its writes: no library insert for a file it hasn't seen, no warm-up, no opening
+    history. A ready opening is never ``held`` (that is only said of one still waiting)."""
+    from app import transcode
+
+    digest = str(raw.get("hash", "")).lower()
+    files = sorted(await state.qbit.files(digest), key=lambda f: int(f.get("index", 0)))
+    choice = partial.pick_file(files, film=film)
+    if choice is None or float(choice.get("progress", 0) or 0) >= 1:
+        return None
+    downloads = Path(state.settings.downloads_dir)
+    path = partial._container_path(str(raw.get("save_path") or ""), str(choice.get("name") or ""),
+                                   state.settings.qbit_save_path, downloads)
+    if path is None:
+        return None
+    rel = path.relative_to(downloads).as_posix()
+
+    def lookup() -> Any:
+        with state.db.connect() as conn:
+            return conn.execute("SELECT id FROM media WHERE root_index = 0 AND rel_path = ?", (rel,)).fetchone()
+
+    row = await asyncio.to_thread(lookup)
+    if row is None:  # not in the library yet: the sheet's look adds it; a list's GET writes nothing
+        return None
+    pf = await partial._find(state, path, [raw])
+    if pf is None:
+        return None
+    pieces = await partial.gate_for(state).pieces.get(pf.info_hash, pf.piece(0))
+    found = await asyncio.to_thread(partial.readiness, pf, pieces, full_cache=True)
+    if not found["ready"] or transcode.raw_wrong_colours(transcode.partial_raw(pf.key)):
+        return None  # Day 45: a picture whose colours would look wrong is dead on the sheet: no Play here either
+    return int(row["id"])
+
+
+async def _ready_openings(state: Any, openings: list[tuple[Torrent, dict[str, Any], bool]]) -> None:
+    """``ready_id`` for each row still downloading whose opening is here (``_opening_here``). Each copy's answer is
+    kept READY_SECONDS; at most READY_LOOKS new looks start per poll, and the list waits READY_WAIT for them, so a
+    slow qBittorrent costs a row's Play a poll or two, never the page's answer. One failing copy costs only its own."""
+    if getattr(state, "_row_openings", None) is None:
+        state._row_openings = {}
+        state._row_looks = {}
+    seen: dict[tuple[str, bool], tuple[float, int | None]] = state._row_openings
+    running: dict[tuple[str, bool], asyncio.Task[None]] = state._row_looks
+    loop, now = asyncio.get_running_loop(), time.monotonic()
+    for key in [k for k, (at, _) in seen.items() if now - at > 4 * READY_SECONDS]:
+        del seen[key]
+
+    async def look(key: tuple[str, bool], raw: dict[str, Any]) -> None:
+        try:
+            seen[key] = (time.monotonic(), await _opening_here(state, raw, key[1]))
+        except QbitError:
+            seen[key] = (time.monotonic(), None)  # qBittorrent didn't answer: no Play this time, quietly
+        except Exception:  # noqa: BLE001 - the list answers without this row's Play, never with an error
+            if key not in seen:  # once per copy, not on every poll
+                log.warning("could not tell whether a download's opening is here", exc_info=True)
+            seen[key] = (time.monotonic(), None)
+        finally:
+            running.pop(key, None)
+
+    started = 0
+    waits = []
+    for _, raw, film in openings:
+        key = (str(raw.get("hash", "")).lower(), film)
+        kept = seen.get(key)
+        if kept is not None and now - kept[0] <= READY_SECONDS:
+            continue
+        task = running.get(key)
+        if task is None or task.get_loop() is not loop:
+            if started >= READY_LOOKS:
+                continue
+            started += 1
+            task = running[key] = loop.create_task(look(key, raw))
+        waits.append(task)
+    if waits:
+        await asyncio.wait(waits, timeout=READY_WAIT)
+    for t, raw, film in openings:
+        kept = seen.get((str(raw.get("hash", "")).lower(), film))
+        t.ready_id = kept[1] if kept else None
+
+
 def _within_level(keep: Callable[[str | None], bool], title: Any, own_unnamed: bool) -> bool:
     """Day 36 review M3: may a person with a level see this download's row? Its catalog title within the level; a
     name the catalog can't match is hidden (fail closed), but for the person's own download still coming in (what
@@ -427,6 +546,7 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         state.indexer.scan_soon()
         invalidate_downloads_view()
     save_root = state.settings.qbit_save_path
+    paths = {str(t.get("hash", "")).lower(): str(t.get("content_path") or "") for t in raw}
     finished = {
         str(t.get("hash", "")).lower(): _relative(str(t.get("content_path") or ""), save_root, str(t.get("name", "")))
         for t in raw
@@ -442,6 +562,8 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
     # Day 36 review M3 (docs/PARENTAL.md): a person with a level sees no download whose title is above it, or unknown
     keep = ratings.keeper(state, me) if ratings.restricted(state, me) else None
     torrents = []
+    by_hash = {str(t.get("hash", "")).lower(): t for t in raw}
+    openings: list[tuple[Torrent, dict[str, Any], bool]] = []
     for t in sorted((_to_torrent(t) for t in raw), key=lambda t: t.added_on, reverse=True):
         digest = t.hash.lower()
         owner = (view.adds.get(digest) or {}).get("username")
@@ -449,28 +571,37 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
         done = digest in finished
         if not _shown(view, me, admin, digest, done):
             continue
-        if keep is not None and not _within_level(keep, download_match(t.name, catalog), mine and not done):
+        ids = files.get(finished.get(digest, ""), [])
+        # a corrected file's title, else what the name says
+        titles = download_titles(t.name, ids, catalog, _relative(paths.get(digest, ""), save_root, t.name))
+        if keep is not None and not all(_within_level(keep, title, mine and not done) for title in titles):
             continue
+        match = titles[0] if len(titles) == 1 else None
         t.can_manage = admin or mine
-        t.title = download_title(t.name, catalog)
-        t.poster = download_poster(t.name, catalog)
+        t.title = titled(t.name, match)
+        t.poster = download_poster(t.name, match)
         t.group = t.title.split(" · ")[0]
+        if match and not match.adult:
+            t.page = TitleLink(kind=match.kind, id=match.id, title=match.title, year=match.year, poster=t.poster)
         t.stuck = digest in stuck
         if t.stuck:
             t.label = STUCK_LABEL
-            show = download_match(t.name, catalog)
-            if show and show.kind == "series" and not show.adult:
+            if match and match.kind == "series" and not match.adult:
                 season, episodes = library_episodes(t.name)
                 if season and len(episodes) == 1 and min(episodes) > 0:
-                    t.retry = EpisodeRetry(id=show.id, title=show.title, season=season, episode=min(episodes))
+                    t.retry = EpisodeRetry(id=match.id, title=match.title, season=season, episode=min(episodes))
         # Day 26: ready-ahead paused this opening itself, so "Paused" claimed a press nobody made. A member sees the
         # words only on their own opening (rule 13), the administrator on everyone's, as the title sheet says it.
         if t.paused and ((me, digest) in view.primed or (admin and any(h == digest for _, h in view.primed))):
             t.label = "Opening downloaded" if digest in view.series else READY_LABEL
-        ids = files.get(finished.get(digest, ""), [])
         t.files, t.media_id = len(ids), ids[0] if len(ids) == 1 else None
+        if not done and not t.stuck and t.state not in ERROR_STATES:
+            # Bugfinder #322: one film, or one episode (a pack keeps its "Downloading", as the sheet's chooser does)
+            season, episodes = library_episodes(t.name)
+            film = match.kind == "movie" if match else season is None and not SEASON_NAME.search(t.name)
+            if film or len(episodes) == 1:
+                openings.append((t, by_hash[digest], film))
         if done and t.state not in ERROR_STATES:
-            match = download_match(t.name, catalog)
             series = (digest in view.series or t.files > 1 or library_episodes(t.name)[0] is not None
                       or (match and match.kind == "series"))
             t.label = ("Downloaded" if series else READY_LABEL) if t.files else ADDING_LABEL
@@ -483,10 +614,11 @@ async def list_torrents(state: StateDep, session: SessionDep) -> TorrentList:
             t.num_seeds = t.num_leechs = t.uploaded = t.upspeed = 0
             t.ratio = 0.0
         torrents.append(t)
+    await _ready_openings(state, openings)
     removed = [RemovedDownload(title=download_title(g["name"], catalog) if g["name"] else "A download",
                                removed_at=g["created_at"], message=NEVER_FOUND)
                for g in view.gone if g["username"] == me
-               and (keep is None or _within_level(keep, download_match(g["name"] or "", catalog), False))]
+               and (keep is None or _within_level(keep, named_title(g["name"] or "", catalog), False))]
     # Day 30 (privacy rule 9): the NAS's speeds are everyone's downloads at once, so a member's answer has none. Their
     # page never showed them; the answer still said, to the second, when someone else's download moved.
     return TorrentList(
@@ -515,7 +647,7 @@ def submissions(state: StateDep, session: SessionDep, limit: int = Query(50, ge=
         # Round 3 (docs/PARENTAL.md): a person with a level sees their add history within it; a name the catalog
         # can't match is hidden, failing closed (an add from before the level was set could name anything).
         keep, catalog = ratings.keeper(state, session.username), catalog_names(state, session.username)
-        shown = [r for r in rows if _within_level(keep, download_match(r["name"] or "", catalog), False)]
+        shown = [r for r in rows if _within_level(keep, named_title(r["name"] or "", catalog), False)]
         ratings.counted("submissions", len(rows) - len(shown))
         rows = shown
     return [Submission(**(dict(r) if admin else {**dict(r), "source": None, "info_hash": None})) for r in rows]
@@ -1520,6 +1652,13 @@ async def _add_from_result(body: FromResultRequest, request: Request, state: Any
     # A member's magnet_url is guarded as a pasted one is (day-18 review of PT-60); since day 28 every new add here,
     # the administrator's and a torrent_url's too, is refused over a name already there (``add_result``).
     member = None if is_admin(state, session.username) else session.username
+    another = body.another_of if another_copy_on(state) else None
+    if another is not None:
+        settings = state.settings
+        if not await asyncio.to_thread(has_free_space, settings.downloads_dir,
+                                       settings.min_free_bytes + (body.size_bytes or 0)):
+            raise HTTPException(status.HTTP_507_INSUFFICIENT_STORAGE,
+                                "There isn't room on the server for another copy. Nothing was downloaded.")
     try:
         added = await add_result(state, body.provider, body.torrent_url, body.magnet_url, body.title, top=True,
                                  member=member, forced=body.play)
@@ -1528,6 +1667,11 @@ async def _add_from_result(body: FromResultRequest, request: Request, state: Any
             raise HTTPException(status.HTTP_409_CONFLICT, ADMIN_ON_DISK) from exc  # round 2: their own words
         raise
     steps.digest = added.info_hash.lower()
+    if another is not None:  # before the download finishes: the caretaker leaves both copies (survives a restart)
+        try:  # the download runs whatever happens here: a busy database never turns the add into an error
+            await asyncio.to_thread(keep_both_copies, state.db, another)
+        except Exception as exc:  # noqa: BLE001 - logged; the caretaker's own partway rule still holds
+            log.warning("another copy: keep-both not recorded", extra={"media_id": another, "error": repr(exc)[:200]})
     if race.enabled(state):  # day 27, CLEARSTREAM_RACE (app/race.py; docs/GET-AND-PLAY.md)
         if added.joined and await race.hand_over(state, session.username, added.info_hash.lower()):
             added.joined = False  # a copy this account's race added for this press: the page's own add now
@@ -2135,8 +2279,9 @@ async def pause(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Respo
         raw = await _find(state, info_hash)
         if await _held_for_others(state, session.username, info_hash, raw):
             return await _hide(state, session.username, info_hash, raw)
-    await state.qbit.pause([info_hash])
-    diskguard.service(state).released(info_hash)  # #399 S1: the person's pause wins over the disk guard's resume
+    # #399 S1: the person's pause wins over the disk guard's resume; #1064 r1: sent in turn with it (``pausing``)
+    async with diskguard.service(state).pausing(info_hash):
+        await state.qbit.pause([info_hash])
     await asyncio.to_thread(note_paused, state, [info_hash], True)  # day 38: never the resting sweep's to start
     await asyncio.to_thread(_audit_others, state, session.username, "paused-download", info_hash)
     return Response(status_code=204)

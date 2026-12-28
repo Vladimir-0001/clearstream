@@ -209,7 +209,10 @@ test('N8. set-up shows the name to sign in with, and asks for the token by its f
     await b.open('#/');
     await b.waitFor(() => document.querySelector('#setup-user')?.offsetParent, { what: 'the set-up form' });
     assert.deepEqual(await b.evaluate(() => { const u = document.querySelector('#setup-user'); return [u.value, u.readOnly, u.autocomplete, u.labels[0].textContent.trim()]; }),
-      ['boss', true, 'username', 'User name you sign in with this']);
+      ['boss', true, 'username', 'Your user name']);
+    // A stranger typed their own name into it, and it landed in the password box: it must not look like a box.
+    assert.deepEqual(await b.evaluate(() => { const c = getComputedStyle(document.querySelector('#setup-user')); return [c.borderTopWidth, c.backgroundColor, c.backgroundImage]; }),
+      ['0px', 'rgba(0, 0, 0, 0)', 'none']);
     const submit = () => document.querySelector('#setup-user').form.requestSubmit();
     await b.evaluate(submit);
     await b.waitFor(() => /set-up token from the file bootstrap-token/.test(document.querySelector('#setup-error').textContent), { what: 'the missing token' });

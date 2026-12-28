@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app import gpu, jobs
+from app import channels, gpu, health, jobs
 from app.formats import MPEG_TS_SUFFIXES
 
 log = logging.getLogger(__name__)
@@ -77,6 +77,21 @@ HLS_IDLE_SECONDS = 75.0
 # it is visible again does (POST .../back, ``unpark_hls``), and a page that never returns keeps it the whole time. The
 # session ends at the later of that and 75 s after its last request. Native VOD has its own parking (vod.park).
 HLS_PARKED_SECONDS = 600.0
+# 12-28 (docs/STREAMING.md "12-28: a frozen page's player lets go"): a playlist read alone is no sign that anyone
+# watches. iOS froze a Home Screen app's page with its film playing, and Apple's own player went on reading the event
+# playlist every 31 s for 14 minutes (all night, unasked), a still image, no fragment, no /stats: the session stayed
+# "in use" for every rule that asks (``last_access``: the hand-over to qBittorrent, the warm-ups' yield, the slots).
+# Now a playlist read keeps a session only this long after its last sign of life (``heard_at``): a fragment or the
+# init section, a /stats ask, the page's park or back, a start or reuse, or a read its page marks as its own
+# (``X-Clearstream-Keep: 1``: the web page's paused 30 s probe; Apple's player can't send it). After that the session
+# is idle for every 60 s rule and the reaper ends it 75 s later (or when a park's hold ends, if later).
+HLS_PLAYLIST_ONLY_SECONDS = 240.0
+# 12-28 (the lead's review of #1171): those 4 minutes only for a client that says, when it starts the session, that it
+# keeps a real pause alive itself (``keep=1``: the web page's paused 30 s probe, the TV web app's paused /stats beat).
+# The Android TV and Roku apps beat /stats only while playing, and their paused player only reloads a growing
+# playlist; nor can an installed older version of any app say ``keep``. Their bare playlist reads keep a session this
+# long instead: a 30-minute pause stays as before, and an all-night ghost still ends.
+HLS_PLAYLIST_ONLY_OTHER_SECONDS = 1800.0
 # Day 37 audit: the hold above is the session's life, not its treatment. A parked session is paused (SIGSTOP), first in
 # line for reclaim and left out of health.busy() only while its player is not fetching fragments: one asked for after
 # the park (its POST .../back was lost, a phone waking before its Wi-Fi; or a page playing out of sight) makes it a
@@ -151,7 +166,7 @@ NVENC_QUALITY = 25
 # Day 8 (U6-5, docs/STREAMING.md "Day 8: server"): the ``low`` rendition for a slow link, asked with ``quality=low``
 # on /hls. Always a re-encode: H.264 inside 854x480 (never scaled up) capped at 1 Mbit/s, AAC stereo at 128 kbit/s,
 # keyframes where ``auto`` puts them. ``info | LOW`` marks a plan for it; ``_video_args``/``_conversion_args`` read it.
-QUALITIES = ("auto", "low")
+QUALITIES = ("auto", "low", "720", "1080")
 LOW = {"copy_video": False, "copy_audio": False, "quality": "low"}
 LOW_WIDTH, LOW_HEIGHT = 854, 480
 LOW_VIDEO_CAP = ("-maxrate", "1M", "-bufsize", "2M")
@@ -195,6 +210,46 @@ LOW_VIDEO_BPS, MOBILE_VIDEO_BPS = 1_000_000, 8_000_000  # LOW_VIDEO_CAP's and th
 # What a quality carries on the wire past its picture's cap (``rates``): its sound and the fMP4 boxes (LOW_MOST_BPS:
 # 1 Mbit/s and 128 kbit/s measured at 1.13-1.17 Mbit/s, so 4 %).
 LOW_AUDIO_BPS, AUTO_AUDIO_BPS, BOX_SHARE = 128_000, 192_000, 1.04
+
+
+# #256 (docs/GPU-ENCODING.md "Quality steps for away from home"): ``quality=720`` and ``quality=1080`` on /hls, two
+# more re-encoded steps beside day 8's ``low``, for a screen away from home. The house's upload is about 41-46 Mbit/s
+# and the family shares it, so each step has a ceiling well under it: 1080p at most 6 Mbit/s of picture (about
+# 6.4 Mbit/s on the wire with its sound and boxes), 720p at most 3 Mbit/s. Each step is ``low``'s machinery with its own
+# box, ceiling, VBV and sound (``step``); ``low`` keeps its own numbers exactly. Without the parameter nothing changes.
+@dataclass(frozen=True)
+class Step:
+    width: int
+    height: int
+    ceiling: int  # the picture's -maxrate ceiling, bit/s (``video_cap``)
+    vbv: int  # seconds of the cap in -bufsize
+    audio: int  # AAC stereo, bit/s
+
+
+STEPS = {"low": Step(LOW_WIDTH, LOW_HEIGHT, LOW_VIDEO_BPS, 2, LOW_AUDIO_BPS),
+         "720": Step(1280, 720, 3_000_000, VBV_SECONDS, LOW_AUDIO_BPS),
+         "1080": Step(1920, 1080, 6_000_000, VBV_SECONDS, AUTO_AUDIO_BPS)}
+AWAY_STEPS = ("720", "1080")
+# What the house's upload may carry of these steps at once (``uplink_busy``): about 60 % of 41 Mbit/s, the rest for
+# the family's other uses and the films the server copies to screens away from home. Three 1080p and one 720p fit.
+STEP_UPLINK_BPS = 24_000_000
+
+
+def step_plan(name: str) -> dict[str, Any]:
+    """The plan marks of the step ``name`` (``LOW`` for "low"): always a re-encode of picture and sound."""
+    return {"copy_video": False, "copy_audio": False, "quality": name}
+
+
+def step_most(name: str) -> int:
+    """The most the step ``name`` carries on the wire at its ceiling, bit/s: picture, sound and boxes (BOX_SHARE)."""
+    step = STEPS[name]
+    return int((step.ceiling + step.audio) * BOX_SHARE)
+
+
+def step_audio(info: dict[str, Any]) -> tuple[str, ...]:
+    """The AAC output of this plan's step (``low``: LOW_AAC_OUTPUT; ``1080``: 192 kbit/s as ``auto``)."""
+    rate = STEPS[quality(info)].audio
+    return ("-c:a", "aac", "-profile:a", "aac_low", "-b:a", f"{rate // 1000}k", "-ac", "2", "-ar", "48000")
 # Day 12 follow-up (U12-3, docs/STREAMING.md "Day 12 follow-up: server"): the words said "wouldn't load any faster",
 # untrue on a link that carries 270 kbit/s of a 1.1 Mbit/s film. What is true: ``low`` wouldn't be much smaller.
 LOW_NOT_LOWER = ("This film is already small: the lower quality your library makes wouldn't be much smaller. This one "
@@ -218,10 +273,19 @@ LOW_NO_GPU = ("A lower quality of this film needs a graphics card, and your libr
 # image (libx264, ``_video_args``' ``low``; i7-9700K): with one core it ran 576p at 4.7x real time, 720p 3.3x, 1080p
 # (8.8 and 24.5 Mbit/s) 2.2x and 1.8x, 2160p 1.3x; with half a core 1080p at 1.2x. Bigger or faster pictures keep
 # LOW_NO_GPU (true: a graphics card is what they need); a busy processor says LOW_CPU_BUSY ("cpu_busy", which may
-# change any moment, unlike "no_gpu" that players hold for the viewing). Native VOD keeps LOW_NO_GPU: its runs restart
-# on every seek, outside the encode slots ``low_refused`` counts.
+# change any moment, unlike "no_gpu" that players hold for the viewing). Day 19: native VOD gets it too (a ``CpuHold``
+# for the session's runs, which restart on every seek).
 CPU_LOW = "cpu_low"
-CPU_LOW_PIXEL_RATE = 1920 * 1080 * 30
+# Bugfinder #229 (docs/STREAMING.md "Day 47: a 4K film's lower quality on the processor"): since the move to a server
+# without an NVIDIA card, a 4K film had no lower quality at all (no_gpu), so a phone over the internet got the whole
+# original or nothing. Measured there (i7-8700, 6 cores / 12 threads; the production image's ffmpeg, nice 19): a 4K
+# HDR10 HEVC film at 23.976 frames/s, tone mapped and fitted, ran at 2.28x real time (worst 3 s 2.03x), the box at most
+# 65% busy. So pictures up to 4K at 30 frames/s (CPU_LOW_PIXEL_RATE) get the CPU ``low`` too. Those above day 18's
+# 1080p at 30 (CPU_LOW_SMALL_PIXEL_RATE, ``cpu_low_big``) run one at a time (``big_cpu_low_running``: two at once
+# would run near real time) and cost at least CPU_LOW_BIG_COST (that run's measure: the day-18 model said 1.8).
+CPU_LOW_PIXEL_RATE = 3840 * 2160 * 30
+CPU_LOW_SMALL_PIXEL_RATE = 1920 * 1080 * 30
+CPU_LOW_BIG_COST = 3.2  # core-seconds per film second of a 4K HDR10 HEVC film's CPU ``low`` (#229's run)
 CPU_LOW_FREE_CORES = 1.0
 CPU_MAX_FILE = Path("/sys/fs/cgroup/cpu.max")  # cgroup v2's CPU quota ("max 100000": none), ``cpu_cores``
 LOW_CPU_BUSY = ("A lower quality of this film needs your library's processor, and it's too busy right now. This one "
@@ -236,6 +300,9 @@ LOW_CPU_BUSY = ("A lower quality of this film needs your library's processor, an
 # X-Clearstream-Quality: auto) and a picture that size or bigger hears LOW_CPU_BUSY for CPU_SLOW_SECONDS. Native VOD
 # gets the CPU ``low`` too (a ``CpuHold`` for its life, as the GPU's ``hold_encode``).
 CPU_LOW_COST = (0.12, 0.0085)  # core-seconds per film second: a + b x megapixels per second (day 18's runs, worst)
+# #256: libx264 veryfast CRF 23, core-seconds per output megapixel a second past 480p's (2026-12-27, i7-9700K, a
+# noisy 1080p30 source, encode only: 480p 0.37, 720p 1.04, 1080p 2.82 core-s per film second; worst of 0.044/0.049)
+STEP_ENCODE_COST = 0.049
 CPU_LOW_HEADROOM = 1.5  # it needs the cores to run this much faster than real time (a start's buffer, sharing)
 CPU_LOW_MIN_SPEED = 1.0
 CPU_LOW_JUDGE_SECONDS = 30.0
@@ -254,6 +321,7 @@ _cpu_scale = 1.0  # learned from the runs (``cpu_learned``): their real cost ove
 _cpu_slow: tuple[float, float] | None = None  # (megapixels per second, when) of the last CPU low that fell behind
 _cpu_usage: deque[tuple[float, int]] = deque(maxlen=64)  # (monotonic, usage_usec) samples of CPU_STAT_FILE
 _cpu_runs: dict[str, tuple[float, float]] = {}  # running CPU lows: key -> (when it began, core-seconds a film second)
+_cpu_big: set[str] = set()  # #229: the keys of ``_cpu_runs`` whose picture is ``cpu_low_big`` (one at a time)
 # Day 12 follow-up: a GPU-only ``low`` (a film ``auto`` copies) of a picture NVENC can't take once fitted into
 # 854x480 (``gpu_sizes``: under 145x49) has no encoder at all. It heard LOW_BUSY ("every one is in use"), which was not
 # the reason; this never changes for the film ("gpu_size", like "not_lower").
@@ -273,6 +341,13 @@ LOW_FAILED_SECONDS = 600.0  # how long such a film keeps the copy when ``low`` i
 # it can't play, a damaged stretch) would then answer 503 for it.
 LOW_KEPT = ("A lower quality needs a converter, and the last one free is kept for a screen that can't play its film "
             "without one. This one keeps the original quality.")
+# #256: a 1080 step that would take the house's upload past STEP_UPLINK_BPS with the steps already playing
+# (``uplink_left``) plays at 720 (``step_refused``): the original, which ``auto`` sends, is often bigger than either.
+LOW_UPLINK = ("The house's internet upload is full with the films other screens are watching away from home. This one "
+              "plays at 720p.")
+# #256 r1: 1080 refused for another reason (converter, processor or graphics busy; or not clearly smaller than the
+# original) and 720 given instead (``step_refused``).
+LOW_STEP_DOWN = "1080p of this film can't be made right now. This one plays at 720p."
 # Day 11 (docs/STREAMING.md "Day 11: server"): a phone whose paused native-VOD ``low`` was parked to give its encode
 # slot to another screen's re-encode (``_make_room``) heard only LOW_BUSY or LOW_KEPT on its next ``low``. It now
 # hears this, while the screen that took the slot still converts (``screen_reason``). Day 11 (share team, PT-37): a
@@ -380,6 +455,46 @@ def skips_cuda(path: Path | str | None) -> bool:
     return at is not None and time.monotonic() - at < CUDA_LOST_SECONDS
 
 
+# A film whose GPU run died mid-film (``gpu.Encoder.gpu_lost``, docs/GPU-ENCODING.md "Mid-film fallback"): its
+# session ended there (X-Clearstream-Ended: encoder) and the player starts again where it stopped; that start and the
+# film's next ones for GPU_LOST_SECONDS convert on the CPU (``encoders``). Memory only: a restart is a fresh try.
+# A death whose output doesn't name the GPU (a driver crash, a signal, a damaged film) restarts on the GPU once; a
+# second within GPU_RETRY_SECONDS sends the film to the CPU for GPU_RETRY_CPU_SECONDS only, so it can't die at the
+# same place forever (lead, 2026-12-27).
+GPU_LOST_SECONDS = 6 * 3600.0
+GPU_RETRY_SECONDS = 15 * 60.0
+GPU_RETRY_CPU_SECONDS = 3600.0
+_gpu_lost: OrderedDict[str, float] = OrderedDict()  # str(path) -> until when (monotonic) it converts on the CPU
+_gpu_died: OrderedDict[str, float] = OrderedDict()  # str(path) -> when (monotonic) a GPU run died unnamed mid-film
+
+
+def mark_gpu_lost(path: Path | str, named: bool = True) -> None:
+    """This film's GPU run died after its first output. ``named`` (the output named the GPU, ``gpu.lost``): its next
+    starts convert on the CPU for GPU_LOST_SECONDS. Otherwise only a second such death within GPU_RETRY_SECONDS
+    does, for GPU_RETRY_CPU_SECONDS."""
+    key, now = str(path), time.monotonic()
+    if not named:
+        before = _gpu_died.get(key)
+        _gpu_died[key] = now
+        _gpu_died.move_to_end(key)
+        while len(_gpu_died) > 1024:
+            _gpu_died.popitem(last=False)
+        if before is None or now - before >= GPU_RETRY_SECONDS:
+            return
+        _gpu_died.pop(key, None)
+    until = now + (GPU_LOST_SECONDS if named else GPU_RETRY_CPU_SECONDS)
+    _gpu_lost[key] = max(_gpu_lost.get(key, 0.0), until)
+    _gpu_lost.move_to_end(key)
+    while len(_gpu_lost) > 1024:
+        _gpu_lost.popitem(last=False)
+
+
+def skips_gpu(path: Path | str | None) -> bool:
+    """Does this film start on the CPU (``mark_gpu_lost``, until its mark ends)?"""
+    until = _gpu_lost.get(str(path)) if path is not None else None
+    return until is not None and time.monotonic() < until
+
+
 def encodes_in_use(gone: Collection[str] = ()) -> int:
     """Re-encodes counted against ``max_hls_encodes``: event sessions running and starting, and native VOD sessions
     holding a GPU session (day 9). ``gone``: sessions excluded as already superseded or reclaimable."""
@@ -482,7 +597,9 @@ LOW_CODES = {LOW_BUSY: "busy", LOW_KEPT: "kept", LOW_PARKED: "parked", LOW_NO_GP
              LOW_NOT_LOWER: "not_lower",  # day 11 follow-up (U11-3): for this film, never (``low_not_lower``)
              LOW_GPU_BUSY: "gpu_busy", LOW_GPU_OFF: "gpu_off",  # day 12: "no_gpu" is now for this server's life
              LOW_GPU_SIZE: "gpu_size",  # day 12 follow-up: for this film, never (its picture's size)
-             LOW_CPU_BUSY: "cpu_busy"}  # day 18: a NAS without a GPU, its processor busy (may change any moment)
+             LOW_CPU_BUSY: "cpu_busy",  # day 18: a NAS without a GPU, its processor busy (may change any moment)
+             LOW_UPLINK: "uplink_busy",  # #256: the steps playing fill the upload: 1080 plays at 720 (may change)
+             LOW_STEP_DOWN: "step_down"}  # #256 r1: 1080 refused otherwise, 720 plays (its log says why)
 
 
 def gpu_absent() -> bool:
@@ -576,20 +693,22 @@ def low_ended(session_id: str) -> bool:
 
 
 def quality(info: dict[str, Any]) -> str:
-    """"low" for a plan marked ``LOW``, else "auto"."""
-    return "low" if info.get("quality") == "low" else "auto"
+    """The step of a plan marked with one (``LOW``, ``step_plan``: "low", "720", "1080"), else "auto"."""
+    name = info.get("quality")
+    return name if isinstance(name, str) and name in STEPS else "auto"
 
 
-def low_plan(info: dict[str, Any]) -> dict[str, Any]:
+def low_plan(info: dict[str, Any], step: str = "low") -> dict[str, Any]:
     """The ``low`` plan for ``info`` (``LOW``). For a film ``auto`` copies it is also marked GPU_ONLY: the CPU is left
     out of its encoder chain (``encoders``), since libx264 ran even ``low`` slower than real time where the copy plays.
     Without a GPU session at its start it raises ``NoFreeGpu`` (a TranscodeBusy), which the route answers with the
     copy (review, day 8: the free session ``low_refused`` saw could be taken before the encoder's claim). Day 18: on a
     NAS without a GPU, a copy whose picture the CPU can take (``cpu_low_fits``) is marked CPU_LOW instead: its chain is
     the CPU (``gpu.chain`` has nothing else there), and it is still an optional re-encode (``optional_low``)."""
+    plan = step_plan(step)  # #256: "720" and "1080" the same way as ``low``
     if not info.get("copy_video"):
-        return info | LOW
-    return info | LOW | ({CPU_LOW: True} if gpu_absent() and cpu_low_fits(info) else {GPU_ONLY: True})
+        return info | plan
+    return info | plan | ({CPU_LOW: True} if gpu_absent() and cpu_low_fits(info | plan) else {GPU_ONLY: True})
 
 
 def optional_low(info: dict[str, Any]) -> bool:
@@ -600,13 +719,42 @@ def optional_low(info: dict[str, Any]) -> bool:
 
 def cpu_low_fits(info: dict[str, Any]) -> bool:
     """Day 18: is this film's picture small enough for ``low`` on the CPU (width x height x frame rate at most
-    CPU_LOW_PIXEL_RATE: 1080p at 30 frames/s)? An unknown size is not (it may be 4K); an unknown rate counts as 30."""
+    CPU_LOW_PIXEL_RATE: 1080p at 30 frames/s, and since #229 4K at 30)? An unknown size is not (it may be 8K); an
+    unknown rate counts as 30."""
     video = info.get("video") or {}
     width, height = _float(video.get("width")), _float(video.get("height"))
     if not width or not height:
         return False
     fps = _float(video.get("fps")) or 30.0
-    return width * height * fps <= CPU_LOW_PIXEL_RATE
+    # #256: a 720/1080 step re-encodes a big picture on the CPU; it fits up to 1080p at 30 only (4K's decode and tone
+    # map already cost 3.2 cores at 480p).
+    most = CPU_LOW_SMALL_PIXEL_RATE if quality(info) in AWAY_STEPS else CPU_LOW_PIXEL_RATE
+    return width * height * fps <= most
+
+
+def cpu_low_big(info: dict[str, Any] | None) -> bool:
+    """#229: is this picture bigger than day 18's CPU ``low`` (above CPU_LOW_SMALL_PIXEL_RATE: 4K, 1080p at 60)? Such
+    lows run one at a time (``big_cpu_low_running``)."""
+    return _megapixels(info) * 1e6 > CPU_LOW_SMALL_PIXEL_RATE
+
+
+def big_cpu_low_running(gone: Collection[str] = ()) -> bool:
+    """#229: is a ``cpu_low_big`` CPU ``low`` running or held now, other than this screen's own (``gone``: its event
+    sessions and native VOD sessions, which its new start replaces)? A run (``_cpu_big``, event or native VOD), or a
+    native VOD session's ``CpuHold`` of a big picture between its runs (its next seek starts one with no check of its
+    own). A hold whose session is still being made (not in ``vod._sessions`` yet) counts: its picture isn't known."""
+    from app import vod  # vod imports this module
+
+    for key in list(_cpu_big):
+        sid = key.split(":")[1] if key.startswith("vod:") else key
+        if sid not in gone:
+            return True
+    for sid, held in list(_gpu_holds.items()):
+        if isinstance(held, CpuHold) and held.live and sid not in gone:
+            movie = vod._sessions.get(sid)
+            if movie is None or cpu_low_big(movie.info):
+                return True
+    return False
 
 
 def cpu_cores() -> float:
@@ -649,8 +797,30 @@ def cpu_low_cost(info: dict[str, Any] | None) -> float:
     """Day 19: core-seconds a film second of this film's CPU ``low`` costs here: decoding the source (ffmpeg's decode
     threads, the larger part: day 18 measured 1.55-3.36 cores at full speed) and libx264 into 854x480. CPU_LOW_COST
     from day 18's runs (i7-9700K: 576p 0.21, 1080p 0.34-0.54), times what this server's own runs measured."""
+    return _cpu_model(info) * _cpu_scale
+
+
+def _cpu_model(info: dict[str, Any] | None) -> float:
+    """CPU_LOW_COST's core-seconds a film second for this picture, at least CPU_LOW_BIG_COST for a big one (#229)."""
     base, per = CPU_LOW_COST
-    return (base + per * _megapixels(info)) * _cpu_scale
+    model = base + per * _megapixels(info) + _step_encode_cost(info)
+    return max(model, CPU_LOW_BIG_COST) if cpu_low_big(info) else model
+
+
+def _step_encode_cost(info: dict[str, Any] | None) -> float:
+    """#256: what libx264 veryfast costs past ``low``'s 854x480 encode for a 720/1080 step, core-seconds a film
+    second: STEP_ENCODE_COST per output megapixel a second above 480p's (the picture as sent: fitted, never
+    enlarged)."""
+    if quality(info or {}) not in AWAY_STEPS:
+        return 0.0
+    step = STEPS[quality(info or {})]
+    video = (info or {}).get("video") or {}
+    width, height = _float(video.get("width")) or step.width, _float(video.get("height")) or step.height
+    fit = min(1.0, step.width / width, step.height / height)
+    low_fit = min(1.0, LOW_WIDTH / width, LOW_HEIGHT / height)
+    fps = _float(video.get("fps")) or 30.0
+    extra = (width * height * (fit * fit - low_fit * low_fit)) * fps / 1e6
+    return STEP_ENCODE_COST * max(0.0, extra)
 
 
 def cpu_low_need(info: dict[str, Any] | None = None) -> float:
@@ -726,8 +896,7 @@ def cpu_learned(info: dict[str, Any], cost: float) -> None:
     """Day 19: a CPU ``low`` here cost ``cost`` core-seconds a film second (its process's CPU time, ``CpuPace``):
     ``cpu_low_cost`` follows it (half the way each time; between half and eight times day 18's numbers)."""
     global _cpu_scale
-    base, per = CPU_LOW_COST
-    expected = base + per * _megapixels(info)
+    expected = _cpu_model(info)
     if cost > 0 and expected > 0:
         _cpu_scale = min(8.0, max(0.5, (_cpu_scale + cost / expected) / 2))
 
@@ -799,6 +968,8 @@ class CpuPace:
         # (when, film seconds, CPU seconds, ``_free_mark``)
         self._since: tuple[float, float, float | None, tuple[float | None, float | None]] | None = None
         _cpu_runs[key] = (time.monotonic(), cpu_low_cost(info))
+        if cpu_low_big(info):
+            _cpu_big.add(key)
 
     def _cpu(self) -> float | None:
         inner = getattr(self.proc, "_proc", None) or self.proc  # gpu.Encoder wraps the asyncio process
@@ -842,6 +1013,7 @@ class CpuPace:
 
     def close(self) -> None:
         _cpu_runs.pop(self.key, None)
+        _cpu_big.discard(self.key)
 
 
 class CpuHold(gpu.Hold):
@@ -1063,7 +1235,8 @@ def video_cap(info: dict[str, Any], mobile: bool = False) -> int | None:
     MOBILE_VIDEO_BPS). None when neither is known (event /hls ``auto`` of a film whose rate isn't known: no cap).
     Day-16 review: never under the floor for the picture's size (``cap_floor``), the ceiling still over both."""
     video = info.get("video") or {}
-    ceiling = LOW_VIDEO_BPS if quality(info) == "low" else MOBILE_VIDEO_BPS if mobile else None
+    step = STEPS.get(quality(info))
+    ceiling = step.ceiling if step else MOBILE_VIDEO_BPS if mobile else None
     source = _float(video.get("bit_rate"))
     if source is None or source < LOW_RATE_FLOOR_BPS:
         return ceiling
@@ -1076,10 +1249,16 @@ def cap_floor(info: dict[str, Any]) -> int:
     (``_video_args``' box, never scaled up; an unknown size counts as the box's): CAP_FLOOR_BPS at 1920x1080, times
     the picture's share of that to the CAP_FLOOR_POWER."""
     video = info.get("video") or {}
-    box_w, box_h = (LOW_WIDTH, LOW_HEIGHT) if quality(info) == "low" else (MAX_WIDTH, MAX_HEIGHT)
+    box_w, box_h = step_box(info)
     width, height = _float(video.get("width")) or box_w, _float(video.get("height")) or box_h
     fit = min(1.0, box_w / width, box_h / height)
     return int(CAP_FLOOR_BPS * ((width * fit) * (height * fit) / (MAX_WIDTH * MAX_HEIGHT)) ** CAP_FLOOR_POWER)
+
+
+def step_box(info: dict[str, Any]) -> tuple[int, int]:
+    """The box this plan's converted picture is fitted into: its step's, else MAX_WIDTH x MAX_HEIGHT."""
+    step = STEPS.get(quality(info))
+    return (step.width, step.height) if step else (MAX_WIDTH, MAX_HEIGHT)
 
 
 def _bps_arg(bps: int) -> str:
@@ -1096,6 +1275,16 @@ def rates(info: dict[str, Any], mobile: bool = False) -> dict[str, int | None]:
         return None if cap is None else int((cap + audio) * BOX_SHARE)
     return {"auto": None if info.get("copy_video") else most(info, AUTO_AUDIO_BPS),
             "low": most(info | LOW, LOW_AUDIO_BPS)}
+
+
+def step_rates(info: dict[str, Any]) -> dict[str, int | None]:
+    """#256: ``rates`` for the away-from-home steps (playback-info's ``step_rates``): the most each carries on the
+    wire for this film, bit/s (its cap from the source's rate, never above the step's ceiling). None: no picture."""
+    def most(name: str) -> int | None:
+        plan = info | step_plan(name)
+        cap = video_cap(plan) if plan.get("video") else None
+        return None if cap is None else int((cap + STEPS[name].audio) * BOX_SHARE)
+    return {name: most(name) for name in AWAY_STEPS}
 
 
 def _deep(pix_fmt: Any) -> bool:
@@ -2010,10 +2199,12 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
                 init_seconds: int | None = None) -> list[str]:
     """Codec options for re-encoded video. ``keyframes``: forced keyframe interval in seconds (segment cuts);
     ``mobile``: the full-timeline VOD profile (faster encode, 8 Mbit/s ceiling). A ``LOW`` plan (day 8) fits 854x480
-    at 1 Mbit/s on every encoder, with these same keyframes."""
+    at 1 Mbit/s on every encoder, with these same keyframes; #256's ``720`` and ``1080`` steps their own box and
+    ceiling (``STEPS``), and on an Intel GPU ``h264_vaapi`` (``vaapi_decodes``)."""
     video = info.get("video") or {}
+    step = STEPS.get(quality(info))
     low = quality(info) == "low"
-    width, height = (LOW_WIDTH, LOW_HEIGHT) if low else (MAX_WIDTH, MAX_HEIGHT)
+    width, height = step_box(info)
     fit = (video.get("width") or 0) > width or (video.get("height") or 1080) > height
     box = f"w={width}:h={height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
     # Keyframes every few seconds keep fragments small so playback starts quickly, at the same times
@@ -2022,15 +2213,16 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
     # Day 16 (U16-2): the rung's ceiling, or less when the source needs less (``video_cap``). Day-16 review: a VBV of
     # VBV_SECONDS, so a busy scene may spend what the calm ones saved; ``low`` keeps its two seconds.
     rate = video_cap(info, mobile)
-    vbv = 2 if low else VBV_SECONDS
+    vbv = step.vbv if step else VBV_SECONDS
     cap = [] if rate is None else ["-maxrate", _bps_arg(rate), "-bufsize", _bps_arg(vbv * rate)]
     # Day 39 (docs/PICTURE.md): an HDR source is tone mapped to SDR BT.709 on the CPU, and tagged so.
     tone, scale = hdr(info) is not None, f"scale={box}," if fit else ""
     if encoder == gpu.CPU:
-        # ``low``: veryfast at 480p costs less than the 1080p profiles, and ultrafast's blocks show at 1 Mbit/s.
+        # ``low``: veryfast at 480p costs less than the 1080p profiles, and ultrafast's blocks show at 1 Mbit/s. #256's
+        # steps the same (veryfast, CRF 23 under their ceiling), with every core: their cost is ``cpu_low_need``'s.
         args = [
-            "-c:v", "libx264", "-preset", "ultrafast" if mobile and not low else "veryfast", "-tune", "zerolatency",
-            "-crf", "23" if mobile or low else "21", "-profile:v", "high", "-level:v", "4.1", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast" if mobile and not step else "veryfast", "-tune", "zerolatency",
+            "-crf", "23" if mobile or step else "21", "-profile:v", "high", "-level:v", "4.1", "-pix_fmt", "yuv420p",
             *keys,
         ]
         if tone:
@@ -2038,6 +2230,8 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
         if fit:
             args += ["-vf", f"scale={box}"]
         return [*args, *(["-threads", "2"] if mobile or low else []), *cap]
+    if encoder == gpu.VAAPI:
+        return _vaapi_video_args(info, rate, keys, box if fit else "", tone)
     # NVENC marks only IDR frames as keyframes, so forced keyframes must be IDR for the muxers to cut there.
     args = [*gpu.nvenc_options(NVENC_QUALITY), *cap, *keys, "-forced-idr", "1"]
     if encoder == gpu.CUDA:  # frames stay on the GPU: resize and 10-to-8-bit conversion in scale_cuda
@@ -2053,10 +2247,34 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
     return [*args, "-pix_fmt", "yuv420p", *(["-vf", f"scale={box}"] if fit else [])]
 
 
-def _tone_map(before: str) -> list[str]:
+def vaapi_decodes(info: dict[str, Any]) -> bool:
+    """#256: does the Intel GPU decode this picture too (``gpu.can_decode``: its codec and pixel format), or does the
+    CPU decode it and upload the frames? One answer for the input (``_conversion_args``) and the filters."""
+    return gpu.can_decode(gpu.current(), info.get("video"))
+
+
+def _vaapi_video_args(info: dict[str, Any], rate: int | None, keys: list[str], box: str, tone: bool) -> list[str]:
+    """#256: ``h264_vaapi`` on the Intel GPU (docs/GPU-ENCODING.md "Quality steps for away from home"): the cap as
+    QVBR/VBR (``gpu.vaapi_options``), the keyframes forced as IDR with no others (``-g 9999``). Decoded on the GPU the
+    frames are resized there (``scale_vaapi``); an HDR picture is downloaded in 10 bits for the CPU's tone map and
+    uploaded again. Decoded on the CPU they are resized, tone mapped and uploaded (``hwupload``)."""
+    args = [*gpu.vaapi_options(NVENC_QUALITY, rate), *keys, "-g", "9999", "-sc_threshold", "0"]
+    if vaapi_decodes(info):
+        size = f"{box}:" if box else ""
+        if tone:
+            down = f"scale_vaapi={size}format=p010,hwdownload,format=p010le,"
+            return [*args, *_tone_map(down, ",format=nv12,hwupload")]
+        return [*args, "-vf", f"scale_vaapi={size}format=nv12"]
+    scale = f"scale={box}," if box else ""
+    if tone:
+        return [*args, *_tone_map(scale, ",format=nv12,hwupload")]
+    return [*args, "-vf", f"{scale}format=nv12,hwupload"]
+
+
+def _tone_map(before: str, after: str = "") -> list[str]:
     """Day 39: the filter and output tags of an HDR source's conversion, after ``before`` (its resize, or the CUDA
     path's download): SDR BT.709 pixels tagged BT.709 (``TONEMAP``)."""
-    return ["-filter_threads", TONEMAP_THREADS, "-vf", before + TONEMAP, *SDR_TAGS]
+    return ["-filter_threads", TONEMAP_THREADS, "-vf", before + TONEMAP + after, *SDR_TAGS]
 
 
 # Day 4 (user team U4-1/U4-2, docs/IOS-PLAYBACK.md "Day 4: damaged stretches"): a conversion that re-encodes the
@@ -2352,6 +2570,8 @@ def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio
             args += ["-reinit_filter:a", "0"]
     if encoder == gpu.CUDA and not info["copy_video"]:
         args += gpu.cuda_input()
+    if encoder == gpu.VAAPI and not info["copy_video"]:
+        args += gpu.vaapi_input(decode=vaapi_decodes(info))
     if can_fast_probe(path, info, audio_index, audio_stage=audio_stage, all_audio=every):
         args += ["-probesize", FAST_PROBESIZE, "-analyzeduration", FAST_ANALYZEDURATION]
     if start > 0:
@@ -2383,7 +2603,7 @@ def _conversion_args(path: Path | str, info: dict[str, Any], start: float, audio
         args += _video_args(info, encoder, keyframes, mobile, init_seconds=init_seconds)
     audio = info["audio"][audio_index] if audio_index < len(info["audio"]) else None
     if robust:
-        sound = LOW_AAC_OUTPUT if quality(info) == "low" else AAC_OUTPUT
+        sound = step_audio(info) if quality(info) in STEPS else AAC_OUTPUT
         # Day 11 follow-up (U11-8): a mono soundtrack on both sides at its own level, as the copy plays it.
         mono = audio is not None and audio.get("channels") == 1
         chain = f"{TOLERANT_AUDIO},{MONO_TO_STEREO}" if mono else TOLERANT_AUDIO
@@ -2522,14 +2742,21 @@ class Conversion(gpu.Encoder):
     yet it starts again on the next encoder without ``cuda`` (``nvenc``: decoded on the CPU); with output, the
     conversion ends there, as an encoder that stops after output does (a GPU-only ``low``: ``gpu_ended``).
 
-    Day 11: either way ``picture_out`` is called once (the film's skip-cuda mark, ``mark_cuda_lost``)."""
+    Day 11: either way ``picture_out`` is called once (the film's skip-cuda mark, ``mark_cuda_lost``).
+
+    2026-12-27 (Intel, docs/GPU-ENCODING.md "Mid-film fallback"): a GPU run that dies after its first output
+    (``gpu.Encoder.died_mid_film``) ends the session as before, and ``gpu_lost_out(named)`` is called once: the
+    film's mark (``mark_gpu_lost``), so the player's start where it stopped converts on the CPU (named: at once;
+    otherwise after a second such death)."""
 
     def __init__(self, encoders: list[str], build: Callable[[str, str], list[str]], produced: Callable[[], bool],
                  label: str = "", stages: tuple[str, ...] = AUDIO_STAGES[:1], sound: SoundCheck | None = None,
                  gpu_out: Callable[[], None] | None = None, held: gpu.Hold | None = None,
                  picture_out: Callable[[], None] | None = None,
-                 on_full_probe: Callable[[], bool] | None = None) -> None:
+                 on_full_probe: Callable[[], bool] | None = None,
+                 gpu_lost_out: Callable[[bool], None] | None = None) -> None:
         self.gpu_only = gpu.CPU not in encoders
+        self._gpu_lost_out = gpu_lost_out  # 2026-12-27: a GPU run died mid-film (``mark_gpu_lost``)
         self._gpu_out = gpu_out
         self._picture_out = picture_out
         self._on_full_probe = on_full_probe
@@ -2692,6 +2919,15 @@ class Conversion(gpu.Encoder):
         await switched.wait()
         return self.returncode is None and not self._killed
 
+    def _died_on_gpu(self) -> bool:
+        # Day 10's lost picture is this stream's surface pool, handled below (``mark_cuda_lost``): not a GPU death.
+        return not self.picture_lost
+
+    def _stopped_by_us(self) -> bool:
+        # Desk review #1106 r1: ``switch`` kills the run to start it again on another audio stage; a sound-track change
+        # after output was counted as the GPU dying mid-film (the film's CPU mark, a step to switching the GPU off).
+        return super()._stopped_by_us() or self._switch_to is not None
+
     async def _supervise(self) -> int:
         while True:
             code = await super()._supervise()
@@ -2773,6 +3009,9 @@ class Conversion(gpu.Encoder):
                 break
             if self._killed:  # stopped while the next run was starting
                 self.kill()
+        if self.died_mid_film and self._gpu_lost_out is not None:
+            with contextlib.suppress(Exception):
+                self._gpu_lost_out(self.gpu_lost)
         self.returncode = code
         if self._switched is not None:
             self._switched.set()  # a switch asked while this last run was ending: nothing is left to switch
@@ -3002,6 +3241,7 @@ class HlsSession:
     start: float = 0.0
     last_access: float = field(default_factory=time.monotonic)
     requested: int = -1  # highest segment index the player has fetched
+    asked_at: float = 0.0  # day 48 (#238): its player's last init/segment ask (monotonic; 0: never), /stats' asked_ago
     frontier: int = -1  # highest unwritten frontier edge segment a paused encoder was woken for
     encoding: bool = False  # re-encoding video (CPU heavy) rather than copying it
     paused: bool = False
@@ -3015,6 +3255,8 @@ class HlsSession:
     created: float = field(default_factory=time.monotonic)
     last_fragment: float = field(default_factory=time.monotonic)
     hold_until: float = 0.0  # day 34 P0: its page left with the film paused (``park_hls``): not reaped before this
+    heard_at: float = field(default_factory=time.monotonic)  # 12-28: its last sign of life (``touch``)
+    keeps: bool = False  # 12-28: its client keeps a pause alive itself (``keep=1`` on its start, ``hls_keeps``)
     parked_at: float = 0.0  # day 37 audit: its page's last leave (``park_hls``)
     live_ask: float = -math.inf  # day 37 audit: its player's last fragment request (``parked``)
     client_id: str = field(default="", repr=False)  # optional X-Clearstream-Client-Id (transient, never logged)
@@ -3119,8 +3361,16 @@ class HlsSession:
                 removed += 1
         return removed
 
-    def touch(self) -> None:
-        self.last_access = time.monotonic()  # a request never ends a park (``unpark_hls`` does)
+    def touch(self, heard: bool = True) -> None:
+        """A request for this session (a request never ends a park: ``unpark_hls`` does). ``heard=False`` for a bare
+        playlist read: it keeps the session only ``HLS_PLAYLIST_ONLY_SECONDS`` past its last sign of life (12-28), or
+        ``HLS_PLAYLIST_ONLY_OTHER_SECONDS`` for a client that never said it keeps its own pause alive (``keeps``)."""
+        now = time.monotonic()
+        if heard:
+            self.heard_at = now
+        cap = HLS_PLAYLIST_ONLY_SECONDS if self.keeps else HLS_PLAYLIST_ONLY_OTHER_SECONDS
+        if heard or now - self.heard_at < cap:
+            self.last_access = now
 
     def parked(self, now: float | None = None) -> bool:
         """Whether this event session is currently parked (its page left paused via ``park_hls``) and its player has
@@ -3171,7 +3421,7 @@ def gpu_sizes(info: dict[str, Any]) -> tuple[bool, bool]:
         return True, True
     least_w, least_h, most_w, most_h = GPU_DECODE_SIZES.get(str(video.get("codec")), (0, 0, math.inf, math.inf))
     decode = least_w <= width <= most_w and least_h <= height <= most_h
-    box_w, box_h = (LOW_WIDTH, LOW_HEIGHT) if quality(info) == "low" else (MAX_WIDTH, MAX_HEIGHT)
+    box_w, box_h = step_box(info)
     scale = min(1.0, box_w / width, box_h / height)  # force_original_aspect_ratio=decrease: never enlarged
     if scale < 1:  # force_divisible_by=2
         width, height = int(width * scale) // 2 * 2, int(height * scale) // 2 * 2
@@ -3186,6 +3436,8 @@ async def encoders(info: dict[str, Any], path: Path | str | None = None) -> list
     failed on the GPU first, and its failures switched NVENC off for the house. A GPU_ONLY plan is then left with no
     encoder: its start is refused (``NoFreeGpu``) and the copy plays, as when no GPU session is free."""
     chain = await gpu.chain(info)
+    if skips_gpu(path):  # its GPU run died mid-film (``mark_gpu_lost``): the CPU, or for a GPU_ONLY low nothing
+        chain = [e for e in chain if e not in gpu.GPU_ENCODERS]
     if skips_cuda(path):
         chain = [e for e in chain if e != gpu.CUDA]
     chain = sized_chain(chain, info, path)
@@ -3298,6 +3550,13 @@ _warm_ends: dict[str, asyncio.Task[None]] = {}  # new session id -> its kept ses
 def _heard(session: HlsSession) -> float:
     """When this session's player last fetched a segment (``last_fragment``), or -inf when it has fetched none."""
     return session.last_fragment if session.requested >= 0 else -math.inf
+
+
+def hls_keeps(session_id: str) -> None:
+    """12-28: the client that started (or reused) this event session keeps a real pause alive itself (``keep=1``), so a
+    bare playlist read keeps it only ``HLS_PLAYLIST_ONLY_SECONDS``. A native-VOD session (parked instead) is left be."""
+    if (session := _hls.get(session_id)) is not None:
+        session.keeps = True
 
 
 def hls_heard(session_id: str) -> float | None:
@@ -3452,6 +3711,9 @@ def account_room(pool: str, account: str, signin: str, held: list[Held], cap: in
     own = [h for h in held if signin and h[1] == signin]
     if own:
         return min(own, key=lambda h: h[2])[0]
+    if channels.starting():
+        # Bugfinder #257 (docs/CHANNELS.md): a channel never stops another screen's stream to start its own
+        raise AccountLimit(_limit_text(pool, len({h[1] for h in held} | set(starting))))
     if signin and signin in starting:
         raise TranscodeBusy("This screen is still starting the film it asked for a moment ago; try again in a moment")
     if spares:
@@ -3475,6 +3737,7 @@ def choose_victim(held: list[Held], playing: float) -> str:
     """Of these sessions (as in :func:`account_room`), the one to stop: the least recently used idle one (nothing asked
     for ``playing`` seconds), else the one that started first (user team day 3, U3)."""
     now = time.monotonic()
+    held = [h for h in held if channels.is_channel(h[0])] or held  # #257: a channel's stream goes before any film
     idle = [h for h in held if now - h[2] >= playing]
     if idle:
         return min(idle, key=lambda h: h[2])[0]
@@ -3647,6 +3910,26 @@ def _playlist_ended(directory: Path) -> bool:
         return False
 
 
+def plays_elsewhere(signin: str, victim: str) -> bool:
+    """Day 50 (owner log 2026-12-27 02:22Z; docs/IOS-PLAYBACK.md "Day 50: two screens"): ``signin`` still has a live
+    session other than ``victim`` (event HLS or native VOD). Safari had loaded a second, hidden copy of the page, whose
+    paused player held the account's second place; stopping that one for another screen recorded Safari as replaced,
+    and the app said "Playback on your other screen (Safari) was stopped" while Safari played on. That screen lost
+    nothing anyone watches: no replaced record and no note for it. Only a film that plays (asked for video within
+    ``PLAYING_SECONDS``) counts, and never ``victim``'s own warm pair: a switch whose new session was stopped is
+    replaced as on day 16 (its old film is what it leaves)."""
+    from app import vod  # vod imports this module
+
+    if not signin:
+        return False
+    pair = _warm_pairs.get(victim, frozenset())
+    since = time.monotonic() - PLAYING_SECONDS
+    playing = [(s.id, s.signin, s.last_fragment) for s in list(_hls.values())]
+    playing += [(m.id, m.owner, m.last_fragment) for m in list(vod._sessions.values())]
+    return any(who == signin and sid != victim and sid not in pair and victim not in _warm_pairs.get(sid, ())
+               and last >= since for sid, who, last in playing)
+
+
 def replaced(pool: str, signin: str, by: str) -> None:
     """``signin``'s session in ``pool`` was stopped for another screen (``by``) of its account."""
     if signin and signin != by:
@@ -3747,9 +4030,47 @@ def is_ghost(
     return media_id is not None and session_media_id == media_id and not session_client_id
 
 
+class StaleStart(AccountLimit):
+    """#185 r2: a newer start from this same screen came in while this one was still under way (``fence_start``)."""
+
+
+# #185 r2 (docs/STREAMING.md "#185: a TV's leftover stream"): per screen ``(account, sign-in, client id)``, the newest
+# start's number (``X-Clearstream-Start``, rising per screen) and when it came. A TV's film A that the viewer left with
+# Back while its slow start ran, then film B: A could finish last and supersede B through the shared client id, and the
+# TV's stale-answer DELETE then ended A too: neither played. Now A, older than B, is refused (``StaleStart``) instead.
+_newest_start: OrderedDict[tuple[str, str, str], tuple[int, float]] = OrderedDict()
+NEWEST_START_KEPT = 512  # screens remembered
+NEWEST_START_SECONDS = 120.0  # longer than any start runs; a screen whose clock went back is fenced at most this long
+
+
+def note_start(account: str, signin: str, client_id: str, number: int) -> None:
+    """A start from this screen came in with ``number`` (#185 r2). Without a client id or number nothing is noted."""
+    if not (account and signin and client_id and number):
+        return
+    key = (account, signin, client_id)
+    kept = _newest_start.get(key)
+    now = time.monotonic()
+    if kept is None or number > kept[0] or now - kept[1] > NEWEST_START_SECONDS:
+        _newest_start[key] = (number, now)
+    _newest_start.move_to_end(key)
+    while len(_newest_start) > NEWEST_START_KEPT:
+        _newest_start.popitem(last=False)
+
+
+def fence_start(account: str, signin: str, client_id: str, number: int) -> None:
+    """Raises ``StaleStart`` when this screen asked for a newer start than ``number`` since (#185 r2)."""
+    if not (client_id and number):
+        return
+    kept = _newest_start.get((account, signin, client_id))
+    if kept is not None and kept[0] > number and time.monotonic() - kept[1] <= NEWEST_START_SECONDS:
+        raise StaleStart("This screen asked for another film since.")
+
+
 def _ghost_hls(account: str, signin: str, media_id: int | None, client_id: str,
-               keep: Collection[str] = ()) -> set[str]:
-    """Running event-HLS sessions owned by this same caller to supersede on a non-warm start."""
+               keep: Collection[str] = (), number: int = 0) -> set[str]:
+    """Running event-HLS sessions owned by this same caller to supersede on a non-warm start. Raises ``StaleStart``
+    (``fence_start``) when a newer start from this same screen came in: an older start never supersedes a newer."""
+    fence_start(account, signin, client_id, number)
     return {
         s.id for s in _hls.values()
         if s.id not in keep and is_ghost(
@@ -3763,7 +4084,7 @@ def _ghost_hls(account: str, signin: str, media_id: int | None, client_id: str,
 async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index: int, root: Path,
                     media_id: int, source: str | None = None,
                     keyframe: tuple[float, float] | None = None, account: str = "", signin: str = "",
-                    warm: bool = False, client_id: str = "", fast_start: bool = False) -> HlsSession:
+                    warm: bool = False, client_id: str = "", fast_start: bool = False, number: int = 0) -> HlsSession:
     """``source``: read a still-downloading file through the partial-file gate URL instead of ``path``.
 
     ``account``/``signin``: who asks (the username, the sha256 of the sign-in token), for the per-account shares
@@ -3795,7 +4116,7 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
         # Check and reserve in one step (no await between them): two Plays at once both passed the check before
         # either registered and together went over the encode cap. The account's own share first (PT-3).
         while True:
-            hls_ghosts = set() if warm else _ghost_hls(account, signin, media_id, client_id, keep)
+            hls_ghosts = set() if warm else _ghost_hls(account, signin, media_id, client_id, keep, number)
             vod_ghosts = set() if warm or not client_id else vod._ghost_sessions(account, signin, media_id, client_id)
             pre_gone = hls_ghosts | vod_ghosts
             try:
@@ -3908,6 +4229,7 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
             proc = await Conversion(chain, build, produced, label=path.name, stages=stages, sound=sound,
                                     gpu_out=(lambda: low_failed(path)) if info.get(GPU_ONLY) else None,
                                     picture_out=lambda: mark_cuda_lost(path),
+                                    gpu_lost_out=lambda named: mark_gpu_lost(path, named),
                                     on_full_probe=retry_full_probe).start()
         except NoFreeGpu:
             log.info("low start found no GPU session free; refused", extra={"session": session_id, "path": path.name})
@@ -3961,7 +4283,7 @@ async def start_hls(path: Path, info: dict[str, Any], start: float, audio_index:
     return session
 
 
-def low_not_lower(info: dict[str, Any], size: int | None) -> bool:
+def low_not_lower(info: dict[str, Any], size: int | None, step: str = "low") -> bool:
     """Day 11 follow-up (U11-3): would ``low`` of this film fail to be clearly smaller than the copy it replaces? Its
     most (LOW_MOST_BPS) above LOW_MARGIN of the file's own rate (``size`` bytes over the duration). Only for a film
     ``auto`` copies: one ``auto`` converts plays the converter's output, whose rate the file's doesn't tell (a
@@ -3973,21 +4295,52 @@ def low_not_lower(info: dict[str, Any], size: int | None) -> bool:
     scales up, so at or under 854x480 it was the same picture under the same cap (the kit's 360p HEVC film: 1.13
     against 1.2 Mbit/s), and a step down cost a switch's break for nothing. LOW_SAME is the player's own (app.js
     ``lowSame``), so the server's "not lower" and the player's skipped step-down agree. False when either rate is
-    unknown (no source rate: today's answer then decides)."""
+    unknown (no source rate: today's answer then decides).
+
+    #256: ``step`` "720" or "1080" the same way, by that step's numbers (``step_rates``, ``step_most``): a copy that
+    already carries less than the step would plays as it is."""
     if not info.get("video"):
         return False
     if not info.get("copy_video"):
-        most = rates(info)
-        return bool(most["auto"] and most["low"]) and most["low"] >= LOW_SAME * most["auto"]
+        auto = rates(info)["auto"]
+        mine = rates(info)["low"] if step == "low" else step_rates(info)[step]
+        return bool(auto and mine) and mine >= LOW_SAME * auto
     duration = _float(info.get("duration"))
     if not size or size <= 0 or not duration:
         return False
     rate = size * 8 / duration
-    return rate >= LOW_RATE_FLOOR_BPS and LOW_MARGIN * rate < LOW_MOST_BPS
+    return rate >= LOW_RATE_FLOOR_BPS and LOW_MARGIN * rate < (LOW_MOST_BPS if step == "low" else step_most(step))
+
+
+def uplink_used(gone: Collection[str] = ()) -> int:
+    """#256: what the 720/1080 steps watched now may carry on the house's upload, bit/s: each one's most
+    (``step_most``) while its player asked for a fragment in the last PLAYING_SECONDS, converting or already
+    converted (its fragments still cross the upload). ``gone``: sessions left out (this screen's own, which its new
+    start replaces)."""
+    from app import vod  # vod imports this module
+
+    now = time.monotonic()
+    event = sum(step_most(s.quality) for s in list(_hls.values())
+                if s.id not in gone and s.quality in AWAY_STEPS and s.last_fragment >= now - PLAYING_SECONDS)
+    native = sum(step_most(quality(m.info)) for m in list(vod._sessions.values())
+                 if m.id not in gone and quality(m.info) in AWAY_STEPS
+                 and m.last_fragment >= now - vod.PLAYING_SECONDS)
+    return event + native
+
+
+def step_uplink() -> int:
+    """STEP_UPLINK_BPS, or CLEARSTREAM_STEP_UPLINK_BPS (bit/s) for another house's line."""
+    raw = os.environ.get("CLEARSTREAM_STEP_UPLINK_BPS", "")
+    return int(raw) if raw.isdigit() and int(raw) > 0 else STEP_UPLINK_BPS
+
+
+def uplink_left(step: str, gone: Collection[str] = ()) -> bool:
+    """#256: does one more ``step`` fit the house's upload beside the steps already playing (``uplink_used``)?"""
+    return step not in AWAY_STEPS or uplink_used(gone) + step_most(step) <= step_uplink()
 
 
 def low_refused(info: dict[str, Any], *, account: str = "", signin: str = "", event: bool = True,
-                path: Path | str | None = None, size: int | None = None) -> str | None:
+                path: Path | str | None = None, size: int | None = None, step: str = "low") -> str | None:
     """Why this film can't have the ``low`` rendition now (``LOW_BUSY``, ``LOW_KEPT``, ``LOW_NO_GPU``,
     ``LOW_NO_PICTURE``, ``LOW_NO_VOD``, ``LOW_GPU_FAILED``), or None when it can (day 8, docs/STREAMING.md "Day 8:
     server"). A film ``auto`` already converts always can: it holds the same slot and costs less (on the CPU too: 30 s
@@ -4007,12 +4360,20 @@ def low_refused(info: dict[str, Any], *, account: str = "", signin: str = "", ev
     converts gets ``LOW_NOT_LOWER`` too when ``low`` wouldn't carry clearly less (``low_not_lower`` by ``rates``).
     Day 18: on a NAS without a GPU, event HLS's ``low`` of a copy whose picture fits ``cpu_low_fits`` is given on the
     CPU, or ``LOW_CPU_BUSY`` without a free core (``cpu_free``); other copies keep ``LOW_NO_GPU``. Day 19: native VOD's
-    too, and ``LOW_CPU_BUSY`` without the cores the picture needs or after one this size fell behind (``cpu_slow``)."""
+    too, and ``LOW_CPU_BUSY`` without the cores the picture needs or after one this size fell behind (``cpu_slow``).
+    #229: up to 4K at 30 frames/s fits; a picture above 1080p at 30 (``cpu_low_big``) also says ``LOW_CPU_BUSY`` while
+    another screen's big CPU low runs or is held (``big_cpu_low_running``): one at a time.
+
+    #256: ``step`` "720" or "1080" (docs/GPU-ENCODING.md "Quality steps for away from home") is judged the same way by
+    its own plan (``step_plan``: box, ceiling, CPU cost). The house's upload is ``step_refused``'s: never a reason to
+    send the original instead."""
+    plan = step_plan(step)
+    own = _own_sessions(account, signin) | (set() if event else _own_holds(account, signin))
     if not info.get("copy_video"):
-        return LOW_NOT_LOWER if low_not_lower(info, size) else None
+        return LOW_NOT_LOWER if low_not_lower(info, size, step) else None
     if not info.get("video"):
         return LOW_NO_PICTURE
-    if low_not_lower(info, size):
+    if low_not_lower(info, size, step):
         return LOW_NOT_LOWER
     failed_at = _low_failed.get(str(path)) if path is not None else None
     if failed_at is not None and time.monotonic() - failed_at < LOW_FAILED_SECONDS:
@@ -4024,11 +4385,15 @@ def low_refused(info: dict[str, Any], *, account: str = "", signin: str = "", ev
         # Day 18: event /hls of a picture the CPU can take runs it there (``low_plan``'s CPU_LOW) while a core is free;
         # the slot rules below still hold. Bigger pictures: no GPU, as before. Day 19: native VOD too (its session
         # holds a ``CpuHold``), with the cores this picture needs, and not while one this size fell behind lately.
-        if not cpu_low_fits(info):
+        if not cpu_low_fits(info | plan):
             return LOW_NO_GPU
-        if cpu_slow(info) or not cpu_free(info):
+        if cpu_slow(info | plan) or not cpu_free(info | plan):
             return LOW_CPU_BUSY
-    elif not gpu_sizes(info | LOW)[1]:
+        # #229: a 4K picture's CPU ``low`` (``cpu_low_big``) one at a time; this screen's own runs and holds don't
+        # count (its new start replaces them).
+        if cpu_low_big(info) and big_cpu_low_running(own):
+            return LOW_CPU_BUSY
+    elif not gpu_sizes(info | plan)[1]:
         return LOW_GPU_SIZE
     elif not found["encode"]:  # day 12: switched off / being checked for now
         return LOW_GPU_OFF
@@ -4045,6 +4410,29 @@ def low_refused(info: dict[str, Any], *, account: str = "", signin: str = "", ev
     if not leaves_encode_slot(freeable):
         return LOW_KEPT
     return None
+
+
+def step_refused(info: dict[str, Any], *, step: str, account: str = "", signin: str = "", event: bool = True,
+                 path: Path | str | None = None, size: int | None = None) -> tuple[str, str | None]:
+    """#256 r1: what plays for the quality asked (``step``), and why not that one: ``(played, reason)``, ``played``
+    the asked quality (reason None), "720" for a 1080 that can't be given, or "auto" (``low_refused``'s reason).
+
+    A refused step never yields more than asked: ``auto`` away from home is often the original copied as it is (an
+    H.264 1080p file at its own 8-15 Mbit/s, a 4K HEVC copy at 40-60), more than 1080's 6.4. So 1080 over the house's
+    upload share (``uplink_left``) plays 720 (LOW_UPLINK), and 1080 refused otherwise plays 720 too (LOW_STEP_DOWN).
+    720 is never refused for the upload: it is the least a screen away can get but ``low``. It plays ``auto`` only when
+    ``low_refused`` says so (the converter, processor or graphics can't keep up, each with its own code, or the
+    original is already about as small)."""
+    kw = {"account": account, "signin": signin, "event": event, "path": path, "size": size}
+    if step == "1080":
+        own = _own_sessions(account, signin) | (set() if event else _own_holds(account, signin))
+        why = low_refused(info, step="1080", **kw) if uplink_left("1080", own) else LOW_UPLINK
+        if why is None:
+            return "1080", None
+        down = low_refused(info, step="720", **kw)
+        return ("720", why if why == LOW_UPLINK else LOW_STEP_DOWN) if down is None else ("auto", down)
+    why = low_refused(info, step=step, **kw)
+    return (step, None) if why is None else ("auto", why)
 
 
 def encode_fits(account: str, signin: str) -> bool:
@@ -4102,10 +4490,13 @@ async def _make_account_room(account: str, signin: str, *, encode: bool,
         pool, session = victim
         # Day 16: that screen's film plays on; only when its pool's ``_spares`` gave it up (day-16 review).
         spare = session.signin != signin and warm_spare(session.id, _pool_held(account, pool, keep=keep), signin)
+        spare = spare or plays_elsewhere(session.signin, session.id)  # day 50: that screen plays on
         if not spare:
             replaced(pool, session.signin, signin)
         if session.signin != signin:
-            stopped(session.id, "account")  # its switch's load then starts again at once (app.js stoppedBy)
+            # A spare: its screen's switch loads again at once (app.js stoppedBy). A screen's own film waits for a
+            # Play there (app.js takenOver, docs/IOS-PLAYBACK.md "Newest press wins"): the newest press wins.
+            stopped(session.id, "account")
             if not spare:
                 others.append((pool, session.signin))
         log.info("hls session replaced by another of its account's", extra={"session": session.id, "pool": pool})
@@ -4525,6 +4916,7 @@ def hls_stats(session_id: str) -> dict[str, Any] | None:
         "start": session.start,
         "audio": audio_note(session.process),  # "other"/"silent": the sound it plays (day 5, U5-2), else None
         "quality": session.quality,  # "auto" or "low" (day 8)
+        "asked_ago": round(time.monotonic() - session.asked_at, 1) if session.asked_at else None,  # day 48 (#238)
     }
 
 
@@ -4592,13 +4984,14 @@ async def _startup_wait(session: HlsSession, path: Path, deadline: float) -> Non
         session.startup_waits.remove(deadline)
 
 
-async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
-    """Resolve a playlist/segment request, waiting briefly for ffmpeg to produce the file."""
+async def hls_file(session_id: str, name: str, kept: bool = False) -> tuple[HlsSession, Path]:
+    """Resolve a playlist/segment request, waiting briefly for ffmpeg to produce the file. ``kept``: a playlist read its
+    page marked as its own (``X-Clearstream-Keep``), a sign of life as a fragment is (``HLS_PLAYLIST_ONLY_SECONDS``)."""
     match = _HLS_FILE_RE.match(name)
     session = _hls.get(session_id)
     if match is None or session is None:
         raise HlsSessionNotFound(session_id)
-    session.touch()
+    session.touch(heard=kept or name != "index.m3u8")
     # Its encoder failed (including a disk error before output). The playlist will never grow, so it answers 404
     # (X-Clearstream-Ended); the segments it wrote are still served below, one it never wrote answers 404 too.
     if name == "index.m3u8" and session.process.returncode is not None and await encoder_ended(session):
@@ -4619,6 +5012,7 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
             _resume_process(session)
         await _startup_wait(session, path, deadline)
     woke = False
+    began = time.monotonic()
     while not await asyncio.to_thread(path.is_file):
         if _hls.get(session_id) is not session:
             # Stopped (seek, close, idle) while this request waited: the session ended, the file is not broken
@@ -4648,6 +5042,7 @@ async def hls_file(session_id: str, name: str) -> tuple[HlsSession, Path]:
     if seg_index is not None:
         session.requested = max(session.requested, seg_index)
         session.last_fragment = session.last_access
+        health.note_wait("transcode", time.monotonic() - began)  # bug #3: the fit watchdog
     sound_pending = isinstance(session.process, Conversion) and not session.process.sound_checked
     if name == "index.m3u8" and (session.requested < 0 or sound_pending) and await check_sound(session):
         return await hls_file(session_id, name)  # started again on another soundtrack or silence (day 5, U5-2)
@@ -4773,6 +5168,7 @@ def park_hls(session_id: str, *, playing: bool = False) -> bool:
     if session.hold_until <= now:  # a holding park is not extended: only a return (unpark_hls) and a new leave do
         session.hold_until = now + HLS_PARKED_SECONDS
     session.parked_at = now
+    session.heard_at = now  # 12-28: the page's word is a sign of life (``HLS_PLAYLIST_ONLY_SECONDS``)
     if playing:
         session.live_ask = now
     if session.parked(now):
@@ -4787,7 +5183,7 @@ def unpark_hls(session_id: str) -> bool:
     session = _hls.get(session_id)
     if session is None:
         return False
-    session.last_access = time.monotonic()  # the word is a request too: the page asks next, not 75 s from its last
+    session.last_access = session.heard_at = time.monotonic()  # the word is a request too: the page asks next
     session.hold_until = 0.0
     _resume_process(session)
     return True
@@ -4809,6 +5205,28 @@ async def stop_hls(session_id: str) -> None:
             await session.monitor
     await asyncio.to_thread(shutil.rmtree, session.directory, True)
     log.info("hls session ended", extra={"session": session_id, "segments": session.requested + 1})
+
+
+async def end_screens(left: Collection[tuple[str, str]]) -> int:
+    """#185 (docs/STREAMING.md "#185: a TV's leftover stream"): stop every running stream of these sign-ins, each
+    ``(account, sign-in digest)``. A TV's switch of profile ends what the people it switched away from left running
+    there: the player ends its own on leaving (its DELETE), but an app that crashed or lost power never did, and its
+    encode ran on, unwatched, to the 75 s idle limit. A TV's device sign-ins live only in that TV's jar
+    (routers/auth.py ``_tv_jar``), so no other screen's stream is named, another TV of the same account included.
+    A parked native session (``vod._parked``: the app left with Home) runs nothing and stays for its own resume.
+    Returns how many ended."""
+    from app import vod  # vod imports this module
+
+    pairs = set(left)
+    hls = [s.id for s in _hls.values() if (s.account, s.signin) in pairs]
+    native = [s.id for s in vod._sessions.values() if (s.account, s.owner) in pairs]
+    for session_id in hls:
+        await stop_hls(session_id)
+    for session_id in native:
+        await vod.stop(session_id)
+    if hls or native:
+        log.info("TV switch ended streams left running", extra={"sessions": len(hls) + len(native)})
+    return len(hls) + len(native)
 
 
 async def stop_all_hls() -> None:

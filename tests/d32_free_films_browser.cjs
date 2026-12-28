@@ -3,12 +3,15 @@
 // meets render with no page error, because the free films' code (Home's shelf, the title sheet's Play line and the
 // free branch of Play) is only ever reached with the server's `free` answers, which no other browser test gives.
 // F1  Home on a fresh install: the setup hero in words, then the shelf of free films with their licence and credit.
+// F1b A free film that's ready to play has its ribbon and no library check over it.
 // F2  The title sheet of a free film says what it is and Play fetches it over HTTPS, then plays the library copy.
 // F3  The hero's "Not interested" shows a visible focus ring for the keyboard (round 2 of the desk's review).
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d32_free_films_browser.cjs. Skipped without Chrome or Chromium.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { launch, chrome, reply } = require('./sheet_browser.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const { launch, chrome, reply, text } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const BBB = 'tt1254207';
@@ -16,7 +19,7 @@ const FILMS = [
   { id: BBB, kind: 'movie', title: 'Big Buck Bunny', year: '2008', poster: null, backdrop: null, state: 'available',
     reason: 'CC BY 3.0 · © Blender Foundation · 2008', licence: 'CC BY 3.0 · © Blender Foundation', source_url: 'https://archive.org/details/BigBuckBunny_124' },
   { id: 'tt0037638', kind: 'movie', title: 'Detour', year: '1945', poster: null, backdrop: null, state: 'available',
-    reason: 'Public domain · 1945', licence: 'Public domain', source_url: 'https://archive.org/details/Detour' },
+    reason: 'Public domain in the US · 1945', licence: 'Public domain in the US', source_url: 'https://archive.org/details/Detour' },
 ];
 const FREE = { title: 'Free to watch now', text: 'Public-domain and openly licensed films from the Internet Archive. Each card says what its licence is.',
   source_url: 'https://archive.org/details/feature_films', films: FILMS };
@@ -40,12 +43,59 @@ test('F1. Home on a fresh install shows the hero in words and the free shelf wit
       hero: document.querySelector('.hero.is-setup')?.textContent ?? '',
       shelf: document.querySelector('.free-shelf')?.textContent ?? '',
       note: document.querySelector('.free-note a')?.href ?? null,
+      words: document.querySelector('.free-note')?.textContent ?? '',
     }));
     assert.match(page.hero, /Watch something free, right now/);
     assert.match(page.hero, /no download client and no VPN/, 'the hero says what plays, in words');
     assert.match(page.shelf, /CC BY 3\.0 · © Blender Foundation/, 'the card says its licence and the credit it requires');
     assert.match(page.shelf, /Public domain/);
     assert.equal(page.note, 'https://archive.org/details/feature_films', 'and where the films come from');
+    assert.equal(page.words, FREE.text, 'the line reads as the server wrote it, with the archive named once');
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+test('F1b. a free film that is ready says so once: the ribbon, and no library check over it', { skip }, async () => {
+  const films = [{ ...FILMS[0], state: 'ready' }, FILMS[1]];
+  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: {
+    '/api/entertainment/recommendations': { hero: null, setup: SETUP, free: { ...FREE, films }, for_you: [], explore: [] },
+    '/api/library?page_size=100': { items: FILMS.map((f, i) => ({ title: { id: f.id, kind: 'movie', title: f.title, year: f.year }, files: [{ id: 7 + i }] })), total: 2, page: 1 } } });
+  try {
+    await b.open('#/home');
+    await b.waitFor(() => document.querySelector('.free-shelf .is-owned'), { what: 'the check on the other film' });
+    const badges = await b.evaluate(() => [...document.querySelectorAll('.free-shelf .card')].map((c) => [...c.querySelectorAll('.poster-badge')].map((x) => x.textContent || 'check').join('+')).join(', '));
+    assert.equal(badges, 'Ready to play, Free+check');
+    const spoken = await b.evaluate(() => [...document.querySelectorAll('.free-shelf .card')].map((c) => c.getAttribute('aria-label')).join(' | '));
+    assert.equal(spoken, 'Big Buck Bunny, 2008, in your library | Detour, 1945, in your library', 'a screen reader hears it on both');
+  } finally {
+    await b.close();
+  }
+});
+
+// F1b's flake (12-27, load ~18): the free shelf comes from a lazy free.js, and the library's checks went on the cards
+// Home had when its library answer came. A free.js later than that left the shelf with no check, for good.
+test('F1c. a free shelf that lands after the library check still gets its checks', { skip }, async () => {
+  let release;
+  const freeGate = new Promise((r) => { release = r; });
+  const library = { items: FILMS.map((f, i) => ({ title: { id: f.id, kind: 'movie', title: f.title, year: f.year }, files: [{ id: 7 + i }] })), total: 2, page: 1 };
+  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: {
+    '/api/entertainment/recommendations': { hero: null, setup: SETUP, free: FREE, for_you: [], explore: [] },
+    '/api/library?page_size=24': library,
+    '/api/library?page_size=100': library,
+    // free.js only once the library row is on Home (readyToWatch has marked the cards it had): a loaded host's order.
+    '/static/free.js': () => freeGate.then(() => text(fs.readFileSync(path.join(__dirname, '../app/static/free.js')), 'text/javascript')),
+  } });
+  try {
+    await b.open('#/home');
+    await b.waitFor(() => !!document.querySelector('.shelf-ready'), { what: 'the library row (its checks went on)' });
+    assert.equal(await b.evaluate(() => document.querySelectorAll('.free-shelf').length), 0, 'free.js is still held');
+    release();
+    await b.waitFor(() => document.querySelectorAll('.free-shelf .card').length === 2, { what: 'the late free shelf' });
+    await b.waitFor(() => document.querySelectorAll('.free-shelf .is-owned').length === 2, { what: 'both checks on the late shelf', timeout: 5000 });
+    const spoken = await b.evaluate(() => [...document.querySelectorAll('.free-shelf .card')].map((c) => c.getAttribute('aria-label')).join(' | '));
+    assert.equal(spoken, 'Big Buck Bunny, 2008, in your library | Detour, 1945, in your library');
     assert.deepEqual(await b.errors(), []);
   } finally {
     await b.close();

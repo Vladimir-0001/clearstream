@@ -1,7 +1,7 @@
 'use strict';
 // Bugfinder #44 (clearstream-nas/docs/SUBTITLE-WARMUP.md "Bugfinder #44: the list of a file still downloading"): one busy
 // answer to the player's one ask for the track list (a 503 "Media changed", Retry-After 1, as a fresh Get & play file
-// gave in production) left the episode without a Subtitles button: it shows only once a list arrives. The whole TV app
+// gave in production) left the episode without a Subtitles button: it lit only once a list arrived. The whole TV app
 // in tv_harness (no Chrome, a virtual clock): the player asks again after the Retry-After, until a list arrives, the
 // episode ends, or 4 re-asks; an answer that is not busy (a 404) is never asked again.
 // Run: node --test tests/list44.test.js
@@ -21,7 +21,9 @@ async function playing(answer) {
   await t.manifest();
   await t.plays(2);
   const button = () => t.H.screens.player.el.querySelectorAll('.osd-btn').find((b) => b.getAttribute('aria-label') === 'Subtitles');
-  return { t, at, shown: () => !button().classList.contains('hidden') };
+  // Subtitles first (docs/TV-FINDING-AND-PLAYER.md): the button keeps its place from the first moment, quiet until the
+  // list comes; "shown" is now lit.
+  return { t, at, shown: () => { assert.equal(button().classList.contains('hidden'), false, 'never hidden'); return !button().classList.contains('quiet'); } };
 }
 
 test('a 503 first, the list second: Subtitles comes after the Retry-After', async () => {

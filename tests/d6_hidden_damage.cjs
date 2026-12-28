@@ -232,7 +232,9 @@ test('L5. the hidden load fails again while still hidden: nothing more out of si
   assert.equal(t.requests.length, 2, 'once the page is back: no new session');
   assert.equal(t.client().recovered, 1, 're-attached');
   await t.answer();
-  assert.equal(t.video().paused, true, 'paused, as iOS left it');
+  // Day 47, #231 (docs/IOS-PLAYBACK.md "Day 47: back, it plays on"): it was playing as the page went, and no Pause was
+  // pressed since, so it plays on (before: paused under "Loading this part again…").
+  assert.equal(t.video().paused, false, '#231: playing as it went, it plays on');
   notDamage(t, 'back');
   await t.plays(SPOT);
   await t.advance(6000);

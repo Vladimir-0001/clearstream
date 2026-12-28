@@ -87,6 +87,27 @@ export const DOCK = {
   slide: 250, // the pill's glide, styles.css `.tabbar::before` (0.25s)
 };
 
+// The page's own width, which decides between the dock and the site's header nav. App.tsx's SafeAreaView pads the left
+// and right safe areas (none while the player is full screen), so a landscape iPhone's page is narrower than its window:
+// 844 pt less 47 + 47 leaves 750, where the site hides its header nav, so the dock must show (finding #24).
+export function pageWidth(
+  width: number,
+  insets: { left: number; right: number },
+  immersive: boolean,
+): number {
+  return immersive ? width : width - insets.left - insets.right;
+}
+// The dock's left and right offsets. It is absolutely placed in App.tsx's SafeAreaView, and an absolute view's offsets
+// ignore its parent's padding (Yoga measures them from the border), so the side safe areas are added here: on an 844 pt
+// landscape iPhone with 47 + 47 the page is x 47..797 and the dock 59..785, DOCK.side in from the page as in portrait.
+export function dockSides(
+  insets: { left: number; right: number },
+  immersive: boolean,
+): { left: number; right: number } {
+  return immersive
+    ? { left: DOCK.side, right: DOCK.side }
+    : { left: DOCK.side + insets.left, right: DOCK.side + insets.right };
+}
 // The dock is the page's: it shows while a signed-in page is on show, and steps aside for whatever covers the web's own
 // dock (a dialog, the account menu, the player), the keyboard, and the error screen.
 export function dockVisible(
@@ -124,6 +145,21 @@ export const serversPillVisible = (
   !cover.immersive &&
   !cover.error &&
   !cover.loading;
+// The Servers pill's height (TabBar.tsx pillButton's minHeight; its label stops growing at 1.15x).
+export const PILL_HEIGHT = 44;
+// Finding #23: in landscape the site's centred sign-in card reached the pill's band and the pill sat on Sign in. While
+// the pill shows, the web view ends above it (App.tsx keeps this room under the page), at every window shape, so the
+// pill can't cover a web control however the site lays out. Player and signed-in pages hide it: no room.
+export const pillRoom = (visible: boolean, bottomInset: number): number =>
+  visible ? DOCK.float * 2 + PILL_HEIGHT + bottomInset : 0;
+// Whether that room is kept. It follows the signed-out page, not the keyboard: when the keyboard took the room away,
+// the page jumped 68-102 pt each time it opened or closed while someone typed (desk on #831). The keyboard covers the
+// room anyway, and KeyboardAvoidingView pads only what the keyboard overlaps of the page (its frame's bottom minus the
+// keyboard's top), so with the room kept the page still ends at the keyboard's top and the field stays in sight.
+export const pillRoomKept = (
+  page: Pick<PageState, "authenticated" | "signIn" | "reachNote">,
+  cover: { immersive: boolean; error: boolean; loading: boolean },
+): boolean => serversPillVisible(page, { ...cover, keyboard: false });
 // The Servers entry's words. Only a server other than the first is named, so a second server (a beta) is never mistaken
 // for the main one.
 export const serversLabel = (badge: string | null): string =>

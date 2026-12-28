@@ -33,7 +33,7 @@ def jar_tokens(tv: TestClient) -> list[str]:
 
 def who_is(app, token: str) -> str | None:
     """The account a stolen token opens on the TV's own LAN port (a fresh client: no jar, no other cookie)."""
-    thief = lan(app, "192.168.1.21")
+    thief = lan(app, "192.168.1.22")
     thief.headers["Cookie"] = f"cs_session={token}"
     body = thief.get("/api/auth/session").json()
     return body["username"] if body["authenticated"] else None
@@ -43,7 +43,7 @@ def test_a_jar_value_as_the_session_cookie_opens_only_the_person_the_tv_is_on(ap
     _, _, tv = family_tv(app)  # the member linked last: the TV is on the member
     opened = {t: who_is(app, t) for t in jar_tokens(tv)}
     assert sorted(v for v in opened.values() if v) == [MEMBER], opened  # the admin's jar entry opens nobody
-    thief = lan(app, "192.168.1.21")
+    thief = lan(app, "192.168.1.22")
     admin_token = next(t for t, v in opened.items() if v is None)
     thief.headers["Cookie"] = f"cs_session={admin_token}"
     assert thief.get("/api/media").status_code == 401

@@ -190,7 +190,7 @@ class TvShellActivity : Activity() {
         }
     }
 
-    private val watchdog = Runnable { if (load.overdue(SystemClock.elapsedRealtime())) fail(ShellAddress.notAnswering(server)) }
+    private val watchdog = Runnable { if (load.overdue(SystemClock.elapsedRealtime())) fail(ShellAddress.NOT_ANSWERING) }
 
     private fun fail(line: String) {
         endIntro()
@@ -232,12 +232,12 @@ class TvShellActivity : Activity() {
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            if (request.isForMainFrame) fail(ShellAddress.notAnswering(server))
+            if (request.isForMainFrame) fail(ShellAddress.NOT_ANSWERING)
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
             // A 404 is a server without /tv/ (or not Clearstream); a 502/503 one that is down.
-            if (request.isForMainFrame && response.statusCode >= 400) fail(ShellAddress.notAnswering(server))
+            if (request.isForMainFrame && response.statusCode >= 400) fail(ShellAddress.NOT_ANSWERING)
         }
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -255,7 +255,7 @@ class TvShellActivity : Activity() {
             }
             if (revivals.gone(SystemClock.elapsedRealtime())) open(server) else {
                 load.reset()
-                showFailure(ShellAddress.stopped(server))
+                showFailure(ShellAddress.STOPPED)
             }
             return true // handled: the app stays, instead of being killed with its renderer
         }

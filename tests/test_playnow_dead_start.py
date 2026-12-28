@@ -11,7 +11,6 @@ import time
 
 import pytest
 
-from app import watch
 from app.watch import DEAD_START_SECONDS, dead_start
 from tests.playnow_qbit import TimedQbit
 from tests.test_local_index import URL, net  # noqa: F401 - the local-index fixture
@@ -34,15 +33,15 @@ def test_dead_start_needs_both_the_time_and_no_peer_at_all() -> None:
     assert not dead_start({**old, "added_on": 0}, now)  # unknown age
 
 
-def test_play_reads_a_copy_nobody_shares_as_an_error_once_its_time_is_up(net, fake_qbit, monkeypatch) -> None:  # noqa: F811
-    monkeypatch.setattr(watch, "DEAD_START_SECONDS", 0.6)
+def test_play_reads_a_copy_nobody_shares_as_an_error_once_its_time_is_up(net, fake_qbit) -> None:  # noqa: F811
+    # The test sets the copy's age instead of waiting it out (12-28: with DEAD_START_SECONDS patched to 0.6 s, the
+    # first read at load 29 came after 0.6 s and already said "error"). DEAD_START_SECONDS keeps its real value.
     release = net.client.get(URL, params={"wait": 5}).json()["choices"][0]["release"]
     added = net.client.post("/api/torrents/from-result", json={
         "provider": release["provider"], "magnet_url": release["magnet_url"], "title": release["title"],
         "attest_rights": True}).json()
     digest = added["info_hash"]
     fake_qbit.meta_at[digest] = float("inf")  # its swarm is unreachable, trackers or not
-    started = time.monotonic()
 
     def row() -> dict:
         net.client.app.state.cs.qbit._read_cache.clear()
@@ -50,10 +49,9 @@ def test_play_reads_a_copy_nobody_shares_as_an_error_once_its_time_is_up(net, fa
                     if d["hash"] == digest)
 
     fake_qbit._settle()
-    fake_qbit.torrents[digest]["added_on"] = time.time()
+    fake_qbit.torrents[digest]["added_on"] = time.time() + 3600  # just added, however slow this read is
     assert row()["phase"] == "preparing"  # just added: getting its file details
-    while time.monotonic() - started < 3 and row()["phase"] == "preparing":
-        time.sleep(0.1)
+    fake_qbit.torrents[digest]["added_on"] = time.time() - DEAD_START_SECONDS - 1  # its time is up
     late = row()
     assert late["phase"] == "error" and late["label"] == "Nobody is sharing this copy right now"
     fake_qbit.torrents[digest]["num_seeds"] = 3  # a peer arrived: it is only slow

@@ -15,7 +15,7 @@ const harness = require('./player_harness.js');
 const buffered = (from, to) => ({ length: 1, start: () => from, end: () => to });
 const ENDED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-ended' ? 'encoder' : null) };
 const PLAIN_404 = { status: 404, getResponseHeader: () => null };
-const STOPPED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-stopped' ? 'account' : null) };
+const STOPPED = { status: 404, getResponseHeader: (k) => (k.toLowerCase() === 'x-clearstream-stopped' ? 'share' : null) };
 const encoderStopped = (networkDetails = ENDED) =>
   ({ type: 'networkError', details: 'levelLoadError', fatal: true, response: { code: 404 }, networkDetails });
 const RESTART = /^Your library stopped preparing the film at (\d+:\d\d)\. Starting it again…/;

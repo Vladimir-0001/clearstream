@@ -22,6 +22,7 @@ Nothing here logs a title or a person's level. Only counts.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -34,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
+
+from app import cinema
 
 log = logging.getLogger("clearstream.ratings")
 
@@ -82,6 +85,7 @@ MAX_DESCRIPTORS = 6
 
 # Set by ``of``: entertainment.Title reads it as it is serialized (as arttint's ``tint_of``).
 _TT = re.compile(r"^tt\d{5,12}$")
+_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def country_of(settings: Any) -> str:
@@ -133,18 +137,34 @@ def admits(level: str, rank: int | None) -> bool:
     return rank is not None and rank <= RANK[level]
 
 
+def _dates(entry: Any) -> dict[str, Any]:
+    """The release-date fields of an entry (read file or memory), kept when the entry is rebuilt."""
+    if not isinstance(entry, dict) or entry.get("w") != 1:
+        return {}
+    return {"w": 1, **{k: entry[k] for k in ("th", "dg") if isinstance(entry.get(k), str) and _ISO.fullmatch(entry[k])}}
+
+
+def _in_window(cinema_date: Any, now: float) -> bool:
+    if not isinstance(cinema_date, str) or not _ISO.fullmatch(cinema_date):
+        return False
+    return dt.datetime.fromtimestamp(now, dt.timezone.utc).date() < (
+        dt.date.fromisoformat(cinema_date) + dt.timedelta(days=cinema.WINDOW_DAYS))
+
+
 class Ratings:
     """The household titles' ratings (the file) and each account's level (the table's rows), read by every request."""
 
     def __init__(self, path: Path | None, country: str = DEFAULT_COUNTRY) -> None:
         self.path, self.country = path, country
-        # imdb id -> {"c": cert, "d": [...], "s": state, "at": when, "t": tmdb id}
+        # imdb id -> {"c": cert, "d": [...], "s": state, "at": when, "t": tmdb id}; a film's also "w": 1 once its
+        # release dates were read, with "th"/"dg" the earliest cinema / digital date when known (``cinema.window``)
         self.entries: dict[str, dict[str, Any]] = {}
         self.levels: dict[str, str] = {}  # account -> level, only those that are not Everything
         self.levels_loaded = False
         self.changed: Callable[[str], None] | None = None  # identity -> drop serialized copies
         self.calls = 0  # TMDB calls the sweep's own rounds made, for tests and logs
         self.grants: dict[str, dict[str, float]] = {}  # account -> link digest -> expiry (``grant``)
+        self.wanted: set[str] = set()  # films ``cinema`` wants dates of, as of this round
 
     # --- the titles ---------------------------------------------------------------------------------------------
     def rank(self, identity: str | None) -> int | None:
@@ -163,6 +183,10 @@ class Ratings:
         if entry is None:
             return True
         wait = {"ok": FRESH, "none": UNRATED_RETRY, "missing": MISSING_RETRY}.get(str(entry.get("s")), FAILED_RETRY)
+        if entry.get("s") in ("ok", "none") and "w" not in entry and identity in self.wanted:
+            return True  # a film searched lately whose dates were never read (an entry from before ``cinema``)
+        if _in_window(entry.get("th"), now):
+            wait = min(wait, cinema.REFRESH)  # a film still young: its digital date may appear any day
         return now - float(entry.get("at") or 0) >= wait
 
     def take(self, kind: str, identity: str, details: dict[str, Any], tmdb_id: int | None = None) -> bool:
@@ -173,6 +197,10 @@ class Ratings:
         tmdb = tmdb_id if tmdb_id is not None else details.get("id")
         if isinstance(tmdb, int):
             entry["t"] = tmdb
+        if kind == "movie" and isinstance(details.get("release_dates"), dict):
+            entry.update({"w": 1, **{k: v for k, v in zip(("th", "dg"), cinema.window(details), strict=True) if v}})
+        else:
+            entry.update(_dates(self.entries.get(identity)))
         return self._set(identity, entry)
 
     def note(self, identity: str, state: str) -> None:
@@ -183,7 +211,14 @@ class Ratings:
             before["at"] = time.time() - FRESH + FAILED_RETRY
             return
         self._set(identity, {"c": "", "d": [], "s": state, "at": time.time(), **(
-            {"t": before["t"]} if before and "t" in before else {})})
+            {"t": before["t"]} if before and "t" in before else {}), **_dates(before)})
+
+    def dates(self, identity: str) -> tuple[str | None, str | None] | None:
+        """``cinema.dates_of``: a film's (earliest cinema date, earliest digital date), None when never read."""
+        entry = self.entries.get(identity)
+        if not entry or "w" not in entry:
+            return None
+        return entry.get("th"), entry.get("dg")
 
     def _set(self, identity: str, entry: dict[str, Any]) -> bool:
         before = self.entries.get(identity)
@@ -210,10 +245,12 @@ class Ratings:
         the artwork sweep's own gap and its 429 stop. Returns how many were asked."""
         from app.artsource import Limited
 
+        cinema.flush()  # the rule's log lines, out of any request's context
         if not sources.store.ready("tmdb"):
             return 0
         asked, now = 0, time.time()
-        for kind, identity in titles:
+        self.wanted = set(cinema.wanted())  # films searched lately go first: a search may be of a film just out
+        for kind, identity in [*(("movie", f) for f in self.wanted), *titles]:
             if asked >= limit:
                 break
             if not self.due(identity, now):
@@ -260,7 +297,8 @@ class Ratings:
                     "ok", "none", "missing", "failed") and isinstance(entry.get("c", ""), str)):
                 self.entries[identity] = {"c": clean_cert(entry.get("c")), "d": clean_descriptors(entry.get("d")),
                                           "s": entry["s"], "at": float(entry.get("at") or 0),
-                                          **({"t": entry["t"]} if isinstance(entry.get("t"), int) else {})}
+                                          **({"t": entry["t"]} if isinstance(entry.get("t"), int) else {}),
+                                          **_dates(entry)}
 
     def save(self) -> None:
         if self.path is None:
@@ -297,6 +335,7 @@ def of(state: Any) -> Ratings:
 
         found.changed = changed
         entertainment.cert_of = found.get
+        cinema.dates_of = found.dates
         try:
             load_levels(state)
         except sqlite3.Error:

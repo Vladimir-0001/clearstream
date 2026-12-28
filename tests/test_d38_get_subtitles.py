@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import subfinder, subtitle_warm, subtitles, transcode
-from app.routers import media
+from app.routers import media, playback
 from tests.test_accounts import create, member
 from tests.test_d29_subs_p0 import VOBSUB, Provider, _films
 
@@ -32,6 +32,7 @@ def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(media, "_ahead_tasks", {})
     monkeypatch.setattr(subtitle_warm, "_pressure", lambda: False)
     monkeypatch.setattr(media, "_schedule_find_ahead", lambda *args: None, raising=False)  # its own test below
+    monkeypatch.setattr(playback, "_picks", {})
 
 
 def _serve_sidecars(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -80,7 +81,9 @@ def test_a_member_s_press_finds_and_plays_them_unlogged_and_capped(authed: TestC
     assert served == ["fen"] and answer.headers["x-subtitle-track"] == "fen", "the player swaps the press for it"
     assert answer.headers["cache-control"] == "no-store"
     assert answer.headers["x-subtitle-warning"] == "Subtitles may appear too early or too late."
-    assert [t["id"] for t in kid.get(f"/api/media/{first}/subtitles").json() if not t.get("unavailable")] == ["fen"]
+    # #50: plus "Try another subtitle", an action a member may press too (docs/SUBTITLE-LIVE-FIT.md)
+    assert [t["id"] for t in kid.get(f"/api/media/{first}/subtitles").json() if not t.get("unavailable")] == \
+        ["fen", "another"]
     assert kid.get(f"/api/playback/{first}").json()["tracks"]["subtitle"]["id"] == "fen", "the next open picks it"
     assert _audit(state) == [], "what a member opened is not written to the activity log"
     for n in range(1, media.MEMBER_PRESSES):
@@ -123,7 +126,7 @@ def test_found_subtitles_playing_in_an_episode_find_the_next_episode_s_ahead(aut
     assert asyncio.run(media._find_ahead(state, first, "admin", 0, "en")) == ["en"]
     assert len(fake.searched) == searched + 1 and fake.searched[-1].name.endswith("S01E02.mkv")
     assert [t["id"] for t in authed.get(f"/api/media/{second}/subtitles").json() if not t.get("unavailable")] == \
-        ["fen"], "the next episode opens with English, no press"
+        ["fen", "another"], "the next episode opens with English, no press"
     assert asyncio.run(media._find_ahead(state, first, "admin", 0, "en")) == [], "searched lately: not again"
     assert len(fake.searched) == searched + 1
 
@@ -229,3 +232,99 @@ def test_find_ignores_audio_only_saves_but_obeys_a_new_off(authed, media_root, m
     saved = authed.get(playback).json()["tracks"]
     assert saved["audio"]["language"] == "es"
     assert saved["subtitle"] == ("off" if new_off else {"id": "fen", "language": "en", "forced": False})
+
+
+FEN = {"id": "fen", "language": "en", "forced": False}
+
+
+def test_an_off_pressed_after_get_stays_off_whatever_lands_first(authed, media_root, monkeypatch):
+    """Batch 7 (seen once at load 23: test_tv_get_subtitles_26 found 'fen' after Off). A screen numbers its picks
+    (``screen``, ``pick``); the server never reads its clock. Fail-before, all three: Find stamped ``began`` when its
+    handler started, so an Off pressed after Get but served before the find (the press waiting in line) was older than
+    ``began`` and Find wrote over it; and an Off pressed before Get but served after Find always wrote."""
+    from app import health
+
+    _, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
+    _serve_sidecars(monkeypatch)
+    key = ids["Film.mkv"]
+    tracks, find = f"/api/playback/{key}/tracks", f"/api/media/{key}/subtitles/find.vtt?at=0&screen=screenAAAA1"
+
+    def kept() -> Any:
+        return authed.get(f"/api/playback/{key}").json()["tracks"]["subtitle"]
+
+    # Get is pick 1, Off pick 2; Off is served first and Find's handler starts only after it (its start delayed).
+    assert authed.put(tracks, json={"subtitle": "off", "screen": "screenAAAA1", "pick": 2}).status_code == 204
+    answer = authed.get(find + "&pick=1", headers=SAME_SITE)
+    assert answer.status_code == 200 and answer.headers["x-subtitle-track"] == "fen", answer.text
+    assert kept() == "off", "the person's last choice was Off"
+
+    # Off is pick 3, Get pick 4; Off is served only after Find wrote (it waited in line): Get stands.
+    assert authed.get(find + "&pick=4", headers=SAME_SITE).status_code == 200 and kept() == FEN
+    assert authed.put(tracks, json={"subtitle": "off", "screen": "screenAAAA1", "pick": 3}).status_code == 204
+    assert kept() == FEN, "an Off pressed before Get can't undo it by landing late"
+
+    # Get pick 5, Off pick 6 served while Find runs: Off stands, as before (test_late_find_cannot_undo_a_newer_off).
+    original = health.find_for
+
+    async def delayed(state, media_id, provider=None, reserve=0):
+        result = await original(state, media_id, provider, reserve)
+        off = {"subtitle": "off", "screen": "screenAAAA1", "pick": 6}
+        assert (await asyncio.to_thread(authed.put, tracks, json=off)).status_code == 204
+        return result
+
+    monkeypatch.setattr(health, "find_for", delayed)
+    assert authed.get(find + "&pick=5", headers=SAME_SITE).status_code == 200 and kept() == "off"
+    # A late, lower pick changes nothing, but its soundtrack is still kept.
+    late = {"subtitle": FEN, "audio": {"language": "es"}, "screen": "screenAAAA1", "pick": 5}
+    assert authed.put(tracks, json=late).status_code == 204
+    saved = authed.get(f"/api/playback/{key}").json()["tracks"]
+    assert saved["subtitle"] == "off" and saved["audio"]["language"] == "es"
+
+
+def test_another_screen_s_and_an_old_app_s_picks_keep_the_time_rule(authed, media_root, monkeypatch):
+    """Batch 7: numbers order one screen's picks only. Another screen's Off landing before a Find started is older
+    than it and Find writes, as before; an Off landing while Find runs still wins. Unnumbered picks (an old app) too."""
+    from app import health
+
+    _, ids = _films(authed, media_root, {"Film.mkv": 1}, monkeypatch, Provider())
+    _serve_sidecars(monkeypatch)
+    key = ids["Film.mkv"]
+    tracks, find = f"/api/playback/{key}/tracks", f"/api/media/{key}/subtitles/find.vtt?at=0&screen=screenAAAA1"
+
+    def kept() -> Any:
+        return authed.get(f"/api/playback/{key}").json()["tracks"]["subtitle"]
+
+    assert authed.put(tracks, json={"subtitle": "off", "screen": "screenBBBB2", "pick": 9}).status_code == 204
+    assert authed.get(find + "&pick=1", headers=SAME_SITE).status_code == 200 and kept() == FEN
+    assert authed.put(tracks, json={"subtitle": "off"}).status_code == 204
+    assert authed.get(find + "&pick=2", headers=SAME_SITE).status_code == 200 and kept() == FEN
+    original = health.find_for
+
+    async def delayed(state, media_id, provider=None, reserve=0):
+        result = await original(state, media_id, provider, reserve)
+        assert (await asyncio.to_thread(authed.put, tracks, json={"subtitle": "off"})).status_code == 204
+        return result
+
+    monkeypatch.setattr(health, "find_for", delayed)
+    assert authed.get(find + "&pick=3", headers=SAME_SITE).status_code == 200 and kept() == "off"
+    assert authed.put(tracks, json={"subtitle": "off", "screen": "bad name!"}).status_code == 422
+    assert authed.put(tracks, json={"subtitle": "off", "screen": "screenAAAA1", "pick": 0}).status_code == 422
+
+
+def test_picks_are_remembered_for_a_while_and_bounded(monkeypatch):
+    """Batch 7: the numbers are memory only, per account and file, for ``PICK_MEMORY_S``; at most ``_PICKS_MAX``
+    entries and ``_PICK_SCREENS_MAX`` screens each."""
+    monkeypatch.setattr(playback, "_write_tracks", lambda *a, **k: True)
+    monkeypatch.setattr(playback, "_PICKS_MAX", 8)
+    keep = playback.keep_tracks
+    owner = (True, 0)
+    assert keep(None, "a", 1, None, '"off"', owner=owner, order=("screenAAAA1", 5))
+    assert not keep(None, "a", 1, None, '"off"', owner=owner, order=("screenAAAA1", 4))
+    playback._picks[("a", 1)].at -= playback.PICK_MEMORY_S
+    assert keep(None, "a", 1, None, '"off"', owner=owner, order=("screenAAAA1", 4)), "forgotten after a while"
+    for n in range(playback._PICK_SCREENS_MAX + 3):
+        keep(None, "a", 1, None, '"off"', owner=owner, order=(f"screen{n:05d}", 1))
+    assert len(playback._picks[("a", 1)].screens) == playback._PICK_SCREENS_MAX
+    for media_id in range(2, 20):
+        keep(None, "a", media_id, None, '"off"', owner=owner, order=("screenAAAA1", 1))
+    assert len(playback._picks) <= 8

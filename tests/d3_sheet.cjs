@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const { execFileSync } = require('node:child_process');
+const { dumpDom } = require('./dump_dom.cjs');
 
 const source = fs.readFileSync('app/static/app.js', 'utf8');
 const between = (from, to) => {
@@ -85,11 +85,14 @@ function runRows(scenarios, before = '') {
     ${between('function startCost(', 'async function releaseChoices(')}
     ${between('const GET_WAIT', '// A release in a member')}
     ${between('function plural(', '// A season pack')}
+    const whenFree = (draw) => draw(); // day 48 (#202): no press in progress here
     const releaseUrl = (title, t) => \`/releases/\${t.season}/\${t.episode}\`;
     const fmtDay = () => 'Jan 1, 2024', fmtWhen = () => '', followState = () => null, episodeSeen = () => null;
     const libraryEpisodes = () => ({ episodes: 0, specials: 0 }), episodeCount = (n) => \`\${n} episodes\`;
+    ${between('const unfinishedFor =', 'function downloadFor(')} // day 47: the app's own (avail.unfinished)
     const healthProblem = () => null; // day 16, web 2: no damaged copy here (tests/d16_web2.cjs)
     const primaryTarget = () => ({ season: 1, episode: 1 }), sheetTarget = primaryTarget /* day 32: New episodes' hint */, localFor = () => null, downloadFor = () => null;
+    const playTarget = sheetTarget; // #298 round 2: Play's episode (a picked season's first in a show not started)
     const playButton = () => document.createElement('button'), warmOnIntent = () => {}, openCompletionPlan = () => {}, warmCompletion = () => {};
     const $ = (sel) => (sel === '#player-dialog' ? { open: false } : null);
     const log = { lookups: [], plays: [], chooser: [] };
@@ -135,8 +138,7 @@ function runRows(scenarios, before = '') {
   const file = path.join(dir, 'rows.html');
   fs.writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"></head><body><script>${script}</script></body></html>`);
   try {
-    const dom = execFileSync(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--virtual-time-budget=10000', '--dump-dom', `file://${file}`],
-      { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const dom = dumpDom(CHROME, `file://${file}`, { budget: 10000 });
     const got = /<title>RESULT(.*?)<\/title>/s.exec(dom);
     assert.ok(got, 'the page ran');
     const out = JSON.parse(got[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
@@ -242,9 +244,9 @@ test('2. any redraw keeps the focus on its row’s control (the list is rebuilt 
 
 test('the sheet’s own lookup, the main Check again and the chooser redraw the episode rows', () => {
   const primary = between('const renderPrimary = (', '// A damaged copy says so');
-  assert.match(primary, /if \(getUnavailable\(data\)\) renderEpisodes\(\);/, 'the opened sheet’s lookup');
-  assert.match(primary, /if \(state\.sheet === sheet\) renderEpisodes\(\);/, 'the main action’s Check again');
-  assert.match(between('const loadChoices = async (', 'const openChooser = ('), /keepReleases\(base, data\);\n\s*renderChoices\(data, target, more\);\n\s*if \(target\) renderEpisodes\(\);/);
+  assert.match(primary, /if \(getUnavailable\(data\)\) lateEpisodes\(\);/, 'the opened sheet’s lookup');
+  assert.match(primary, /if \(state\.sheet === sheet\) lateEpisodes\(\);/, 'the main action’s Check again');
+  assert.match(between('const loadChoices = async (', 'const openChooser = ('), /keepReleases\(base, data\);\n\s*renderChoices\(data, target, more\);\n\s*if \(target\) lateEpisodes\(\);/);
   // pressing returns its promise, so the row can redraw once its button is back.
   assert.match(between('function pressing(', '// Releases this tab started'), /return Promise\.resolve\(\)/);
 });

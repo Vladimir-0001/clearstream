@@ -7,6 +7,7 @@ The unit tests run everywhere. The behaviour tests run the real ffmpeg through t
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import socket
 import stat
@@ -187,24 +188,41 @@ def test_jailed_ffmpeg_gets_no_app_environment(box: SimpleNamespace) -> None:
     assert b"PATH=" in done.stdout and b"dummy-not-a-password" not in done.stdout
 
 
+def _requests(listener: socket.socket) -> list[bytes]:
+    """The first bytes of every connection waiting on a listener. Anyone on the host may connect to a loopback port
+    (the desktop's appdir watcher probes each new listener with ``GET /``), so a test counts only requests that
+    carry its own run's token, never a bare connection."""
+    seen = []
+    listener.settimeout(0.5)
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except TimeoutError:
+            return seen
+        with conn:
+            conn.settimeout(2)
+            try:
+                seen.append(conn.recv(4096))
+            except TimeoutError:
+                seen.append(b"")
+
+
 @needs_jail
 def test_jailed_ffmpeg_reaches_only_the_gate_port(box: SimpleNamespace) -> None:
+    token = f"/jail-{secrets.token_hex(8)}.mkv"
     with socket.socket() as other, socket.socket() as gate:
         for s in (other, gate):
             s.bind(("127.0.0.1", 0))
-            s.listen(4)
+            s.listen(16)
         other_port, gate_port = other.getsockname()[1], gate.getsockname()[1]
-        other.settimeout(0.5)
-        gate.settimeout(5)
         # The gate URL in the arguments (any argument: here the user agent) opens its port and no other.
         denied = _jailed(box, "-user_agent", f"http://127.0.0.1:{gate_port}/", "-rw_timeout", "1000000",
-                         "-i", f"http://localhost:{other_port}/x.mkv", "-f", "null", "-")
+                         "-i", f"http://localhost:{other_port}{token}", "-f", "null", "-")
         assert denied.returncode != 0
-        with pytest.raises(TimeoutError):
-            other.accept()
-        _jailed(box, "-rw_timeout", "1000000", "-i", f"http://127.0.0.1:{gate_port}/x.mkv", "-f", "null", "-")
-        conn, _ = gate.accept()
-        conn.close()
+        assert b"Permission denied" in denied.stderr and b"not applied" not in denied.stderr, denied.stderr
+        assert not [r for r in _requests(other) if token.encode() in r]
+        _jailed(box, "-rw_timeout", "1000000", "-i", f"http://127.0.0.1:{gate_port}{token}", "-f", "null", "-")
+        assert [r for r in _requests(gate) if r.startswith(f"GET {token} ".encode())]
 
 
 @needs_jail
@@ -274,3 +292,71 @@ def test_jailed_previews_render_a_thumbnail_and_a_clip(box: SimpleNamespace, mon
         done.unlink()
     with pytest.raises(previews.PreviewUnavailable):
         asyncio.run(previews.render(film, "video/x-matroska", directory))
+
+
+# GPU device nodes (graphics team, PR A 2026-12-27): only a run that asks for the GPU in its own arguments gets them.
+
+def test_gpu_devices_only_for_runs_that_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ffjail.os, "listdir", lambda _p: ["null", "nvidia0", "nvidiactl", "nvidia-uvm", "dri"])
+    nv = ["/dev/nvidia-uvm", "/dev/nvidia0", "/dev/nvidiactl"]
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-hwaccel", "cuda", "-i", "x"]) == nv
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-i", "x", "-c:v", "h264_nvenc", "out.ts"]) == nv
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-init_hw_device", "vaapi=va:/dev/dri/renderD129", "-i", "x"]) == [
+        "/dev/dri/renderD129"]
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128"]) == ["/dev/dri/renderD128"]
+    # CPU runs, ffprobe, and names that only look like a device or a codec get nothing.
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-i", "/media/h264_nvenc", "-c:v", "libx264", "o.ts"]) == []
+    assert ffjail.gpu_devices("ffprobe", ["ffprobe", "-hwaccel", "cuda", "-i", "x"]) == []
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-init_hw_device", "vaapi=va:/dev/dri/card1"]) == []
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-init_hw_device", "vaapi=va:/dev/dri/renderD12/../card1"]) == []
+    assert ffjail.gpu_devices("ffmpeg", ["ffmpeg", "-crf", "x_nvenc"]) == []
+
+
+def _openable_gpu_nodes() -> list[str]:
+    nodes = [f"/dev/{n}" for n in ("nvidiactl", "nvidia0") if os.path.exists(f"/dev/{n}")]
+    if os.path.isdir("/dev/dri"):
+        nodes += sorted(f"/dev/dri/{n}" for n in os.listdir("/dev/dri") if n.startswith("renderD"))
+    return [n for n in nodes if os.access(n, os.R_OK)]
+
+
+@needs_jail
+@pytest.mark.skipif(not _openable_gpu_nodes(), reason="needs a GPU node this user can open")
+@pytest.mark.parametrize("tool", ["ffmpeg", "ffprobe"])
+def test_jailed_cpu_runs_cannot_open_gpu_nodes(box: SimpleNamespace, tool: str) -> None:
+    """A crafted file parsed by ffprobe or a CPU ffmpeg must not reach a GPU driver: the node is refused at open()
+    (Permission denied), while this user can open it unjailed (the control: ``_openable_gpu_nodes``; a real ffmpeg read
+    of a render node blocks, so the control opens it here)."""
+    for node in _openable_gpu_nodes():
+        args = ["-f", "data", "-i", node]
+        if tool == "ffmpeg":
+            args += ["-map", "0", "-c", "copy", "-f", "data", "-"]
+        full = {"PATH": "/usr/bin:/bin", ffjail.READ_ENV: str(box.base / "media"),
+                ffjail.WRITE_ENV: str(box.base / "cache")}
+        jailed = subprocess.run([sys.executable, "-IS", str(box.base / "bin" / tool), "-nostdin" if tool == "ffmpeg" else "-hide_banner", *args],  # noqa: S603
+                                capture_output=True, env=full, timeout=60, check=False)
+        assert jailed.returncode != 0 and b"Permission denied" in jailed.stderr, (node, jailed.stderr)
+        os.close(os.open(node, os.O_RDONLY | os.O_NONBLOCK))
+
+
+@needs_jail
+def test_jailed_ffmpeg_still_writes_dev_null(box: SimpleNamespace) -> None:
+    done = _jailed(box, "-f", "lavfi", "-i", "testsrc2=s=64x64:d=0.2", "-f", "mpegts", "-y", "/dev/null")
+    assert done.returncode == 0, done.stderr
+
+
+@needs_jail
+@pytest.mark.skipif(not os.path.exists("/dev/nvidiactl"), reason="needs an NVIDIA GPU")
+def test_jailed_ffmpeg_decodes_scales_and_encodes_on_cuda(box: SimpleNamespace) -> None:
+    """The conversion's CUDA chain (``gpu.cuda_input`` + scale_cuda + NVENC) still gets its nodes after /dev was
+    narrowed to what a run asks for."""
+    from app import gpu
+
+    film = box.base / "media" / "in.mp4"
+    made = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:d=0.5",  # noqa: S603
+                           "-c:v", "libx264", "-pix_fmt", "yuv420p", str(film)], capture_output=True, check=False)
+    assert made.returncode == 0, made.stderr
+    out = box.base / "cache" / "cuda.ts"
+    done = _jailed(box, *gpu.cuda_input(), "-i", str(film), "-vf", "scale_cuda=320:180",
+                   "-c:v", "h264_nvenc", "-f", "mpegts", str(out))
+    assert done.returncode == 0, done.stderr
+    assert out.stat().st_size > 0

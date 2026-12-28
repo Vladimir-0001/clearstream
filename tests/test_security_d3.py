@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import threading
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,15 +27,15 @@ DIGEST = "a" * 40
 class _Qbit:
     """qBittorrent for ``held_availability`` alone: a torrent list, and a piece map that is complete from ``at``."""
 
-    def __init__(self, pieces: int = 8, at: float = float("inf")) -> None:
-        self.pieces, self.at = pieces, at
+    def __init__(self, pieces: int = 8, at: float = float("inf"), clock: Callable[[], float] = time.monotonic) -> None:
+        self.pieces, self.at, self.clock = pieces, at, clock
         self.listed = [{"hash": DIGEST, "state": "downloading", "progress": 0.01, "num_seeds": 3, "priority": 1}]
 
     async def torrents(self) -> list[dict[str, Any]]:
         return self.listed
 
     async def piece_states(self, digest: str) -> list[int]:
-        if time.monotonic() >= self.at:
+        if self.clock() >= self.at:
             return [HAVE] * self.pieces
         return [HAVE] * 2 + [0] * (self.pieces - 2)  # the opening is two pieces short
 
@@ -143,23 +144,56 @@ def test_other_accounts_are_still_held_and_the_server_holds_twelve_in_all() -> N
     assert watch.SERVER_HOLDS == 12 and all(w < 0.2 for w in waited["guest"])
 
 
-def test_a_normal_play_hold_answers_within_0_3_s_of_the_opening_landing() -> None:
+class _Clock:
+    """A clock that moves only when the held ask sleeps: ``time`` for watch and partial, with ``monotonic`` replaced."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+class _Sleeps:
+    """``asyncio`` for watch, whose ``sleep`` moves the clock by what it was asked and yields once, at once."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self.clock = clock
+
+    async def sleep(self, seconds: float) -> None:
+        self.clock.now += seconds
+        await asyncio.sleep(0)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+
+def test_a_normal_play_hold_answers_at_the_first_look_after_the_opening_lands(monkeypatch) -> None:
     # The day-2 hand-off: the opening lands 1.3 s into a 5 s hold, between whole answers. The cheap look sees the
     # piece map change at the next HOLD_POLL and recomputes the answer then.
-    state = SimpleNamespace(qbit=_Qbit())
+    # Day 50 (TV's preflight, load 41): this read the wall clock (`< 0.3` s after the landing) and the busy PC took
+    # 0.32 s. The clock is now fake and moves only by the hold's own sleeps, so the answer must come at the first look
+    # after the landing (1.5 s), whatever the PC's speed; an ask that waited for its next whole answer (2.0 s) fails.
+    clock = _Clock()
+    monkeypatch.setattr(watch, "time", clock)
+    monkeypatch.setattr(partial, "time", clock)
+    monkeypatch.setattr(watch, "asyncio", _Sleeps(clock))
+    state = SimpleNamespace(qbit=_Qbit(clock=clock.monotonic))
     calls: list[float] = []
     answer = _streaming(state, calls)
 
     async def run() -> tuple[dict[str, Any], float, float]:
         version = (await watch.held_availability(state, answer, 0, ""))["version"]
-        started = time.monotonic()
-        state.qbit.at = started + 1.3
+        state.qbit.at = clock.now + 1.3
         got = await watch.held_availability(state, answer, 5.0, version, (DIGEST,), account="rowan")
-        return got, time.monotonic(), state.qbit.at
+        return got, clock.now, state.qbit.at
 
     got, done, landed = asyncio.run(run())
     assert got["downloads"][0]["stream"]["ready"] is True
-    assert 0 <= done - landed < 0.3, done - landed
+    assert 0 <= done - landed <= watch.HOLD_POLL, done - landed  # 0.2: the look at 1.5 s, not the answer at 2.0 s
     assert len(calls) <= 5  # 0, ~1, the landing look (and the first ask's own)
 
 

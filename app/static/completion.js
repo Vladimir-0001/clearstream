@@ -1,7 +1,7 @@
 // Get missing episodes' dialog (a show's "Get missing episodes", a season's "Get episodes"): app.js's
 // openCompletionPlan imports this file at the first press (lean, day 37: docs/FRONTEND-PERFORMANCE.md "Day 37: #550
 // payback"), so a start never downloads it. The code is app.js's as it was; app.js's helpers come with the call.
-export default async function openCompletionPlan({ h, api, state, icon, plural, fmtBytes, epShort, memberLabel, addRelease, refreshAvailability, loadLibrary }, title, season = null, opener, chooseScope = false) {
+export default async function openCompletionPlan({ h, api, state, icon, plural, fmtBytes, epShort, memberLabel, addRelease, spaceButton, refreshAvailability, loadLibrary }, title, season = null, opener, chooseScope = false) {
   if (!title) return;
   const dialog = h("dialog", { class: "modal completion-dialog", "aria-labelledby": "completion-heading" });
   let submitting = false;
@@ -69,7 +69,7 @@ export default async function openCompletionPlan({ h, api, state, icon, plural, 
     submit.addEventListener("click", async () => {
       if (submitting || !rights.checked) return;
       submitting = true; update(); close.disabled = true; error.textContent = "";
-      let added = 0, failures = 0;
+      let added = 0, failures = 0, full = "";
       // Recheck live inventory before submission so a second click cannot requeue known episodes.
       try {
         const fresh = await api(`/api/library/series/${title.id}/episodes`);
@@ -102,10 +102,11 @@ export default async function openCompletionPlan({ h, api, state, icon, plural, 
             row.done = true; row.checkbox.disabled = true; row.status.textContent = "Added to downloads"; added++;
             row.episodes.forEach(e => stillMissing.delete(`${e.season}:${e.episode}`));
             if (state.sheet?.title.id === title.id && res.info_hash) state.sheet.tracked.add(res.info_hash);
-          } catch (ex) { row.status.textContent = ex?.status === 429 && typeof ex.detail === "string" ? ex.detail : ex.message; failures++; }
+          } catch (ex) { row.status.textContent = ex?.status === 429 && typeof ex.detail === "string" ? ex.detail : ex.message; failures++; full ||= spaceButton(ex); }
         }
         if (state.sheet?.title.id === title.id) refreshAvailability(state.sheet);
         error.textContent = failures ? `${failures} downloads could not be added. Retry will only submit unfinished items.` : `${added} downloads added.`;
+        error.append(" ", full);
         submit.textContent = failures ? "Retry failed downloads" : "Downloads added";
       } catch (ex) { error.textContent = ex.message; }
       finally { submitting = false; close.disabled = false; update(); }

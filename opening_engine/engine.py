@@ -12,12 +12,13 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +31,17 @@ from opening_engine import (
     carry,
     dhtstate,
     handover,
+    headers,
     held,
     lease,
     leftover,
     logs,
     plan,
     trackers,
+    unsafe,
     vpn,
     warm,
+    written,
 )
 from opening_engine.errors import Conflict, NoMetadata, Unknown, VpnDown
 
@@ -45,6 +49,13 @@ log = logging.getLogger("opening_engine")
 
 TICK = 0.5
 TICK_GATED = 0.1  # fast tick only while an active opening focus gate is engaged (lifts within ~50 ms of ready)
+# Bug #89, a press that waited 30 min on a full drive (docs/OPENING-ENGINE.md "A full drive ends the press"): a copy
+# whose writes failed for want of space downloads again once its drive has this much room (or room for what is left).
+DISK_ROOM = 64 * 1024 * 1024
+DISK_HEAL_AFTER = 5.0  # s after the last failed write before the tick looks for room (a full drive never flaps faster)
+DISK_FULL_ERRNOS = (28, 122)  # ENOSPC, EDQUOT
+DISK_ERROR_HOLD = 2.0  # s a failed write must still stop the copy before ``info`` says "error" (one blip ends no press)
+GUARD_WAIT = 0.05  # bugfinder #167: the longest one wait for an alert while a guard waits for its file list
 TOP_PRIORITY = 7  # libtorrent's top piece priority, the one ``set_piece_deadline`` gives (``Engine._raise``)
 GATE_MAX_S = 25.0  # s: safety cap on the opening focus gate (e.g. incomplete swarm where no peer has piece 0)
 RESUME_EVERY = 60.0
@@ -58,6 +69,8 @@ WARM_SPEED_GRACE = carry.WARM_SPEED_GRACE  # s: the capped warm's rate carried a
 # and its reasons live there, with no libtorrent, so a deterministic test covers it everywhere).
 CARRY_SHARE = carry.CARRY_SHARE
 CARRY_MATCH = carry.CARRY_MATCH
+SERVE_UNWRITTEN = "CLEARSTREAM_ENGINE_SERVE_UNWRITTEN"  # bug #84's off switch: "1" serves had = hash passed
+UNWRITTEN_WARN = 5.0  # bug #84: s a had piece may sit unwritten before one warning (a write normally lands in ms)
 # Always-on fast-opening session settings: short per-peer queues, partial-piece priority, fast peer connect burst,
 # quick snubbing of stalled peers, and keeping seeders connected across the opening focus gate's lift.
 FAST_OPENING: dict[str, Any] = {
@@ -121,6 +134,54 @@ def _pads(ti: Any | None) -> list[bool] | None:
     return [bool(fs.file_flags(i) & lt.file_storage.flag_pad_file) for i in range(fs.num_files())]
 
 
+def _programs(ti: Any | None) -> frozenset[int]:
+    """Bugfinder #167: the file indexes of program and script files (``unsafe.is_program``), never downloaded.
+    Empty without metadata. A file whose name can't be read counts as one: the guard stays shut on it (never a
+    shrug that lets it through), and no caller (the tick among them) fails on it."""
+    if ti is None:
+        return frozenset()
+    fs = ti.files()
+    return frozenset(i for i in range(fs.num_files()) if _program_at(fs, i))
+
+
+def _program_at(fs: Any, i: int) -> bool:
+    try:
+        return bool(unsafe.is_program(fs.file_path(i)))
+    except Exception:  # noqa: BLE001 - a name that can't be read: never downloaded either
+        return True
+
+
+def _mask(ti: Any | None, prios: list[int]) -> list[int]:
+    """File priorities with every program file at 0 (short lists padded with libtorrent's default, 4). Unchanged when
+    the torrent has none, or without metadata."""
+    progs = _programs(ti)
+    if not progs:
+        return list(prios)
+    n = ti.files().num_files()
+    out = [*list(prios)[:n], *[4] * max(0, n - len(prios))]
+    for i in progs:
+        out[i] = 0
+    return out
+
+
+def _guard_add(atp: Any, warm: bool = False) -> bool:
+    """Bugfinder #167, before any ``add_torrent``: with the file list known, its program files start at 0; without
+    it, the add asks for nothing (upload mode) until ``Engine._guard`` has seen the file list. True: the guard must
+    lift that upload mode (it set it). A warm's upload mode is its own (set at its add, lifted by its shaping), never
+    the guard's to lift. Anything else with its file list asks again: resume data keeps the upload mode it was saved
+    in, so a Play magnet saved before its file list would otherwise come back from a restart (or a re-add) asking
+    for nothing, for good."""
+    if atp.ti is not None:
+        progs = _programs(atp.ti)
+        if progs:
+            atp.file_priorities = _mask(atp.ti, list(atp.file_priorities))
+        if not warm:
+            atp.flags &= ~lt.torrent_flags.upload_mode
+        return False
+    atp.flags |= lt.torrent_flags.upload_mode
+    return not warm
+
+
 @dataclass
 class Config:
     downloads: str = "/downloads"
@@ -136,6 +197,9 @@ class Config:
     greedy: bool = False  # the greedy layer's settings (GREEDY); phase 4 measures them on against off
     qbit: handover.Qbit | None = None  # None: no automatic hand-over (the prototype, tests)
     sysfs: Path = Path("/sys/class/net")
+
+
+LOCATE_RETRY_S = 1.0  # #168: a header walk waiting for its bytes looks again this often
 
 
 @dataclass
@@ -168,6 +232,11 @@ class Entry:
     adopted_to: str = ""  # round 7: the save path (a realpath) its adopt took it to, a warm no more
     redial: bool = False  # round 10: resumed after a pause; the tick adds it again so it dials its peers at once
     holds: dict[int, held.Held] = field(default_factory=dict)  # day 30 Riptide r6: each file's held opening piece
+    # #168: each file's index as its own headers tell it (headers.locate; None: nothing to change), when to look again
+    # while the bytes it needs aren't proved, and the pieces proved for that read (written.piece_proof)
+    located: dict[int, headers.Located | None] = field(default_factory=dict)
+    locate_at: dict[int, float] = field(default_factory=dict)
+    proved: set[int] = field(default_factory=set)
     gated: bool = False  # opening focus gate active: pieces outside the active opening(s) sit at priority 0
     gated_since: float = 0.0  # monotonic time the current gate window began
     gated_pieces: frozenset[int] = frozenset()  # opening pieces currently kept wanted by the gate
@@ -183,9 +252,26 @@ class Entry:
     warm_adopt_at: float = 0.0  # monotonic time of the capped in-place adopt (the clusters' zero)
     warm_track_until: float = 0.0  # r5: monotonic end of the counter's tracking (carry.CARRY_TRACK after the adopt)
     warm_resume_check: float = 0.0  # monotonic deadline to confirm in-place adopted finished warm resumed
+    # Bug #84 (24 Dec): pieces libtorrent calls had (hash passed) while their blocks are still being written,
+    # with the monotonic time ``piece_states`` first saw each; ``unwritten_waits`` counts those that later landed
+    unwritten: dict[int, float] = field(default_factory=dict)
+    unwritten_waits: int = 0
+    unwritten_warned: set[int] = field(default_factory=set)  # pieces whose UNWRITTEN_WARN line is out
+    # #84, the last piece: pieces had at or after the seed transition, until proven written (written.py)
+    written: Any = None
     warm_resume_done: int = 0  # total_wanted_done at adopt_warm() time
     warm_resume_payload: int = 0  # monotonic total_payload_download at adopt_warm() time
     warm_resume_path: str = ""  # realpath(save_path) for fallback _fresh() if in-place adopt stalls
+    # A failed write (libtorrent's file_error_alert): "disk_full" (no space, over quota) or "broken" (any other
+    # write error: this copy can't be written here), since the monotonic time of the latest such alert
+    disk_error: str = ""
+    disk_error_at: float = 0.0
+    disk_error_since: float = 0.0  # this episode's first alert (the heal's log line)
+    # Bugfinder #167: a magnet added (or swapped) before its file list sits in upload mode, so nothing is fetched,
+    # until ``_guard`` has set its program files to 0 on the metadata; then the guard lifts upload mode.
+    guard_lift: bool = False
+    # The handle ``_shut`` last asked libtorrent to put every program file at 0 for (one job per handle, read back).
+    guard_asked: Any = None
 
     # Under the engine lock, one slot per request on this handle. Even an ordinary save
     # owes us an alert before the next flush can complete. A swap retires the whole queue.
@@ -227,6 +313,10 @@ class Engine:
         # only until the next ``pop_alerts``), even when shutdown's join of a busy tick times out
         self._alerts_lock = threading.Lock()
         self._stop = threading.Event()
+        # #84, the last piece (written.py): alert batches popped so far, the hash thread's wake-up, Entry.written
+        self._pops = 0
+        self._wake = threading.Event()
+        self._written_lock = threading.Lock()
         # Day 28 ("Slow first lookups"): the trackers' and DHT routers' names kept resolved while the tunnel is up
         self.warmer = warm.Warmer(warm.hosts(cfg.trackers, warm.DHT_BOOTSTRAP if cfg.dht else ()))
         # Day 30 (dhtstate.py): the DHT nodes known last run, added back when a listen socket comes up; the node
@@ -244,6 +334,7 @@ class Engine:
         self._thread = threading.Thread(target=self._loop, name="engine-loop", daemon=True)
         self._thread.start()
         threading.Thread(target=self._warm_loop, name="engine-warm", daemon=True).start()
+        threading.Thread(target=self._hash_loop, name="engine-hash", daemon=True).start()
 
     def _warm_loop(self) -> None:
         while not self._stop.wait(5.0):
@@ -428,10 +519,11 @@ class Engine:
                     log.info("restart: %s not restored: deleted meanwhile, or shutting down", key[:8])
                 return
             self.parked.pop(key, None)
+            lift = _guard_add(atp)  # bugfinder #167: program files at 0, or nothing asked before the file list
             h = self.ses.add_torrent(atp)
             entry = Entry(h, str(meta.get("category") or ""), int(meta.get("added_on") or time.time()),
                           bool(meta.get("play")), save_path=atp.save_path,
-                          trackers_pending=bool(meta.get("trackers_pending")))
+                          trackers_pending=bool(meta.get("trackers_pending")), guard_lift=lift)
             self.entries[key] = entry
         if not meta:
             self._save_meta(key, entry)
@@ -541,12 +633,15 @@ class Engine:
                 # the app removes a warm before another add of its copy; one it lost track of is refused here (its
                 # lease ends it), so that add goes to qBittorrent.
                 raise ValueError("a warm holds this torrent" if held.warm is not None else "this torrent is held")
+            # Bugfinder #167: a .torrent's program files start at 0; a magnet asks for nothing until ``_guard`` has
+            # its file list (a held copy's own handle comes back unchanged: it was guarded at its own add)
+            lift = _guard_add(atp, warm=warming is not None)
             h = self.ses.add_torrent(atp)
             key = str(h.info_hash())
             if held is None:
                 entry = Entry(h, category, int(time.time()), play, save_path=atp.save_path,
                               trackers_pending=atp.ti is None and not set(named) <= set(self.cfg.trackers),
-                              warm=warming)
+                              warm=warming, guard_lift=lift)
                 self.entries[key] = entry
                 self.parked.pop(key, None)  # round 7 (the desk's MAJOR 2): live now, its parked record goes
                 if warming is not None and atp.ti is not None and warming.to_shape:  # a warm .torrent: at once
@@ -796,17 +891,23 @@ class Engine:
                     priorities = [0] * n
                     h.prioritize_files(priorities)
                     h.prioritize_pieces([0] * ti.num_pieces())
-                else:
-                    priorities = [4 if picked is None or i == picked else 0 for i in range(n)]
+                else:  # (bugfinder #167: never a program file, picked or not)
+                    priorities = _mask(ti, [4 if picked is None or i == picked else 0 for i in range(n)])
                     wanted_pcs = self._wanted_pieces(ti, priorities)
                     h.prioritize_files(priorities)
                     # Lift warm piece-priority zeros synchronously so libtorrent resumes requesting on
                     # connected peers immediately instead of waiting for disk-thread file-priority propagation.
                     h.prioritize_pieces([4 if p in wanted_pcs else 0 for p in range(ti.num_pieces())])
                 entry.priority_intent = priorities  # whole selection supersedes earlier per-file requests
+                entry.guard_asked = h  # (bugfinder #167: that one call is the guard's: every program file in it is 0)
             # A warm magnet waits in upload mode until it is shaped; adopted before its metadata, nothing shapes it
             # any more, so the mode goes here (after any pick-warm zeroing above so no unselected pieces leak).
-            h.unset_flags(lt.torrent_flags.upload_mode)
+            # Bugfinder #167: before its metadata, or before its program files' 0s read back (``_shut``), ``_guard``
+            # lifts it instead.
+            if st.has_metadata and self._shut(entry, h, h.torrent_file()):
+                h.unset_flags(lt.torrent_flags.upload_mode)
+            else:
+                entry.guard_lift = True
             if moving:
                 # fail_if_exist (round 2): a file that appeared since the check above is never replaced; the move
                 # fails and the copy stays where it was, still whole.
@@ -906,13 +1007,13 @@ class Engine:
         self.ses.remove_torrent(entry.handle, 0)
         entry.cancel_saves()
         try:
-            entry.handle = self._add_handle(atp)
+            entry.handle = self._add_handle(atp, warm=entry.warm is not None)
         except RuntimeError as exc:
             log.warning("%s %s: not added again (%s); checked again from its metadata", what, key[:8],
                         type(exc).__name__)
             try:
                 handle = self._recheck_handle(key, ti, save_path, prios, paused, play=entry.play, trackers=named,
-                                              hashes=hashes)
+                                              hashes=hashes, warm=entry.warm is not None)
             except Exception:  # round 9 (the desk's MINOR): any error here (a read, the trackers) parks it, never
                 log.exception("%s %s: its recheck failed", what, key[:8])  # a dead handle
                 handle = None
@@ -922,6 +1023,8 @@ class Engine:
                 log.error("%s %s: not added again; parked, its files and state kept", what, key[:8])
                 return False
             entry.handle = handle
+        if entry.warm is None and entry.handle.status().flags & lt.torrent_flags.upload_mode:
+            entry.guard_lift = True  # bugfinder #167: ``_add_handle`` left it asking for nothing until its file list
         entry.deadlines.clear()  # libtorrent's were the old handle's; the next tick sets them again
         entry.gated = False
         entry.gated_pieces = frozenset()
@@ -930,7 +1033,8 @@ class Engine:
         return True
 
     def _recheck_handle(self, key: str, ti: Any | None, save_path: str, prios: list[int], paused: bool, *,
-                        play: bool = False, trackers: list[str] | None = None, hashes: Any = None) -> Any | None:
+                        play: bool = False, trackers: list[str] | None = None, hashes: Any = None,
+                        warm: bool = False) -> Any | None:
         """Round 6: ``key``'s torrent added again without resume data, its data on disk checked (as a restart's
         ``recheck``), from ``ti`` (else the state folder's .torrent), in ``save_path`` with the file priorities it had
         (a pack's one episode stays the only file wanted); None when libtorrent refuses that too. Round 7 (the desk's
@@ -956,21 +1060,92 @@ class Engine:
         else:
             self._curated(atp)
         try:
-            return self._add_handle(atp)
+            return self._add_handle(atp, warm=warm)
         except RuntimeError:
             return None
 
-    def _add_handle(self, atp: Any) -> Any:
-        """``ses.add_torrent``, one place (a test makes it fail: the fresh handle's error path)."""
+    def _add_handle(self, atp: Any, warm: bool = False) -> Any:
+        """``ses.add_torrent``, one place (a test makes it fail: the fresh handle's error path). Bugfinder #167: its
+        program files at 0, or (no file list yet) asking for nothing until ``_guard`` lifts it."""
+        _guard_add(atp, warm=warm)
         return self.ses.add_torrent(atp)
+
+    def _guard(self, entry: Entry) -> bool:
+        """Bugfinder #167 (docs/OPENING-ENGINE.md "December 25: program files"): once the file list is known, every
+        program file at 0, its own pieces at 0 synchronously (``prioritize_files`` is queued on the disk thread), and
+        only then the upload mode ``_guard_add`` set lifted. Pieces a program shares with another file stay asked for
+        that file: the program's bytes in them go to the part file, never to a program file on disk (nor a file whose
+        name can't be read: ``_programs``). False: no handle, no file list, or the 0s not read back yet (``_shut``)."""
+        with entry.lock:
+            h = entry.handle
+            if not h.is_valid():
+                return False
+            ti = h.torrent_file()
+            if ti is None:
+                return False
+            if not self._shut(entry, h, ti):
+                return False  # guard_lift stays: its file_prio_alert, ``_wait``'s pump or the tick looks again
+            if entry.guard_lift:
+                entry.guard_lift = False
+                if entry.warm is None:  # (a warm's own shaping lifts its upload mode)
+                    h.unset_flags(lt.torrent_flags.upload_mode)
+        return True
+
+    def _shut(self, entry: Entry, h: Any, ti: Any) -> bool:
+        """Bugfinder #167 after CI 6434 (docs/OPENING-ENGINE.md "December 27: one call, read back"): True once
+        libtorrent's own lists read every program file at 0 and every piece only programs touch at 0, the moment
+        nothing of a refused file can be asked for or written under its name. ``file_priority`` and
+        ``prioritize_files`` are jobs on the disk thread, and each job's reply sets every piece's priority from its
+        own list: one call per file let the in-between list (the first program at 0, the second still 4) ask for the
+        second's pieces again, and a block written while its file is still wanted lands under the file's real name and
+        stays there. So: one call with the whole list, asked once per handle (its pieces at 0 at once as well), and
+        the upload mode lifted only when this reads it back, never when it is merely asked for. Caller holds
+        ``entry.lock``."""
+        progs = _programs(ti)
+        if not progs:
+            return True
+        if entry.priority_intent is not None:
+            entry.priority_intent = _mask(ti, entry.priority_intent)
+        if entry.gate_file_prios is not None:
+            entry.gate_file_prios = _mask(ti, entry.gate_file_prios)
+        if entry.guard_asked is not h:
+            entry.guard_asked = h
+            prios = self._intended_file_prios(entry, h)
+            h.prioritize_files(prios)
+            wanted = self._wanted_pieces(ti, prios)
+            h.prioritize_pieces([p if i in wanted else 0 for i, p in enumerate(h.get_piece_priorities())])
+            log.warning("program files %s: %d never downloaded", str(h.info_hash())[:8], len(progs))
+        file_prios = list(h.get_file_priorities())
+        if any(i >= len(file_prios) or file_prios[i] != 0 for i in progs):
+            return False
+        pieces = list(h.get_piece_priorities())
+        return not any(p >= len(pieces) or pieces[p] != 0 for p in self._program_pieces(ti, progs))
+
+    @classmethod
+    def _program_pieces(cls, ti: Any, progs: frozenset[int]) -> set[int]:
+        """The pieces only program files touch (a piece shared with a wanted file stays that file's)."""
+        fs = ti.files()
+        plen, n = ti.piece_length(), ti.num_pieces()
+        out: set[int] = set()
+        for i in progs:
+            size = fs.file_size(i)
+            if size > 0:
+                first = fs.file_offset(i) // plen
+                out.update(range(first, min(n - 1, (fs.file_offset(i) + size - 1) // plen) + 1))
+        return out - cls._wanted_pieces(ti, [4] * fs.num_files())
 
     def _shape(self, entry: Entry, ti: Any) -> None:
         """A warm with its metadata: only its opening and tail guess are wanted (``lease.wanted``), in the file the app
-        named (round 4, ``pick``) or else the largest."""
+        named (round 4, ``pick``) or else the largest. Not before its program files' 0s read back (``_shut``):
+        ``to_shape`` stays, and the next tick (``_refresh``) or the file_prio_alert shapes it."""
         assert entry.warm is not None
+        if not self._shut(entry, entry.handle, ti):
+            return
         fs = ti.files()
-        file = entry.warm.file if entry.warm.file is not None else max(range(fs.num_files()), key=fs.file_size)
-        keep = lease.wanted(self._span(ti, file), entry.warm)
+        progs = _programs(ti)  # bugfinder #167: a program file is never a warm's file
+        safe = [i for i in range(fs.num_files()) if i not in progs]
+        file = entry.warm.file if entry.warm.file is not None else max(safe, key=fs.file_size, default=None)
+        keep = lease.wanted(self._span(ti, file), entry.warm) if file is not None and file not in progs else set()
         entry.handle.prioritize_pieces(lease.priorities(ti.num_pieces(), keep))
         entry.handle.unset_flags(lt.torrent_flags.upload_mode)  # (a magnet's: it asked for nothing until now)
         entry.warm.keep, entry.warm.shaped = frozenset(keep), True
@@ -1193,12 +1368,18 @@ class Engine:
         with entry.lock:  # round 7 (the desk's MINOR 4): never between a swap's read of the priorities and its add
             priorities = (self._intended_file_prios(entry, entry.handle)
                           if entry.handle.status().has_metadata else [])
-            for i in ids:
-                wanted = {0: 0, 1: 4, 6: 6, 7: 7}[priority]  # qBittorrent's to libtorrent's
-                entry.handle.file_priority(i, wanted)
-                if 0 <= i < len(priorities):  # never grow storage for an invalid or not-yet-known file index
-                    priorities[i] = wanted
-                    entry.priority_intent = priorities  # setter accepted; getter completion may still be pending
+            progs = _programs(entry.handle.torrent_file()) if priorities else frozenset()
+            wanted = {0: 0, 1: 4, 6: 6, 7: 7}[priority]
+            if not priorities:  # no file list yet: no piece to ask for (upload mode until the guard)
+                for i in ids:
+                    entry.handle.file_priority(i, wanted)
+            elif any(0 <= i < len(priorities) for i in ids):  # never grow storage for an invalid file index
+                for i in ids:
+                    if 0 <= i < len(priorities):
+                        priorities[i] = 0 if i in progs else wanted  # (bugfinder #167: a program stays 0)
+                # Bugfinder #167 after CI 6434: one call with the whole list, never one per file (``_shut``)
+                entry.handle.prioritize_files(priorities)
+                entry.priority_intent = priorities  # setter accepted; getter completion may still be pending
             if priority == 0:
                 for i in ids:
                     entry.windows.pop(i, None)  # a file nobody wants keeps no deadlines
@@ -1237,6 +1418,8 @@ class Engine:
         ti = entry.handle.torrent_file()
         if new.file >= ti.num_files():
             raise ValueError("no such file")
+        if new.file in _programs(ti):
+            raise ValueError("a program file is never downloaded")  # bugfinder #167
         with entry.lock:
             # Round 2 ("One window per file"): a focus moves its own file's window only. Before, a focus naming
             # another file cleared every deadline: two members on two episodes of one pack reset each other.
@@ -1263,9 +1446,10 @@ class Engine:
         pad = lt.file_storage.flag_pad_file
         plen = ti.piece_length()
         num_pieces = ti.num_pieces()
+        progs = _programs(ti)  # bugfinder #167: never wanted, whatever the list says
         out: set[int] = set()
         for i in range(fs.num_files()):
-            if fs.file_flags(i) & pad:
+            if fs.file_flags(i) & pad or i in progs:
                 continue
             if i < len(file_prios) and file_prios[i] == 0:
                 continue
@@ -1294,12 +1478,15 @@ class Engine:
         """The copy's intended file priorities: accepted ``priority_intent``, else the snapshot taken before gating,
         else libtorrent's current getter."""
         intent = entry.priority_intent
-        if intent is not None:
-            return list(intent)
         snap = entry.gate_file_prios
-        if entry.gated and snap is not None:
-            return list(snap)
-        return list(h.get_file_priorities())
+        if intent is not None:
+            out = list(intent)
+        elif entry.gated and snap is not None:
+            out = list(snap)
+        else:
+            out = list(h.get_file_priorities())
+        ti = h.torrent_file()  # bugfinder #167: a program file is 0 in every intended list
+        return _mask(ti, out) if ti is not None else out
 
     def _ungate(self, key: str, entry: Entry, *, redial: bool = True) -> None:
         """Lift the opening focus gate (caller holds ``entry.lock``): restore intended file priorities (preserving
@@ -1338,6 +1525,8 @@ class Engine:
             if not st.has_metadata:
                 return
             key = str(h.info_hash())
+            if self._watch_written(entry, h, st):
+                self._held(entry, h, key, st)  # #84: the seed transition is seen even when no reader asks
             ti = h.torrent_file()
             now = time.monotonic()
             if entry.warm is not None:
@@ -1352,14 +1541,34 @@ class Engine:
                 del entry.windows[f]
             if not entry.windows and entry.play and not entry.told and entry.completion_on == 0:
                 fs = ti.files()  # on metadata, before the app's first focus: the largest file's tail and head
-                guess = max(range(fs.num_files()), key=fs.file_size)
-                entry.windows[guess] = plan.Focus(file=guess, guessed=True)
+                progs = _programs(ti)  # (bugfinder #167: never a program file)
+                guess = max((i for i in range(fs.num_files()) if i not in progs), key=fs.file_size, default=None)
+                if guess is not None:
+                    entry.windows[guess] = plan.Focus(file=guess, guessed=True)
             if not entry.windows and not entry.deadlines.set:
                 if entry.gated:
                     self._ungate(key, entry)
                 return
             have = list(st.pieces)
             spans = {f: self._span(ti, f) for f in entry.windows}
+            for f, window in list(entry.windows.items()):
+                prior = entry.located.get(f)
+                hinted = prior is not None and not prior.final and window.index == prior.index
+                if window.index is not None and not hinted:
+                    continue
+                found = self._located(entry, h, ti, st, f, spans[f], have, now)
+                if found:
+                    # #168: the index where the file's own headers say it is, not the tail guess; the next focus
+                    # without an index gets it again (the guess and an app focus with index None alike), and an
+                    # MKV's 16-byte hints and an MP4's tail boxes are read again till they're settled. A seek range
+                    # the app sent stays; one that is only this walk's earlier hint is replaced by what it reads now
+                    own = not window.seek_index or (prior is not None and window.seek_index == prior.seek)
+                    entry.windows[f] = replace(window, index=found.index,
+                                               seek_index=found.seek if own else window.seek_index)
+                elif hinted and entry.located.get(f) is None:
+                    # the headers lied (an MP4 tail that doesn't run to the end): back to today's tail guess
+                    entry.windows[f] = replace(window, index=None,
+                                               seek_index=[] if window.seek_index == prior.seek else window.seek_index)
             wanted_pieces = self._wanted_pieces(ti, file_prios)
             # Opening focus gate: while a Play copy (not a warm, not yet playing) still needs its opening pieces and
             # has wanted pieces beyond the opening, hold non-opening pieces at priority 0 so libtorrent enters true
@@ -1417,6 +1626,64 @@ class Engine:
         for file, piece, span, since in due:
             self._log_held(entry, h, st, file, piece, span, now - since, dead.get(piece), now)
 
+    def _located(self, entry: Entry, h: Any, ti: Any, st: Any, file: int, span: plan.Span, have: list[bool],
+                 now: float) -> headers.Located | None:
+        """#168: ``file``'s index from its own headers (``headers.locate``), read only from pieces it has and whose
+        bytes on disk hash to the piece (a sparse file reads as zeros till the flush). Once settled, never read again;
+        while waiting for bytes, at most once a second. Under the entry's lock."""
+        if file in entry.located and (entry.located[file] is None or entry.located[file].final):
+            return entry.located[file]
+        if now < entry.locate_at.get(file, 0.0):
+            return entry.located.get(file)
+        first = span.offset // span.piece_length
+        if first >= len(have) or not have[first]:
+            # every walk starts with the file's first bytes: till they're here, not even the handle is asked
+            return entry.located.get(file)
+        entry.locate_at[file] = now + LOCATE_RETRY_S
+        save = path = ""
+        prios: list[int] = []
+        pad = lt.file_storage.flag_pad_file
+
+        def read(offset: int, n: int) -> bytes | None:
+            a, b = span.offset + offset, span.offset + offset + n
+            for p in range(a // span.piece_length, (b - 1) // span.piece_length + 1):
+                if p >= len(have) or not have[p]:
+                    return None
+                if p not in entry.proved:
+                    if written.piece_proof(ti, p, prios, save, pad) is not True:
+                        return None
+                    entry.proved.add(p)
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                return None
+            try:
+                data = os.pread(fd, n, offset)
+            finally:
+                os.close(fd)
+            return data if len(data) == n else None
+
+        try:
+            # the tick's status asks for pieces only, so its save_path is "": ask for the path itself
+            save = st.save_path or h.status().save_path
+            path = os.path.join(save, ti.files().file_path(file))
+            prios = self._intended_file_prios(entry, h)
+            found = headers.locate(read, span.size)
+        except Exception:  # noqa: BLE001 - a header walk never costs a tick; the guess stays
+            log.warning("index not located: header walk failed", exc_info=True)
+            found = None
+        if found is headers.WAIT:
+            return entry.located.get(file)
+        entry.located[file] = found  # type: ignore[assignment]  (WAIT handled above)
+        if found is not None and found.final:
+            log.info("index located %s", json.dumps({
+                "hash": str(h.info_hash())[:8], "file": file, "kind": found.kind, "index_bytes": found.index_bytes,
+                "at_end": bool(found.index) and found.index[-1][1] == span.size,
+                "from_end": span.size - min((a for a, _ in found.index), default=span.size),
+                "guess_bytes": min(span.size, plan.TAIL_GUESS_PIECES * span.piece_length),
+                "since_add_s": round(now - entry.added_at, 2)}))
+        return found  # type: ignore[return-value]
+
     @staticmethod
     def _holds(entry: Entry, spans: dict[int, plan.Span], have: list[bool], now: float,
                moving: bool) -> list[tuple[int, int, plan.Span, float]]:
@@ -1473,17 +1740,34 @@ class Engine:
 
     # --- the loop: alerts, kill switch, deadlines, resume data, hand-overs ---
     def _loop(self) -> None:
-        while not self._stop.wait(TICK_GATED if self._tracking() else TICK):
+        while not self._wait(TICK_GATED if self._tracking() else TICK):
             try:
                 self._tick()
             except Exception:
                 log.exception("engine tick failed")
 
+    def _wait(self, timeout: float) -> bool:
+        """The wait between ticks; True: stopped. Bugfinder #167 (#979 r2): while a guard waits for its copy's file
+        list (``guard_lift``), libtorrent's alerts are pumped as they come (``wait_for_alert`` lets go of the GIL), so
+        the guard lifts a Play's upload mode within a few ms of its metadata, not up to a tick later (median 11 ms,
+        max 70 ms measured before). The ticks keep their own pace."""
+        end = time.monotonic() + timeout
+        while any(e.guard_lift for e in list(self.entries.values())):
+            left = end - time.monotonic()
+            if left <= 0 or self._stop.is_set():
+                return self._stop.is_set()
+            if self.ses.wait_for_alert(max(1, int(min(left, GUARD_WAIT) * 1000))) is not None:
+                try:
+                    self._pump()
+                except Exception:
+                    log.exception("engine alerts failed")
+        return self._stop.wait(max(0.0, end - time.monotonic()))
+
     def _tracking(self) -> bool:
         """The fast tick: an opening is gated, or (r5) an adopt's counter is tracked (``warm_track_until``): an ungated
         0.5 s tick times the counter's 0.5 s clusters a whole tick late (docs/GET-AND-PLAY.md "Riptide r5")."""
         now = time.monotonic()
-        return any(e.gated or e.warm_track_until > now for e in list(self.entries.values()))
+        return any(e.gated or e.warm_track_until > now or e.guard_lift for e in list(self.entries.values()))
 
     @contextlib.contextmanager
     def _skip_removed(self, handle: Any) -> Iterator[None]:
@@ -1519,6 +1803,12 @@ class Engine:
                 self._announce_due = [start, start + 3.0, start + 10.0]
                 self._dht_report = [(start + 30.0, 30), (start + 120.0, 120)] if self.cfg.dht else []
         self._pump()
+        for entry in [e for e in list(self.entries.values()) if e.guard_lift]:
+            # Bugfinder #167's catch-up: a file list that came without its alert (a swap's handle that kept it, or an
+            # alert lost to a full queue) still gets the guard before the upload mode lifts
+            with self._skip_removed(entry.handle):
+                if entry.handle.is_valid() and entry.handle.status().has_metadata:
+                    self._guard(entry)
         self._expire_warms(time.monotonic())  # day 28: tunnel up or down, a warm's lease ends on time
         self._sweep_leftovers(time.monotonic())  # day 37: tunnel up or down (no network: only the disk)
         if not self.kill.up:
@@ -1560,6 +1850,7 @@ class Engine:
                 self._check_warm_resume(key, entry, now)
                 self._note_warm_ticks(key, entry, now)
                 self._refresh(entry)
+                self._heal_disk(key, entry, now)
                 if save and not entry.gated:
                     self._save_resume(key, entry)
             if self.entries.get(key) is not entry:
@@ -1660,6 +1951,7 @@ class Engine:
             # Popping consumes the whole batch. Dropping even one save result shifts
             # that handle's queue and could let a later save confirm a failed flush.
             first_error: Exception | None = None
+            self._pops += 1  # before the pop: written.py credits a flush alert by the batch it came in
             for alert in self.ses.pop_alerts():
                 try:
                     with self._skip_removed(getattr(alert, "handle", None)):
@@ -1669,8 +1961,123 @@ class Engine:
                         first_error = exc
                     else:
                         log.warning("additional alert failure in the same batch (%s)", type(exc).__name__)
+            self._ask_flushes()
             if first_error is not None:
                 raise first_error
+
+    # --- #84, the last piece (written.py) ---
+    def _ask_flushes(self) -> None:
+        """``flush_cache`` for each torrent with pieces seen had while seeding in an earlier alert batch: its
+        ``cache_flushed_alert`` then pops in a later batch than the next, the one written.py credits (drain first)."""
+        for entry in list(self.entries.values()):
+            w = entry.written
+            if w is None:
+                continue
+            with w.lock:
+                if w.ask is None or w.ask >= self._pops:
+                    continue
+                w.ask = None
+                h = w.handle
+            try:
+                with self._skip_removed(h):
+                    h.flush_cache()
+            except Exception as exc:  # noqa: BLE001 - no flush: the hash or the cap decides
+                log.warning("pieces %s: flush not asked (%s)", w.key8, type(exc).__name__)
+
+    def _flushed(self, handle: Any) -> None:
+        key = str(handle.info_hash())
+        with self.lock:
+            entry = self.entries.get(key)
+        w = entry.written if entry is not None else None
+        if w is None or w.handle != handle:
+            return
+        with w.lock:
+            if w.flushed_at(self._pops, time.monotonic()):
+                self._wake.set()
+
+    def _written(self, entry: Entry, h: Any, key: str) -> written.Written:
+        with self._written_lock:
+            w = entry.written
+            if w is None or w.handle is not h:
+                w = entry.written = written.Written(h, key[:8].lower())
+            return w
+
+    def _watch_written(self, entry: Entry, h: Any, st: Any) -> bool:
+        """#84: does the tick still look at this copy's had pieces (``_held``, which reads the download queue)? Not
+        with the off switch, and not once the last look found it finished with nothing queued and nothing waiting for
+        proof (``Written.settled``): it stays so until a priority is raised, and then it no longer reads finished. A
+        finished copy with only some files picked never turns seed, so without this its tick read the queue forever."""
+        if os.environ.get(SERVE_UNWRITTEN) == "1":
+            return False
+        w = entry.written
+        return not (w is not None and w.handle is h and w.settled and st.is_finished)
+
+    def _held(self, entry: Entry, h: Any, key: str, st: Any = None) -> tuple[list[bool], set[int], set[int]]:
+        """libtorrent's had bits, its download queue and the had pieces not known to be in the file: still queued,
+        or had at the seed transition and not proven written yet (written.py). Read in this order: had, queue, the
+        torrent state, the alert batch. Nothing held with the off switch."""
+        if st is None:
+            st = h.status(lt.status_flags_t.query_pieces)
+        had = list(st.pieces)
+        queue = {q["piece_index"] for q in h.get_download_queue()}
+        if os.environ.get(SERVE_UNWRITTEN) == "1":
+            return had, queue, set()
+        after = h.status()
+        w = self._written(entry, h, key)
+        now = time.monotonic()
+        with w.lock:
+            if w.see(had, queue, bool(after.is_seeding), int(after.total_payload_download or 0), self._pops, now):
+                self._wake.set()
+            w.cap(now)
+            held = {i for i in queue if i < len(had) and had[i]} | set(w.pending)
+            w.settled = bool(after.is_finished) and not queue and not w.pending
+        return had, queue, held
+
+    def _hash_loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                did = self._hash_next()
+            except Exception:
+                log.exception("pieces: written check failed")
+                did = False
+            if not did:
+                self._wake.wait(1.0)
+
+    def _hash_next(self) -> bool:
+        """One pending piece hashed from the file, off the engine loop: the one nearest ahead of a reader first."""
+        best = None
+        for entry in list(self.entries.values()):
+            w = entry.written
+            if w is None or not w.pending:
+                continue
+            ti, focus = None, []
+            try:
+                ti = w.handle.torrent_file()
+                fs, plen = ti.files(), ti.piece_length()
+                focus = [(fs.file_offset(f.file) + f.position) // plen for f in list(entry.windows.values())]
+            except Exception:  # noqa: BLE001 - a removed handle or no metadata: still ranked in order
+                focus = []
+            with w.lock:
+                pick = w.next_piece(focus)
+            if pick is not None and (best is None or pick[0] < best[0]):
+                best = (pick[0], pick[1], pick[2], entry, w, ti)
+        if best is None:
+            return False
+        _, i, was_flushed, entry, w, ti = best
+        batch = self._pops
+        proof = None
+        if ti is not None:
+            try:
+                h = w.handle
+                proof = written.piece_proof(ti, i, list(h.get_file_priorities()), h.status().save_path,
+                                            lt.file_storage.flag_pad_file)
+            except Exception:  # noqa: BLE001 - no proof: the flush or the cap decides
+                proof = None
+        with w.lock:
+            if entry.written is w:
+                w.result(i, proof, was_flushed, batch, time.monotonic())
+        return True
 
     # --- day 30: the DHT's known nodes (dhtstate.py) ---
     def _dht_keep(self, *, write: bool) -> None:
@@ -1709,7 +2116,8 @@ class Engine:
         # Only these alerts mutate a live torrent. A delete alert belongs to an already
         # removed handle and uses its own hashes. A listen alert may announce every torrent.
         live_alerts = (lt.metadata_received_alert, lt.save_resume_data_alert, lt.save_resume_data_failed_alert,
-                       lt.storage_moved_alert, lt.storage_moved_failed_alert, lt.torrent_finished_alert)
+                       lt.storage_moved_alert, lt.storage_moved_failed_alert, lt.torrent_finished_alert,
+                       lt.file_prio_alert)
         if isinstance(alert, live_alerts):
             handle = alert.handle
             key = str(handle.info_hash())
@@ -1718,6 +2126,11 @@ class Engine:
                 if entry is None or entry.handle != handle:
                     return  # stale even if the same hash was added again, or its handle swapped
                 self._torrent_alert(alert, key, entry)
+            return
+        if isinstance(alert, lt.cache_flushed_alert):
+            self._flushed(alert.handle)  # #84 (written.py)
+            return
+        if isinstance(alert, lt.file_error_alert) and self._disk_error(alert):
             return
         deleted = isinstance(alert, lt.torrent_deleted_alert)
         if deleted or isinstance(alert, lt.torrent_delete_failed_alert):
@@ -1732,6 +2145,62 @@ class Engine:
         elif alert.category() & lt.alert_category.error or os.environ.get("CLEARSTREAM_ENGINE_DEBUG"):
             key = str(alert.handle.info_hash()) if hasattr(alert, "handle") else ""
             log.warning("libtorrent %s: %s", key[:8], logs.describe(alert))  # never message(): it names the torrent
+
+    def _disk_error(self, alert: Any) -> bool:
+        """A failed disk job on a live copy (libtorrent ``torrent::handle_disk_error``): no space puts it in upload
+        mode (it stops downloading), any other failure in error. Recorded for ``info`` (state "error" with its reason,
+        so a waiting press ends with plain words) and for the tick's heal; one log line per episode, never the file's
+        path. False: not a live copy's (logged as any other error alert)."""
+        handle = alert.handle
+        key = str(handle.info_hash())
+        code = alert.error.value()
+        if code == 12:  # ENOMEM: libtorrent only drops the peer; nothing about the drive or the copy
+            return False
+        reason = "disk_full" if code in DISK_FULL_ERRNOS else "broken"
+        now = time.monotonic()
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry.handle != handle:
+                return False
+            new = entry.disk_error != reason
+            if new:
+                entry.disk_error, entry.disk_error_since = reason, now
+            entry.disk_error_at = now
+        if new:
+            log.warning("copy %s: %s (%s)", key[:8], "the drive is full; downloading stops until there is room"
+                        if reason == "disk_full" else "a file can't be written or read here", logs.describe(alert))
+        return True
+
+    def _heal_disk(self, key: str, entry: Entry, now: float) -> None:
+        """A copy stopped by a full drive downloads again once the drive has room (``DISK_ROOM``, or what it has left):
+        libtorrent only retries a write by itself for auto-managed torrents, and the engine manages its own. Nothing is
+        deleted or checked again; what is on disk stays. A copy whose mode or error went otherwise is just forgotten.
+        Off switch: CLEARSTREAM_ENGINE_DISK_HEAL=0."""
+        if not entry.disk_error:
+            return
+        h = entry.handle
+        st = h.status()
+        stopped = bool(st.flags & lt.torrent_flags.upload_mode) or bool(st.errc.value())
+        if stopped and (entry.disk_error != "disk_full" or now - entry.disk_error_at < DISK_HEAL_AFTER
+                        or os.environ.get("CLEARSTREAM_ENGINE_DISK_HEAL") == "0"
+                        or not self._room(st.save_path, max(0, (st.total_wanted or 0) - st.total_wanted_done))):
+            return
+        if stopped:
+            if st.errc.value():
+                h.clear_error()  # (over quota: libtorrent errors the copy rather than stopping its downloads)
+            h.unset_flags(lt.torrent_flags.upload_mode)
+            log.info("copy %s: room on the drive again after %d s; downloading resumes", key[:8],
+                     round(now - entry.disk_error_since))
+        with self.lock:
+            entry.disk_error = ""
+
+    @staticmethod
+    def _room(path: str, left: int) -> bool:
+        try:
+            free = shutil.disk_usage(path or ".").free
+        except OSError:
+            return False
+        return free >= min(DISK_ROOM, max(left, 1))
 
     def _torrent_alert(self, alert: Any, key: str, entry: Entry) -> None:
         """Apply one live alert under self.lock, the lock remove and swaps take. Keep the
@@ -1769,8 +2238,16 @@ class Engine:
                 entry.warm_resume_check = 0.0
                 entry.warm_resume_path = ""
             log.warning("libtorrent %s: %s", key[:8], logs.describe(alert))
+        elif isinstance(alert, lt.file_prio_alert):
+            # Bugfinder #167: a file priority job landed, the moment ``_shut`` can read the program files' 0s back
+            if entry.guard_lift or (entry.warm is not None and entry.warm.to_shape):
+                safe = self._guard(entry)
+                if safe and entry.warm is not None and entry.warm.to_shape and entry.handle.status().has_metadata:
+                    with entry.lock:
+                        self._shape(entry, entry.handle.torrent_file())
         elif isinstance(alert, lt.metadata_received_alert):
-            if entry.warm is not None and entry.warm.to_shape:
+            safe = self._guard(entry)  # bugfinder #167: program files at 0 before anything is asked for
+            if safe and entry.warm is not None and entry.warm.to_shape:
                 with entry.lock:
                     self._shape(entry, entry.handle.torrent_file())
             self._path("torrents", key, "torrent").write_bytes(self.metainfo(key))
@@ -2026,6 +2503,7 @@ class Engine:
         # ``alert.params``, a resume save lost). SIGTERM's ``shutdown`` ran its pump beside the tick's: the tick stops
         # first, and this pump is the only one.
         self._stop.set()
+        self._wake.set()  # the hash thread (#84) ends too
         if self._thread is not threading.current_thread():
             self._thread.join(5)
         self.ses.pause()
@@ -2075,6 +2553,7 @@ class Engine:
                 entry.warm_ticks.note(read_at - entry.warm_adopt_at, got_since_adopt)
                 sent = entry.warm_ticks.rate()
             ticks = entry.warm_ticks
+            disk_error, disk_error_since = entry.disk_error, entry.disk_error_since
             all_choked = False
             if warm_speed_until > 0.0:
                 # Checked whatever has arrived: a choked peer still serves its allowed-fast pieces, so a few KiB may
@@ -2098,6 +2577,11 @@ class Engine:
                 wanted = intended_wanted
                 wanted_done = min(file_done, max(0, intended_wanted - 1))
                 done = False
+        if done and self._not_whole(entry, h, key):
+            # Bug #84: "done" counts pieces whose hash passed; Gate reads a finished file straight from disk,
+            # so it stays one byte short until libtorrent has written every block (``piece_states``)
+            wanted_done = max(0, wanted - 1)
+            done = False
         rate = st.download_rate
         carried = False
         if warm_speed_until > 0.0:
@@ -2122,7 +2606,18 @@ class Engine:
             with entry.lock:
                 rate = carry.after_grace(rate, ticks)
         s = lt.torrent_status.states
-        if st.errc.value():
+        # A failed write (``_disk_error``): libtorrent stopped the copy (upload mode or error) until the tick heals it.
+        # Said only once it has held DISK_ERROR_HOLD (one failed write that clears at once ends no press). A full drive
+        # with room again is not an error any more: the tick lifts the stop within DISK_HEAL_AFTER, so a press made
+        # right after freeing space waits for it instead of ending.
+        reason = ""
+        if st.errc.value() or (disk_error and st.flags & lt.torrent_flags.upload_mode):
+            reason = disk_error or "broken"
+            held = not disk_error or time.monotonic() - disk_error_since >= DISK_ERROR_HOLD
+            if not held or (reason == "disk_full" and self._room(st.save_path, max(0, (st.total_wanted or 0)
+                                                                                    - st.total_wanted_done))):
+                reason = ""
+        if reason:
             state = "error"
         elif paused:
             state = "stoppedUP" if done else "stoppedDL"
@@ -2149,6 +2644,7 @@ class Engine:
             "engine": "opening", "deadlines": len(entry.deadlines.set),
             "overdue": entry.deadlines.overdue(time.monotonic()),
             "piece_size": piece_size,
+            **({"error_reason": reason} if reason else {}),
         }
 
     def infos(self, hashes: set[str], category: str | None) -> list[dict[str, Any]]:
@@ -2170,6 +2666,13 @@ class Engine:
         prios = self._intended_file_prios(entry, h) if entry.gated else list(h.get_file_priorities())
         back = {0: 0, 1: 1, 2: 1, 3: 1, 4: 1, 5: 6, 6: 6, 7: 7}  # libtorrent's numbers to qBittorrent's
         plen = ti.piece_length()
+        if any(fs.file_size(i) and progress[i] >= fs.file_size(i) for i in range(fs.num_files())):
+            # Bug #84: a file is whole only once its pieces are written; Gate reads a whole file from disk
+            unwritten = self._not_whole(entry, h, str(h.info_hash()))
+            for i in range(fs.num_files()):
+                first, last = fs.file_offset(i) // plen, (fs.file_offset(i) + fs.file_size(i) - 1) // plen
+                if fs.file_size(i) and progress[i] >= fs.file_size(i) and any(first <= p <= last for p in unwritten):
+                    progress[i] = fs.file_size(i) - 1
         return [{"index": i, "name": fs.file_path(i), "size": fs.file_size(i),
                  "progress": progress[i] / fs.file_size(i) if fs.file_size(i) else 1.0,
                  "priority": back.get(int(prios[i]), 1),
@@ -2184,14 +2687,70 @@ class Engine:
         return {"save_path": st.save_path, "piece_size": ti.piece_length() if ti else 0,
                 "pieces_num": ti.num_pieces() if ti else 0, "pieces_have": st.num_pieces}
 
+    def _not_whole(self, entry: Entry, h: Any, key: str) -> set[int]:
+        """Pieces that keep a torrent or a file from reading whole (bug #84): had but not known to be in the
+        file yet (``_held``), or wanted and still in the download queue not had. libtorrent's byte counts
+        (``total_wanted_done``, ``file_progress``) take a piece in once its hash passed, a moment before its had bit
+        is set and while its blocks are still on their way to the disk; Gate reads a whole file from disk. A
+        priority-0 piece left in the queue counts for nothing. Empty with the off switch."""
+        if os.environ.get(SERVE_UNWRITTEN) == "1":
+            return set()
+        had, queue, held = self._held(entry, h, key)
+        return held | {i for i in queue if (i >= len(had) or not had[i]) and h.piece_priority(i) > 0}
+
     def piece_states(self, key: str) -> list[int]:
-        h = self.entry(key).handle
-        st = h.status(lt.status_flags_t.query_pieces)
-        states = [2 if p else 0 for p in st.pieces]
-        for q in h.get_download_queue():
-            i = q["piece_index"]
-            if states[i] == 0:
+        """qBittorrent's pieceStates: 0 missing, 1 downloading, 2 had. Had means in the file (bug #84): a reader
+        (Gate) serves a had piece's bytes from the file at once, so a piece is 2 only once libtorrent has written
+        every block of it.
+
+        libtorrent 2.0 says had earlier: ``status().pieces`` is ``piece_picker::have_piece``, true as soon as the
+        piece's hash passed, and 2.0 hashes the blocks from its store buffer while the disk thread may still be
+        writing them (piece_picker.cpp ``have_piece``, ``piece_passed``). The piece leaves the download queue only in
+        ``piece_flushed``, which runs once the hash passed and the last block's write completed
+        (``mark_as_finished`` from ``peer_connection::on_disk_write_complete``). So a piece still in
+        ``get_download_queue()`` is not in the file yet, whatever ``pieces`` says: it is 1, and a reader keeps
+        waiting for it like any piece still downloading. No timer, no added read: the queue is the one we already
+        asked. The queue is read after the status: a piece flushed in between has left it and reads 2, and it is
+        written.
+
+        ``CLEARSTREAM_ENGINE_SERVE_UNWRITTEN=1`` is the off switch (had = hash passed, as before 24 Dec). One log line
+        each time a piece was held this way and then landed: how long ``piece_states`` saw it unwritten (at the
+        callers' polling grain) and how many on this copy, so production shows how often it happens.
+
+        A piece whose write never lands (disk full, a write error) is never had: it stays 1, with one warning once
+        it has waited UNWRITTEN_WARN. libtorrent itself then takes the had back (``piece_picker::write_failed``
+        clears ``passed_hash_check``), and either stops downloading (upload mode, full or read-only disk) or puts the
+        torrent in error (``handle_disk_error``; ``info`` reads ``error``).
+
+        The queue says nothing once the torrent turns into a seed: libtorrent drops its piece picker then, while the
+        last piece's blocks may still be on their way to the disk. A piece had at or after that is held until its
+        bytes in the file hash right, or a flush proves it, or WRITTEN_CAP passes (written.py)."""
+        e = self.entry(key)
+        h = e.handle
+        had, queued, held = self._held(e, h, key.lower())
+        states = [2 if p else 0 for p in had]
+        now = time.monotonic()
+        for i in queued:
+            if i < len(states) and states[i] == 0:
                 states[i] = 1
+        for i in held:
+            if i < len(states):
+                states[i] = 1
+                if i in queued:
+                    e.unwritten.setdefault(i, now)
+        for i, since in list(e.unwritten.items()):
+            if i in held:
+                if i in queued and now - since >= UNWRITTEN_WARN and i not in e.unwritten_warned:
+                    e.unwritten_warned.add(i)
+                    log.warning("piece %s %d: had but not written after %d s; still held as downloading",
+                                key[:8], i, round(now - since))
+                continue
+            e.unwritten.pop(i, None)
+            e.unwritten_warned.discard(i)
+            if states[i] == 2:
+                e.unwritten_waits += 1
+                log.info("piece %s %d: had %d ms before it was written; held until then (%d on this copy)",
+                         key[:8], i, round((now - since) * 1000), e.unwritten_waits)
         return states
 
     def health(self) -> dict[str, Any]:

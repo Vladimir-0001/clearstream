@@ -78,6 +78,7 @@ class QbitHost(GluetunHost):
         self.egress = (0, "200")
         self.units["clearstream-qbit-watchdog.timer"] = "inactive"
         self.app_reads = True  # False: the app couldn't reach qBittorrent (no fresh dht/conn)
+        self._restarts: list[list[str]] = []  # kept as they happen: a day's replay asks after every minute
 
     def write_network(self) -> None:
         """What app/healthnotes.py writes each minute."""
@@ -87,6 +88,8 @@ class QbitHost(GluetunHost):
         (self.tmp / "data" / helper.QBIT_NETWORK_FILE).write_text(json.dumps(found))
 
     def run(self, argv: list[str], timeout: float = 60.0) -> tuple[int, str]:
+        if argv[:2] == ["docker", "restart"]:
+            self._restarts.append(list(argv))
         self.inspect = (f"/clearstream-app|running|healthy|2026-11-18T23:18:30Z\n"
                         f"/clearstream-gluetun|running|{self.gluetun_health}|{self.started}\n"
                         f"/clearstream-qbittorrent|running|healthy|{self.qbit_started}\n"
@@ -103,11 +106,29 @@ class QbitHost(GluetunHost):
         return super().run(argv, timeout)
 
     def restarts(self) -> list[list[str]]:
-        return [c for c in self.calls if c[:2] == ["docker", "restart"]]
+        # Not a scan of self.calls: a whole day's replay records ~10,000 calls and asks after every minute, so the
+        # scan made the six-a-day test quadratic (25-28 s on a loaded CI worker, bugfinder: the slow ceiling).
+        return list(self._restarts)
+
+
+class _DiskStore(helper.Store):
+    """The real Store on disk, minus rewrites of a file with the same text: the watchdog saves its files every minute,
+    and a day's replay spent half its time on ~10,000 unchanged atomic rewrites. Every change still lands in the real
+    file and is read back from it, so the day cap is still the one limits.json keeps."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self._last: dict[str, str] = {}
+
+    def _replace(self, name: str, text: str) -> None:
+        if self._last.get(name) == text and (self.root / name).is_file():
+            return
+        super()._replace(name, text)
+        self._last[name] = text
 
 
 def _host(tmp_path: Path, runner: Any, clock: Clock) -> Any:
-    return helper.Host(runner, helper.Store(tmp_path / "state"), clock=clock.wall, monotonic=clock.monotonic)
+    return helper.Host(runner, _DiskStore(tmp_path / "state"), clock=clock.wall, monotonic=clock.monotonic)
 
 
 def _replay(tmp_path: Path, start: str, end: str, tunnels: list[str], wedge: list[str],
@@ -136,9 +157,9 @@ def _replay(tmp_path: Path, start: str, end: str, tunnels: list[str], wedge: lis
             ifindex += 1
             runner.tunnel(ifindex)
         runner.write_network()
-        before = len(runner.restarts())
+        before = len(runner._restarts)
         helper.watchdog(host, QBIT_RULES if rules is None else rules)
-        if len(runner.restarts()) > before:
+        if len(runner._restarts) > before:
             restarted.append(time.strftime("%m-%d %H:%M", time.gmtime(clock.now)))
         clock.tick(60)
     return runner, restarted

@@ -47,6 +47,10 @@ def _save(client: TestClient, media_id: int, position: float, ago: float = 0.0) 
     resp = client.put(f"/api/playback/{media_id}", json={"position": position, "duration": FILM,
                                                          "observed_at": time.time() - ago})
     assert resp.status_code == 204, resp.text
+    # The PUT answers 204 after saves.ANSWER_WAIT (0.5 s) even when the point is still waiting for the writer, and the
+    # Continue list (GET /api/playback) reads only the database. On a loaded PC (a 3-worker preflight at load 22) the
+    # write came after the list read, so _card found no card (StopIteration). Wait for the writer, as a screen would.
+    assert client.app.state.cs._saves.settle(("admin", media_id), 5)
 
 
 def _card(client: TestClient, media_id: int) -> dict:

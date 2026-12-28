@@ -1,0 +1,13 @@
+# The Intel driver packages on top of the app image, for intel-feasibility.sh (graphics team, 2026-12-27).
+# Not a production image: the script only takes the files these packages add (a tar piped into a throwaway container
+# of production's own image) and their sizes. Packages as gpu-kit/Dockerfile-snippet; iHD is from Debian non-free.
+ARG BASE=clearstream-nas:desk-cand-0f83c2e6
+FROM ${BASE}
+USER root
+RUN dpkg-query -W -f '${Package}\n' | sort > /pkgs.before \
+ && sed -i 's/^Components: main$/Components: main non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends intel-media-va-driver-non-free intel-opencl-icd vainfo clinfo \
+ && rm -rf /var/lib/apt/lists/* \
+ && dpkg-query -W -f '${Package}\n' | sort > /pkgs.after
+USER clearstream

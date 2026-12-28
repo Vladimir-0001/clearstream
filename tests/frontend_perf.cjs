@@ -149,9 +149,11 @@ test('Continue watching keeps its row when the answer is unchanged', async () =>
   const root = { isConnected: true, renders: 0, replaceChildren() { this.renders++; }, classList: { remove() {} } };
   const ctx = vm.createContext({ $: () => root, cachedApi: async () => answer, routeSignal: () => null, HOME_TTL: 60000,
     hintContinue: () => {}, // day 32 (tests/d32_new_episodes_browser.cjs)
+    whenFree: (draw) => draw(), // day 48: no press is down (tests/d48_home_keep_tap_browser.cjs holds one)
     keepHomeSnapshot: () => {}, SNAPSHOT_CARDS: 12, // day 17 (tests/d17_relaunch.cjs)
     state: { csrf: 'signed-in' }, // day 18 (PT-59): loadContinue keeps only its own sign-in's answer
     isAbort: () => false, shelf: () => ({}), continueCard: () => ({}),
+    continueLead: () => null, rememberShelf() {}, // 4b: no point with a position here (docs/STREAMING.md)
     continueCards: (data) => data.map(() => ({})) }); // day 16: the cards, with next-up entries (tests/d16_upnext.cjs)
   const start = source.indexOf('async function loadContinue(');
   vm.runInContext(source.slice(start, source.indexOf('\n}\n', start) + 3), ctx);

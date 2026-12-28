@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import os
@@ -105,14 +106,66 @@ def test_a_sign_in_whose_session_write_runs_out_of_time_says_the_disk_is_busy(
 
 def test_a_sign_in_waits_out_a_lock_held_for_less_than_the_session_write_budget(
         client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lock is still held when the session write asks for it, and let go 1 s later; the write waits it out.
+
+    Bugfinder #77: this timed the whole request (0.8 < took < 3.5) from when the lock was taken. Under load the
+    password check alone ran past 3.5 s (4.43 s at load 14), and by then the lock was long free, so the write had
+    waited for nothing. Now the holder lets go only after the write has asked for the lock, and the test reads the
+    write's own wait. The upper bound is SQLite's: past SESSION_WRITE_WAIT_MS it fails the BEGIN, and the answer is
+    503, not 200."""
     monkeypatch.setattr(security, "SESSION_WRITE_WAIT_MS", 4000)
-    holder = hold_write_lock(client, 1.0)
-    started = time.monotonic()
-    resp = client.post("/api/auth/login", json=ADMIN)
-    took = time.monotonic() - started
-    holder.join()
+    db = client.app.state.cs.db
+    connect = db.connect
+    asked, events = threading.Event(), {}
+
+    @contextlib.contextmanager
+    def traced() -> Any:
+        with connect() as conn:
+            marks: list[str] = []
+
+            def trace(sql: str) -> None:
+                if sql == "PRAGMA busy_timeout=4000":
+                    marks.append("session write")
+                elif marks == ["session write"] and sql == "BEGIN IMMEDIATE":
+                    marks.append("begin")
+                    events["asked"] = time.monotonic()
+                    asked.set()
+                elif marks == ["session write", "begin"]:
+                    marks.append("got it")
+                    events["got"] = time.monotonic()  # the next statement runs once BEGIN has the lock
+
+            conn.set_trace_callback(trace)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(db, "connect", traced)
+    taken = threading.Event()
+
+    def hold() -> None:
+        conn = sqlite3.connect(db.path, isolation_level=None, timeout=5)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            taken.set()
+            asked.wait()  # the session write has asked for the lock (or the test is over: see finally)
+            time.sleep(1.0)
+            events["released"] = time.monotonic()
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert taken.wait(5)
+        resp = client.post("/api/auth/login", json=ADMIN)
+    finally:
+        asked.set()
+        holder.join()
     assert resp.status_code == 200, resp.text
-    assert 0.8 < took < 3.5
+    assert events["asked"] < events["released"] <= events["got"], events  # it asked while held, got it after
+    assert events["got"] - events["asked"] >= 1.0, events  # and waited out the rest of the hold
 
 
 def test_another_database_error_is_not_called_a_busy_disk() -> None:
@@ -144,8 +197,43 @@ def test_the_session_write_budget_outlasts_a_25s_stall_inside_the_roku_request_l
 # ----- 2. a killed conversion leaves no pipe behind
 
 
-def _open_fds() -> set[str]:
-    return set(os.listdir("/proc/self/fd"))
+def _open_fds() -> dict[str, str]:
+    out = {}
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):  # closed since the listing (another thread's)
+            out[fd] = os.readlink(f"/proc/self/fd/{fd}")
+    return out
+
+
+def _pidfd_of(fd: str) -> int | None:
+    with contextlib.suppress(OSError):
+        for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+            if line.startswith("Pid:"):
+                return int(line.split()[1])
+    return None
+
+
+def _track_spawns(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[tuple[Any, str]]]:
+    """Each child _convert starts, and its stdout pipe with the name /proc gives that pipe."""
+    spawn, procs, pipes = asyncio.create_subprocess_exec, [], []
+
+    async def tracked(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        procs.append(await spawn(*args, **kwargs))
+        pipe = procs[-1]._transport.get_pipe_transport(1).get_extra_info("pipe")  # type: ignore[attr-defined]
+        pipes.append((pipe, f"pipe:[{os.fstat(pipe.fileno()).st_ino}]"))
+        return procs[-1]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked)
+    return procs, pipes
+
+
+def _left_open(before: dict[str, str], procs: list[Any], pipes: list[tuple[Any, str]]) -> dict[str, str]:
+    """Bugfinder #34 (CI 5688): the whole process's descriptors once differed by fd 12 in a parallel run, opened by
+    another thread of that worker (the conversion alone left none in 100 runs on 3.12, under load). So only the
+    conversion's own count: its pipe (any copy of it) and the pidfd watching its child."""
+    names, pids = {name for _, name in pipes}, {proc.pid for proc in procs}
+    new = {fd: what for fd, what in _open_fds().items() if before.get(fd) != what}
+    return {fd: what for fd, what in new.items() if what in names or _pidfd_of(fd) in pids}
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
@@ -153,22 +241,17 @@ def test_a_conversion_stopped_at_the_cap_closes_its_pipe_inside_the_loop(monkeyp
     """No test-side reading of the dead child's pipe (tests/test_pentest_limits.py had to): _convert ends it."""
     monkeypatch.setattr(subtitles, "MAX_VTT_BYTES", 1 << 20)
     endless = [sys.executable, "-c", "import sys\nwhile True: sys.stdout.buffer.write(b'WEBVTT ' * 8192)"]
-    spawn, procs = asyncio.create_subprocess_exec, []
-
-    async def tracked(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
-        procs.append(await spawn(*args, **kwargs))
-        return procs[-1]
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked)
+    procs, pipes = _track_spawns(monkeypatch)
     unraisable: list[Any] = []
     monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
     gc.collect()
     before = _open_fds()
     with pytest.raises(transcode.TranscodeUnavailable, match="too large"):
         asyncio.run(asyncio.wait_for(subtitles._convert(endless), 20))
-    left = _open_fds() - before  # before any garbage collection: what the loop's end left open
+    left = _left_open(before, procs, pipes)  # before any garbage collection: what the loop's end left open
     assert len(procs) == 1 and procs[0].returncode is not None  # the endless child was killed
-    assert left == set(), f"file descriptors left open after the loop: {sorted(left)}"
+    assert pipes[0][0].closed  # the transport closed the child's stdout inside the loop, not a later __del__
+    assert left == {}, f"the conversion left descriptors open after the loop: {left}"
     procs.clear()
     gc.collect()
     assert unraisable == []  # no "Event loop is closed" (or unclosed-transport) from a late __del__
@@ -180,6 +263,7 @@ def test_a_pipe_a_grandchild_still_holds_is_closed_after_the_drain_time(monkeypa
     monkeypatch.setattr(subtitles, "MAX_VTT_BYTES", 1 << 20)
     monkeypatch.setattr(subtitles, "PIPE_DRAIN_SECONDS", 0.3)
     endless = ["sh", "-c", f"sleep 3 & exec {sys.executable} -c \"import sys\nwhile True: sys.stdout.buffer.write(b'WEBVTT ' * 8192)\""]
+    procs, pipes = _track_spawns(monkeypatch)
     unraisable: list[Any] = []
     monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
     gc.collect()
@@ -188,7 +272,7 @@ def test_a_pipe_a_grandchild_still_holds_is_closed_after_the_drain_time(monkeypa
     with pytest.raises(transcode.TranscodeUnavailable, match="too large"):
         asyncio.run(asyncio.wait_for(subtitles._convert(endless), 20))
     assert time.monotonic() - started < 2.5  # the drain time, not the grandchild's 3 s
-    assert _open_fds() - before == set()
+    assert pipes[0][0].closed and _left_open(before, procs, pipes) == {}
     gc.collect()
     assert unraisable == []
 

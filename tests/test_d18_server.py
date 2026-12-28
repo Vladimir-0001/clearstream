@@ -43,6 +43,7 @@ def _copy(width: int, height: int, fps: str | None = "24000/1001") -> dict[str, 
 
 
 P720, P1080, P1080_60, P2160 = _copy(1280, 720), _copy(1920, 1080), _copy(1920, 1080, "60/1"), _copy(3840, 2160)
+P2160_60, P4320 = _copy(3840, 2160, "60/1"), _copy(7680, 4320)  # #229: 4K at 30 fits the CPU now; these still don't
 
 
 @pytest.fixture
@@ -74,7 +75,7 @@ def test_a_nas_without_a_gpu_gives_a_small_copy_low_on_the_cpu(no_gpu, info: dic
     assert asyncio.run(transcode.encoders(low)) == [gpu.CPU]
 
 
-@pytest.mark.parametrize(("info", "why"), [(P2160, "2160p"), (P1080_60, "1080p at 60 frames/s")])
+@pytest.mark.parametrize(("info", "why"), [(P4320, "4320p"), (P2160_60, "2160p at 60 frames/s")])
 def test_a_picture_the_cpu_cannot_take_keeps_no_gpu(no_gpu, info: dict[str, Any], why: str) -> None:
     assert not transcode.cpu_low_fits(info), why
     assert transcode.low_refused(info) == transcode.LOW_NO_GPU
@@ -83,9 +84,10 @@ def test_a_picture_the_cpu_cannot_take_keeps_no_gpu(no_gpu, info: dict[str, Any]
 
 def test_native_vod_keeps_no_gpu(no_gpu) -> None:
     """Its runs restart on every seek, outside the encode slots ``low_refused`` counts (vod.py's GPU hold). Day 19
-    (tests/test_d19_server.py): native VOD gets the CPU low too (a ``CpuHold``); a 4K copy still hears no_gpu."""
+    (tests/test_d19_server.py): native VOD gets the CPU low too (a ``CpuHold``); an 8K copy still hears no_gpu (#229:
+    4K at 30 frames/s fits now)."""
     assert transcode.low_refused(P720, event=False) is None
-    assert transcode.low_refused(P2160, event=False) == transcode.LOW_NO_GPU
+    assert transcode.low_refused(P4320, event=False) == transcode.LOW_NO_GPU
 
 
 def test_a_busy_processor_says_cpu_busy_which_players_hold_only_briefly(no_gpu, monkeypatch) -> None:
@@ -183,10 +185,10 @@ def test_route_a_busy_processor_says_cpu_busy(mkv_client, fake_hls, no_gpu, monk
     assert not fake_hls, "nothing started"
 
 
-def test_route_a_4k_copy_says_no_gpu_up_front(mkv_client, fake_hls, no_gpu, monkeypatch) -> None:  # noqa: F811
-    client, mid = mkv_client
-    monkeypatch.setattr(transcode, "_run_ffprobe", lambda _p: _probe(MKV, height=2160) | {"streams": [
-        {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 3840, "height": 2160}]})
+def test_route_an_8k_copy_says_no_gpu_up_front(mkv_client, fake_hls, no_gpu, monkeypatch) -> None:  # noqa: F811
+    client, mid = mkv_client  # #229: a 4K copy at 30 frames/s fits the CPU now (tests/test_d47_cpu4k_server.py)
+    monkeypatch.setattr(transcode, "_run_ffprobe", lambda _p: _probe(MKV, height=4320) | {"streams": [
+        {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 7680, "height": 4320}]})
     transcode._probe_cache.clear()
     info = client.get(f"/api/media/{mid}/playback-info").json()
     assert (info.get("low_code"), info.get("low_reason")) == ("no_gpu", transcode.LOW_NO_GPU), info

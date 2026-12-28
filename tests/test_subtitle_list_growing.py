@@ -101,8 +101,7 @@ def test_a_client_slower_than_the_wait_decides_by_what_it_last_listed(writing, m
         await asyncio.sleep(30)
         return True  # pragma: no cover - cancelled by the wait
 
-    monkeypatch.setattr(media, "_still_downloading", stalled)
-    monkeypatch.setattr(media, "QBIT_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(media, "_still_downloading", stalled)  # past the real QBIT_WAIT_SECONDS (0.5 s), no override
     monkeypatch.setattr(partial, "recall", lambda _state, _path: object() if listed else None)
     resp = admin.get(f"/api/media/{film}/subtitles")
     assert resp.status_code == status, resp.text

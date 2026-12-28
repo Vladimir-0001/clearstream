@@ -145,7 +145,7 @@ def test_only_a_session_in_this_tv_s_jar_can_be_chosen(app) -> None:
         assert refused.json()["detail"] == "That person isn't on this TV any more."
     assert tv.get("/api/auth/session").json()["username"] == MEMBER, "a refused switch changes nothing"
     # Another TV (no jar) can't choose this TV's people by id.
-    elsewhere = lan(app, "192.168.1.23")
+    elsewhere = lan(app, "192.168.1.25")
     admin = next(p for p in people(tv) if p["name"] == "admin")
     assert elsewhere.get("/api/auth/tv/people").json() == {"people": []}
     assert switch(elsewhere, admin["id"]).status_code == 404

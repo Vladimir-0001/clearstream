@@ -19,6 +19,22 @@
       "env": {
         "EXPO_PUBLIC_DEFAULT_SERVERS": "[]"
       }
+    },
+    "store": {
+      "distribution": "store",
+      "channel": "store",
+      "environment": "preview",
+      "autoIncrement": true,
+      "ios": {
+        "image": "latest"
+      },
+      "env": {
+        "EXPO_PUBLIC_STATIC_VARIANT": "store",
+        "EXPO_PUBLIC_DEFAULT_SERVERS": "[]",
+        "EXPO_PUBLIC_STORE_DEMO": "https://demo.staticathome.com",
+        "EXPO_PUBLIC_STORE_GUIDE": "https://staticathome.com/#start",
+        "EXPO_PUBLIC_STORE_PRIVACY": "https://staticathome.com/privacy"
+      }
     }
   },
   "submit": {

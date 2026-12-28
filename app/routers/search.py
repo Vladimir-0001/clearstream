@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
+from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 
 from app import family, grab, sourcehealth
@@ -89,29 +93,11 @@ async def search(
     # PT-88b: the local index's recent answers are this member's own (ASKING; this request's context, and the
     # local search it leaves running, only).
     ASKING.set(session.username)
-    if provider == "all":
-        # Day 32: never a local index that never answered (``LocalIndexProvider.asleep``): it failed every search.
-        targets = [p for pid in state.registry.enabled if (p := state.registry.get_enabled(pid))
-                   and not (isinstance(p, LocalIndexProvider) and p.asleep())]
-    else:
-        single = state.registry.get_enabled(provider)
-        if single is None:
-            raise HTTPException(404, f"Provider '{provider}' is not enabled")
-        targets = [single]
-    if not targets:
-        # Day 32: in words, and a 4xx so the page shows them (app.js friendlyError hides a 5xx's).
-        raise HTTPException(409, grab.NO_SOURCE_WORDS)
+    targets = _targets(state, provider)
     # docs/FAMILY-SAFE.md: adult results (and the local index's unclassified items in a search without a media type)
     # only for an administrator who turned "Show adult results" on.
     adult = await asyncio.to_thread(family.allowed, state, session.username)
-
-    def safe(found: list[SearchResult]) -> list[SearchResult]:
-        """Every source's results without adult ones (the catalogs mark theirs; any other source by its name)."""
-        if adult:
-            return found
-        kept = [r for r in found if not (r.adult or family.adult_name(r.title))]
-        family.counted("typed search", len(found) - len(kept))
-        return kept
+    safe = _safe(adult)
 
     # Local index first (docs/LOCAL-INDEX.md): it answers alone when it answers within its budget with results; the
     # public sources are then a second request (scope=public). Slow, failing or empty: the public sources run too.
@@ -188,6 +174,161 @@ async def search(
         query=q, results=unique, total=total, page=page, page_size=page_size, has_more=has_more, errors=errors,
         scope=scope,
     )
+
+
+def _targets(state: Any, provider: str) -> list[Any]:
+    """The sources a typed search asks: every enabled one, or the one named."""
+    if provider == "all":
+        # Day 32: never a local index that never answered (``LocalIndexProvider.asleep``): it failed every search.
+        targets = [p for pid in state.registry.enabled if (p := state.registry.get_enabled(pid))
+                   and not (isinstance(p, LocalIndexProvider) and p.asleep())]
+    else:
+        single = state.registry.get_enabled(provider)
+        if single is None:
+            raise HTTPException(404, f"Provider '{provider}' is not enabled")
+        targets = [single]
+    if not targets:
+        # Day 32: in words, and a 4xx so the page shows them (app.js friendlyError hides a 5xx's).
+        raise HTTPException(409, grab.NO_SOURCE_WORDS)
+    return targets
+
+
+def _safe(adult: bool) -> Callable[[list[SearchResult]], list[SearchResult]]:
+    def safe(found: list[SearchResult]) -> list[SearchResult]:
+        """Every source's results without adult ones (the catalogs mark theirs; any other source by its name)."""
+        if adult:
+            return found
+        kept = [r for r in found if not (r.adult or family.adult_name(r.title))]
+        family.counted("typed search", len(found) - len(kept))
+        return kept
+    return safe
+
+
+@router.get("/search/stream")
+async def search_stream(
+    state: StateDep,
+    session: AdminDep,
+    q: str = Query("", max_length=200),
+    provider: str = Query("all", max_length=64),
+    media_type: Literal["video", "audio", "text", "software", "image"] | None = None,
+    page: int = Query(1, ge=1, le=500),
+    page_size: int = Query(24, ge=1, le=60),
+) -> StreamingResponse:
+    """#163 (docs/SEARCH-AS-THEY-ANSWER.md): the same search as ``/api/search``, its rows sent as each source (each
+    indexer behind an aggregate) answers, one JSON event per line, so the fastest source never waits for the slowest.
+    ``/api/search`` stays the one-answer version for older pages and apps. Events: ``start`` (the sources asked),
+    ``rows`` (one source's new rows, already without adult ones or repeats), ``note`` and ``failed`` (in words),
+    ``answered`` (a source is finished) and ``done``. The page closing the request stops every query it started."""
+    asking = session.username
+    ASKING.set(asking)
+    targets = _targets(state, provider)
+    adult = await asyncio.to_thread(family.allowed, state, session.username)
+    local = next((p for p in targets if isinstance(p, LocalIndexProvider)), None)
+    public = [p for p in targets if p is not local]
+    # The local index's mirror behind an aggregate is skipped while the local index itself is asked, and asked after
+    # all when the local index fails or is still answering after its budget (docs/LOCAL-INDEX.md).
+    mirrors = local.mirrors if local is not None and public and not local.down() else None
+    per = max(1, page_size // max(1, len(public)))
+    events = _search_events(q, media_type, page, page_size, per, adult, asking, local, public, mirrors)
+    return StreamingResponse(events, media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+async def _search_events(
+    q: str, media_type: str | None, page: int, page_size: int, per: int, adult: bool, asking: str,
+    local: LocalIndexProvider | None, public: list[Any], mirrors: Callable[[Any], bool] | None,
+) -> AsyncIterator[bytes]:
+    ASKING.set(asking)  # this generator may run in its own task; the local index's answers are this member's own
+    safe = _safe(adult)
+    queue: asyncio.Queue[tuple[Any, Any]] = asyncio.Queue()
+    pumps: list[asyncio.Task[None]] = []
+    done_marker = object()
+
+    async def pump(p: Any, size: int, **kw: Any) -> None:
+        try:
+            if isinstance(p, CatalogProvider):
+                async with contextlib.aclosing(p.search_stream(q, media_type=media_type, page=page, page_size=size,
+                                                               adult=adult, **kw)) as pages:
+                    async for found in pages:
+                        await queue.put((p, found))
+            else:
+                await queue.put((p, await p.search(q, media_type=media_type, page=page, page_size=size)))
+        except ProviderError as exc:
+            await queue.put((p, exc))
+        except Exception as exc:
+            log.exception("provider crashed", exc_info=exc, extra={"provider": p.id})
+            await queue.put((p, exc))
+        finally:
+            queue.put_nowait((p, done_marker))
+
+    def start(p: Any, size: int, **kw: Any) -> None:
+        pumps.append(asyncio.ensure_future(pump(p, size, **kw)))
+
+    def line(event: dict[str, Any]) -> bytes:
+        return (json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+    loop = asyncio.get_running_loop()
+    sources = ([local] if local is not None else []) + public
+    yield line({"type": "start", "sources": [{"id": p.id, "name": p.name} for p in sources]})
+    for p in public:
+        start(p, per, skip=mirrors) if isinstance(p, CatalogProvider) else start(p, per)
+    if local is not None:
+        start(local, page_size)
+    running = len(pumps)
+    follow_by = loop.time() + local.budget if mirrors is not None and local is not None else None
+    local_ok = False
+    seen: set[str] = set()
+    total, has_more = 0, False
+    get: asyncio.Future[tuple[Any, Any]] | None = None
+    def follow() -> int:
+        """Ask the local index's mirror behind each aggregate after all; the number of new queries."""
+        asked = [p for p in public if isinstance(p, CatalogProvider)]
+        for p in asked:
+            start(p, per, only=mirrors)
+        return len(asked)
+
+    try:
+        while running:
+            get = get or asyncio.ensure_future(queue.get())
+            wait = None if follow_by is None else max(0.0, follow_by - loop.time())
+            await asyncio.wait({get}, timeout=wait)
+            if not get.done():  # the local index is still answering after its budget: ask its mirror too
+                follow_by = None
+                running += follow()
+                continue
+            p, item = get.result()
+            get = None
+            if item is done_marker:
+                running -= 1
+                if p is local and follow_by is not None and not local_ok:  # it failed: its mirror answers instead
+                    running += follow()
+                if p is local:
+                    follow_by = None
+                yield line({"type": "answered", "provider": p.id})
+            elif isinstance(item, SearchPage):
+                local_ok = local_ok or p is local
+                total += item.total
+                has_more = has_more or item.page * item.page_size < item.total
+                fresh = []
+                for result in safe(item.results):  # the same torrent from two sources is listed once
+                    key = _info_hash(result.magnet_url) or result.id
+                    if key not in seen:
+                        seen.add(key)
+                        fresh.append(result.model_dump(mode="json"))
+                if fresh:
+                    yield line({"type": "rows", "provider": p.id, "results": fresh})
+                for note in item.notes:
+                    yield line({"type": "note", "provider": p.id, "message": note})
+            else:
+                message = str(item) if isinstance(item, ProviderError) else "Unexpected provider error"
+                yield line({"type": "failed", "provider": p.id, "message": message})
+        yield line({"type": "done", "total": total, "has_more": has_more, "page": page, "page_size": page_size})
+    finally:  # done, stopped, or a new search: every query this search started stops
+        if get is not None:
+            get.cancel()
+        for task in pumps:
+            task.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)
 
 
 @router.get("/catalogs")

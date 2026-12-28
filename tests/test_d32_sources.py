@@ -130,8 +130,11 @@ def test_no_vpn_says_so_on_a_download(authed: TestClient, fake_qbit: FakeQbit, m
     home = _home(authed, monkeypatch)
     assert home["setup"]["title"] == grab.VPN_OFF and home["setup"]["text"] == grab.VPN_HOW  # day 32, round 2
     step = authed.get("/api/firstrun").json()
-    assert step["downloads"]["state"] == "look" and "VPN" in step["downloads"]["words"]
-    assert step["steps"][-1]["title"] == "Almost ready"
+    assert step["downloads"]["state"] == "off" and "VPN" in step["downloads"]["words"]
+    assert step["steps"][-1]["title"] == "Ready to watch"
+    _state(authed).db.set_setting(grab.SEEN, "1")  # one was set up and is gone: that is something to mend
+    step = authed.get("/api/firstrun").json()
+    assert step["downloads"]["state"] == "look" and step["steps"][-1]["title"] == "Almost ready"
 
 
 def test_production_without_a_helper_says_down_never_vpn(authed: TestClient, fake_qbit: FakeQbit, monkeypatch) -> None:

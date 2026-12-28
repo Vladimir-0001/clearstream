@@ -239,14 +239,16 @@ test("U9-8: the OSD's icon controls have words, and Play/Pause follows the film"
   await t.manifest();
   await t.plays(10);
   const el = t.H.screens.player.el;
-  const [play, back10, fwd10] = el.querySelector(".osd-buttons").children;
+  const named = (n) => el.querySelector(".osd-buttons").children.find((b) => /^(Pause|Play|Back 10|Forward 10)/.test(b.getAttribute("aria-label") || "") && b.getAttribute("aria-label").startsWith(n));
+  const [play, back10, fwd10] = [named("Pause"), named("Back"), named("Forward")];
   assert.equal(el.querySelector(".scrub").getAttribute("aria-label"), "Playback position");
   assert.deepEqual([play, back10, fwd10].map((b) => b.getAttribute("aria-label")), ["Pause", "Back 10 seconds", "Forward 10 seconds"]);
   await t.key("pause");
   assert.equal(play.getAttribute("aria-label"), "Play");
 });
 
-test("U9-8: an episode stored whole says 'Whole episode on this TV'; a film keeps 'Whole film'", async () => {
+// Since 12-25: stored whole is good news, so it says nothing.
+test("U9-8, owner 12-25: an episode or a film stored whole says nothing beside the clock", async () => {
   const SEGS = 3;
   const VOD = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:4\n" + Array.from({ length: SEGS }, (_, i) =>
     `#EXT-X-MAP:URI="init${i}.mp4?playback_token=t"\n#EXTINF:4.000000,\nseg${i}.m4s?playback_token=t\n`).join("") + "#EXT-X-ENDLIST\n";
@@ -261,6 +263,7 @@ test("U9-8: an episode stored whole says 'Whole episode on this TV'; a film keep
     await t.advance(2100);
     await t.key("info"); // the OSD (it hid after 5 s of playing)
     if (!t.H.screens.player.el.classList.contains("osd-on")) await t.key("info");
-    assert.equal(t.H.screens.player.el.querySelector(".osd-status").textContent, words);
+    assert.ok(t.H.screens.player.el.querySelector(".osd-status") === null, "no corner");
+    assert.ok(!String(t.H.screens.player.el.textContent).includes(words), `no '${words}'`);
   }
 });

@@ -91,9 +91,39 @@ test('phone: the ⋯ on a recommended card is what a tap on it reaches, it opens
     const item = await b.evaluate(`(() => { const r = [...document.querySelectorAll('#home-shelves .card-wrap')][1].querySelector('.card-menu .menu-item').getBoundingClientRect();
       const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return { x: r.x + r.width / 2, y: r.y + r.height / 2, on: !!el?.closest('.menu-item') }; })()`);
     assert.ok(item.on, 'the menu item is on top of the cards around it');
+    // Bugfinder #265: a finger opens the menu without moving focus into it (a ring on "Not interested" after a touch).
+    assert.equal(await b.evaluate(`!!document.activeElement?.closest('.card-menu')`), false, 'a tap leaves focus out of the menu');
+    // #1111 r1: Esc from a hardware keyboard still closes the menu a tap opened, though focus isn't in it; then open it again.
+    await b.key('Escape');
+    await b.waitFor(() => ![...document.querySelectorAll('#home-shelves .card-wrap')][1].querySelector('.card-menu:not([hidden])'), { what: 'Esc closed the menu' });
+    await click(b, p.x, p.y);
+    await b.waitFor(() => !![...document.querySelectorAll('#home-shelves .card-wrap')][1].querySelector('.card-menu:not([hidden])'), { what: 'the menu open again' });
     await click(b, item.x, item.y);
     await b.waitFor(() => document.body.textContent.includes('Hidden “Film 101”'), { what: 'the "Hidden" notice' });
     assert.equal(dismisses(b).length, 1, 'one "not interested" PUT for the card');
+  } finally { await b.close(); }
+});
+
+// Bugfinder #265: a finger meant for a card's title, landing by ⋯ while the row still moves, opened "Not interested" with its
+// focus ring. A touch that goes down within moments of a scroll opens the title instead; the menu and the server stay untouched.
+test('phone: a tap on ⋯ while the row is still scrolling opens the title, not the menu', { skip }, async () => {
+  const b = await launch({ answers: answers(), viewport: { width: 390, height: 844 }, mobile: true });
+  try {
+    await b.open('#/home');
+    await b.waitFor(() => document.querySelectorAll('#home-shelves .card-wrap .card-more').length >= 6, { what: 'the rows' });
+    await settled(b);
+    // The scroll, the finger and its click in one task, so no wait sits between them (a real momentum scroll's last frame).
+    await b.evaluate(`(() => {
+      const wrap = [...document.querySelectorAll('#home-shelves .card-wrap')][1], more = wrap.querySelector('.card-more');
+      wrap.parentElement.dispatchEvent(new Event('scroll'));
+      more.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', bubbles: true }));
+      more.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+    })()`);
+    await b.waitFor(() => document.querySelector('#title-dialog')?.open && document.querySelector('#title-bar-title')?.textContent === 'Film 101', { what: 'the title sheet for the card' });
+    const after = await b.evaluate(`(() => { const wrap = [...document.querySelectorAll('#home-shelves .card-wrap')][1];
+      return { menu: !wrap.querySelector('.card-menu').hidden, expanded: wrap.querySelector('.card-more').getAttribute('aria-expanded') }; })()`);
+    assert.deepEqual(after, { menu: false, expanded: 'false' }, 'the menu stayed shut');
+    assert.equal(dismisses(b).length, 0, 'no "not interested" asked');
   } finally { await b.close(); }
 });
 

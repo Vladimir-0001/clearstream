@@ -208,7 +208,7 @@ def test_the_rate_limiter_budgets_the_host_cookie(authed, plain_member) -> None:
 
 
 LAN = "http://192.168.1.13:8000"
-TV_ON_LAN = ("192.168.1.19", 40000)
+TV_ON_LAN = ("192.168.1.20", 40000)
 
 
 def test_plain_http_browser_cookie_requests_must_show_this_origin(authed, plain_member) -> None:

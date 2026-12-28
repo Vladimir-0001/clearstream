@@ -214,7 +214,8 @@ const commonScript = () => `const responses = new Map(); const HEALTH_URL = "/ap
     ${between('function healthProblem(', 'const warmedPlayback')}`;
 
 // renderTitle's episode list as it is (the block from `let renderEpisodes` to the details skeleton), the rest stubbed.
-function episodeRows({ local, health, show = SHOW }) {
+// `admin`: bugfinder #273, only the administrator hears of a copy that plays but may glitch (healthProblem).
+function episodeRows({ local, health, show = SHOW, unfinished, admin = false }) {
   const { document, El, h } = dom();
   const chooser = [], plays = [];
   const ctx = vm.createContext({
@@ -223,12 +224,13 @@ function episodeRows({ local, health, show = SHOW }) {
     followState: () => null, fmtWhen: () => '', fmtDay: () => 'Jan 1, 2020', libraryEpisodes: () => ({ episodes: local.length, specials: 0 }),
     episodeCount: (n) => `${n} episodes`, releaseUrl: (title, t) => `/releases/${t.season}/${t.episode}`, rightsRemembered: () => true,
     releaseChoices: async () => null, PLAY_LOOK_MS: 1, $: () => null, renderPrimary() {},
+    RESUME_FROM: 10, resumeLeft: () => '20 min left', // #298: a started row shows where the person is (episodeSeen)
   });
   vm.runInContext(`${commonScript()}
     ${between('function startCost(', 'async function releaseChoices(')}
     ${between('const GET_WAIT', '// A release in a member')}
     ${between('function plural(', '// A season pack')}
-    const state = { admin: false };
+    const state = { admin: ${admin} };
     function rows(title, sheet, openChooser) {
       state.sheet = sheet;
       const isSeries = true, detailsPending = false, content = h('div'), main = h('div');
@@ -240,7 +242,7 @@ function episodeRows({ local, health, show = SHOW }) {
     this.rows = rows; this.responses = responses; this.HEALTH_URL = HEALTH_URL;`, ctx);
   if (health) ctx.responses.set(ctx.HEALTH_URL, { data: { items: health }, at: Date.now() });
   const sheet = { avail: { partial: false, local, downloads: [], summary: { ready: local.length, downloading: 0, missing: 3 - local.length, total: 3, seasons: 1 },
-    episodes: [1, 2, 3].map((n) => ({ season: 1, episode: n, status: local.some((m) => m.episodes.includes(n)) ? 'ready' : 'missing' })) } };
+    episodes: [1, 2, 3].map((n) => ({ season: 1, episode: n, status: local.some((m) => m.episodes.includes(n)) ? 'ready' : 'missing' })), unfinished } };
   const { main } = ctx.rows(show, sheet, (target) => chooser.push({ ...target }));
   const row = (n) => main.querySelector(`[data-ep="1:${n}"]`);
   return {
@@ -272,7 +274,7 @@ test('day 28: an episode here shows its frame and synopsis; one not here has nei
 });
 
 test('D. the damaged episode\'s row says Damaged (day 32: plain, once), with its own Find another copy', () => {
-  const p = episodeRows({ local: [copy(31, 1, 1), copy(32, 1, 2)], health: [TRUNCATED, AUDIO] });
+  const p = episodeRows({ local: [copy(31, 1, 1), copy(32, 1, 2)], health: [TRUNCATED, AUDIO], admin: true });
   assert.deepEqual(p.look(1), { state: 'Damaged', cls: 'is-damaged',
     buttons: ['Find another copy of S1 E1 One', 'Play S1 E1 One'] }, 'before: a green "In library" and Play only');
   assert.deepEqual(p.look(2), { state: 'Possible problem', cls: 'is-damaged',
@@ -281,27 +283,64 @@ test('D. the damaged episode\'s row says Damaged (day 32: plain, once), with its
   assert.deepEqual(p.chooser, [{ season: 1, episode: 1 }], 'the chooser opens on that episode (its strip says the copy has a problem)');
   // Play stays: the damage may be minutes in.
   assert.match(p.look(1).buttons.at(-1), /^Play S1 E1/); // day 26: episode Play buttons name the episode
+  // Bugfinder #273: anyone else sees a copy that plays to its end as just ready (here sound that stops in the credits),
+  // with no damage word and no Find another copy. A copy that stops short is everyone's news (desk review r1, below).
+  const member = episodeRows({ local: [copy(31, 1, 1), copy(32, 1, 2)], health: [TRUNCATED, AUDIO] });
+  assert.deepEqual(member.look(1), p.look(1), 'the copy that stops at 12:04: the same row as the administrator\'s');
+  assert.deepEqual(member.look(2), { state: 'Ready', cls: 'is-ready', buttons: ['Play S1 E2 Two'] });
 });
+
+// Desk review r1 of #1126: a flaw that spoils the evening stays everyone's, with its words and Find another copy: a
+// copy that stops short, has no sound (either finding app/health.py makes), no picture, or is empty (0 bytes, which the
+// check also calls unreadable). One render per reason, a member's episode row and Play.
+for (const [reason, status, message, label, words] of [
+  ['truncated', 'bad', 'The file stops at 12:04 of 45:00; the rest is missing', 'Damaged', 'This copy of S1 E1 stops at 12:04.'],
+  ['no_audio', 'bad', 'There is no sound in this file', 'Damaged', 'This copy of S1 E1 is damaged.'],
+  ['no_audio', 'warning', 'This video has no sound track', 'Possible problem', 'This copy of S1 E1 may have a problem.'],
+  ['no_video', 'bad', 'There is no picture in this video file', 'Damaged', 'This copy of S1 E1 is damaged.'],
+  ['empty', 'unreadable', 'The file is empty (0 bytes)', 'Unreadable', 'This copy of S1 E1 can’t be read.'],
+]) {
+  test(`#1126 r1: a member still sees a copy with ${reason} (${status}): its words and Find another copy`, () => {
+    const health = [{ ...TRUNCATED, status, issues: [{ code: reason, severity: status === 'unreadable' ? 'bad' : status, message }] }];
+    const row = episodeRows({ local: [copy(31, 1, 1)], health });
+    assert.deepEqual(row.look(1), { state: label, cls: 'is-damaged', buttons: ['Find another copy of S1 E1 One', 'Play S1 E1 One'] });
+    row.replace(1).click();
+    assert.deepEqual(row.chooser, [{ season: 1, episode: 1 }], 'that episode\'s chooser');
+    const play = primary({ title: SHOW, local: [copy(31, 1, 1)], health });
+    assert.deepEqual(play.buttons(), ['Play S1 E1', 'Find another copy']);
+    assert.equal(play.hint(), words);
+  });
+}
 
 test('day 33: decoding errors are said calmly, once, with no clocks and none of the check\'s technical words (the check\'s line stays on the line\'s title)', () => {
   const glitchy = { ...TRUNCATED, status: 'bad', issues: [{ code: 'decode_errors', severity: 'bad',
     message: '3 decoding errors in short samples at 9:49, 49:07, 1:28:25; the picture or sound may glitch there' }] };
-  const p = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [glitchy] });
+  const p = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [glitchy], admin: true });
   assert.equal(p.hint(), 'This copy of S1 E1 may glitch briefly in a few places.');
   assert.match(p.hintTitle(), /short samples at 9:49, 49:07, 1:28:25/, 'the check\'s own line, with the times, is one hover away');
-  const one = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...glitchy, issues: [{ ...glitchy.issues[0], message: '1 decoding error in short samples at 9:49; the picture or sound may glitch there' }] }] });
+  const one = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...glitchy, issues: [{ ...glitchy.issues[0], message: '1 decoding error in short samples at 9:49; the picture or sound may glitch there' }] }], admin: true });
   assert.equal(one.hint(), 'This copy of S1 E1 may glitch briefly in one place.');
   assert.match(one.hintTitle(), /short samples at 9:49;/);
-  const two = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...glitchy, issues: [{ ...glitchy.issues[0], message: '2 decoding errors in short samples at 9:49, 49:07; the picture or sound may glitch there' }] }] });
+  const two = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...glitchy, issues: [{ ...glitchy.issues[0], message: '2 decoding errors in short samples at 9:49, 49:07; the picture or sound may glitch there' }] }], admin: true });
   assert.equal(two.hint(), 'This copy of S1 E1 may glitch briefly in a couple of places.');
   assert.ok(!/decoding|samples|Damaged|\d:\d\d/.test(p.hint()), 'no clocks, no technical words');
+  // Bugfinder #273: the administrator's detail is a tap away too (a phone has no hover), and a second tap goes back.
+  p.tapHint();
+  assert.match(p.hint(), /short samples at 9:49, 49:07, 1:28:25/);
+  p.tapHint();
+  assert.equal(p.hint(), 'This copy of S1 E1 may glitch briefly in a few places.');
+  // Anyone else: no line at all, the copy plays (a viewer thought the TV was broken).
+  const member = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [glitchy] });
+  assert.equal(member.hint(), '');
+  assert.equal(member.hintTitle(), '');
+  assert.deepEqual(member.buttons(), ['Play S1 E1']);
 });
 
 test('day 32 round 2: a copy that stops short says where; an "info" finding is no problem; the versions list tags a damaged copy', () => {
   const decode = { code: 'decode_errors', severity: 'bad', message: '3 decoding errors in short samples at 9:49, 49:07, 1:28:25; the picture or sound may glitch there' };
-  const both = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, issues: [decode, ...TRUNCATED.issues] }] });
+  const both = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, issues: [decode, ...TRUNCATED.issues] }], admin: true });
   assert.equal(both.hint(), 'This copy of S1 E1 stops at 12:04.', 'the film ends there; the glitches before it are not the news');
-  const info = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, status: 'warning', issues: [{ ...TRUNCATED.issues[0], severity: 'info' }] }] });
+  const info = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, status: 'warning', issues: [{ ...TRUNCATED.issues[0], severity: 'info' }] }], admin: true });
   assert.equal(info.hint(), 'This copy of S1 E1 may have a problem.', 'healthLine skips "info"; so do the words');
   const tag = vm.runInNewContext(`${between('function healthProblem(', 'const warmedPlayback')}; damageTag`, { responses: new Map() });
   assert.equal(tag(TRUNCATED), 'Incomplete');
@@ -329,7 +368,7 @@ test('D. guards: a healthy copy, a member or a server without the health answer,
 });
 
 // renderPrimary in a vm, as tests/d16_web.cjs's sheetPage runs it.
-function primary({ title, local, health }) {
+function primary({ title, local, health, unfinished, wait = '', admin = false }) {
   const { document, El, h } = dom();
   const chooser = [];
   const content = new El('div');
@@ -340,12 +379,13 @@ function primary({ title, local, health }) {
     cachedApi: async () => title, h, icon: () => h('svg'), document, $: () => new El('div'),
     navigator: { vendor: 'Google Inc.', userAgent: 'Chrome test' }, greedyWanted: () => false, ensureHls: () => Promise.resolve(), hevcParam: () => '',
     preloadPlayerEngine() {}, // day 29: warmPlayback's script head start is this one call now
-    getUnavailable: () => null, getWait: () => '', openChooser: (target) => chooser.push(target && { ...target }), renderEpisodes() {},
+    getUnavailable: () => null, GET_WAIT: 'Plays while it downloads.', getWait: () => wait, openChooser: (target) => chooser.push(target && { ...target }), renderEpisodes() {}, lateEpisodes() {},
+    whenFree: (draw) => draw(), // day 48: no press in progress here
     prepareTitle: () => Promise.resolve(), openPlayer() {}, pressing() {}, pressPlay() {}, toast() {}, requestAnimationFrame() {},
   });
   vm.runInContext(`${commonScript()}
     let sessionGeneration = 0; const warmed = new Map(); const warmedPlayback = new Map();
-    const state = { admin: false, titleSeq: 0 };
+    const state = { admin: ${admin}, titleSeq: 0 };
     ${between('const savedKey = ', '// Public release searches are expensive')}
     ${between('const DAY_FORMAT = ', '\n}\n')}\n}
     ${between('const warmStarts = new Map();', '// Day 6 (docs/IOS-PLAYBACK.md "Day 6: Copy again for Apple")')}
@@ -358,7 +398,7 @@ function primary({ title, local, health }) {
   const slot = h('span', { class: 'primary-slot' });
   const hint = h('p', { class: 'play-hint', role: 'status', hidden: true });
   content.append(slot, hint);
-  const sheet = { key: `${title.kind}/${title.id}`, title, avail: { local, downloads: [], partial: false }, failed: false, listeners: new Set(), tracked: new Set() };
+  const sheet = { key: `${title.kind}/${title.id}`, title, avail: { local, downloads: [], partial: false, unfinished }, failed: false, listeners: new Set(), tracked: new Set() };
   ctx.state.sheet = sheet;
   const renderPrimary = ctx.page(title, sheet, title.kind === 'series', false, slot, hint, content, { append() {} }, null);
   renderPrimary();
@@ -367,12 +407,13 @@ function primary({ title, local, health }) {
     buttons: () => slot.children.map((b) => b.querySelector('span')?.textContent ?? b.textContent),
     hint: () => (hint.hidden ? '' : hint.textContent),
     hintTitle: () => hint.title ?? '',
+    tapHint: () => hint.onclick?.(),
     replace: () => slot.querySelector('[data-row="replace"]'),
   };
 }
 
 test('D. "Play S1 E1" on a damaged copy says so, with Find another copy for that episode beside it', () => {
-  const p = primary({ title: SHOW, local: [copy(31, 1, 1), copy(32, 1, 2)], health: [TRUNCATED] });
+  const p = primary({ title: SHOW, local: [copy(31, 1, 1), copy(32, 1, 2)], health: [TRUNCATED], admin: true });
   assert.deepEqual(p.buttons(), ['Play S1 E1', 'Find another copy'], 'before: Play S1 E1 alone');
   assert.equal(p.hint(), 'This copy of S1 E1 stops at 12:04.',
     'before: no word');
@@ -381,11 +422,61 @@ test('D. "Play S1 E1" on a damaged copy says so, with Find another copy for that
   // A film's possible problem, in its own words.
   const film = { kind: 'movie', id: 'tt9002', title: 'Sandbox Film', episodes: [] };
   const f = primary({ title: film, local: [{ ...copy(7, 0, 0), season: null, episodes: [] }],
-    health: [{ ...AUDIO, id: 7, subtitle: '' }] });
+    health: [{ ...AUDIO, id: 7, subtitle: '' }], admin: true });
   assert.deepEqual(f.buttons(), ['Play', 'Find another copy']);
   assert.equal(f.hint(), 'This copy may have a problem.');
   f.replace().click();
   assert.deepEqual(f.chooser, [null], 'the film\'s chooser');
+  // Bugfinder #273: anyone else's Play on a copy that plays to its end (sound that stops in the credits) says nothing.
+  const member = primary({ title: SHOW, local: [copy(31, 1, 1), copy(32, 1, 2)], health: [{ ...AUDIO, id: 31, subtitle: 'S1 E1' }] });
+  assert.deepEqual(member.buttons(), ['Play S1 E1']);
+  assert.equal(member.hint(), '');
+});
+
+// Day 47 PR B (docs/PLAY-NOW.md "Day 47: an unfinished copy isn't yours yet"): the server leaves a copy that never
+// finished downloading out of `local` and names its episodes in `unfinished`; the page says why Play gets it again.
+test('day 47: a copy that never finished says so on the main button and its episode row; a copy here wins', () => {
+  const half = [{ season: 1, episodes: [1] }];
+  const p = primary({ title: SHOW, local: [], health: [], unfinished: half });
+  assert.equal(p.hint(), 'S1 E1 didn’t finish downloading. Play gets it again.', 'before: no word, as if it were never here');
+  // Day 47 R2 (the lead): the one line stands in for "Plays while it downloads." (a contradiction next to it); a
+  // different wait is still said, and a plain Get & play keeps the usual words.
+  const waits = (wait, unfinished) => primary({ title: SHOW, local: [], health: [], unfinished, wait }).hint();
+  assert.equal(waits('Plays while it downloads.', half), 'S1 E1 didn’t finish downloading. Play gets it again.');
+  assert.equal(waits('Usually starts in seconds.', half), 'S1 E1 didn’t finish downloading. Play gets it again. Usually starts in seconds.');
+  assert.equal(waits('Plays while it downloads.', []), 'Plays while it downloads.');
+  assert.ok(/^Get/.test(p.buttons()[0]), p.buttons().join());
+  const rows = episodeRows({ local: [], health: [], unfinished: half });
+  assert.equal(rows.look(1).state, 'Didn’t finish. Get it again.', 'before: "Not downloaded"');
+  assert.equal(rows.look(1).cls, 'is-absent', 'quiet grey, not a warning');
+  assert.ok(rows.look(1).buttons.some((b) => /^Get and play S1 E1/.test(b)), rows.look(1).buttons.join());
+  assert.equal(rows.look(2).state, null, 'another episode keeps its words (none: nothing of the show is here)');
+  // Guards: another good copy of S1 E1 is here (it plays), and a film's unfinished copy has no season.
+  const both = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [], unfinished: half });
+  assert.deepEqual(both.buttons(), ['Play S1 E1']);
+  assert.equal(both.hint(), '');
+  assert.equal(episodeRows({ local: [copy(31, 1, 1)], health: [], unfinished: half }).look(1).state, 'Ready');
+  const film = { kind: 'movie', id: 'tt9002', title: 'Sandbox Film', episodes: [] };
+  const f = primary({ title: film, local: [], health: [], unfinished: [{ season: null, episodes: [] }] });
+  assert.equal(f.hint(), 'This film didn’t finish downloading. Play gets it again.');
+  assert.equal(primary({ title: film, local: [], health: [], unfinished: [{ season: null, episodes: [] }], wait: 'Plays while it downloads.' }).hint(),
+    'This film didn’t finish downloading. Play gets it again.');
+});
+
+// Round 3 of #1053 (desk r1, point 2): the lookup's answer redraws the hint one event-loop turn later; it put "Plays
+// while it downloads." back next to "didn't finish downloading". Awaited here, so the redraw is what's read.
+test('day 47: the lookup\'s redraw keeps the one line (no "Plays while it downloads." beside it)', async () => {
+  const half = [{ season: 1, episodes: [1] }];
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const p = primary({ title: SHOW, local: [], health: [], unfinished: half, wait: 'Plays while it downloads.' });
+  await turn();
+  assert.equal(p.hint(), 'S1 E1 didn’t finish downloading. Play gets it again.');
+  const other = primary({ title: SHOW, local: [], health: [], unfinished: half, wait: 'Usually starts in seconds.' });
+  await turn();
+  assert.equal(other.hint(), 'S1 E1 didn’t finish downloading. Play gets it again. Usually starts in seconds.', 'other waits stay');
+  const plain = primary({ title: SHOW, local: [], health: [], unfinished: [], wait: 'Plays while it downloads.' });
+  await turn();
+  assert.equal(plain.hint(), 'Plays while it downloads.', 'a plain Get & play keeps the usual words');
 });
 
 test('D. guards: a healthy copy, no health answer, and an unreadable copy\'s plain words', () => {
@@ -396,6 +487,7 @@ test('D. guards: a healthy copy, no health answer, and an unreadable copy\'s pla
   assert.deepEqual(none.buttons(), ['Play S1 E1']);
   const unreadable = primary({ title: SHOW, local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, status: 'unreadable', issues: [] }] });
   assert.equal(unreadable.hint(), 'This copy of S1 E1 can’t be read.', 'no "Unreadable: Unreadable"');
+  // (A member's page, bugfinder #273: a copy that can't be read at all is everyone's news, in one short sentence.)
 });
 
 // ---------- S: a finger tap on a search suggestion (U16-8), the owner's favourite path's first step

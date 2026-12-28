@@ -141,7 +141,7 @@ test("day 13 guard: at 700 kbit/s (over half of the lower quality) Auto still st
   const t = await stalled(700);
   await t.advance(40000, { answer: false });
   assert.equal(lowAsks(t).length, 1, "the step down");
-  assert.match(lowAsks(t)[0].query, /^start=600\.00&audio=0&quality=low$/);
+  assert.match(lowAsks(t)[0].query, /^start=600\.00&audio=0&quality=low&keep=1$/);
 });
 
 // ----- 2b: the screens card asks again while it shows

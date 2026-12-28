@@ -140,6 +140,11 @@ function makeVm({ username = 'acct-a', session = new FakeStore() } = {}) {
   vm.runInContext(slice('function showAuth(', '// What the sign-in forms say'), ctx);
   vm.runInContext(slice('function episodeText(', '// The watch point'), ctx);
   vm.runInContext(slice('function libraryCard(', '// The player streams files directly'), ctx);
+  // Day 48 (#202): loadContinue's draw goes through the app's own whenFree (held only while a press is down; none here),
+  // the real code, not a stand-in: a stand-in hid that this file's page lacked it (CI run 3364).
+  vm.runInContext(slice('const cardKey = (c)', "// Day 48 (the desk's c-shift case)"), ctx);
+  vm.runInContext(slice('function whenFree(', '// Before the session check'), ctx);
+  vm.runInContext(slice('const pressEnd = ', 'function pressDown('), ctx);
   return { ctx, shelfRoot, answers, calls, session, doc };
 }
 
@@ -172,6 +177,19 @@ test('VM: clicking × on Pick up where you left off is ephemeral (zero DELETE, z
   assert.deepEqual(afterShelfTitles, ['Show A', 'Film Beta'], 'dismissed lead is revealed in Continue watching');
   assert.ok(vmEnv.shelfRoot.contains(vmEnv.doc.activeElement), 'focus moved cleanly onto Continue watching card');
   assert.equal(vmEnv.doc.activeElement.querySelector('.card-title')?.textContent, 'Show A');
+});
+
+test('VM: a sole item held behind a press is drawn when the press ends, even after another held draw throws', async () => {
+  const env = makeVm();
+  env.answers['/api/playback'] = [SHOW_A_EP(900, 1796680000)];
+  // A press is down whose node a redraw already took away: every late draw waits for its end (pressDown/whenFree).
+  const p = env.ctx.state.tap = { who: env.ctx.sessionGeneration + env.ctx.state.username, target: { isConnected: false }, waits: [] };
+  env.ctx.whenFree(() => { throw new Error('another row broke'); });
+  await env.ctx.loadContinue();
+  assert.equal(env.shelfRoot.querySelector('.continuity-surface'), null, 'held while the press is down');
+  vm.runInContext('pressEnd', env.ctx)(new AbortController(), p, null)({ type: 'click' }); // (a const: not on ctx)
+  assert.ok(env.shelfRoot.querySelector('.continuity-surface'), 'the sole item is drawn at the press end');
+  assert.deepEqual(p.waits, '', 'nothing is left waiting');
 });
 
 test('VM: sole Continue Watching item never vanishes on × dismiss, and cross-account isolation + fresh progress work', async () => {

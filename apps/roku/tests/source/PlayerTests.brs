@@ -31,6 +31,10 @@ sub playerStage()
     m.retryTimer = { duration: 0, control: "stop" }
     m.takenTimer = { duration: 12, control: "stop" } ' day 14: the screens card's asking again (startSession stops it)
     m.dropTimer = { duration: 2, control: "stop" } ' day 23: a NAS-drop probe's wait (startSession stops it)
+    m.nasFailed = false ' lost place: fail() stops its ask and hides its card (LostPlaceTests.brs)
+    m.savedTimer = { duration: 0.5, control: "stop" }
+    m.lostShown = false
+    m.lostPlace = { visible: false }
 end sub
 
 ' The start of the last /hls ask, in seconds ("" when none).

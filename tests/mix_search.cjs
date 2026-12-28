@@ -45,7 +45,9 @@ for (const [width, height] of [[320, 568], [390, 844], [1440, 900]]) {
       await b.key('Enter');
       await b.waitFor(() => document.querySelector('.collection-files[open] .btn-primary'));
       await b.key('Escape');
-      await b.waitFor(() => !document.querySelector('.collection-files[open]'));
+      // Closed means the dialog's close handler has run (it removes the dialog and hands focus back to the card).
+      // [open] goes a task earlier; a press in that gap had its card refocused and scrolled away mid-press (docs/COLD-SEARCH.md).
+      await b.waitFor(() => !document.querySelector('.collection-files'), { what: 'the closed dialog removed' });
       const catalog = '.search-group .card.has-tint:only-child';
       await b.evaluate(sel => document.querySelector(sel).scrollIntoView({ block: 'center', behavior: 'instant' }), catalog);
       await b.click(catalog);
@@ -71,8 +73,8 @@ for (const title of ['M', movie.title]) {
       const onLibrary = () => document.activeElement.matches('.search-group .collection-film');
       for (let n = 0; n < 12 && !await b.evaluate(onLibrary); n++) await b.key('Tab');
       assert.ok(await b.evaluate(onLibrary), 'Tab reached the playable library match');
-      await b.key('Tab');
-      assert.ok(await b.evaluate(() => document.activeElement.matches('[aria-label="Movies"] .shelf-link')), 'Movies See all');
+      // Movies has one result, so it has no "See all" (fecff16bf, docs/COLD-SEARCH.md): the next Tab is its card.
+      assert.ok(await b.evaluate(() => document.querySelector('[aria-label="Movies"] .shelf-link').hidden), 'no See all over one movie');
       await b.key('Tab');
       await b.waitFor(async () => {
         const top = scrollY;

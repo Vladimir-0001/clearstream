@@ -39,6 +39,7 @@ DAY_KEY = "subfinder.day"  # settings: {"day": "YYYY-MM-DD", "used": n}
 # so a restart doesn't search the whole list again), and stops for PAUSE_KEY's time after a refusal (429, 5xx, 401).
 PRESS_RESERVE = 5
 TRIES = 2  # day 30: downloads per language when the first doesn't fit this copy (``_fits_runtime``)
+ANOTHER = 4  # #50: downloads the walk spends on one poorly fitting subtitle (``health._another``)
 SEARCH_AGAIN = 24 * 3600.0
 SEARCHED_KEY = "subfinder.searched"  # settings: sweep id or ahead generation/language -> time
 PAUSE_KEY = "subfinder.pause"  # settings: {"until": unix time, "status": n}
@@ -200,6 +201,24 @@ def fetched(path: Path) -> list[Path]:
         return []
 
 
+def unchecked(srt: Path) -> bool:
+    """12-24: a replacement for a withheld track (``find``) whose audio check has not run yet: not offered to anyone.
+    The fit (``subsync.align``) stamps ``fitted_at`` whatever it decides; a "wrong" one is withheld in turn."""
+    from app import subsync
+
+    try:
+        kept = subsync.record(srt)
+    except OSError:
+        return False
+    return bool(kept.get("check_first")) and "fitted_at" not in kept
+
+
+def shown(path: Path) -> list[Path]:
+    """The fetched subtitles the player menu offers: ``fetched`` without the ones still waiting for their check.
+    Find and the health sweep keep using ``fetched``, so a waiting one is neither fetched again nor called a gap."""
+    return [p for p in fetched(path) if not unchecked(p)]
+
+
 def forget_replaced(path: Path, size: int) -> None:
     """Drop the fetched subtitles of an earlier copy at this path (their timing fitted that copy). Library health calls
     it with the file's indexed size (``health.add_subtitles``)."""
@@ -288,6 +307,54 @@ def mark_searched(db: Any, media_id: int | str, now: float | None = None) -> Non
         db.set_setting(SEARCHED_KEY, json.dumps(kept))
 
 
+def forget_searched(db: Any, media_ids: set[int]) -> None:
+    """These files count as another title now: search again (their own marks and the find-ahead's)."""
+    def about(key: str) -> bool:
+        try:
+            said = json.loads(key)
+        except ValueError:
+            return False
+        return (said[1] if isinstance(said, list) and len(said) > 1 else said) in media_ids
+
+    with _marking:
+        marks = _read(db, SEARCHED_KEY)
+        if any(about(key) for key in marks):
+            db.set_setting(SEARCHED_KEY, json.dumps({k: v for k, v in marks.items() if not about(k)}))
+
+
+def _guessed(srt: Path) -> bool:
+    """Not matched by the file itself. An unreadable record says nothing: found again if it is needed. Blocking."""
+    from app import subsync
+
+    try:
+        return not subsync.record(srt).get("exact")
+    except OSError:
+        return True
+
+
+def forget_guessed(path: Path, keep: set[str]) -> int:
+    """Drop the subtitles found for this file under a title it no longer counts as. Those matched by the file itself
+    (``exact``) fit whatever it is called, and ``keep`` are the languages somebody picked. Blocking."""
+    from app import subsync
+
+    dropped = 0
+    with subsync.publication:
+        where = folder(path)
+        if where is None or not plain(where):
+            return 0
+        for srt in fetched(path):
+            if srt.stem in keep:
+                continue
+            if not _guessed(srt):
+                earlier = subsync.previous(srt)  # "Use the earlier subtitle" must not bring back one of the old title
+                if earlier.is_file() and _guessed(earlier):
+                    subsync.forget(earlier)
+                continue
+            subsync.forget(srt)
+            dropped += 1
+    return dropped
+
+
 def paused_for(db: Any, now: float | None = None) -> float:
     """Seconds the sweep still waits after the provider's last refusal (0 when it may ask)."""
     until = _read(db, PAUSE_KEY).get("until")
@@ -366,12 +433,61 @@ def _fits_runtime(body: bytes, wanted: Wanted) -> bool:
     return not spans or max(e for _, e in spans) <= wanted.duration * 1.01
 
 
+def release_key(name: str) -> str | None:
+    """#50: two answers for one release usually share its timing. Records keep only this short hash, never the
+    uploader's release name."""
+    name = " ".join(name.lower().split())
+    return hashlib.sha256(name.encode()).hexdigest()[:16] if name else None
+
+
+def pick(found: list[Found], language: str, wanted: Wanted | None, tried: set[str] | frozenset[str],
+         releases: set[str] | frozenset[str]) -> Found | None:
+    """#50: the best answer not downloaded yet, preferring a release not tried (its timing may differ)."""
+    mine = [f for f in found if f.language == language and f.ref not in tried]
+    if not mine:
+        return None
+
+    def order(f: Found) -> tuple[Any, ...]:
+        key = release_key(f.release)
+        return (key is None or key not in releases, *rank(f, wanted))
+
+    return max(mine, key=order)
+
+
+def first_pick(found: list[Found], language: str, wanted: Wanted | None) -> Found | None:
+    """#50: a subtitle kept before records said which answer it was: the one Find downloads first."""
+    return _best(found, language, wanted)
+
+
+async def _download(db: Any, provider: Provider, found: Found, wanted: Wanted) -> bytes | None:
+    """One download already counted (``_spend``): the body, or None when it is no usable SubRip for this copy."""
+    try:
+        body = await provider.download(found)
+    except ProviderError as exc:
+        if exc.status != 406:  # OpenSubtitles' "allowed downloads reached"
+            raise
+        await asyncio.to_thread(_used_up, db)
+        raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.") from exc
+    if not body or len(body) > MAX_BYTES or not _subrip(body) or not _fits_runtime(body, wanted):
+        return None
+    return body
+
+
+async def fetch(db: Any, provider: Provider, found: Found, wanted: Wanted, reserve: int = 0) -> bytes | None:
+    """#50: one more download within today's cap (``reserve`` left alone), else OutOfDownloads."""
+    if not await asyncio.to_thread(_spend, db, reserve):
+        raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.")
+    return await _download(db, provider, found, wanted)
+
+
 async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, reserve: int = 0, *,
-               authorized: Callable[[], bool] | None = None) -> list[str]:
+               authorized: Callable[[], bool] | None = None,
+               still: Callable[[], bool] | None = None) -> list[str]:
     """Fetch the wanted languages this file has no fetched subtitles in yet, one download each, and keep them.
     Returns the languages kept. Raises NotConfigured or OutOfDownloads (before any download; ``reserve``: downloads
     left alone, the sweep's PRESS_RESERVE), day 29: NothingFound when the provider has none of them, ProviderError on
-    its HTTP error. Advertisements are dropped when served (``subtitles.vtt``), as for every other track."""
+    its HTTP error. Advertisements are dropped when served (``subtitles.vtt``), as for every other track.
+    ``still``: the file still counts as the title asked for. After that only an exact match is kept."""
     if provider is None:
         raise NotConfigured("Finding subtitles isn’t set up yet")
     where = folder(path)
@@ -406,42 +522,52 @@ async def find(db: Any, provider: Provider | None, path: Path, wanted: Wanted, r
             tried.add(best.ref)
             if authorized and not await asyncio.to_thread(authorized):
                 return kept
+            if still and not best.exact and not still():
+                return kept
             if not await asyncio.to_thread(_spend, db, reserve):
                 spent = True
                 break
-            try:
-                body = await provider.download(best)
-            except ProviderError as exc:
-                if exc.status != 406:  # OpenSubtitles' "allowed downloads reached"
-                    raise
-                await asyncio.to_thread(_used_up, db)
-                raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.") from exc
-            if (not body or len(body) > MAX_BYTES or not _subrip(body) or not _fits_runtime(body, wanted)
-                    or hashlib.sha256(body).hexdigest() in sums):
+            body = await _download(db, provider, best, wanted)
+            if body is None or hashlib.sha256(body).hexdigest() in sums:
                 continue
-            # Day 30: how it was chosen, for the timing fit (app/subsync.py) and the track's label
+            # Day 30: how it was chosen, for the timing fit (app/subsync.py) and the track's label. #50: which
+            # answers were downloaded, so another subtitle (``health._another``) starts below them.
             fit = fps_fit(best.fps, wanted.fps)
             if authorized and not await asyncio.to_thread(authorized):
                 return kept
-            await asyncio.to_thread(_keep, where / f"{code}{SUFFIX}", body, wanted.size,
-                                    {"exact": best.exact, "fps": best.fps, "fps_fit": fit, "ref": best.ref,
-                                     "status": "exact" if best.exact else "unverified"}, authorized)
+            releases = {k for f in results if f.ref in tried and (k := release_key(f.release))}
+            facts = {"exact": best.exact, "fps": best.fps, "fps_fit": fit,
+                     "status": "exact" if best.exact else "unverified",
+                     "ref": best.ref, "tried": sorted(tried), "releases": sorted(releases)}
+            if seen.get("withheld"):
+                # 12-24: the replacement for a track the audio check withheld. The provider's "exact" (a file-hash
+                # match) was wrong for the one before, so this one is checked against the soundtrack too, and kept
+                # off the menu (``shown``) until that check has run (docs/PLAY-NOW.md, "A replacement is checked").
+                facts |= {"exact": False, "status": "unverified", "provider_exact": best.exact, "check_first": True}
+            if not await asyncio.to_thread(_keep, where / f"{code}{SUFFIX}", body, wanted.size, facts, authorized,
+                                           None if best.exact else still):
+                return kept
             kept.append(code)
             break
     log.info("subtitles found", extra={"provider": provider.name, "asked": len(languages), "kept": len(kept),
                                        "exact": sum(1 for f in results if f.exact), "results": len(results)})
     if not kept and spent:
         raise OutOfDownloads("Today’s subtitle downloads are used up. More tomorrow.")
+    if not kept and still and not still():
+        return kept  # nothing for the title it no longer counts as says nothing about the right one
     if not kept:
         raise NothingFound(languages, fitting=any(_best(results, code) for code in languages))
     return kept
 
 
 def _keep(target: Path, body: bytes, size: int, facts: dict[str, Any] | None = None,
-          current: Callable[[], bool] | None = None) -> None:
+          current: Callable[[], bool] | None = None, still: Callable[[], bool] | None = None) -> bool:
+    """False when ``still`` says the title changed meanwhile (asked under the lock ``forget_guessed`` takes)."""
     from app import subsync
 
     with subsync.publication:
+        if still and not still():
+            return False
         if current:
             # Waiting for publication can outlive the requesting account, its choice or the movie.
             # Revalidate under the lock before creating even the directory or size marker.
@@ -455,6 +581,7 @@ def _keep(target: Path, body: bytes, size: int, facts: dict[str, Any] | None = N
         part = target.with_suffix(".part")
         part.write_bytes(body)
         subsync.install(target, part, facts, find=True)
+    return True
 
 
 class OpenSubtitles:

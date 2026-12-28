@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
-from app import connectors, display, health, ratings, subfinder
+from app import connectors, display, health, ratings, subfinder, titlepick
 from app.attribution import record_done
 from app.deps import AdminCsrfDep, CsrfDep, SessionDep, StateDep
 from app.qbit import QbitError
@@ -19,7 +19,14 @@ from app.ratelimit import RateLimiter
 from app.routers.library import cached_titles
 
 # Pentest PT-13: a member's per-id routes, as in routers/media.py; PT-16 (day 7): its rule for the list and the check.
-from app.routers.media import MemberMedia, _downloading_for_others, _hidden_from, _subtitle_list_verified, level_rows
+from app.routers.media import (
+    MemberMedia,
+    _downloading_for_others,
+    _hidden_from,
+    _root_answers,
+    _subtitle_list_verified,
+    level_rows,
+)
 
 router = APIRouter(tags=["health"])
 log = logging.getLogger(__name__)
@@ -138,7 +145,62 @@ def _library_row(state: Any, media_id: int) -> Any:
 async def check_now(media_id: int, state: StateDep, session: CsrfDep) -> dict[str, Any]:
     """Check the file now. PT-16 (day 7): a file still downloading (``watch.unfinished_local``, which the background
     pass skips too) is refused with 409, since its missing parts would be stored as damage until the file next
-    changed, and a member gets a current result back instead of a new check (PT-19)."""
+    changed, and a member gets a current result back instead of a new check (PT-19).
+
+    Bugfinder (2026-12-25, docs/LIBRARY-HEALTH.md "A check that can't finish answers in words"): a file removed while
+    it is checked, its row removed, a busy database or the app stopping answer in words (404 or 503), never a bare 500
+    ("Internal Server Error")."""
+    try:
+        return await _check_now(media_id, state, session)
+    except health.CheckFailed as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"The check could not run: {exc}") from exc
+    except (LookupError, FileNotFoundError, sqlite3.IntegrityError) as exc:  # the file or its row went away
+        # #957 review M1: a drive that dropped (while its path was still cached) is not a removed title: 503, as
+        # media._resolve answers it.
+        if await asyncio.to_thread(_drive_dropped, state, media_id):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, DRIVE_DROPPED,
+                                headers={"Retry-After": "30"}) from exc
+        if isinstance(exc, LookupError):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc) or "Media not found") from exc
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This file is no longer in the library.") from exc
+    except (sqlite3.OperationalError, OSError, RuntimeError) as exc:
+        if not _passing(exc):  # #957 review S1: only a busy database, the disk, or the app stopping
+            raise
+        # An OSError's text names the file (a title): its errno only.
+        reason = exc.errno if isinstance(exc, OSError) else str(exc)[:200]
+        log.warning("health check could not finish", extra={"media_id": media_id, "error": type(exc).__name__,
+                                                            "reason": reason})
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "The check could not run just now. Try again in a minute.") from exc
+
+
+DRIVE_DROPPED = "Your library drive isn’t answering. Try again soon."
+
+
+def _drive_dropped(state: Any, media_id: int) -> bool:
+    """Whether the media row's library drive has stopped answering (``media._root_answers``). False when the row is
+    gone or can't be read: the 404 then stands."""
+    try:
+        row = _library_row(state, media_id)
+    except sqlite3.Error:
+        return False
+    roots = state.settings.media_roots
+    if row is None or int(row["root_index"]) >= len(roots):
+        return False
+    return not _root_answers(roots[int(row["root_index"])])
+
+
+def _passing(exc: BaseException) -> bool:
+    """A trouble that passes: a locked or busy database, an unreadable disk (OSError), or the job pool stopping with
+    the app. Any other OperationalError or RuntimeError is a bug, and stays one (a 500 with its traceback)."""
+    if isinstance(exc, sqlite3.OperationalError):
+        return any(word in str(exc) for word in ("locked", "busy"))
+    if isinstance(exc, RuntimeError):
+        return "after shutdown" in str(exc)
+    return isinstance(exc, OSError)
+
+
+async def _check_now(media_id: int, state: Any, session: Any) -> dict[str, Any]:
     row = await asyncio.to_thread(_library_row, state, media_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found")
@@ -154,12 +216,7 @@ async def check_now(media_id: int, state: StateDep, session: CsrfDep) -> dict[st
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                                 "Too many checks from this account. Try again in a few minutes.",
                                 headers={"Retry-After": str(wait)})
-    try:
-        return await health.service(state).check_media(media_id)
-    except LookupError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc) or "Media not found") from exc
-    except health.CheckFailed as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"The check could not run: {exc}") from exc
+    return await health.service(state).check_media(media_id)
 
 
 @router.get("/api/health")
@@ -174,6 +231,7 @@ async def summary(state: StateDep, session: SessionDep) -> dict[str, Any]:
     viewer = _viewer(state, session)
     hidden = await _unreachable(state, viewer) if viewer is not None else {}
     visible: set[int] | None = None
+    corrected = titlepick.generation()
     if viewer is not None and ratings.restricted(state, viewer):
         visible = {int(r["id"]) for r in await level_rows(state, viewer, "kind = 'video'", [], "mtime DESC", "health")}
     counts, rows, checked = await asyncio.to_thread(health.summary_rows, state.db, viewer, set(hidden.values()),
@@ -202,6 +260,8 @@ async def summary(state: StateDep, session: SessionDep) -> dict[str, Any]:
         return entry
 
     items = await asyncio.gather(*(item(row) for row in rows))
+    if visible is not None and titlepick.generation() != corrected:
+        return await summary(state, session)  # a title was corrected after ``visible`` was decided by the old one
     # Day 28 round 2 (the lead): the household's subtitle languages are the administrator's only. In a family of three
     # or four, a member could read another's language off the per-language counts.
     subtitles = await _subtitle_gaps(state, set(hidden.values()), cached, limit) if viewer is None else None

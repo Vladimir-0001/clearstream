@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,8 @@ MOVIE_IMAGES = {
     "logos": [image("/logo.svg", "en", 9.0, 10), image("/logo.png", "en", 6.0, 4)],
 }
 
+OVERVIEW = "  A made-up\n synopsis  for the test. "  # TMDB's spacing kept loose, as some entries are
+
 
 def connectors_upstream(upstream: Upstream, calls: Counter[str]) -> list[httpx.Request]:
     """Fake TMDB, Fanart.tv and the TMDB image host; returns the connector requests (for what they carry)."""
@@ -68,7 +71,7 @@ def connectors_upstream(upstream: Upstream, calls: Counter[str]) -> list[httpx.R
         if path == f"/3/find/{BB}":
             return httpx.Response(200, json={"movie_results": [], "tv_results": [{"id": 1396}]})
         if path == "/3/movie/603":
-            return httpx.Response(200, json={"id": 603, "images": MOVIE_IMAGES})
+            return httpx.Response(200, json={"id": 603, "images": MOVIE_IMAGES, "overview": OVERVIEW})
         if path == "/3/tv/1396" and "season/1" in request.url.params.get("append_to_response", ""):
             return httpx.Response(200, json={"season/1": {"episodes": [
                 {"episode_number": 1, "still_path": "/s1e1.jpg"}, {"episode_number": 2, "still_path": None}]}})
@@ -301,6 +304,27 @@ def test_the_sweep_picks_by_rule_and_the_catalog_shows_the_picks(keyed_client: T
     assert dict(calls) == before
 
 
+def test_a_page_without_cinemeta_s_synopsis_shows_tmdb_s_and_old_picks_ask_once(keyed_client: TestClient,
+                                                                                 upstream: Upstream) -> None:
+    """Bugfinder #266: a film's page said "No synopsis is available" while TMDB had one. Cinemeta's own text wins."""
+    calls: Counter[str] = Counter()
+    connectors_upstream(upstream, calls)
+    assert sweep(keyed_client, [("movie", MATRIX)]) == 1
+    sources = artsource.of(keyed_client.app.state.cs)
+    assert sources.get(MATRIX)["overview"] == "A made-up synopsis for the test."
+    catalog = keyed_client.app.state.cs.entertainment
+    assert catalog._normal({"imdb_id": MATRIX, "name": "Film A"}, "movie").description == \
+        "A made-up synopsis for the test."
+    assert catalog._normal({"imdb_id": MATRIX, "name": "Film A", "description": "Its own."},
+                           "movie").description == "Its own."
+    # Picks kept before #266 have no ``overview``: asked once more (a change the catalog hears of), then fresh.
+    sources.picks[MATRIX] = {k: v for k, v in sources.picks[MATRIX].items() if k != "overview"}
+    assert sources.due("movie", MATRIX, sources.picks[MATRIX]["at"])
+    assert sweep(keyed_client, [("movie", MATRIX)]) == 1
+    before = dict(calls)
+    assert sweep(keyed_client, [("movie", MATRIX)]) == 0 and dict(calls) == before
+
+
 def test_connectors_off_keep_cinemeta(make_client: Any, settings: Settings, upstream: Upstream) -> None:
     client = make_client(settings)  # no keys
     calls: Counter[str] = Counter()
@@ -356,6 +380,33 @@ def test_the_server_s_first_titles_come_before_every_other(keyed_client: TestCli
     assert order == [("series", "tt2401256"), ("movie", MATRIX), ("series", BB)]  # bad entries dropped, no repeats
     assert Settings(art_sweep_first="series/tt2401256, movie/tt0133093").art_sweep_first == [
         "series/tt2401256", "movie/tt0133093"]
+
+
+def test_old_picks_and_a_failing_tmdb_wait_the_hour(keyed_client: TestClient, upstream: Upstream) -> None:
+    """#1118 r1 (desk): picks from before #266 carry no ``overview``; a failed lookup keeps them for an hour, not a round."""
+    calls: Counter[str] = Counter()
+    connectors_upstream(upstream, calls)
+    assert sweep(keyed_client, [("movie", MATRIX)]) == 1
+    sources = artsource.of(keyed_client.app.state.cs)
+    old = {k: v for k, v in sources.picks[MATRIX].items() if k != "overview"}
+    sources.picks[MATRIX] = dict(old)
+
+    def down(request: httpx.Request) -> httpx.Response:
+        calls["down"] += 1
+        return httpx.Response(503)
+
+    upstream.routes[f"api.themoviedb.org/3/find/{MATRIX}"] = down
+    assert sweep(keyed_client, [("movie", MATRIX)]) == 0
+    assert calls["down"] >= 1
+    kept = sources.picks[MATRIX]
+    assert {k: v for k, v in kept.items() if k not in ("at", "overview")} == \
+        {k: v for k, v in old.items() if k != "at"}, "the old picks are kept"
+    assert sources.get(MATRIX)["poster"] == old["poster"]
+    now = time.time()
+    assert not sources.due("movie", MATRIX, now), "not asked again in the next round"
+    asked = calls["down"]
+    assert sweep(keyed_client, [("movie", MATRIX)]) == 0 and calls["down"] == asked
+    assert sources.due("movie", MATRIX, now + artsource.FAILED_RETRY + 1), "asked again after the hour"
 
 
 def test_a_429_ends_the_round(keyed_client: TestClient, upstream: Upstream) -> None:

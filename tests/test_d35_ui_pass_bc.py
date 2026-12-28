@@ -65,7 +65,7 @@ def test_subtitle_label_strips_ripper_handles_and_keeps_real_variants() -> None:
 
 
 def test_download_poster_matches_clean_catalog_url_and_blocks_ambiguous_adult_or_local() -> None:
-    from app.display import download_poster
+    from app.display import download_match, download_poster
     drive = _title("tt0780504", "Drive", year="2011", poster="https://image.tmdb.org/t/p/w500/drive.jpg")
     drive_1997 = _title("tt0116147", "Drive", year="1997", poster="https://image.tmdb.org/t/p/w500/drive97.jpg")
     brannock = _title("tt8100010", "Brannock", kind="series", year="2022", poster="https://image.tmdb.org/t/p/w500/brannock.jpg")
@@ -83,19 +83,22 @@ def test_download_poster_matches_clean_catalog_url_and_blocks_ambiguous_adult_or
         normalize("SSRF Host"): [untrusted_host],
     }
 
+    def poster(name: str) -> str | None:
+        return download_poster(name, download_match(name, catalog))
+
     # Unique match by year resolves cached allowlisted HTTPS poster.
-    assert download_poster("Drive.2011.1080p.BluRay.x264-GRP", catalog) == drive.poster
+    assert poster("Drive.2011.1080p.BluRay.x264-GRP") == drive.poster
     # Series match with episode marker resolves series poster.
-    assert download_poster("Brannock.S02E03.1080p.WEB-DL", catalog) == brannock.poster
+    assert poster("Brannock.S02E03.1080p.WEB-DL") == brannock.poster
     # Ambiguous title without year returns None instead of guessing.
-    assert download_poster("Drive.1080p.BluRay", catalog) is None
+    assert poster("Drive.1080p.BluRay") is None
     # Non-HTTP(S) paths are never returned (no local filesystem path leak).
-    assert download_poster("LocalLeak.2020.1080p.WEB", catalog) is None
+    assert poster("LocalLeak.2020.1080p.WEB") is None
     # Non-allowlisted artwork hosts are rejected via app.entertainment.artwork().
-    assert download_poster("SSRF.Host.2020.1080p.WEB", catalog) is None
+    assert poster("SSRF.Host.2020.1080p.WEB") is None
     # Adult-flagged download names and catalog-flagged adult titles never receive a poster.
-    assert download_poster("XXX.Movie.2020.1080p.XXX", catalog) is None
-    assert download_poster("Quiet.Flagged.2020.1080p.WEB", catalog) is None
+    assert poster("XXX.Movie.2020.1080p.XXX") is None
+    assert poster("Quiet.Flagged.2020.1080p.WEB") is None
 
 
 def test_torrent_model_carries_optional_poster() -> None:

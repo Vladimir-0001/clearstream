@@ -42,6 +42,16 @@
       <Rectangle id="noticeBack" width="1400" height="110" color="0x0b0b0fE6" />
       <Label id="noticeText" translation="[32,18]" width="1336" height="74" vertAlign="center" color="0xFFFFFFFF" font="font:SmallSystemFont" wrap="true" />
     </Group>
+    <!-- Lost place (apps/roku/README.md "Lost place"): the saved point couldn't be asked; nothing plays until a choice. -->
+    <Group id="lostPlace" visible="false">
+      <Rectangle translation="[460,280]" width="1000" height="500" color="0x0b0b0fF2" />
+      <Rectangle translation="[460,280]" width="1000" height="6" color="0x5eead4FF" />
+      <Label id="lostName" translation="[520,320]" width="880" color="0x9A9AA6FF" font="font:SmallestSystemFont" horizAlign="left" />
+      <Label id="lostTitle" translation="[520,360]" width="880" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" wrap="true" />
+      <Label id="lostText" translation="[520,430]" width="880" color="0xC0C0CAFF" font="font:SmallSystemFont" wrap="true" />
+      <LabelList id="lostList" translation="[520,540]" itemSize="[880,64]" numRows="3" color="0xD0D0D8FF"
+                 focusedColor="0x0b0b0fFF" focusBitmapBlendColor="0x5eead4FF" font="font:SmallSystemFont" focusedFont="font:SmallBoldSystemFont" />
+    </Group>
     <Timer id="retryTimer" duration="2" />
     <!-- Day-4 review: a /stats check after a video error that gets no answer reconnects anyway (onErrcheckTimeout).
          Day 23: a backstop past the probe's own 4 s limit (csRequestWithin), so its answer comes first. -->
@@ -54,5 +64,7 @@
     <Timer id="takenTimer" duration="12" />
     <!-- Day 23: the next /stats probe while the NAS doesn't answer; probes start 2 s apart (csDropWait). -->
     <Timer id="dropTimer" duration="2" />
+    <!-- Lost place: the next ask for the saved point (csSavedRetryWait: Retry-After, else 0.5 s then 1 s, at most 2 s). -->
+    <Timer id="savedTimer" duration="0.5" />
   </children>
 </component>

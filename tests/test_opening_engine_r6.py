@@ -109,9 +109,9 @@ def test_the_press_s_calls_never_answer_500_while_its_copy_s_handle_is_swapped(t
         real_add = run.engine._add_handle
         turn = {"i": 0}
 
-        def add_during_a_call(atp: Any) -> Any:
+        def add_during_a_call(atp: Any, warm: bool = False) -> Any:
             if turn.get("done") == turn["i"]:
-                return real_add(atp)  # (one call per swap: a fallback's second add is no new turn)
+                return real_add(atp, warm=warm)  # (one call per swap: a fallback's second add is no new turn)
             turn["done"] = turn["i"]
             method, path, body, name, dead = calls[turn["i"]]
             old = run.engine.entries[key].handle  # (still the old one: the swap sets the new after this add)
@@ -123,7 +123,7 @@ def test_the_press_s_calls_never_answer_500_while_its_copy_s_handle_is_swapped(t
             threads.append(t)
             if dead:
                 assert met.wait(15), f"{name}: the call never met the dead handle"
-            return real_add(atp)
+            return real_add(atp, warm=warm)
 
         run.engine._add_handle = add_during_a_call  # (instance attribute: the swap's own add)
         for i in range(len(calls)):
@@ -303,11 +303,11 @@ def test_a_failed_fresh_add_never_brings_back_a_copy_a_delete_removed(tmp_path: 
         real_add = run.engine._add_handle
         calls = {"n": 0}
 
-        def first_fails(atp: Any) -> Any:
+        def first_fails(atp: Any, warm: bool = False) -> Any:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("add refused")
-            return real_add(atp)
+            return real_add(atp, warm=warm)
 
         def delete_in_between(k: str) -> None:  # round 5's restore ran here, after the locks
             run.engine.remove(k, delete_files=True)

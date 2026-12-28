@@ -56,7 +56,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from app import legalhold, ratings
+from app import episode_claims, legalhold, ratings
 from app.follow import MAX_ACTIVE, SEARCHES_PER_RUN
 from app.readyahead import RESERVE_BYTES
 from app.storage import has_free_space
@@ -527,9 +527,11 @@ class SmartGet:
         fs = follow_service(self.state)
         pf = await asyncio.to_thread(self._pseudo_follow, username, title.id)
         async with fs._lock:
+            read_at = time.time()
             ctx = await fs._context(title.id, [pf])
             if ctx is None:
                 return True
+            ctx["read_at"] = read_at  # ``episode_claims``: what was added after this look is not in ``ctx``
             status = {(e["season"], e["episode"]): e["status"] for e in ctx["inventory"] if e["season"] > 0}
             targets, coming, nxt = plan_for(sig, status)
             await asyncio.to_thread(self._remember, username, title.id, sig.level, sig.frontier, nxt, coming)
@@ -594,38 +596,48 @@ class SmartGet:
             if not await room():
                 log.info("smart auto-get paused: the downloads volume is nearly full")
                 return False
-            budget["searches"] -= 1
-            r = await fs._search(title, t.season, None if t.pack else t.episodes[0], pf, eps, packs=t.pack)
-            if r is None:
-                if t.pack:
-                    queue = [Target(t.season, [e]) for e in t.episodes] + queue
-                else:
-                    await asyncio.to_thread(fs._wait, ctx, eps)
-                continue
-            covered = eps if t.pack else [e for e in eps if e["episode"] in (r.get("episodes") or [])] or eps
-            size = int(r.get("size_bytes") or 0)
-            need = size or int(pf["max_bytes"] or DEFAULT_MAX_BYTES) * len(covered)  # unknown: the show's own cap
-            if not quiet and (t.pack or not size or size > BIG_BYTES):
-                self._quiet.add(username)  # too big, or of unknown size, for the daytime: the learned quiet hours
-                continue
-            if not await room(need):
-                log.info("smart auto-get skipped a copy: it would not fit")
+            # One episode, one start: ready-ahead may be searching for one of these episodes, or have added it since
+            # ``ctx`` was read (the next pass reads the show again)
+            if not episode_claims.claim(self.state, "smart", title.id, t.season, t.episodes, since=ctx.get("read_at")):
                 self._more.add(username)
                 continue
-            if not await still():
-                return True
-            await fs._grab(ctx, r, covered)
-            fresh = {(g["season"], g["episode"]): g for g in await asyncio.to_thread(fs.grabs, title.id)}
-            got = next((g for e in covered if (g := fresh.get((e["season"], e["episode"]))) and g["state"] == "queued"),
-                       None)
-            if got:
-                budget["left"] += need
-                await asyncio.to_thread(self._record, username, title.id, t.season,
-                                        min(e["episode"] for e in covered), len(covered), got["info_hash"])
-                for e in covered:
-                    ctx["rows"][(e["season"], e["episode"])] = fresh[(e["season"], e["episode"])]
-                done = {e["episode"] for e in covered}
-                queue = [x for x in queue if not (x.season == t.season and set(x.episodes) <= done)]
+            grabbed = False
+            try:
+                budget["searches"] -= 1
+                r = await fs._search(title, t.season, None if t.pack else t.episodes[0], pf, eps, packs=t.pack)
+                if r is None:
+                    if t.pack:
+                        queue = [Target(t.season, [e]) for e in t.episodes] + queue
+                    else:
+                        await asyncio.to_thread(fs._wait, ctx, eps)
+                    continue
+                covered = eps if t.pack else [e for e in eps if e["episode"] in (r.get("episodes") or [])] or eps
+                size = int(r.get("size_bytes") or 0)
+                need = size or int(pf["max_bytes"] or DEFAULT_MAX_BYTES) * len(covered)  # unknown: the show's own cap
+                if not quiet and (t.pack or not size or size > BIG_BYTES):
+                    self._quiet.add(username)  # too big, or of unknown size, for the daytime: the learned quiet hours
+                    continue
+                if not await room(need):
+                    log.info("smart auto-get skipped a copy: it would not fit")
+                    self._more.add(username)
+                    continue
+                if not await still():
+                    return True
+                await fs._grab(ctx, r, covered)
+                fresh = {(g["season"], g["episode"]): g for g in await asyncio.to_thread(fs.grabs, title.id)}
+                got = next((g for e in covered
+                            if (g := fresh.get((e["season"], e["episode"]))) and g["state"] == "queued"), None)
+                if got:
+                    grabbed = True
+                    budget["left"] += need
+                    await asyncio.to_thread(self._record, username, title.id, t.season,
+                                            min(e["episode"] for e in covered), len(covered), got["info_hash"])
+                    for e in covered:
+                        ctx["rows"][(e["season"], e["episode"])] = fresh[(e["season"], e["episode"])]
+                    done = {e["episode"] for e in covered}
+                    queue = [x for x in queue if not (x.season == t.season and set(x.episodes) <= done)]
+            finally:
+                episode_claims.release(self.state, "smart", title.id, t.season, t.episodes, grabbed)
         return True
 
 

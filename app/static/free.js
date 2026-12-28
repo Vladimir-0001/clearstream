@@ -16,7 +16,9 @@ const WORDS = "Getting the film from the Internet Archive…";
 export function freeShelf(data, { shelf, titleCard, h }) {
   const row = shelf(data.title, data.films.map((f) => titleCard({ ...f, ribbon: f.state === "ready" ? "Ready to play" : "Free" })));
   row.classList.add("free-shelf");
-  const note = h("p", { class: "muted free-note" }, `${data.text} `, h("a", { href: data.source_url, target: "_blank", rel: "noopener" }, "Internet Archive"));
+  // The source is named once: its name in the server's own sentence is the link.
+  const [before, after = ""] = data.text.split(data.source_name || "Internet Archive");
+  const note = h("p", { class: "muted free-note" }, before, h("a", { href: data.source_url, target: "_blank", rel: "noopener" }, data.source_name || "Internet Archive"), after);
   const head = row.querySelector(".shelf-head");
   head ? head.after(note) : row.prepend(note);
   return row;
@@ -25,11 +27,11 @@ export function freeShelf(data, { shelf, titleCard, h }) {
 // Play's wait for a free film: ask for it, show how far it is, and say when it is in the library. True when it
 // is; false after it said why not (`fail`: words, and a Try again) or when the viewer closed the player.
 export async function fetchFree(offer, { say, fail, alive, api }) {
-  say(WORDS, { words: [`Free · ${offer.licence}`, mb(offer.size)] });
+  say(WORDS, { calm: true, words: [`Free · ${offer.licence}`, mb(offer.size)] }); // a fetch going as it should (#1127)
   try {
     let s = await api(`/api/free/${offer.id}/fetch`, { method: "POST" });
     while (s.state === "fetching") {
-      say(WORDS, { pct: s.pct, words: [`Free · ${offer.licence}`, `${s.pct}% of ${mb(offer.size)}`] });
+      say(WORDS, { calm: true, pct: s.pct, words: [`Free · ${offer.licence}`, `${s.pct}% of ${mb(offer.size)}`] });
       await new Promise((resolve) => setTimeout(resolve, 1000));
       if (!alive()) return false;
       s = await api(`/api/free/${offer.id}`);
@@ -37,7 +39,7 @@ export async function fetchFree(offer, { say, fail, alive, api }) {
     if (s.state === "ready") return true;
     if (alive()) fail(s.words || "The film couldn’t be fetched just now. Try again.", true);
   } catch (ex) {
-    if (alive()) fail(ex.message, true);
+    if (alive()) fail(ex.message, true, null, ex);
   }
   return false;
 }

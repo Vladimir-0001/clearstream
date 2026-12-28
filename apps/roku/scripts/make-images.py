@@ -7,7 +7,6 @@ spinner are drawn with Pillow. Output: images/*.png (committed; small).
 """
 from __future__ import annotations
 
-import math
 import subprocess
 import sys
 import tempfile
@@ -25,9 +24,10 @@ def chrome(html: str, width: int, height: int, out: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         page = Path(tmp) / "page.html"
         page.write_text(html)
-        subprocess.run(
-            ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-             f"--user-data-dir={tmp}/profile", f"--window-size={max(width, 1000)},{max(height, 700)}",
+        subprocess.run(  # noqa: S603
+            ["google-chrome", "--headless=new", "--password-store=basic", "--no-sandbox", "--disable-gpu",  # noqa: S607
+             "--hide-scrollbars", f"--user-data-dir={tmp}/profile",
+             f"--window-size={max(width, 1000)},{max(height, 700)}",
              f"--screenshot={out}", "--default-background-color=00000000", page.as_uri()],
             check=True, capture_output=True, timeout=60)
     img = Image.open(out).convert("RGBA").crop((0, 0, width, height))
@@ -54,7 +54,8 @@ def main() -> int:
         body = (f"<div style='position:relative;width:{w}px;height:{h}px'>"
                 f"<div style='position:absolute;left:{(w - mark_size) // 2}px;top:{int(h * 0.16)}px'>"
                 f"{mark.replace('<svg ', f'<svg width={mark_size} height={mark_size} ')}</div>"
-                f"<div style='position:absolute;left:{(w - word_w) // 2}px;top:{int(h * 0.16) + mark_size + int(h * 0.08)}px'>"
+                f"<div style='position:absolute;left:{(w - word_w) // 2}px;"
+                f"top:{int(h * 0.16) + mark_size + int(h * 0.08)}px'>"
                 f"{wordmark.replace('<svg ', f'<svg width={word_w} height={word_h} ')}</div></div>")
         chrome(page(body, TILE), w, h, OUT / f"{name}.png")
     for name, (w, h) in {"splash_fhd": (1920, 1080), "splash_hd": (1280, 720)}.items():
@@ -83,7 +84,8 @@ def main() -> int:
     for i in range(steps):
         t = i / steps
         start = -90 + 270 * t
-        colour = tuple(int(a + (b - a) * t) for a, b in zip((94, 234, 212), (56, 189, 248))) + (int(60 + 195 * t),)
+        rgb = (int(a + (b - a) * t) for a, b in zip((94, 234, 212), (56, 189, 248), strict=True))
+        colour = (*rgb, int(60 + 195 * t))
         draw.arc((8 * scale, 8 * scale, (size - 8) * scale, (size - 8) * scale), start, start + 270 / steps + 1,
                  fill=colour, width=8 * scale)
     big.resize((size, size), Image.LANCZOS).save(OUT / "spinner.png", optimize=True)
@@ -105,7 +107,7 @@ def people() -> None:
     grad = Image.new("RGBA", (s, s))
     for x in range(s):
         t = x / (s - 1)
-        colour = tuple(int(a + (b - a) * t) for a, b in zip((94, 234, 212), (56, 189, 248))) + (255,)
+        colour = (*(int(a + (b - a) * t) for a, b in zip((94, 234, 212), (56, 189, 248), strict=True)), 255)
         ImageDraw.Draw(grad).line((x, 0, x, s), fill=colour)
     mask = Image.new("L", (s, s))
     ImageDraw.Draw(mask).ellipse((8 * scale, 8 * scale, s - 8 * scale, s - 8 * scale), fill=255)

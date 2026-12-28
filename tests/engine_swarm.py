@@ -186,12 +186,18 @@ class Made:
 
 
 def make(root: Path, name: str, sizes: list[int], *, piece: int = 64 * KiB, trackers: list[str] | None = None,
-         private: bool = False, seed: int = 1) -> Made:
-    """Files of random (seeded) bytes under ``root/name`` (one file: ``root/name`` itself), and their v1 torrent."""
+         private: bool = False, seed: int = 1, names: list[str] | None = None,
+         patch: dict[int, bytes] | None = None) -> Made:
+    """Files of random (seeded) bytes under ``root/name`` (one file: ``root/name`` itself), and their v1 torrent.
+    ``names``: the files' own names under ``root/name`` (default ``partNN.mkv``; given, even one file is a folder).
+    ``patch``: bytes written over the first file at these offsets (a container's headers, #168)."""
     import libtorrent as lt
 
     rnd = hashlib.sha256(f"{name}/{seed}".encode()).digest()
-    paths = [root / name] if len(sizes) == 1 else [root / name / f"part{i:02d}.mkv" for i in range(len(sizes))]
+    if names is not None:
+        paths = [root / name / n for n in names]
+    else:
+        paths = [root / name] if len(sizes) == 1 else [root / name / f"part{i:02d}.mkv" for i in range(len(sizes))]
     for path, size in zip(paths, sizes, strict=True):
         path.parent.mkdir(parents=True, exist_ok=True)
         block = (rnd * (MiB // len(rnd) + 1))[:MiB]
@@ -200,6 +206,9 @@ def make(root: Path, name: str, sizes: list[int], *, piece: int = 64 * KiB, trac
             while left > 0:
                 f.write(block[: min(left, MiB)])
                 left -= MiB
+            for at, blob in (patch or {}).items() if path == paths[0] else ():
+                f.seek(at)
+                f.write(blob)
         rnd = hashlib.sha256(rnd).digest()
     fs = lt.file_storage()
     for path, size in zip(paths, sizes, strict=True):  # in this order (lt.add_files takes the directory's)
@@ -340,11 +349,14 @@ class Running:
 
 @contextlib.contextmanager
 def swarm(tmp: Path, sizes: list[int], *, rate: int = 4 * MiB, name: str = "Loopback.Film.2026.mkv",
-          piece: int = 64 * KiB, qbit: Any = None) -> Iterator[tuple[Running, Made, Seeder, Tracker]]:
-    """A seeded torrent, its tracker and a running engine; everything closed afterwards."""
+          piece: int = 64 * KiB, qbit: Any = None,
+          names: list[str] | None = None,
+          patch: dict[int, bytes] | None = None) -> Iterator[tuple[Running, Made, Seeder, Tracker]]:
+    """A seeded torrent, its tracker and a running engine; everything closed afterwards (``names``, ``patch``: as
+    ``make``)."""
     tracker = Tracker()
     seeds = tmp / "seeds"
-    made = make(seeds, name, sizes, piece=piece)
+    made = make(seeds, name, sizes, piece=piece, names=names, patch=patch)
     seeder = Seeder(seeds, made, rate=rate, announce=[tracker.url])
     run = Running(tmp / "engine", tracker, qbit=qbit)
     try:

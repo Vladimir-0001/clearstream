@@ -445,6 +445,23 @@ test('adopting Find cannot overwrite another screen’s newer Off with a second 
   assert.deepEqual(t.puts.filter(([path]) => path.endsWith('/tracks')), []);
 });
 
+test('batch 7: Off picked while Get is finding is numbered after the press, so the NAS keeps Off', async () => {
+  const t = setup({ subtitles: [findEntry], vtts: [new Promise(() => {})], plan: { subtitle_streams: [] } });
+  await t.playFrom(30);
+  t.press('find');
+  await t.flush();
+  const asked = new URL(t.vttUrls.find(url => url.includes('/find.vtt?')), 'http://nas');
+  const screen = asked.searchParams.get('screen'), pick = Number(asked.searchParams.get('pick'));
+  assert.match(screen, /^[A-Za-z0-9_-]{8,40}$/);
+  assert.ok(pick >= 1, asked.search);
+  t.menu().find(el => el.kids.join('') === 'Off').emit('click');
+  await t.flush();
+  const off = t.puts.filter(([path, body]) => path.endsWith('/tracks') && body.subtitle === 'off');
+  assert.equal(off.length, 1);
+  assert.equal(off[0][1].screen, screen, 'the same page name');
+  assert.ok(off[0][1].pick > pick, 'Off is numbered after the press');
+});
+
 test('the filename fallback never grants permission to draw over show Off', async () => {
   let identify;
   const display = new Promise(resolve => { identify = resolve; });

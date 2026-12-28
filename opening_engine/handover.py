@@ -27,6 +27,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from opening_engine import unsafe
+
 # qBittorrent's states for a torrent it holds complete and verified. Not "checkingUP" or "checkingResumeData": while
 # qBittorrent checks, its piece map is not the file's yet, so the engine keeps its own copy listed.
 DONE_STATES = {"uploading", "stalledUP", "stoppedUP", "queuedUP", "forcedUP"}
@@ -275,6 +277,11 @@ def hand_over(q: Qbit, job: Job, *, wait: float = 600.0, poll: float = 0.5,
     ``until_done=False`` (retiring the engine, ``adopt.retire``): done once qBittorrent has checked and started it;
     an unfinished torrent then downloads the rest there."""
     started = time.monotonic()
+    if progs := unsafe.program_ids(job.torrent):
+        # Bugfinder #167: a program file stays at 0 in qBittorrent too, whatever its own skip list says; a skip add
+        # would take every piece as had, so the hand-over checks the data instead (filePrio 0 before the recheck)
+        job.unwanted = sorted(set(job.unwanted) | set(progs))
+        job.how = "recheck"
     row = q.info(job.key)
     fresh_add = row is None
     if fresh_add:

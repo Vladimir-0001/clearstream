@@ -195,7 +195,7 @@ async def test_film_rate_says_a_profile_5_download_would_look_wrong(anyio_backen
                                                                     raw: dict[str, Any] | None, wrong: bool) -> None:
     pf = SimpleNamespace(key="k", info_hash="ab" * 20, piece_size=0)
 
-    async def find(_state: Any, _path: Path, _torrents: list[Any]) -> Any:
+    async def find(_state: Any, _path: Path, _torrents: list[Any] | None = None) -> Any:
         return pf
 
     monkeypatch.setattr(partial, "find", find)

@@ -507,7 +507,8 @@ private fun Controls(
                     RoundIcon(Icons.Filled.Replay10, "Back 10 seconds", 44, focus.other("Back 10")) { controller.seekBy(-10.0); poke() }
                     RoundIcon(Icons.Filled.Forward10, "Forward 10 seconds", 44, focus.other("Forward 10")) { controller.seekBy(10.0); poke() }
                 }
-                CacheLabel(state, Modifier.weight(1f))
+                // Normal play shows no saved-to-device words (only trouble is worth words); the spacer keeps the buttons in place.
+                Spacer(Modifier.weight(1f))
                 // Day 9 review fixes: a file played directly (the NAS can't convert it) plays only its own default track,
                 // so no Audio menu claims another one.
                 if (state.audioTracks.size > 1 && state.mode != Mode.DIRECT) {
@@ -535,18 +536,6 @@ private fun playIcon(state: PlayerState) = when {
     state.atEnd -> Icons.Filled.Replay
     state.playing -> Icons.Filled.Pause
     else -> Icons.Filled.PlayArrow
-}
-
-/** What this device holds: "Saved 42%", "Whole film saved", or why it stopped saving. */
-@Composable
-private fun CacheLabel(state: PlayerState, modifier: Modifier) {
-    val text = when {
-        !state.greedy || state.totalFragments == 0 -> ""
-        state.storedFragments >= state.totalFragments -> "All of it is saved on this device"
-        state.storageFull -> "Storage full · saving only a little ahead"
-        else -> "Saving to this device · ${100 * state.storedFragments / state.totalFragments}%"
-    }
-    Text(text, color = Brand.Muted, fontSize = 13.sp, modifier = modifier, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable

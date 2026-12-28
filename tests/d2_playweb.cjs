@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const { execFileSync } = require('node:child_process');
+const { dumpDom } = require('./dump_dom.cjs');
 const { clockLimit } = require('./virtual_clock.js');
 const { timerSorter, UNUSED_TIMERS } = require('./player_harness.js'); // day 8: retries are retries
 
@@ -336,9 +336,7 @@ function measureRights() {
   fs.writeFileSync(file, `<!doctype html><html><body style="margin:0"><iframe src="phone.html" width="390" height="844" style="border:0"></iframe>
     <script>addEventListener('message', (e) => { document.title = e.data; });</script></body></html>`);
   try {
-    const dom = execFileSync(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--window-size=390,844',
-      '--allow-file-access-from-files', '--virtual-time-budget=5000', '--dump-dom', `file://${file}`],
-    { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const dom = dumpDom(CHROME, `file://${file}`, { args: ['--window-size=390,844', '--allow-file-access-from-files'], budget: 5000 });
     const found = /<title>RESULT(.*?)<\/title>/s.exec(dom);
     assert.ok(found, 'the page rendered and measured');
     return JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));

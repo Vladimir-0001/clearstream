@@ -194,6 +194,13 @@ def test_pt82_readyz_takes_no_breaker_trial(authed, fake_qbit, monkeypatch) -> N
 # ----- PT-81: a joiner's re-pastes don't renew the claim
 
 
+def _removed_at(state, username: str, h: str) -> float:
+    """When the app wrote ``username``'s removal notice (wall time, the clock its claims are dated on)."""
+    with state.db.connect() as conn:
+        return conn.execute("SELECT MIN(created_at) FROM audit WHERE action=? AND username=? AND target=?",
+                            (torrents.EXPIRED_MAGNET, username, h.lower())).fetchone()[0]
+
+
 def test_pt81_rejoining_doesnt_hold_a_dead_magnet_past_one_wait_from_the_first_join(pack, fake_qbit, monkeypatch,  # noqa: F811
                                                                                      authed) -> None:
     rowan, state = pack["member"], pack["state"]
@@ -218,10 +225,16 @@ def test_pt81_rejoining_doesnt_hold_a_dead_magnet_past_one_wait_from_the_first_j
         if ("rowan", h) not in _expired(state):
             _magnet(sister, h, "Dead.Lock")  # she pastes it again and again
             others, newest = torrents._wanted_by_others(state, h, "rowan")
-            assert not others or newest == claimed, "her re-paste renewed her claim (PT-81)"
-    gone = time.monotonic() - joined
+            # Day 50: her claim never vanishes either (an empty answer would let the guard remove it at the adder's
+            # own wait's end, 0.7 s after her join, which the timing below catches too).
+            assert others == {"sister"} and newest == claimed, "her re-paste renewed or lost her claim (PT-81)"
     assert ("rowan", h) in _expired(state), "held while she re-pastes (pt23 probe D: 3/3 held, rowan 429)"
-    assert gone >= 0.9, f"removed {gone:.2f} s after her first join, before one METADATA_WAIT (1.0 s)"
+    # Day 50 (lead 12-28, 0.77 s once at load 20): timed from her join's own row to the removal's own row, both written
+    # by the app on one clock. `joined` above is read when her answer is back, which at load 20 can be a quarter second
+    # after the row it claims from, so it started the clock late and read an early removal where there was none.
+    # Stricter than before (1.0 s, not 0.9): the guard removes only when a whole METADATA_WAIT has passed since her claim.
+    gone = _removed_at(state, "rowan", h) - claimed
+    assert gone >= torrents.METADATA_WAIT, f"removed {gone:.2f} s after her first join, before one METADATA_WAIT (1.0 s)"
     # Each claimant's audit write commits separately. Member B's notice can precede member S's; the guard ends only
     # after both writes, so wait for that completed state before checking every claimant (CI 3819 / job 4260).
     assert _until(lambda: _waiting(state, "rowan") == 0, 5), "rowan's cap is free"
@@ -238,7 +251,9 @@ def test_pt81_rejoining_waits_for_completed_notifications(pack, fake_qbit, monke
     def record_with_gap(db, username, action, target, detail):
         if username == "sister" and action == torrents.EXPIRED_MAGNET:
             held.set()
-            assert release.wait(5), "the completed-state check releases sister's notification"
+            # Released by the completed-state check below, or by the finally on any failure. Not a wall clock: on a
+            # loaded host 5 s ran out before the main thread reached that check, which then saw no waiter (#62).
+            release.wait()
         return record(db, username, action, target, detail)
 
     def waiting_with_gap(state, username):

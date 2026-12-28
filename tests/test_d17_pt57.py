@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from app import grab
 from app.qbit import QbitUnavailable
 from app.routers import media
 from tests.test_d7_screens import SAFARI, _screen
@@ -311,3 +312,51 @@ def test_a_member_s_next_episode_card_shows_when_qbittorrent_answers_or_the_file
         with _stalled(state):
             cards = member.get("/api/playback").json()
         assert [c["media"]["id"] for c in cards] == [ids["S02E04"]], "a file known finished keeps its card"
+
+
+# ----- a new install without a VPN: its download client never answers, so every read is a "stall"
+
+
+def _no_vpn_ever(state: Any, *, had_one: bool = False, answered: bool = False) -> None:
+    """The last reading says no VPN (app/grab.py); ``had_one``: one was seen before; ``answered``: since the start."""
+    state._grab_downloads = (time.monotonic(), "vpn")
+    state.db.set_setting(grab.SEEN, "1" if had_one else "")
+    state._coming_known = [] if answered else None
+    state._finished_media = {}
+
+
+@pytest.mark.parametrize(("had_one", "answered"), [(False, False), (True, False), (False, True)])
+def test_a_member_of_an_install_that_never_had_a_vpn_has_a_continue_watching(
+        authed: TestClient, media_root, named_afresh, had_one: bool, answered: bool) -> None:  # noqa: F811
+    """The update test of the public version (docs/NEWCOMER-TEST.md, finding 10): positions saved, the row empty,
+    because each point is provisional and nothing ever says its file is finished. Only for an install that never had
+    a VPN: one whose VPN is out for now keeps PT-57's rule."""
+    from tests.test_accounts import create
+
+    ids = _show(authed, media_root)
+    _file(media_root, "Quiet Harbour (2019)/Quiet Harbour (2019).mkv")
+    authed.app.state.cs.indexer.scan()
+    film = authed.get("/api/media", params={"q": "Quiet Harbour"}).json()["items"][0]["id"]
+    create(authed)
+    state = authed.app.state.cs
+    with _member(authed) as member, _stalled(state, "down"):
+        _no_vpn_ever(state, had_one=had_one, answered=answered)
+        assert _put(member, film, 300, minutes_ago=9) == 204
+        assert _put(member, ids["S02E03"], EPISODE - 0.5, minutes_ago=5) == 204
+        assert _point(state, film) == (300, EPISODE, 0, 1), "still provisional: it opens nothing by itself (PT-57)"
+        cards = [(c["media"]["id"], c["position"]) for c in member.get("/api/playback").json()]
+    shown = not had_one and not answered
+    assert cards == ([(ids["S02E04"], 0), (film, 300)] if shown else []), "the film at 5:00 and the next episode"
+
+
+def test_without_a_vpn_but_with_a_recorded_download_the_stall_rules_stay(two_packs) -> None:  # noqa: F811
+    """Data moved here from an install that fetched: what somebody's recorded download may hold stays out."""
+    client, state, ids, _third, member_hash = two_packs
+    theirs = ids[_episode(ADMIN_PACK, 4)]
+    with _member(client) as member, _stalled(state, "down"):
+        _no_vpn_ever(state)
+        assert _put(member, theirs, 200, minutes_ago=1) == 204, "in no recorded download yet: it opens"
+        assert [c["media"]["id"] for c in member.get("/api/playback").json()] == [theirs]
+        _own(state, member_hash, ADMIN_PACK, "admin")
+        state._finished_media = {}
+        assert member.get("/api/playback").json() == []

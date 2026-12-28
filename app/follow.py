@@ -189,7 +189,7 @@ class FollowService:
                            limit: int | None = 30) -> list[dict[str, Any]]:
         """Followed shows' episodes that arrived since the follow (within ``NEW_DAYS``) and this account
         hasn't started. Newest arrival first, at most ``limit`` (None: all)."""
-        from app.watch import finished_files, local_matches, target_for, unfinished_local
+        from app.watch import finished_files, owned_copies, target_for, unfinished_local
 
         follows = [f for f in await asyncio.to_thread(self.follows, username)
                    if title_id is None or f["title_id"] == title_id]
@@ -207,7 +207,9 @@ class FollowService:
             except Exception:  # noqa: BLE001 - one show's metadata outage must not hide the others
                 log.info("new episodes skipped a show", extra={"title": f["title_id"]})
                 continue
-            local = await asyncio.to_thread(local_matches, self.state.db, title, target_for(title), username)
+            # round 3 of #1053: qBittorrent's word first, so an episode complete in a pack still fetching others
+            # isn't left out as unfinished before the check below sees it
+            local, _unfinished, _hidden = await owned_copies(self.state, title, target_for(title), username, torrents)
             cutoff = max(f["created_at"], now - NEW_DAYS * 86400)
             names = {(e.season, e.episode): e.title for e in title.episodes}
             # A new episode complete in a pack that fetches another counts (round 5); cached per download.

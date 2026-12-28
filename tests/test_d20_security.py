@@ -25,7 +25,7 @@ from tests.conftest import ADMIN_PASSWORD
 
 PUBLIC = "https://nas.example.ts.net"
 LAN = "http://192.168.1.12:8002"  # production's direct port, as the TV writes it
-TV_ADDRESS = "192.168.1.22"  # the Samsung TV
+TV_ADDRESS = "192.168.1.24"  # the Samsung TV
 # pragma: allowlist nextline secret
 MEMBER, MEMBER_PASSWORD = "rowan", "member-password-123"
 

@@ -4,7 +4,7 @@
 // size, with PiP per element through WebKit's presentation mode (an iPhone) and through the standard API: E1 in PiP
 // with its words, its end starts E2 by itself (auto-next), and E2 must play in the same element, still in PiP, with
 // its own words and none of E1's; back from PiP, the words are the page's again. Outside PiP, auto-next still makes a
-// new element. On the base (344b1a51) both PiP cases fail: the PiP element is E1's, off the page, still showing "End
+// new element; the kept element reuses its text tracks (#1051 r1 desk 5). On the base (344b1a51) both PiP cases fail: the PiP element is E1's, off the page, still showing "End
 // of one". Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d73_pip_autonext.cjs. Skipped without Chrome or Chromium.
 'use strict';
 const { test } = require('node:test');
@@ -110,6 +110,8 @@ for (const api of ['webkit', 'standard']) {
       const before = await b.waitFor((f) => { const got = eval(f)(); return got?.showing.length ? got : null; },
         { what: 'E1 words in PiP', timeout: 3000 }, `${pip}`);
       assert.deepEqual(before.showing, ['End of one']);
+      const tracks = () => document.querySelector('#player-dialog video').textTracks.length;
+      const e1Tracks = await b.evaluate(tracks);
       await autoNext(b);
       // Fails before: the PiP window kept E1's emptied element (dropped from the page) with E1's last words, and E2's
       // new element was never in PiP.
@@ -118,6 +120,9 @@ for (const api of ['webkit', 'standard']) {
       assert.deepEqual(after && { ...after, others: undefined }, { mark: 'E1', connected: true, inDialog: true, videos: 1,
         showing: ['Start of two'], others: undefined }, 'the PiP window plays E2, in the one element, with E2\'s words');
       assert.ok(!after.others.includes('End of one'), 'none of E1\'s words are left on the element');
+      // #1051 r1 (desk, 5): the kept element reuses its track pair; before, each episode added its own (a text track
+      // can't be removed, so they piled up across a binge).
+      assert.equal(await b.evaluate(tracks), e1Tracks, 'E2 adds no text track to the kept element');
       assert.equal(await b.evaluate(() => document.querySelector('#player-dialog video').classList.contains('is-kept')), false);
       // Back from PiP: E2's words are the page's again, and the element shows none (no doubles).
       await b.evaluate(() => window.__leave(document.querySelector('#player-dialog video')));

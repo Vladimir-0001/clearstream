@@ -61,13 +61,17 @@ def test_brotli_is_encoded_at_quality_10(monkeypatch: pytest.MonkeyPatch) -> Non
     assert fake.qualities == [10] == [assets_module.BROTLI_QUALITY]
 
 
+# The worker and the TV app answer the store app differently (app/playeronly.py), so a cache keeps the two apart.
+PER_APP = "Accept-Encoding, User-Agent"
+
+
 def test_every_static_text_file_the_shell_names_is_sent_as_brotli(client: TestClient) -> None:
     brotli = real_brotli()
     assets = Assets(STATIC_DIR)
     shell = client.get("/", headers={"Accept-Encoding": BROWSER})
     assert shell.headers["content-encoding"] == "br" and shell.headers["etag"].endswith('-br"')
     worker = client.get("/sw.js", headers={"Accept-Encoding": BROWSER})
-    assert worker.headers["content-encoding"] == "br" and worker.headers["vary"] == "Accept-Encoding"
+    assert worker.headers["content-encoding"] == "br" and worker.headers["vary"] == PER_APP
     urls = set(re.findall(r'(?:href|src)="(/static/[^"]+)"', shell.text))
     urls.add(assets.url("vendor/hls.light.min.js"))  # app.js loads it at the first play
     texts = [u for u in urls if u.split("?")[0].endswith(assets_module.COMPRESSIBLE)]
@@ -108,22 +112,22 @@ def test_the_tv_app_is_sent_as_brotli_and_gzip_with_one_vary(
 
     br = client.get("/tv/js/app.js", headers={"Accept-Encoding": BROWSER})
     assert br.headers["content-encoding"] == "br" and br.content == stripped
-    assert br.headers["vary"] == "Accept-Encoding" and br.headers["etag"].endswith('-br"')
+    assert br.headers["vary"] == PER_APP and br.headers["etag"].endswith('-br"')
     assert br.headers["cache-control"] == "no-cache" and "javascript" in br.headers["content-type"]
     # The LG and Samsung TVs open http://NAS:8002/tv/; Chromium offers br only over HTTPS, so they get gzip.
     gz = client.get("/tv/js/app.js", headers={"Accept-Encoding": "gzip, deflate"})
     assert gz.headers["content-encoding"] == "gzip" and gz.content == stripped
-    assert gz.headers["vary"] == "Accept-Encoding" and gz.headers["etag"].endswith('-gzip"')
+    assert gz.headers["vary"] == PER_APP and gz.headers["etag"].endswith('-gzip"')
     plain = client.get("/tv/js/app.js", headers={"Accept-Encoding": "identity"})
     assert "content-encoding" not in plain.headers and plain.content == stripped
-    assert plain.headers.get_list("vary") == ["Accept-Encoding"]  # the middleware's alone, not twice
+    assert plain.headers.get_list("vary") == [PER_APP]  # the middleware's alone, not twice
     for tag in (br.headers["etag"], gz.headers["etag"], plain.headers["etag"]):
         assert client.get("/tv/js/app.js", headers={"Accept-Encoding": BROWSER, "If-None-Match": tag}).status_code == 304
     # The shell and hls.js (sent as written) are pre-compressed too; a font is sent as it is.
     for url in ("/tv/", "/tv/index.html", "/tv/vendor/x.js"):
         response = client.get(url, headers={"Accept-Encoding": BROWSER})
         assert response.headers["content-encoding"] == "br", url
-        assert response.headers["vary"] == "Accept-Encoding", url
+        assert response.headers["vary"] == PER_APP, url
     assert client.get("/tv/vendor/x.js").content == (www / "vendor" / "x.js").read_bytes()
     font = client.get("/tv/fonts/f.woff2", headers={"Accept-Encoding": BROWSER})
     assert "content-encoding" not in font.headers and font.content == (www / "fonts" / "f.woff2").read_bytes()

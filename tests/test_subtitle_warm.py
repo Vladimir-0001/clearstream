@@ -13,6 +13,33 @@ from tests.test_episodes_library import net  # noqa: F401
 from tests.test_subtitle_recheck import EXACT, RAW, SOURCE, SPOKEN
 
 
+@pytest.fixture(autouse=True)
+def _indicator_read_untimed(monkeypatch):
+    """These tests check what the caption indicator says. ``status`` bounds its read by a wall clock
+    (``STATUS_LIMIT``, 50 ms) and answers ``{}`` past it, so on a loaded host the answer they check was missing
+    (KeyError 'subtitle_language'). The read is untimed here; the bound itself is checked on its own, below."""
+    monkeypatch.setattr(subtitle_warm, "STATUS_LIMIT", None)
+
+
+def test_status_answers_nothing_while_its_read_is_stuck(show, monkeypatch):
+    """The bound itself: a read that doesn't finish within STATUS_LIMIT costs only the indicator."""
+    import threading
+
+    state, first, _, _ = show
+    stuck = threading.Event()
+
+    def read(*args):
+        stuck.wait()
+        return {first: {"subtitle_ready": True, "subtitle_language": "en"}}
+
+    monkeypatch.setattr(subtitle_warm, "STATUS_LIMIT", 0.05)
+    monkeypatch.setattr(subtitle_warm, "_read", read)
+    try:
+        assert asyncio.run(subtitle_warm.status(state, "admin", {first: None})) == {}
+    finally:
+        stuck.set()  # the pool thread finishes its read
+
+
 @pytest.fixture
 def show(authed, media_root, monkeypatch):
     names = ["Show.S01E01.mkv", "Show.S01E02.mkv"]

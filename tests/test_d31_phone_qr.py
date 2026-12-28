@@ -34,7 +34,7 @@ def test_qr_picks_one_of_the_valid_masks_and_refuses_past_version_10() -> None:
 def test_hello_says_only_that_this_is_a_clearstream_without_a_sign_in(client: TestClient) -> None:
     resp = client.get("/api/app/hello")
     assert resp.status_code == 200
-    assert resp.json() == {"app": "clearstream", "version": __version__}
+    assert resp.json() == {"app": "clearstream", "version": __version__, "player_only": True}
     assert resp.headers["cache-control"] == "no-store"
 
 
@@ -61,6 +61,15 @@ def test_pair_refuses_anything_but_this_servers_origin(authed: TestClient, addre
     resp = authed.get("/api/app/pair", params={"address": address})
     assert resp.status_code == 400, address
     assert resp.json()["detail"] == "This page's address can't be shown as a code."
+
+
+@pytest.mark.parametrize("host", ["localhost:8000", "127.0.0.1:8000", "127.0.1.1", "[::1]:8000", "static.localhost"])
+def test_pair_never_shows_an_address_only_this_computer_has(authed: TestClient, host: str) -> None:
+    """A stranger opens Static on the server itself: the code held http://localhost:8000, which on a phone is the
+    phone. Fail-before: 200 with that code."""
+    resp = authed.get("/api/app/pair", params={"address": f"http://{host}"}, headers={"host": host})
+    assert resp.status_code == 400, host
+    assert "only works on this computer" in resp.json()["detail"]
 
 
 def test_pair_accepts_a_public_origin_from_the_settings(make_client, settings) -> None:  # type: ignore[no-untyped-def]

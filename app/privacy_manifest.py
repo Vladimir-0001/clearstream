@@ -53,7 +53,15 @@ STORES: dict[str, dict[str, object]] = {
         "reason": "#507 review m4: account -> its own library build (with its played marks and level filter) for "
                   "LIBRARY_Q_SECONDS, read back only by its own ?typing=1 search; keyed by account, level and admin, no "
                   "cap, so no account's build evicts another's; day 41 r3: reused only for the same account generation "
-                  "and playback-change count, so a name made again never reads the removed account's build"},
+                  "and playback-change count, so a name made again never reads the removed account's build; #248: "
+                  "and the library's stock (count, newest id, newest indexed_at), so a film added meanwhile builds again"},
+    "app/routers/library.py:state.<LIBRARY_BUILDING in collection>": {
+        "scope": "member",
+        "test": ["tests/test_lib248_typing.py::test_b_typed_read_never_waits_for_a_s_build",
+                 "tests/test_lib248_typing.py::test_a_failed_build_lets_the_letter_waiting_for_it_build_its_own"],
+        "reason": "#248: account -> (key, future) of its library build running now, so its next typed letters wait "
+                  "for it instead of building again; same key as LIBRARY_BUILDS, one entry an account, removed when "
+                  "the build ends (failed too), so no account ever waits for another's build"},
     "state._title_bodies": {
         "scope": "member", "test": [D26 + "test_b_first_open_costs_the_same_work_whether_or_not_a_opened_it",
                                     D26 + "test_b_opens_never_evict_a_s_copies"],
@@ -104,6 +112,12 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "server", "reason": "the stored 'Wrong artwork' marks, read once"},
     "app/entertainment.py:EntertainmentCatalog._writes": {
         "scope": "server", "reason": "cache writes still running past their wait; no keys"},
+    "app/entertainment.py:_title_aloud()": {
+        "scope": "household", "reason": "#130: a library title's name -> its words as said; called only with titles every "
+        "member is shown, never with a search (entertainment.hearing reads the search once and keeps nothing)"},
+    "app/entertainment.py:known_titles()": {
+        "scope": "server", "reason": "#108: the bundled app/known_titles.json, read once; public catalog names only, "
+        "never anything typed"},
     "app/titleindex.py:TitleIndex.entries": {
         "scope": "household", "reason": "the search box's shared titles: Browse pages and the library only (day 24)",
         "test": "tests/test_d24_suggest.py::test_d24_the_seed_reads_browse_pages_only_never_search_answers_or_title_sheets"},
@@ -126,8 +140,14 @@ STORES: dict[str, dict[str, object]] = {
     "state._grab_refused": {"scope": "server", "reason": "why the download client last refused an add (vpn or down) and "
                             "when: the server's own state, the same for every account (#407 S2)"},
     "state._titles": {"scope": "household", "reason": "the TitleIndex itself (its entries are classified above)"},
+    "state._episode_claims": {"scope": "server", "reason": "next-ready PR 2: (title, season, episode) -> which service "
+                               "(ready-ahead or smart) is searching or just added it, so only one starts it; no "
+                               "account, never read by any response"},
     "state._episodes": {"scope": "household", "reason": "cold search's EpisodeIndex (docs/COLD-SEARCH.md): public Cinemeta episode names of popular shows and the household library's shows (their ids are in its cache file); no search text, no accounts"},
     "state._switch_lock": {"scope": "server", "reason": "a lock: one VPN Switch at a time (admin only, no data)"},
+    "state._row_openings": {"scope": "server", "reason": "#322: (info hash, film) -> when looked and the library id "
+                            "whose opening is here; no account (each row is still filtered by who may see it)"},
+    "state._row_looks": {"scope": "server", "reason": "#322: the running looks behind _row_openings, by the same key"},
     "app/artwork.py:ArtCache._making": {
         "scope": "member", "test": D26 + "test_b_gets_no_backdrop_a_search_pre_encoded",
         "reason": "encodes running, by ArtCache.key(url, account): each member's own copy (PT-88)"},
@@ -186,6 +206,25 @@ STORES: dict[str, dict[str, object]] = {
                                      "person's Get & play and Download may add only these); never read for another account",
         "test": "tests/test_ratings.py::test_the_download_ways_in_are_closed_unless_an_allowed_title_offered_the_copy"},
     "state._ratings": {"scope": "household", "reason": "the Ratings itself (its tables are classified above)"},
+    # Still only in cinemas (docs/GET-AND-PLAY.md). A film's cinema and digital dates live in Ratings.entries (household,
+    # above). Nothing here holds an account or a title, and no request makes a network call because of it.
+    "app/ratings.py:Ratings.wanted": {
+        "scope": "household", "reason": "one sweep round's copy of cinema._wanted (film ids whose dates it asks for first)"},
+    "app/cinema.py:_wanted": {
+        "scope": "household", "reason": "film id -> when a release lookup last ran for it (whoever asked), read only by the "
+                                        "server's own ratings sweep to fetch that film's dates first; shown to nobody. What "
+                                        "it causes, a film's dates, is household like an artwork lookup's certification"},
+    "app/cinema.py:_exempt": {
+        "scope": "household", "reason": "film id -> (until, the library holds a healthy copy someone watched past half): "
+                                        "the lead's rule lifts the words for the whole household, like the library itself; "
+                                        "no account in key or value"},
+    "app/cinema.py:_checking": {"scope": "server", "reason": "film ids whose library check is running in a worker thread"},
+    "app/cinema.py:_logged": {"scope": "server", "reason": "film id -> the day its one log line was written (no title)"},
+    "app/cinema.py:_fired": {
+        "scope": "server", "reason": "film id -> (cinema age, digital gap, copies pushed down) until the sweep writes the "
+                                     "line; no title, no account"},
+    "app/cinema.py:enabled": {"scope": "server", "reason": "the CLEARSTREAM_CINEMA_ONLY switch, set once at startup"},
+    "app/cinema.py:exempt_check": {"scope": "server", "reason": "the library check function, set once at startup"},
     "app/connectors.py:Store._data": {
         "scope": "server", "reason": "the administrator's connector switches and keys (0600 file); no member data"},
     "app/connectors.py:Store.tested": {
@@ -323,6 +362,9 @@ STORES: dict[str, dict[str, object]] = {
                  "test_a_removal_during_a_hand_over_follows_the_copy_into_qbittorrent_unless_someone_wants_it"]},
     "app/engine.py:EngineRouter._following": {
         "scope": "server", "reason": "removals being followed into qBittorrent (one at a time per hash); no account"},
+    "app/engine.py:EngineRouter._lost": {
+        "scope": "server", "reason": "day 47: held downloads the engine stopped listing, with their last engine row, "
+        "until LOST_KEEP or a client lists them; filtered per account when read, as _rows"},
     "app/engine.py:EngineRouter._unsure": {
         "scope": "server", "reason": "day 28 round 2: hashes whose warm's adopt went unanswered, while _fallen holds them, "
         "so their files are never deleted; no account, never an answer"},
@@ -427,8 +469,12 @@ STORES: dict[str, dict[str, object]] = {
     "app/readyahead.py:ReadyAhead._trickled": {
         "scope": "server", "reason": "day 38: info hashes binge-ahead held to YIELD_RATE, lifted when claimed or gone (the "
                                      "service's own bookkeeping; never read by any response)"},
+    "app/readyahead.py:ReadyAhead._whole_grew": {
+        "scope": "server", "reason": "next-ready PR 2: info hash -> (bytes in, when they last grew) for whole next episodes, "
+                                     "so a stuck one stops counting toward the one-per-person limit; never read by any response"},
     "app/readyahead.py:ReadyAhead._progress_poked": {
-        "scope": "server", "reason": "account -> (media_id, when) throttle for playback-progress pokes; never read by any response or another account"},
+        "scope": "server", "reason": ("account -> (media_id, when, stage) throttle for playback-progress pokes (stage: next-ready's 3 minutes in, "
+                   "halfway); never read by any response or another account")},
     "app/routers/library.py:_lookups": {
         "scope": "household", "test": "tests/test_d28_catalog_wait.py::test_a_s_library_search_starts_the_lookups_any_read_starts",
         "reason": "day 28: the library's catalog lookups in flight by file name (every member's library), the same whoever "
@@ -539,8 +585,11 @@ STORES: dict[str, dict[str, object]] = {
         "reason": "one flag: whether the head rule has already logged its first error trace; no member data"},
     # ------------------------------------------------------------------ playback, streaming and screens
     "app/transcode.py:_hls": {
-        "scope": "member", "reason": "event-HLS sessions by unguessable id; every route checks the session's account",
+        "scope": "member", "reason": "event-HLS sessions by unguessable id; every route checks the session's account. Each holds its caller's random client id (web window or, since #185, the TV's `cs-tv:client-id`), never logged, used only to replace that caller's own leftover; a TV profile switch ends only that TV's sign-ins (transcode.end_screens)",
         "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/transcode.py:_newest_start": {
+        "scope": "member", "reason": "#185 r2: per screen (account, sign-in digest, random client id), the newest start's number and when it came, so an older start of that screen is refused; bounded (NEWEST_START_KEPT), in memory, never logged or answered",
+        "test": "tests/test_d185_stale_start.py::test_fence_forgets_after_its_window_and_keeps_a_bounded_table"},
     "app/transcode.py:_starting": {"scope": "server", "reason": "sessions whose encoder is starting -> re-encode flag"},
     "app/transcode.py:_starting_by": {
         "scope": "member", "reason": "starting sessions -> their account and sign-in (counted toward its share)",
@@ -549,8 +598,16 @@ STORES: dict[str, dict[str, object]] = {
     "app/transcode.py:_ended_accounts": {
         "scope": "member", "reason": "ended session -> its account: another account's ask answers 404 like no id",
         "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
+    "app/channels.py:_marks": {
+        "scope": "member", "reason": "#257: (account, sign-in, file) a TV channel plays -> expiry; read per account only",
+        "test": "tests/test_257_channels.py::test_one_accounts_channel_leaves_another_accounts_saves_alone"},
+    "app/channels.py:_played": {
+        "scope": "member", "reason": "#257: (account, sign-in, file) a TV channel stream started; read per account only",
+        "test": "tests/test_257_channels.py::test_a_channel_look_then_a_refused_start_leaves_no_mark"},
+    "app/channels.py:_sessions": {
+        "scope": "server", "reason": "#257: stream session ids a channel started (unguessable ids, no account or title)"},
     "app/vod.py:_sessions": {
-        "scope": "member", "reason": "native VOD sessions by unguessable id, checked against the account",
+        "scope": "member", "reason": "native VOD sessions by unguessable id, checked against the account; the caller's random client id as in _hls (#185)",
         "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
     "app/vod.py:_parked": {
         "scope": "member", "reason": "parked native VOD sessions, resumed by their own account only",
@@ -605,6 +662,9 @@ STORES: dict[str, dict[str, object]] = {
     "app/transcode.py:_low_ended": {"scope": "server", "reason": "sessions whose GPU low could not go on"},
     "app/transcode.py:_low_failed": {"scope": "household", "reason": "[library file] films whose GPU-only low failed"},
     "app/transcode.py:_cuda_lost": {"scope": "household", "reason": "[library file] films whose CUDA run lost the picture"},
+    "app/transcode.py:_gpu_lost": {"scope": "household", "reason": "[library file] films whose GPU run died mid-film"},
+    "app/transcode.py:_gpu_died": {"scope": "household",
+                                   "reason": "[library file] films whose GPU run last died mid-film unnamed"},
     "app/transcode.py:_cuda_checked": {"scope": "household", "reason": "[library file] films whose stored mark was read"},
     "app/transcode.py:_db": {"scope": "server", "reason": "the database handle, set at startup"},
     "app/transcode.py:_probe_cache": {"scope": "household", "reason": "[library file] ffprobe plans by file and version"},
@@ -620,6 +680,7 @@ STORES: dict[str, dict[str, object]] = {
     "app/transcode.py:_cpu_slow": {"scope": "server", "reason": "the last CPU low that fell behind"},
     "app/transcode.py:_cpu_usage": {"scope": "server", "reason": "CPU usage samples"},
     "app/transcode.py:_cpu_runs": {"scope": "server", "reason": "running CPU lows' cost"},
+    "app/transcode.py:_cpu_big": {"scope": "server", "reason": "which running CPU lows are 4K-sized (one at a time)"},
     "app/transcode.py:_warm_ends": {"scope": "server", "reason": "a warm start's kept sessions' end task"},
     "app/transcode.py:_warm_pairs": {"scope": "server", "reason": "a warm start's session -> the session it plays beside"},
     "app/transcode.py:_warm_starting": {"scope": "server", "reason": "warm starts under way -> sign-in, what they keep"},
@@ -627,6 +688,7 @@ STORES: dict[str, dict[str, object]] = {
     "app/gpu.py:_detection": {"scope": "server", "reason": "the GPU detection task"},
     "app/gpu.py:_active": {"scope": "server", "reason": "GPU sessions running"},
     "app/gpu.py:_failures": {"scope": "server", "reason": "GPU failures in a row"},
+    "app/gpu.py:_deaths": {"scope": "server", "reason": "GPU runs that died mid-film in a row"},
     "app/gpu.py:_recheck_at": {"scope": "server", "reason": "when the GPU is checked again"},
     "app/gpu.py:_data_dir": {"scope": "server", "reason": "configured persistent data_dir for CUDA_CACHE_PATH; no member data"},
     "state._hls_start_limiter": {"scope": "server", "reason": "HLS starts per sign-in: a cap (PT-41)"},
@@ -645,6 +707,10 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "member", "reason": "day 38: account -> its Get subtitles press times today (the cap); no titles, "
                                      "read only for that account's own press",
         "test": "tests/test_d38_get_subtitles.py::test_a_member_s_press_finds_and_plays_them_unlogged_and_capped"},
+    "app/routers/playback.py:_picks": {
+        "scope": "member", "reason": "batch 7: account and file -> each screen's highest subtitle pick number (random "
+                                     "page names), 15 min, memory only; no titles or tracks",
+        "test": "tests/test_d38_get_subtitles.py::test_an_off_pressed_after_get_stays_off_whatever_lands_first"},
     "app/routers/media.py:_caption_tasks": {
         "scope": "server", "reason": "running caption jobs for cancellation on shutdown, no keys"},
     "app/routers/media.py:_ahead_tasks": {
@@ -659,6 +725,8 @@ STORES: dict[str, dict[str, object]] = {
     "state._finished_media": {"scope": "household", "reason": "[library file] media id -> its finished sighting"},
     "state._finished_written": {"scope": "household", "reason": "[library file] finished sightings written lately"},
     "state._finished_pending": {"scope": "household", "reason": "[library file] finished sightings not written yet"},
+    "state._finished_drops": {"scope": "household", "reason": "[library file] finished marks to delete, by media id"},
+    "state._finished_dropped": {"scope": "household", "reason": "[library file] media ids whose finished mark went"},
     "state._deleting_files": {
         "scope": "household",
         "reason": "[library file] root-0 download paths being deleted with their files, guarded until forget_files commits",
@@ -677,6 +745,12 @@ STORES: dict[str, dict[str, object]] = {
     "state._watching_last": {
         "scope": "member", "reason": "(account, library) -> its last Continue watching answer",
         "test": "tests/test_d17_pt57.py::test_a_stall_save_on_another_account_s_download_is_not_listed_in_continue_watching"},
+    "state._falls": {
+        "scope": "member", "reason": "#204: (account, generation, file, sign-in) -> when its fall to the opening began",
+        "test": "tests/test_d47_keep_place_server.py::test_b_another_account_s_saves_never_touch_a_s_fall"},
+    "state._session_points": {
+        "scope": "member", "reason": "#204: (account, generation, file, sign-in) -> its newest written point and when",
+        "test": "tests/test_d47_keep_place_server.py::test_b_another_account_s_saves_never_touch_a_s_fall"},
     "state._short_runs": {
         "scope": "member", "reason": "day 30: (account, generation, file) -> its run of short saves a kept place refused",
         "test": "tests/test_d30_resume_place.py::test_b_another_account_s_short_run_never_counts_toward_a_s_start_over"},
@@ -699,11 +773,22 @@ STORES: dict[str, dict[str, object]] = {
     "app/trickplay.py:_bif_locks": {"scope": "server", "reason": "per-directory locks deduplicating concurrent build_bif() calls; no account"},
     "state._health": {"scope": "household", "reason": "the file health monitor itself (its parts are below)"},
     "app/health.py:HealthMonitor._retry": {"scope": "household", "reason": "[library file] files whose check is skipped"},
+    "app/health.py:HealthMonitor._unscanned": {"scope": "household", "reason": "[library file] files checked before the next scan recorded their change (bugfinder #134)"},
     "app/health.py:HealthMonitor._fit_retry": {
         "scope": "household", "reason": "[library file] subtitle path, file identity and retry deadline after a fit storage failure"},
+    "app/health.py:HealthMonitor._soon": {
+        "scope": "household",
+        "reason": "[library file] bug #3: media ids whose found subtitles wait for a fit, watched first; no account",
+    },
+    "app/health.py:_slow_at": {"scope": "server", "reason": "bug #3: when playback last waited too long, so fits hold; no account"},
+    "app/health.py:_NET_SAID": {
+        "scope": "server", "reason": "day 47 PR B: when the unfinished-copies safety net last logged its line; no account"},
+    "app/jobs.py:_fit_pool": {"scope": "server", "reason": "bug #3: the subtitle fit's own single thread, ended at shutdown; no account"},
+    "app/subsync.py:_live": {"scope": "server", "reason": "bug #3: the running fit's ffmpeg processes, killed at shutdown; no account"},
+    "app/subsync.py:_blind": {"scope": "server", "reason": "bug #3: whether /proc read counts are unreadable here (paced by a duty cycle); no account"},
+    "app/subsync.py:_parent_death()": {"scope": "server", "reason": "bug #3: the setpriv prefix that kills a fit's ffmpeg with the app"},
     "app/health.py:_direct_streams": {"scope": "server", "reason": "active /stream direct-play reader counts by media id so health.busy() yields to direct play; no account"},
     "app/health.py:_play_waiters": {"scope": "server", "reason": "per-loop wakeup events notified when playback starts so background renders cancel immediately; no account"},
-    "app/jobs.py:_fit_pool": {"scope": "server", "reason": "bug #3: the subtitle fit's own single thread, ended at shutdown; no account"},
     "app/credits.py:_memory": {
         "scope": "household", "reason": "[library file] where a film's credits start and whether they run to its end"},
     "app/display.py:_cache": {
@@ -711,6 +796,12 @@ STORES: dict[str, dict[str, object]] = {
     "app/routers/media.py:_level_titles": {
         "scope": "household", "reason": "[library file] a library file's matched title id, the one display._cache names "
                                         "for every member (day 36 round 3: a ratings level's Library check)"},
+    "app/display.py:_cache_titles": {"scope": "server", "reason": "which corrected titles _cache was made with: a counter"},
+    "app/routers/media.py:_level_corrected": {
+        "scope": "server", "reason": "which corrected titles _level_titles was made with: a counter"},
+    "app/titlepick.py:_state": {
+        "scope": "household", "reason": "[library file] table:title_pick as read: the title an administrator chose for a "
+                                        "library file, the same for every member who may see the file"},
     "app/display.py:_catalog": {
         "scope": "member", "test": [D26 + "test_what_b_opened_never_reaches_a_s_library_matches_or_download_names"],
         "reason": "the Downloads page's names index, one per viewer, from cached_titles(viewer) (PT-88b)"},
@@ -788,6 +879,8 @@ STORES: dict[str, dict[str, object]] = {
     "app/security.py:AuthService._removed": {"scope": "server", "reason": "day 41 r6: username -> the last removed "
                                              "account's generation; no titles"},
     "app/security.py:AuthService._creating": {"scope": "server", "reason": "day 41 r6: usernames being made now"},
+    "app/security.py:AuthService._visitor_from": {
+        "scope": "server", "reason": "the public demo only: visitor -> the door's made-up address, to count per address"},
     "app/security.py:AuthService._deleting": {"scope": "server", "reason": "day 41 r6: usernames being removed now"},
     "app/security.py:_TRACKED_LOOPS": {"scope": "server", "reason": "day 41 r6: event loops whose worker threads carry "
                                        "the request's lease; no keys"},
@@ -798,6 +891,10 @@ STORES: dict[str, dict[str, object]] = {
     "app/ratelimit.py:LoginGuard._familiar": {"scope": "server", "reason": "last good sign-in by (username, address)"},
     "app/ratelimit.py:LoginGuard._alerted": {"scope": "server", "reason": "when a username's ceiling was reported"},
     "app/devicecode.py:DeviceCodes._failures": {"scope": "server", "reason": "TV code guesses by client"},
+    "app/main.py:_pages.pages()": {
+        "scope": "server",
+        "reason": "the page and its worker per kind of visitor (the store app, the demo): two yes/no keys, the same "
+                  "files for everybody, nobody's data"},
     "app/middleware.py:allowed_networks()": {"scope": "server", "reason": "the configured LAN networks"},
     "state._refusal_lines": {"scope": "server", "reason": "refusal log lines by key and address"},
     "state._refusal_places": {"scope": "server", "reason": "refusal log keys per address"},
@@ -837,6 +934,10 @@ STORES: dict[str, dict[str, object]] = {
                                                                          "scan missed in bulk, kept 6 h or until the "
                                                                          "administrator's Forget (also in "
                                                                          "table:settings); only their count is said"},
+    "app/indexer.py:MediaIndexer.unsure": {"scope": "household", "reason": "[library file] missing library files the "
+                                                                           "last scan couldn't place, kept for whoever "
+                                                                           "has a place in them; only their count is "
+                                                                           "said"},
     "app/logging_setup.py:_listener": {"scope": "server", "reason": "the log queue listener"},
     "app/logging_setup.py:_file_handler": {"scope": "server", "reason": "day 32: the rotated log file's writer. The file holds client addresses and route templates (never a path, name, title, hash or session id) for 7 days: docs/SECURITY.md \"Day 32: the persisted log\""},
     "app/logging_setup.py:_file_listener": {"scope": "server", "reason": "the file's own writer thread (day 32): so a stalled data disk never holds stdout"},
@@ -883,9 +984,14 @@ STORES: dict[str, dict[str, object]] = {
     "table:user_follows": {"scope": "member", "reason": "shows each account follows, read by its account",
                            "test": D27 + "test_b_never_sees_or_changes_a_s_follows_or_ready_ahead"},
     "table:follow_grabs": {"scope": "household", "reason": "followed episodes the service fetched (shared library)"},
+    "table:title_pick": {"scope": "household", "reason": "\"Wrong title?\": the right title of a library file, set by an "
+                                                      "administrator for everyone (shared library)"},
     "table:user_smart": {"scope": "member", "reason": "day 32: what smart Auto-get keeps per account and show (its "
                                                     "switch, furthest episode), read by its account",
                          "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
+    "table:user_awake": {"scope": "member", "reason": "#110: each account's Go back place and time (the last press "
+                                                    "before an autoplay chain), read by its account",
+                         "test": "tests/test_asleep.py::test_one_account_never_sees_anothers"},
     "table:smart_accounts": {"scope": "member", "reason": "day 32: an account's one yes or \"Not now\" to smart "
                                                          "Auto-get (its rights acknowledgement), read by its account",
                              "test": "tests/test_smartget.py::test_one_accounts_shows_stay_its_own"},
@@ -910,7 +1016,11 @@ STORES: dict[str, dict[str, object]] = {
     "app/intro.py:Service.library": {"scope": "server", "reason": "library pass plans of library IDs only, one per season, ordered by watch times derived from every account's user_playback and legacy playback rows"},
     "table:media_intro": {"scope": "household", "reason": "[library file] bounded opening evidence and markers"},
     "table:media_finished": {"scope": "household", "reason": "[library file] finished sightings of library files"},
+    "table:kept_copies": {"scope": "household", "reason": "the library: titles someone asked to keep two copies of, "
+                                                         "by the caretaker's copy key; no account (docs/ANOTHER-COPY.md)"},
     "table:media_health": {"scope": "household", "reason": "[library file] each file's last check"},
+    "table:media_print": {"scope": "household", "reason": "[library file] each file's fingerprint, to know it again "
+                                                          "after a rename; no account in it"},
     "table:media_damage": {"scope": "household", "reason": "[library file] spots a player couldn't play through"},
     # Day 31, the Library caretaker (docs/LIBRARY-CARETAKER.md; SECURITY.md "Day 31: the Library caretaker"). Its
     # settings and its quiet-hour counters (24 hours with anyone present, never who: caretaker:config, caretaker:quiet)

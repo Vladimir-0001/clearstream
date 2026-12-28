@@ -1,4 +1,4 @@
-// Render the real sheet on a partly watched season. Only a resumable copy earns a progress mark.
+// Render the real sheet on a partly watched season. Only a started copy (RESUME_FROM, #298) earns a progress mark.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,7 +10,7 @@ const episodes = Array.from({ length: 8 }, (_, i) => ({
   overview: 'A family returns to the valley after a long winter.', released: '2020-03-01',
 }));
 const show = { id, title: 'The Long Way Home', kind: 'series', year: '2020', genres: ['Drama'], episodes };
-const local = [750, 30, 2990, 0].map((position, i) => ({
+const local = [750, 5, 2990, 0].map((position, i) => ({
   media: { id: 81 + i, title: episodes[i].title, kind: 'video', rel_path: 'episode' + i + '.mp4', size: 1e8, mtime: 1 },
   position, duration: 3000, season: 1, episodes: [i + 1],
 }));

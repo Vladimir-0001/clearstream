@@ -351,7 +351,8 @@ screen('Library gives a lone resume card a horizontal layout and an accurate tim
   });
   assert.ok(r[0] >= 330 && r[1] >= 8 && r[2] < 50, JSON.stringify(r));
   assert.equal(r[3], '25 sec left');
-}, { '/api/library': { items: [{ ...own, resume: shortFilm }], total: 1, page: 1, page_size: 24,
+  // #1125 (4b): Continue watching is drawn from Home's /api/playback (and next-up), not the library page's resume points.
+}, { '/api/playback': [shortFilm], '/api/library': { items: [{ ...own, resume: shortFilm }], total: 1, page: 1, page_size: 24,
   errors: [], downloads_available: true, stats: { contributors: [], series: 0, movies: 1 } } });
 
 screen('Portrait letterbox has a glow only with controls, touch reveals without pausing', 390, 844, async b => {
@@ -442,6 +443,9 @@ screen('The Library continue card uses a known backdrop before a file frame', 39
   const images = b.requests.filter(r => r.path.includes('/media/42/thumbnail') || r.path.includes('/family-backdrop'));
   assert.ok(images.some(r => r.path.includes('/family-backdrop')), JSON.stringify(images.map(i => i.path)));
 }, { '/family-backdrop': text('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90"/>', 'image/svg+xml'),
+  // #1125 (4b): the row comes from /api/playback, whose points carry the catalog art in `display` (app/display.py describe).
+  '/api/playback': [{ ...shortFilm, display: { title: title.title, subtitle: '2010', kind: 'movie', title_id: title.id,
+    backdrop: '/family-backdrop', poster: null, season: null, episode: null } }],
   '/api/library': { items: [{ ...own, title: { ...title, backdrop: '/family-backdrop' }, resume: shortFilm }],
   total: 1, page: 1, page_size: 24, errors: [], downloads_available: true, stats: { contributors: [], series: 0, movies: 1 } } });
 
@@ -480,7 +484,7 @@ screen('Late next episode leaves the first Library card and More under the same 
   releaseNext([{ title: show, show: show.title, after_media_id: 58, season: 1, episode: 2, words: 'Next: S1 E2' }]);
   await b.waitFor(() => document.querySelectorAll('.library-continue .continue-wrap').length === 2);
   assert.deepEqual(await b.evaluate(boxes), before);
-}, { '/api/library': library, '/api/playback/next-up': () => new Promise(resolve => { releaseNext = resolve; }) });
+}, { '/api/playback': [shortFilm], '/api/library': library, '/api/playback/next-up': () => new Promise(resolve => { releaseNext = resolve; }) });
 
 screen('Library Undo stays inside the horizontal resume card and restores it', 390, 844, async b => {
   await b.open('#/library');
@@ -495,7 +499,7 @@ screen('Library Undo stays inside the horizontal resume card and restores it', 3
   }));
   await b.click('.continue-hidden button');
   await b.waitFor(() => !document.querySelector('.continue-hidden') && document.querySelector('.library-continue .card-more')?.offsetWidth);
-}, { '/api/library': library, '/api/playback/42/restore': {} });
+}, { '/api/playback': [shortFilm], '/api/library': library, '/api/playback/42/restore': {} });
 
 screen('Desktop browse keeps its genre selection and sorted card caption in sync', 1440, 900, async b => {
   await b.open('#/movies');

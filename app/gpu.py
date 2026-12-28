@@ -1,4 +1,4 @@
-"""NVIDIA GPU video encoding (NVENC) with automatic CPU fallback.
+"""GPU video encoding (NVIDIA NVENC, Intel VA-API) with automatic CPU fallback.
 
 Re-encoding video is the one thing that saturates the NAS's CPU, and a CPU spike from downloads or indexing
 stalls every converted stream at once. When the container can reach an NVIDIA GPU, video is decoded, scaled and
@@ -9,12 +9,16 @@ Encoders, best first:
 
 * ``cuda``  - NVDEC decode, ``scale_cuda`` (resize + 10-bit to 8-bit) and ``h264_nvenc``; frames never leave the GPU.
 * ``nvenc`` - CPU decode and scaling, ``h264_nvenc`` encode (sources NVDEC cannot decode, such as AV1 on Turing).
+* ``vaapi`` - Intel Quick Sync through VA-API (``h264_vaapi``): VA-API decode when the driver takes the source (CPU
+  decode + upload otherwise), ``scale_vaapi``, and HDR tone-mapped on the CPU between them. Only when this host has
+  no NVIDIA device and a render node whose vendor is Intel (0x8086; ``render_node``). AMD is not tested and not used.
 * ``cpu``   - ``libx264``, the original path.
 
 ``detect`` runs real test encodes once (an encoder listed by ``ffmpeg -encoders`` may still have no device or
 driver behind it). Each session then walks ``chain``: an encoder that exits before writing any output (NVENC
 session limit, driver error, unsupported stream) is replaced by the next one, so a GPU problem costs one ffmpeg
-start, never a failed Play. Repeated GPU failures switch the GPU off until a later re-check.
+start, never a failed Play. Repeated GPU failures switch NVIDIA off until a later re-check, and Intel off until the
+server restarts (``failed``; docs/GPU-ENCODING.md "Intel (VA-API)").
 
 Settings (environment):
 
@@ -47,8 +51,9 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-CPU, NVENC, CUDA = "cpu", "nvenc", "cuda"
-GPU_ENCODERS = (CUDA, NVENC)
+CPU, NVENC, CUDA, VAAPI = "cpu", "nvenc", "cuda", "vaapi"
+GPU_ENCODERS = (CUDA, NVENC, VAAPI)
+NVIDIA, INTEL = "nvidia", "intel"
 DEFAULT_MAX_SESSIONS = 4
 DETECT_TIMEOUT = 30.0
 READY_TIMEOUT = 5.0  # a conversion waits this long for a detection still running, then uses the CPU
@@ -62,6 +67,19 @@ MEMORY_FAILURE_LIMIT = 5
 OUTPUT_POLL = 0.5
 RECHECK_SECONDS = 600.0
 DEVICE = Path("/dev/nvidiactl")
+# Intel (docs/GPU-ENCODING.md "Intel (VA-API)"): a render node's number says nothing about its maker (renderD128 is the
+# NVIDIA card on the desktop), so ``render_node`` reads each node's PCI vendor here and takes the first Intel one.
+DRM_CLASS = Path("/sys/class/drm")
+INTEL_VENDOR = "0x8086"
+# VA-API decodes these on Gen9.5 (UHD 630, Coffee Lake) and newer. AV1 only from Gen12, gated like NVDEC's by
+# ``Status.decode_av1``. Anything else is decoded on the CPU and uploaded (``transcode._video_args``).
+VAAPI_DECODE = {
+    "hevc": {"yuv420p", "yuvj420p", "yuv420p10le"},
+    "h264": {"yuv420p", "yuvj420p"},
+    "vp9": {"yuv420p", "yuv420p10le"},
+    "av1": {"yuv420p", "yuv420p10le"},
+    "mpeg2video": {"yuv420p"},
+}
 # NVDEC decodes these on Ampere/Ada+ (and Turing for H.264/HEVC/VP9/MPEG-2). ``av1`` is gated at runtime by
 # ``Status.decode_av1`` (probed in ``detect()``) so Turing cards and Debian FFmpeg 5.1 (defaulting to libdav1d
 # without CUDA hwaccel) never pay a failing spawn or trip ``FAILURE_LIMIT``.
@@ -78,13 +96,14 @@ _AV1_SAMPLE = base64.b64decode(
 )
 # The failure came from NVENC itself (session limit, driver/API mismatch, no device): another GPU encoder
 # would fail the same way. Anything else (a decode problem) may still work with CPU decoding + NVENC.
-_ENCODER_FAILURE = re.compile(r"nvenc|OpenEncodeSession|InitializeEncoder|NV_ENC|No capable devices|CUDA_ERROR", re.I)
+_ENCODER_FAILURE = re.compile(r"nvenc|OpenEncodeSession|InitializeEncoder|NV_ENC|No capable devices|CUDA_ERROR"
+                              r"|vaapi_encode|Failed to (?:initialise|create) VAAPI|vaInitialize", re.I)
 # A failure whose output names the GPU at all (NVENC, CUDA, its decoder or hwaccel setup). Only these count towards
 # FAILURE_LIMIT (day 5, docs/IOS-PLAYBACK.md "Day 5"): a damaged file's start fails with the decoder's or the audio's
 # words ("Invalid data found", "Rematrix is needed…"), and three of those used to switch NVENC off for every viewer.
 # transcode.gpu_fault reads the same words to tell a GPU failure from the file's.
-GPU_NAMED = re.compile(r"nvenc|NV_ENC|OpenEncodeSession|InitializeEncoder|No capable devices|cuda|cuvid|nvdec|hwaccel",
-                       re.I)
+GPU_NAMED = re.compile(r"nvenc|NV_ENC|OpenEncodeSession|InitializeEncoder|No capable devices|cuda|cuvid|nvdec|hwaccel"
+                       r"|vaapi|VA-API|libva|vaInitialize|iHD_drv|\bva\w+\(\) failed", re.I)
 # Consumer drivers refuse sessions beyond their limit with "out of memory"; that is load, not a broken GPU.
 _SESSION_LIMIT = re.compile(r"OpenEncodeSessionEx failed: out of memory|incompatible client key", re.I)
 # Day 12 (pentest PT-40, docs/SECURITY.md "Day 12: PT-38 to PT-40"): the GPU refusing *this stream's* parameters, which
@@ -112,7 +131,9 @@ _STREAM_REFUSED = re.compile(
 # (PT-42): every CUDA error but running out of memory, which is ``_GPU_MEMORY``'s.
 _GPU_BROKEN = re.compile(r"CUDA_ERROR_(?!OUT_OF_MEMORY\b)\w+|OpenEncodeSessionEx failed|No capable devices"
                          r"|no encode device|unsupported device|Driver does not support"
-                         r"|Cannot load lib(?:cuda|nvidia|nvcuvid)", re.I)
+                         r"|Cannot load lib(?:cuda|nvidia|nvcuvid)"
+                         r"|vaInitialize failed|Failed to initialise VAAPI|Failed to create a VAAPI device"
+                         r"|va_openDriver\(\) returns -?\d+|GPU HANG", re.I)
 # Day 13 (pentest PT-42, docs/SECURITY.md "Day 13: PT-41 and PT-42"): the GPU out of memory for this start. A large
 # in-range stream (an 8192x8192 HEVC passes the size pre-check) makes NVDEC's frame pool or the CUDA scaler's buffers
 # fail to allocate ("cuMemAlloc(...) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory", "Failed to allocate CUDA
@@ -140,12 +161,17 @@ class Status:
     # answer, so a new detection (or a test's own Status) starts from none.
     memory_failures: int = 0
     decode_av1: bool = False  # True only when detect() proved hardware AV1 NVDEC works with this ffmpeg build
+    vendor: str = NVIDIA  # whose GPU ``encode`` is about: NVIDIA (``cuda``/``nvenc``) or INTEL (``vaapi``)
+    node: str = ""  # Intel: the render node detect() proved (``render_node``)
+    rate: str = ""  # Intel: the rate control the driver took without a cap (``vaapi_options``)
+    capped: str = ""  # Intel: and with one
 
 
 _status: Status | None = None
 _detection: asyncio.Task[Status] | None = None
 _active = 0
 _failures = 0
+_deaths = 0  # GPU runs in a row that died mid-film (``lost``); reset by a clean end or by our stop after output
 _recheck_at = 0.0
 _data_dir: Path | None = None
 
@@ -208,7 +234,10 @@ def detect(data_dir: Path | None = None) -> Status:
     if exe is None:
         return Status(reason="ffmpeg is not installed")
     if not DEVICE.exists():
-        return Status(reason=f"no NVIDIA device ({DEVICE} is missing)")
+        node = render_node()
+        if node is None:
+            return Status(reason=f"no NVIDIA device ({DEVICE} is missing) and no Intel render node")
+        return _detect_vaapi([exe, "-hide_banner", "-nostdin", "-loglevel", "error"], node)
     cache_path = Path(os.environ.setdefault("CUDA_CACHE_PATH", str(default_cuda_cache_path(data_dir))))
     with contextlib.suppress(OSError):
         cache_path.mkdir(parents=True, exist_ok=True)
@@ -245,6 +274,103 @@ def detect(data_dir: Path | None = None) -> Status:
                   reason="NVDEC decode, CUDA scaling and NVENC encode")
 
 
+def render_node(drm: Path | None = None) -> str | None:
+    """The first render node (``/dev/dri/renderD*``) whose PCI vendor is Intel, or None. Its number varies by host and
+    by which cards are in it, and renderD128 can be any maker's, so only the vendor file counts."""
+    drm = drm or DRM_CLASS
+    try:
+        nodes = sorted(drm.glob("renderD*"), key=lambda node: int(node.name[len("renderD"):] or 0))
+    except (OSError, ValueError):
+        return None
+    for node in nodes:
+        try:
+            vendor = (node / "device" / "vendor").read_text().strip().lower()
+        except OSError:
+            continue
+        if vendor == INTEL_VENDOR and Path("/dev/dri", node.name).exists():
+            return str(Path("/dev/dri", node.name))
+    return None
+
+
+# Intel rate control, best first (docs/GPU-ENCODING.md "Intel (VA-API)"): constant quality like libx264's CRF and
+# NVENC's -cq when the driver has it (ICQ), constant QP otherwise; with a bitrate cap (``transcode.video_cap``),
+# quality-defined VBR under the cap (QVBR), plain VBR otherwise. ``detect`` keeps the first each driver takes.
+VAAPI_RATES = ("ICQ", "CQP")
+VAAPI_CAPPED_RATES = ("QVBR", "VBR")
+
+
+def vaapi_options(quality: int, cap: int | None = None, found: Status | None = None) -> list[str]:
+    """``h264_vaapi`` settings matched to the libx264 profile: no B-frames (decode and presentation times stay equal so
+    fragments join exactly), High profile at level 4.1, the rate control ``detect`` proved. Keyframes are forced by the
+    caller; VA-API makes every forced keyframe an IDR."""
+    found = found or _status or Status()
+    args = ["-c:v", "h264_vaapi", "-bf", "0", "-profile:v", "high", "-level:v", "4.1"]
+    if cap:
+        rate = found.capped or VAAPI_CAPPED_RATES[0]
+        args += ["-rc_mode", rate, "-b:v", str(cap), "-maxrate", str(cap), "-bufsize", str(cap * 2)]
+        return [*args, "-global_quality", str(quality)] if rate == "QVBR" else args
+    rate = found.rate or VAAPI_RATES[0]
+    return [*args, "-rc_mode", rate, "-qp" if rate == "CQP" else "-global_quality", str(quality)]
+
+
+def vaapi_input(node: str | None = None, decode: bool = True) -> list[str]:
+    """Open the Intel device as ``va`` for the filters (``scale_vaapi``, ``hwupload``) and, with ``decode``, decode on
+    it into VA-API surfaces. ``-threads`` and the surface pool as for NVDEC (``cuda_input``)."""
+    node = node or (_status.node if _status else "") or "/dev/dri/renderD128"
+    device = ["-init_hw_device", f"vaapi=va:{node}", "-filter_hw_device", "va"]
+    if not decode:
+        return device
+    return [*device, "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi",
+            "-threads", str(DECODE_THREADS), "-extra_hw_frames", str(EXTRA_HW_FRAMES)]
+
+
+def _detect_vaapi(base: list[str], node: str) -> Status:
+    """Prove the Intel encoder with the session's options (the rate controls in order), then VA-API decode +
+    ``scale_vaapi`` on a 10-bit HEVC sample (an 8-bit H.264 one if the driver can't make that)."""
+    found = Status(vendor=INTEL, node=node)
+    keyframes = ["-force_key_frames", "expr:gte(t,n_forced*1)", "-g", "9999", "-sc_threshold", "0"]
+    source = ["-f", "lavfi", "-i", "color=black:s=320x240:r=25:d=0.5", "-vf", "format=nv12,hwupload"]
+    error: str | None = "no rate control tried"
+    for rate in VAAPI_RATES:
+        found.rate = rate
+        error = _run([*base, *vaapi_input(node, decode=False), *source, *vaapi_options(25, found=found), *keyframes,
+                      "-f", "null", "-"])
+        if error is None:
+            break
+    if error is not None:
+        return Status(vendor=INTEL, node=node, reason=f"Intel VA-API test encode failed on {node}: {error}")
+    for rate in VAAPI_CAPPED_RATES:
+        found.capped = rate
+        if _run([*base, *vaapi_input(node, decode=False), *source, *vaapi_options(25, 2_000_000, found), *keyframes,
+                 "-f", "null", "-"]) is None:
+            break
+    else:
+        found.capped = ""
+        return Status(vendor=INTEL, node=node, rate=found.rate,
+                      reason=f"Intel VA-API on {node} has no capped rate control ({'/'.join(VAAPI_CAPPED_RATES)})")
+    found.encode = True
+    if _setting("CLEARSTREAM_GPU_DECODE", "auto") in {"off", "cpu", "0", "false", "no"}:
+        found.reason = f"Intel VA-API encode on {node}; decoding on the CPU (CLEARSTREAM_GPU_DECODE=off)"
+        return found
+    with tempfile.TemporaryDirectory(prefix="clearstream-gpu-") as tmp:
+        sample = str(Path(tmp) / "sample.mp4")
+        upload = ["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.5"]
+        sample_error = _run([*base, *vaapi_input(node, decode=False), *upload, "-vf", "format=p010le,hwupload",
+                             "-c:v", "hevc_vaapi", "-profile:v", "main10", sample])
+        if sample_error is not None:
+            sample_error = _run([*base, *vaapi_input(node, decode=False), *upload, "-vf", "format=nv12,hwupload",
+                                 "-c:v", "h264_vaapi", sample])
+        error = sample_error or _run([*base, *vaapi_input(node), "-i", sample,
+                                      "-vf", "scale_vaapi=w=160:h=120:format=nv12", *vaapi_options(25, found=found),
+                                      "-f", "null", "-"])
+    if error is not None:
+        found.reason = f"Intel VA-API encode on {node}; VA-API decoding unavailable: {error}"
+        return found
+    found.decode = True
+    found.reason = f"Intel VA-API decode, scaling and encode on {node} ({found.rate}, capped {found.capped})"
+    return found
+
+
 def nvenc_options(quality: int) -> list[str]:
     """``h264_nvenc`` settings matched to the libx264 profile: no B-frames (like ``-tune zerolatency``, so decode
     and presentation times stay equal and fragments join exactly), constant quality capped like the CPU path,
@@ -274,10 +400,33 @@ def cuda_input() -> list[str]:
             "-threads", str(DECODE_THREADS), "-extra_hw_frames", str(EXTRA_HW_FRAMES)]
 
 
+def current() -> Status:
+    """What the last detection found (an empty ``Status`` before it ran)."""
+    return _status or Status()
+
+
 def status() -> dict[str, Any]:
     current = _status or Status()
     return {"encode": current.encode, "decode": current.decode, "reason": current.reason,
-            "active": _active, "max_sessions": max_sessions()}
+            "active": _active, "max_sessions": max_sessions(), "vendor": current.vendor}
+
+
+def _switch_off(reason: str, **extra: Any) -> None:
+    """Repeated GPU failures: the CPU converts from now on. NVIDIA is checked again after RECHECK_SECONDS, as before.
+
+    Intel (docs/GPU-ENCODING.md "Intel (VA-API)", lead 2026-12-27): off until the server restarts. The UHD 630 shares
+    the host with the family's films; an iGPU that hangs (i915 GPU reset) tends to hang again, and a re-check every
+    10 min would put each new film back on it. ``absent`` then says so, and the admin line below names the cause."""
+    global _status, _recheck_at
+    vendor = _status.vendor if _status is not None else NVIDIA
+    _status = Status(reason=reason, vendor=vendor)
+    if vendor == INTEL:
+        _recheck_at = 0.0
+        log.warning("ADMIN: Intel GPU encoding switched off until the server restarts; conversions use the CPU",
+                    extra={"reason": reason[:300], **extra})
+    else:
+        _recheck_at = time.monotonic() + RECHECK_SECONDS
+        log.warning("gpu encoding switched off until a re-check", extra={"seconds": RECHECK_SECONDS, **extra})
 
 
 def absent() -> bool:
@@ -292,8 +441,8 @@ def reset(found: Status | None = None) -> None:
     """Day 13, for tests: forget every GPU state (detection, sessions, failures, re-check). With ``found``, act as if
     detection had answered that, so nothing is detected (``start`` keeps it, as it keeps any answer). A detection still
     running from before is fenced off: its answer is dropped, never written over this state later."""
-    global _status, _detection, _active, _failures, _recheck_at
-    _status, _detection, _active, _failures, _recheck_at = found, None, 0, 0, 0.0
+    global _status, _detection, _active, _failures, _deaths, _recheck_at
+    _status, _detection, _active, _failures, _deaths, _recheck_at = found, None, 0, 0, 0, 0.0
 
 
 def start() -> None:
@@ -334,7 +483,13 @@ def can_decode(found: Status, video: dict[str, Any] | None) -> bool:
     codec = str(video.get("codec") or "")
     if codec == "av1" and not found.decode_av1:
         return False
-    return video.get("pix_fmt") in GPU_DECODE.get(codec, set())
+    table = VAAPI_DECODE if found.vendor == INTEL else GPU_DECODE
+    return video.get("pix_fmt") in table.get(codec, set())
+
+
+# The VA-API branch is in transcode._video_args since #256 and carries the quality steps; True also moves ``auto``
+# conversions there (``chain``).
+VAAPI_WIRED = False
 
 
 async def chain(info: dict[str, Any]) -> list[str]:
@@ -344,6 +499,12 @@ async def chain(info: dict[str, Any]) -> list[str]:
     found = await ready()
     if not found.encode:
         return [CPU]
+    if found.vendor == INTEL:
+        # #256: the 720/1080 steps (and ``low``) run on it (transcode._vaapi_video_args). The film's own conversion
+        # (``auto``) stays on the CPU until VAAPI_WIRED: that one changes what every home screen gets, and waits for
+        # its own proof on production's UHD 630.
+        stepped = info.get("quality") not in (None, "auto")
+        return [VAAPI, CPU] if VAAPI_WIRED or stepped else [CPU]
     decodable = can_decode(found, info.get("video"))
     return [CUDA, NVENC, CPU] if decodable else [NVENC, CPU]
 
@@ -440,7 +601,7 @@ def failed(encoder: str, stderr: str) -> bool:
     fails it too. ``cuda``'s never counts, and tries ``nvenc`` next even when NVENC is named in it (its decoder's frame
     pool may be what took the memory); the session limit still skips the GPU. A crafted file's ``nvenc`` run plays
     (a success, now at its first output: ``Encoder._watch_output``), fails another way, or is killed: none counts."""
-    global _failures, _status, _recheck_at
+    global _failures
     if encoder == CPU:
         return True
     limit = bool(_SESSION_LIMIT.search(stderr))
@@ -464,12 +625,9 @@ def failed(encoder: str, stderr: str) -> bool:
     if held_elsewhere and _status is not None and _status.encode and _status.memory_failures >= MEMORY_FAILURE_LIMIT:
         # Day 14: the reason says what was counted. It said "with the GPU otherwise idle" while one other session of
         # ours may run (the pentest's family film on NVENC).
-        _status = Status(reason=f"switched off after {MEMORY_FAILURE_LIMIT} out-of-memory GPU starts in a row (every "
-                                f"GPU encoder of each start out of memory, {others} other GPU session(s) of ours "
-                                f"running at the last): {stderr[-200:]}")
-        _recheck_at = time.monotonic() + RECHECK_SECONDS
-        log.warning("gpu encoding switched off until a re-check", extra={"seconds": RECHECK_SECONDS,
-                                                                          "other_sessions": others})
+        _switch_off(f"switched off after {MEMORY_FAILURE_LIMIT} out-of-memory GPU starts in a row (every GPU encoder "
+                    f"of each start out of memory, {others} other GPU session(s) of ours running at the last): "
+                    f"{stderr[-200:]}", other_sessions=others)
     if limit:
         return True
     if not named:
@@ -481,10 +639,32 @@ def failed(encoder: str, stderr: str) -> bool:
         return bool(_ENCODER_FAILURE.search(stderr))
     _failures += 1
     if _failures >= FAILURE_LIMIT and _status is not None and _status.encode:
-        _status = Status(reason=f"switched off after {_failures} failed GPU starts: {stderr[-200:]}")
-        _recheck_at = time.monotonic() + RECHECK_SECONDS
-        log.warning("gpu encoding switched off until a re-check", extra={"seconds": RECHECK_SECONDS})
+        _switch_off(f"switched off after {_failures} failed GPU starts: {stderr[-200:]}")
     return bool(_ENCODER_FAILURE.search(stderr))
+
+
+def _clean_end() -> None:
+    global _deaths
+    _deaths = 0
+
+
+def lost(encoder: str, stderr: str) -> bool:
+    """A GPU run that died mid-film, after its first output (docs/GPU-ENCODING.md "Mid-film fallback"). Only a death
+    whose output names the GPU (``GPU_NAMED``: a VA-API sync failure, an i915 hang, CUDA; not ``_SESSION_LIMIT``,
+    which is load) returns True: the session's caller then resumes it on the CPU from where it stopped
+    (``Encoder.gpu_lost``). Any other (a damaged file, a full disk) keeps the GPU for the restart. FAILURE_LIMIT named
+    deaths in a row switch the GPU off (``_switch_off``). Its own count: every such run had a first output, which
+    resets the start-failure one. A GPU run that ends cleanly, or that we stop after its output, resets it
+    (``Encoder._supervise``)."""
+    global _deaths
+    named = bool(GPU_NAMED.search(stderr)) and not _SESSION_LIMIT.search(stderr)
+    log.warning("gpu encoder died mid-film", extra={"encoder": encoder, "gpu_named": named, "stderr": stderr[-300:]})
+    if encoder == CPU or not named:
+        return False
+    _deaths += 1
+    if _deaths >= FAILURE_LIMIT and _status is not None and _status.encode:
+        _switch_off(f"switched off after {_deaths} GPU runs in a row died mid-film: {stderr[-200:]}")
+    return True
 
 
 class Encoder:
@@ -509,6 +689,10 @@ class Encoder:
         self.encoder = CPU
         self.returncode: int | None = None
         self.stderr_tail = ""
+        # A GPU run died after its first output (not killed by us): the caller resumes the film on the CPU from where
+        # this one stopped (``gpu.lost``). The encoder chain itself never restarts then: two encoders in one run.
+        self.gpu_lost = False  # died mid-film and the output named the GPU (``lost``)
+        self.died_mid_film = False  # any GPU run that stopped with an error after its output (not killed)
 
     async def start(self) -> Encoder:
         await self._spawn()
@@ -554,6 +738,16 @@ class Encoder:
                     succeeded(encoder)
                     return
 
+    def _died_on_gpu(self) -> bool:
+        """Does a GPU run that stopped with an error after its output count as a GPU death (``lost``)? A subclass
+        says no for a stop it already handles (``transcode.Conversion``: the CUDA decoder's lost picture)."""
+        return True
+
+    def _stopped_by_us(self) -> bool:
+        """Did this app end the run (``kill``: a seek, a stop, a quality change)? Never a GPU death; after output, a
+        run that worked (desk review #1106 r1). A subclass adds its own stops (``transcode.Conversion.switch``)."""
+        return self._killed
+
     async def _supervise(self) -> int:
         while True:
             proc, encoder = self._proc, self.encoder
@@ -574,6 +768,12 @@ class Encoder:
             if code == 0 or produced or self._killed or encoder == CPU or not self._pending:
                 if code == 0 or produced:
                     succeeded(encoder)
+                ours = self._stopped_by_us()
+                if encoder in GPU_ENCODERS and (code == 0 or (produced and ours)):
+                    _clean_end()  # most sessions end killed (a seek, a stop): an output then ours is a run that worked
+                elif code != 0 and produced and not ours and encoder in GPU_ENCODERS and self._died_on_gpu():
+                    self.died_mid_film = True
+                    self.gpu_lost = lost(encoder, self.stderr_tail)
                 self.returncode = code
                 return code
             if failed(encoder, self.stderr_tail):

@@ -11,7 +11,8 @@ layout or the device’s own player. You build them yourself: ready-made downloa
 | [Desktop](desktop/README.md) | Windows, macOS and Linux |
 | [iPhone and iPad](../mobile/README.md) | iOS and iPadOS |
 
-Every app asks for your server’s address the first time, then for your account. On a TV you can
+Every app asks for your server’s address the first time, then for your account. At home, use an ordinary
+account, not `admin` ([why](../docs/SETUP.md#3-open-it)). On a TV you can
 [sign in with a code](../docs/DEVICE-SIGNIN.md) from your phone.
 
 The device has to be able to reach your server. See [Open it](../docs/SETUP.md#3-open-it) for your home network and

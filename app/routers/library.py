@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import re
 import time
@@ -15,23 +16,25 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app import family, freefilms, grab, ratings, titleindex
+from app import family, freefilms, grab, health, playeronly, ratings, titleindex, titlepick
 from app.attribution import REMOVED_ACCOUNT, Attribution
 from app.deps import AdminCsrfDep, SessionDep, StateDep
-from app.entertainment import Title, name_has, near_name
+from app.entertainment import Title, hearing, name_has, near_name
 from app.indexer import ForgetRefused
 from app.providers import ProviderError
 from app.qbit import QbitError
 from app.releases import GOOD_SEEDERS, Match, match_release, normalize
 from app.routers.media import _hidden_from, _item, _member_name, download_progress
 from app.watch import (
-    _local_match,
+    _SEASON_DIR,
     availability,
     bad_copies,
     catalog_episodes,
     healthy_first,
     library_episodes,
     library_path,
+    row_match,
+    show_name,
     target_for,
 )
 
@@ -93,21 +96,83 @@ def adult_files(rows: Collection[dict[str, Any]]) -> bool:
                for part in (*PurePosixPath(r["rel_path"]).parts[:-1], PurePosixPath(r["rel_path"]).stem))
 
 
+UNKNOWN_SHOW = "Unknown show"  # episodes whose files and folders never say which show they are
+# Folders that say what kind of thing is inside, never which one: no show or film is called after them.
+_SHELF = re.compile(
+    r"tv|television|tv show|tv shows|tvshows|tv series|series|shows?|movies?|films?|videos?|media|downloads?|completed|"
+    r"incomplete|torrents?|library|plex|jellyfin|emby|kodi|files|data|storage|new|new folder|misc|other|unsorted|share|"
+    r"nas|anime|cartoons|kids|documentaries|temp|tmp|backup|recordings")
+# The same for a film's folder, where "Kids Movies" is a shelf too (as a show, "Home Movies" is a real one).
+_FILM_SHELF = re.compile(r"(?i)(?:.*\b(?:movies|films|videos|shows|series|tv|downloads|trailers|collection)|extras?|"
+                         r"featurettes?|bonus|samples?|behind the scenes|deleted scenes|(?:season|series|s)[ ._-]*\d+)")
+# A file name that says nothing. Of a film in parts only the first, so its parts never pass for copies of it.
+_SAYS_NOTHING = re.compile(r"(?i)(?:the |full |main )?(?:movie|film|video|feature|title)|main|index|untitled|"
+                           r"vts 01 1|title ?t?00|(?:cd|dvd|dis[ck]) ?1")
+_WEBSITE = re.compile(r"(?i)^\W*www\.[\w-]+\.[a-z]{2,6}\b[\W_]*(?=\w)")  # "www.site.org - Dune 2024"
+
+
+def _shelf(name: str) -> bool:
+    return not name.strip(" ._-") or _SHELF.fullmatch(normalize(name)) is not None
+
+
+def nameless(kind: str, name: str, year: str) -> bool:
+    """A file nobody named: it is shown as it is and never looked up, so it can't get another title's name."""
+    if titlepick.tag(name) == "":
+        return True
+    return name == UNKNOWN_SHOW if kind == "series" else not year and _SAYS_NOTHING.fullmatch(name) is not None
+
+
+def _show_from(folders: list[str]) -> str:
+    """The show's name from the folders that hold its season, nearest first ("Seinfeld Complete" is Seinfeld)."""
+    folder = next((f for f in folders if normalize(f) not in ("complete", "complete series")), "")
+    show = show_name(folder)
+    return UNKNOWN_SHOW if _shelf(show) else show
+
+
+def _film_from(folder: str, name: str) -> tuple[str, str] | None:
+    """The folder's title and year for a film whose own file (``name``, without a year) doesn't say them: it says
+    nothing ("Alien/movie.mkv"), it is the folder's title without its year ("Dune (1984)/dune.mkv"), or its initials
+    ("Night Watch (1950)/nw.mp4")."""
+    title, year = _split_year(re.sub(r"[._]+", " ", folder))
+    title = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", title)).strip(" ()[]-_")
+    if not title or (not year and (_shelf(title) or _FILM_SHELF.fullmatch(title))):
+        return None
+    words = normalize(title).split()
+    same = normalize(name) in (" ".join(words), "".join(w[0] for w in words) if len(words) > 1 else "")
+    return (title, year) if _SAYS_NOTHING.fullmatch(name) or (year and same) else None
+
+
+# Every season folder the episode reader knows (watch._SEASON_DIR). One that this missed would be taken for the show:
+# two shows' "Series 1/101.mkv" would both be the show "Series 1", and copies of each other.
+_SEASON_FOLDER = re.compile(r"(?i)(?:season|series|s)[ ._-]*(\d+)")
+
+
 def file_identity(row: dict[str, Any]) -> tuple[str, str, str]:
+    """(kind, name, year) of a library file: the title an administrator chose for it, else from its name and folders.
+    A chosen one's name ends in its title's id (``titlepick.tag``; ``titlepick.shown`` is the name to show)."""
+    return titlepick.applied(row, identity_source(row)[:3])
+
+
+def identity_source(row: dict[str, Any]) -> tuple[str, str, str, bool]:
+    """``file_identity``, and whether a film's own file says it. False: its folder does, which is enough to show it but
+    never to call two files copies of one film (the caretaker removes copies)."""
     path = library_path(row["rel_path"]) if row["kind"] == "video" else PurePosixPath(row["rel_path"])
-    name = re.sub(r"[._]+", " ", path.stem)
+    name = re.sub(r"[._]+", " ", _WEBSITE.sub("", path.stem) if row["kind"] == "video" else path.stem)
     marker = MARKER.search(name)
-    season_folder = re.fullmatch(r"(?i)(?:season|s)[ ._-]*(\d{1,2})", path.parent.name)
+    season_folder = _SEASON_DIR.fullmatch(path.parent.name)
     kind = "audio" if row["kind"] == "audio" else "series" if marker or season_folder else "movie"
     name = name[: marker.start()] if marker else name
     if season_folder and not marker:
-        name = re.sub(r"[._]+", " ", path.parent.parent.name)
-    if kind == "series" and not name.strip():
-        parents = [p for p in reversed(path.parts[:-1]) if not re.fullmatch(r"(?i)(?:season|s)[ ._-]*\d+", p)]
-        name = parents[0] if parents else path.stem
+        name = ""
+    if kind == "series" and _shelf(name):
+        folders = [p for p in reversed(path.parts[:-1]) if not _SEASON_FOLDER.fullmatch(p)]
+        show = _show_from(folders)  # "Show S01E02.mkv" in no folder that says more keeps the name it has
+        name = re.sub(r"[._]+", " ", show if show != UNKNOWN_SHOW or not name.strip(" ._-") else name)
     name, year = _split_year(name)
-    name = re.sub(r"\[[^\]]*\]", "", name).strip(" ()[]-_") or path.stem
-    return kind, re.sub(r"\s+", " ", name), year
+    name = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", name).strip(" ()[]-_") or path.stem)
+    if kind == "movie" and not year and (film := _film_from(path.parent.name, name)) is not None:
+        return kind, *film, False
+    return kind, name, year, True
 
 
 def released_episode(episode: Any) -> bool | None:
@@ -164,8 +229,25 @@ def episode_inventory(
             else "unknown"
         )
         result.append({**ep.model_dump(), "status": state, "media_ids": [m["media"]["id"] for m in files],
-                       **subtitle_fields(files)})
+                       **subtitle_fields(files), **watch_point(files)})
     return result
+
+
+def watch_point(files: list[dict[str, Any]]) -> dict[str, Any]:
+    """The viewer's own point in an episode for the player's list (#109), from the copy the show page's Play opens
+    (``app.js`` ``localFor``): of the copies that can play, a started one first, then browser-playable, then the
+    largest. Its id always goes out as ``resume_media_id`` (``media_id`` already means something in next-up answers),
+    so the row's Play opens that copy, never a copy known not to play (#920 follow-up). ``position``/``duration`` come
+    only from that copy once it is started with a known length; a started copy flagged unplayable gives no mark."""
+    playable = [m for m in files if not m.get("unplayable")]
+    if not playable:
+        return {}
+    best = max(playable, key=lambda m: ((m.get("position") or 0) > 0, bool(m["media"].get("browser_playable")),
+                                         m["media"].get("size") or 0))
+    point: dict[str, Any] = {"resume_media_id": best["media"]["id"]}
+    if (best.get("position") or 0) > 0 and (best.get("duration") or 0) > 0:
+        point.update(position=float(best["position"]), duration=float(best["duration"]))
+    return point
 
 
 def summary(episodes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -191,14 +273,11 @@ def episode_order(file: dict[str, Any]) -> tuple[int, int, int, str]:
     return (place, season or 0, episodes[0] if episodes else 0, str(file["media"]["rel_path"]).casefold())
 
 
-_SEASON_FOLDER = re.compile(r"(?i)(?:season|s)[ ._-]*\d{1,2}")
-
-
 def show_folder(row: dict[str, Any]) -> tuple[int, str]:
     """The folder that holds a show's file: its own, or the one above a "Season 2" folder ("Show/Season 02/E1.mkv"
     is in "Show"), per library root."""
     parent = PurePosixPath(str(row["rel_path"])).parent
-    if _SEASON_FOLDER.fullmatch(parent.name):
+    if _SEASON_DIR.fullmatch(parent.name):
         parent = parent.parent
     return int(row.get("root_index") or 0), parent.as_posix()
 
@@ -270,7 +349,12 @@ def cached_titles(state: Any, account: str | None = None) -> list[Title]:
 
 
 def cached_match(kind: str, name: str, year: str, cached: list[Title]) -> Title | None:
-    """The one cached title of this kind, name and year, without asking the catalog."""
+    """The one cached title of this kind, name and year, without asking the catalog. A film without a year has none:
+    that the cache holds one film of its name doesn't say there is no other ("Night Watch"); only the catalog can."""
+    if (chosen := titlepick.tag(name)) is not None:
+        return next((t for t in cached if t.kind == kind and t.id == chosen), None)
+    if (kind == "movie" and not year) or nameless(kind, name, year):
+        return None
     exact = [
         t
         for t in cached
@@ -287,16 +371,17 @@ def owns_name(state: Any, query: str) -> bool:
     if len(normalize(query).replace(" ", "")) < 3:
         return False
     cached = getattr(state, "_owned_names", None)
-    if cached is None or cached[0] <= time.monotonic():
+    now = titlepick.generation()
+    if cached is None or cached[0] <= time.monotonic() or cached[2] != now:
         with state.db.connect() as conn:
-            rows = conn.execute("SELECT rel_path, kind FROM media WHERE kind != 'audio'").fetchall()
+            rows = conn.execute("SELECT id, root_index, rel_path, kind FROM media WHERE kind != 'audio'").fetchall()
         cached = state._owned_names = (time.monotonic() + OWNED_NAMES_FOR,
-                                       tuple({file_identity({"rel_path": r[0], "kind": r[1]})[1] for r in rows}))
+                                       tuple({titlepick.shown(file_identity(r)[1]) for r in rows}), now)
     return any(name_has(query, name) for name in cached[1])
 
 
 async def resolve_title(state: Any, kind: str, name: str, year: str, cached: list[Title]) -> Title | None:
-    if kind == "audio":
+    if kind == "audio" or nameless(kind, name, year):
         return None
     if (match := cached_match(kind, name, year, cached)) is not None:
         return match
@@ -304,7 +389,17 @@ async def resolve_title(state: Any, kind: str, name: str, year: str, cached: lis
     retry = _retries(state)
     if key in retry and retry[key][0] > _now():
         return None  # the catalog failed this lookup moments ago: not asked again yet
-    if year and (film := freefilms.named(kind, name, year)) is not None:
+    if chosen := titlepick.tag(name):
+        # An administrator's choice is asked by its id, never by name.
+        try:
+            title = await asyncio.wait_for(state.entertainment.detail(kind, chosen), LOOKUP_WAIT)
+        except (ProviderError, asyncio.TimeoutError):
+            failures = retry[key][1] + 1 if key in retry else 1
+            retry[key] = (_now() + min(RETRY_MAX, RETRY_FIRST * 2 ** (failures - 1)), failures)
+            return None
+        retry.pop(key, None)
+        return title
+    if (film := freefilms.named(kind, name, year, getattr(state, "settings", None))) is not None:
         # Day 34: a film on the free list is known by its id, though the catalog's search can't find a short film
         # ("Sintel"): its title sheet, poster and plot are one detail lookup away, as the shelf's card already opens.
         # Only with the year on the file (review of #473): "Night of the Living Dead.mkv" may be the remake, and a
@@ -386,7 +481,8 @@ def title_lookup(state: Any, kind: str, name: str, year: str) -> asyncio.Task[Ti
 
 def known_titles(state: Any, groups: list[dict[str, Any]], cached: list[Title]) -> list[Title | None]:
     """Each group's title from what the server already holds, asking no catalog (blocking: call from a thread): its
-    one cached title of that name and year, else the cached title of the id an earlier lookup stored for it. Round 2
+    one cached title of that name and year (a film without a year: none, as ``cached_match``), else the cached title
+    of the id an earlier lookup stored for it. Round 2
     (the desk's MAJOR): a film whose catalog title isn't its file's name ("Amélie" from ``Amelie.2001.mkv``) is named
     even on a read whose lookups are still out, so the search box's ``q`` still finds it by its title."""
     by_name: dict[tuple[str, str], list[Title]] = {}
@@ -398,12 +494,19 @@ def known_titles(state: Any, groups: list[dict[str, Any]], cached: list[Title]) 
     titles: list[Title | None] = []
     for g in groups:
         kind, name, year = g["kind"], normalize(g["name"]), g["year"]
-        exact = [t for t in by_name.get((kind, name), []) if not year or t.year.startswith(year)]
+        if kind == "audio" or nameless(kind, g["name"], year):
+            titles.append(None)
+            continue
+        if chosen := titlepick.tag(g["name"]):
+            ours = by_id.get(chosen)
+            titles.append(ours if ours is not None and ours.kind == kind else None)
+            continue
+        exact = [t for t in by_name.get((kind, name), []) if t.year.startswith(year)] if year or kind != "movie" else []
         found = exact[0] if len(exact) == 1 else None
-        if found is None and kind != "audio":
+        if found is None:
             ours = by_id.get(stored.get(f"library:lookup:{kind}:{name}:{year}") or "")
             found = ours if ours is not None and ours.kind == kind else None
-        titles.append(None if kind == "audio" else found)
+        titles.append(found)
     return titles
 
 
@@ -459,7 +562,7 @@ async def downloading_files(state: Any, username: str, admin: bool, rows: list[d
         if not admin and await _hidden_from(state, username, int(row["id"]), row):
             continue
         label, resume = download_label(state, username, admin, str(row["rel_path"]), torrents, view)
-        match = _local_match(row["rel_path"], target) if target else None
+        match = row_match(row, target) if target else None
         season = match.seasons[0] if match and match.seasons else None
         numbers = catalog_episodes(title, season, match.episodes, row["rel_path"]) if match and title else []
         if not title and file_identity(row)[0] == "series":
@@ -474,7 +577,7 @@ async def downloading_files(state: Any, username: str, admin: bool, rows: list[d
                 name = None if slow else await asyncio.wait_for(_member_name(state, row), NAME_SECONDS)
             except asyncio.TimeoutError:
                 name, slow = None, True
-            name = name or file_identity(row)[1]
+            name = name or titlepick.shown(file_identity(row)[1])
             item = item.model_copy(update={"title": name, "rel_path": name})
         found.append({"media": item.model_dump(), "season": season, "episodes": numbers,
                       "progress": await download_progress(state, str(row["rel_path"]), torrents),
@@ -543,9 +646,24 @@ LIBRARY_NEXT_WAIT_SECONDS = 1.0
 # Day 41 round 3 (desk P1): keyed by the account's generation and its playback changes too (``playback._forget``'s
 # count: a save, Hide, Undo, or the account removed or made). Was: a name removed and made again within the window got
 # the old account's build, its hidden 815 s point included, back from a typed search; and a Hide stayed unshown there.
+# #248 (docs/UI.md "#248: one build for a typed name"): the search box's as-you-type list asks ``typing=1`` too, and
+# its key holds the library's stock (``library_stock``), so a film added within the window shows on the next letter.
 LIBRARY_Q_SECONDS = 20.0
-# state attribute: account -> (when, level, admin, build, generation, changes) (privacy_manifest.py)
+# state attribute: account -> (when, key, build), key = (level, admin, generation, changes, stock) (privacy_manifest.py)
 LIBRARY_BUILDS = "_library_builds"
+# #248: state attribute: account -> (key, future) of the build running now. A typed read with the same key waits for
+# it instead of starting its own: production built the whole library once a letter, and letters typed while one was
+# building each started another (7 letters, 3.5-6.2 s each, overlapping). (privacy_manifest.py)
+LIBRARY_BUILDING = "_library_building"
+
+
+def library_stock(state: Any) -> tuple[int, int, float]:
+    """#248: what's in the media table now: its count, newest id and newest ``indexed_at`` (the indexer's upsert only
+    ever raises it). A typed read reuses a build only while this is unchanged: a film added, removed or refreshed
+    since the build was made builds again."""
+    with state.db.connect() as conn:
+        row = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(indexed_at), 0) FROM media").fetchone()
+    return int(row[0]), int(row[1]), float(row[2])
 
 
 def finished_lately(local: list[dict[str, Any]]) -> bool:
@@ -721,9 +839,70 @@ async def collection(
     added_by: str = Query("", max_length=128, description="Only items downloaded by this account"),
     page: int = Query(1, ge=1, le=10000),
     page_size: int = Query(24, ge=1, le=100),
-    typing: bool = Query(False, description="Quick Play's typed search: may reuse a build LIBRARY_Q_SECONDS old"),
+    typing: bool = Query(False, description="A typed search (Quick Play, the search box's list): may reuse a build "
+                                            "LIBRARY_Q_SECONDS old, or wait for this account's build running now"),
+    catalog: bool = Query(False, description="The search page's library group, shown above catalog rows: no "
+                                             "sound-alike when a known title has exactly the name typed (#130)"),
 ) -> dict[str, Any]:
-    from app.routers.playback import StaleAccount, account_is, still_account, watching_changes
+    from app.routers.playback import watching_changes
+
+    builds: dict[str, tuple[float, tuple[Any, ...], tuple[Any, ...]]] | None = getattr(state, LIBRARY_BUILDS, None)
+    if builds is None:
+        builds = {}
+        setattr(state, LIBRARY_BUILDS, builds)
+    building: dict[str, tuple[tuple[Any, ...], asyncio.Future[tuple[Any, ...] | None]]] | None = getattr(
+        state, LIBRARY_BUILDING, None)
+    if building is None:
+        building = {}
+        setattr(state, LIBRARY_BUILDING, building)
+    # Day 41 round 3: read before the build's rows, so a change made while it is built makes it stale at once
+    changes = watching_changes(state, session.username)
+    stock = await asyncio.to_thread(library_stock, state)
+    key = (ratings.level_of(state, session.username), state.auth.is_admin(session.username), session.generation,
+           changes, stock)
+    # #130 review: only the search page lists catalog rows below this answer, so only its request holds a sound-alike
+    # back behind a title named exactly as typed; the Library tab and Quick Play show no catalog row to hold it for.
+    # A person with a ratings level: only the titles they may see count (as titleindex.owns).
+    said = None
+    if catalog:
+        index = titleindex.of(state)
+        keep = ratings.keeper(state, session.username) if ratings.restricted(state, session.username) else None
+        said = functools.partial(index.names, keep=keep)
+    shown = {"q": q, "kind": kind, "status": status, "added_by": added_by, "sort": sort, "page": page,
+             "page_size": page_size, "said": said}
+    if typing and q:
+        prior = builds.get(session.username)
+        if prior and time.monotonic() - prior[0] < LIBRARY_Q_SECONDS and prior[1] == key:
+            return _answer(*prior[2], **shown)
+        running = building.get(session.username)
+        if running and running[0] == key:  # #248: the letter before this one is building it now: one build, shared
+            shared = await asyncio.shield(running[1])
+            if shared is not None:
+                return _answer(*shared, **shown)
+    mine: asyncio.Future[tuple[Any, ...] | None] = asyncio.get_running_loop().create_future()
+    building[session.username] = (key, mine)
+    try:
+        build = await _collection_build(state, session, key, builds, q=q, kind=kind, status=status, sort=sort,
+                                        added_by=added_by, page=page, page_size=page_size, typing=typing,
+                                        catalog=catalog)
+        if not isinstance(build, dict):
+            mine.set_result(build)
+    finally:
+        if (building.get(session.username) or (None, None))[1] is mine:
+            building.pop(session.username, None)
+        if not mine.done():  # failed, or a corrected title built again: whoever waited builds its own
+            mine.set_result(None)
+    if isinstance(build, dict):  # the corrected-title retry's own answer
+        return build
+    return _answer(*build, **shown)
+
+
+async def _collection_build(state: Any, session: Any, reuse: tuple[Any, ...],
+                            builds: dict[str, tuple[float, tuple[Any, ...], tuple[Any, ...]]], *, q: str,
+                            kind: str | None, status: str, sort: str, added_by: str, page: int, page_size: int,
+                            typing: bool, catalog: bool) -> tuple[Any, ...] | dict[str, Any]:
+    """The whole library build behind ``collection``, kept as this account's for LIBRARY_Q_SECONDS."""
+    from app.routers.playback import StaleAccount, account_is, still_account
 
     def read_rows() -> list[dict[str, Any]]:  # off the event loop (platform's event-loop lint)
         with state.db.connect() as conn:
@@ -740,23 +919,16 @@ async def collection(
             if not account_is(conn, state, session.username, session.generation):
                 raise StaleAccount()
             bad.update(bad_copies(conn, [r["id"] for r in got]))  # healthy copies first (bugfinder #156)
+            # Day 47 PR B (docs/PLAY-NOW.md "Day 47: an unfinished copy isn't yours yet"): a copy that never finished
+            # downloading and that no download still holds leaves the Library, its counts and the search box's list
+            gone.update(health.unfinished(conn))
             return got
 
     bad: set[int] = set()
+    gone: set[int] = set()
 
-    admin = state.auth.is_admin(session.username)
-    level = ratings.level_of(state, session.username)
-    builds: dict[str, tuple[float, str, bool, tuple[Any, ...], int, int]] | None = getattr(state, LIBRARY_BUILDS, None)
-    if builds is None:
-        builds = {}
-        setattr(state, LIBRARY_BUILDS, builds)
-    # Day 41 round 3: read before the build's rows, so a change made while it is built makes it stale at once
-    changes = watching_changes(state, session.username)
-    prior = builds.get(session.username)
-    if (typing and q and prior and time.monotonic() - prior[0] < LIBRARY_Q_SECONDS
-            and prior[1:3] == (level, admin) and prior[4:6] == (session.generation, changes)):
-        return _answer(*prior[3], q=q, kind=kind, status=status, added_by=added_by, sort=sort, page=page,
-                       page_size=page_size)
+    admin = reuse[1]  # the level is in the key only: the items are filtered by it below (ratings.allowed)
+    corrected = titlepick.generation()
     rows = await asyncio.to_thread(read_rows)
     cached = await asyncio.to_thread(cached_titles, state)
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -783,7 +955,7 @@ async def collection(
         torrents, torrents_error = [], True
         if grab.downloads_known(state) != "vpn":  # downloads nobody set up have no status to be missing
             errors.append("Download status is unavailable; completion counts may be out of date.")
-    from app.watch import finished_files, parked
+    from app.watch import finished_files, parked, qbit_complete
 
     # PT-71: the downloads, read once for every title, off the event loop (a path parse each: 1,200 took ~10 ms)
     fetching = await asyncio.to_thread(Fetching, torrents, state.settings.qbit_save_path)
@@ -796,8 +968,10 @@ async def collection(
 
     # An episode complete in a pack still fetching another stays listed and resumable (round 5, GET-AND-PLAY.md).
     # Only the downloads holding a library file are asked, through this viewer's own per-download cache (day 27).
+    uncertain: set[str] = set()
     done = await finished_files(state, [*fetching.coming, *fetching.parked],
-                                {r["rel_path"] for r in rows if r["root_index"] == 0})
+                                {r["rel_path"] for r in rows if r["root_index"] == 0}, uncertain)
+    hidden: set[int] = set()  # day 47 PR B: the copies left out, for the counts below too (round 2 of #1053)
     asked: list[dict[int, dict[str, Any]]] = []
     cleared: list[dict[str, Any]] = []
 
@@ -823,6 +997,7 @@ async def collection(
         target = target_for(title) if title else None
         local, active, coming = [], [], []
         holders: dict[int, tuple[int, dict[str, Any]]] = {}
+        unfinished = set()
         for row in g["rows"]:
             if (holder := fetching.holder(row, done)) is not None:
                 if parked(holder[1]):
@@ -830,9 +1005,14 @@ async def collection(
                 coming.append(row)  # day 14: listed apart (``downloading``), for Play on a title page
                 holders[holder[0]] = holder
                 continue
-            if row["root_index"] == 0 and not torrents_error:
+            # Day 47 PR B: not a library file, and nothing is fetching it; unless qBittorrent says the file is complete
+            # (round 2 of #1053: its word wins over a verdict). Listed below only to hand a healthy copy its place.
+            if int(row["id"]) in gone and not qbit_complete(row, torrents, state.settings.qbit_save_path,
+                                                            done - uncertain):
+                unfinished.add(int(row["id"]))
+            elif row["root_index"] == 0 and not torrents_error:
                 cleared.append(row)  # day-17 review: a finished sighting, kept for a stall (below)
-            match = _local_match(row["rel_path"], target) if target else None
+            match = row_match(row, target) if target else None
             season = match.seasons[0] if match and match.seasons else None
             # A special numbered differently on disk is the catalog's special (watch.catalog_episodes).
             numbers = catalog_episodes(title, season, match.episodes, row["rel_path"]) if match and title else []
@@ -853,6 +1033,11 @@ async def collection(
                     "added_by": shown(owners.owner(row["root_index"], row["rel_path"])),
                 }
             )
+        if unfinished:
+            hidden.update(unfinished)
+            g = {**g, "rows": [r for r in g["rows"] if int(r["id"]) not in unfinished]}
+            if not g["rows"]:
+                continue  # day 47 PR B: only unfinished copies: not in the Library (Get & play fetches it again)
         if target:
             for t in fetching.coming:  # PT-71: still downloading, with its details (a dead magnet's name names none)
                 match = match_release(t.get("name", ""), target, strict=False)
@@ -867,7 +1052,9 @@ async def collection(
                     )
         # Bugfinder #156 (docs/LIBRARY-HEALTH.md "Healthy copies first"): a copy whose check found it bad leaves the
         # list while a healthy copy of it is here, its place carried: the TV plays the biggest copy listed.
-        local = healthy_first(local, bad, drop=True)
+        local = healthy_first(local, bad | unfinished, drop=True)
+        if unfinished:  # round 2 of #1053: after the hand-over above, so the healthy copy keeps the place
+            local = [m for m in local if int(m["media"]["id"]) not in unfinished]
         if g["kind"] == "series":
             # Episode order (specials and unnumbered files last), not the database's row order (day 2, F2).
             local.sort(key=episode_order)
@@ -893,7 +1080,7 @@ async def collection(
             {
                 "key": f"{g['kind']}:{title.id if title else g['rows'][0]['id']}",
                 "kind": g["kind"],
-                "name": title.title if title else g["name"],
+                "name": title.title if title else titlepick.shown(g["name"]),
                 "year": title.year if title else g["year"],
                 "title": {**title.model_dump(exclude={"episodes"}), "episodes": []} if title else None,
                 "files": local,
@@ -914,7 +1101,7 @@ async def collection(
                 # Day 34 (review of #473): a name the catalog has no title for passes no catalog adult rule; the name
                 # rule (family.adult_name), on the name and on every file's own name, marks it: the search index and
                 # Home's row leave it out, and a member never gets it at all (below).
-                "adult": not title and (family.adult_name(g["name"]) or adult_files(g["rows"])),
+                "adult": not title and (family.adult_name(titlepick.shown(g["name"])) or adult_files(g["rows"])),
             }
         )
     if not torrents_error and named:
@@ -943,14 +1130,14 @@ async def collection(
         "movies": sum(g["kind"] == "movie" for g in items),
         "episodes": sum(g["summary"]["ready"] for g in items),
         "missing": sum(g["summary"]["missing"] for g in items),
-        "files": len(rows),
-        "size": sum(r["size"] for r in rows),
+        "files": len(rows) - len(hidden),  # round 2 of #1053: the copies left out count nowhere
+        "size": sum(r["size"] for r in rows if int(r["id"]) not in hidden),
         # Day 32, round 2: "Download a film or show to get started" was a dead end on an install without a VPN. #412
         # review N1: the Library's own qBittorrent read answered, so downloads work now (a VPN added since); else Home's
         # last reading. Never an ask of its own (the #412 follow-up): Home and the start reading keep it fresh.
         "empty": (empty_words(admin, "ok" if not torrents_error else grab.downloads_known(state),
                               freefilms.enabled(state), film_place(PurePosixPath(state.settings.downloads_dir)))
-                  if not rows else None),
+                  if len(rows) == len(hidden) else None),
         # Day 30 (docs/DOWNLOADS.md "Day 30: Downloads in family words"): the filter names people, not "Removed
         # account"; round 12 (UX pass 2 area 18): nor the team's measuring accounts (`probe-getplay-…`, …).
         "contributors": sorted(u for u in {u for g in items for u in g["added_by"]} - {REMOVED_ACCOUNT}
@@ -960,19 +1147,59 @@ async def collection(
     # episodes, the downloads' "you"), before anything is kept or answered. ``read_rows`` checked only the rows: an
     # account replaced while the next episodes were resolved answered 200 with the new account's 815 s point.
     await still_account(state, session.username, session.generation)
+    if titlepick.generation() != corrected:
+        # A title was corrected meanwhile: its old one must not decide who sees the file (docs/PARENTAL.md).
+        # Pass every Query parameter (#130 review r2): one left out is FastAPI's Query object, which is truthy.
+        return await collection(state, session, q=q, kind=kind, status=status, sort=sort, added_by=added_by, page=page,
+                                page_size=page_size, typing=typing, catalog=catalog)
     build = (items, stats, errors, torrents_error, named)
     now = time.monotonic()  # one entry an account, each gone LIBRARY_Q_SECONDS on: no cap, so none evicts another's
     for name in [n for n, b in builds.items() if now - b[0] >= LIBRARY_Q_SECONDS]:
         builds.pop(name, None)
-    builds[session.username] = (now, level, admin, build, session.generation, changes)
-    return _answer(*build, q=q, kind=kind, status=status, added_by=added_by, sort=sort, page=page,
-                   page_size=page_size)
+    builds[session.username] = (now, reuse, build)
+    return build
+
+
+def player_answer(result: dict[str, Any]) -> dict[str, Any]:
+    """A title's availability for the store app and the demo (app/playeronly.py): what's here and nothing on its way."""
+    result = {**result, "downloads": [], "downloads_error": None}
+    if isinstance(result.get("episodes"), list):
+        episodes = [{**e, "status": "missing"} if e.get("status") == "downloading" else e for e in result["episodes"]]
+        result.update(episodes=episodes, summary=summary(episodes))
+    return result
+
+
+EMPTY_PLAYER = "Nothing in your library yet. Add films on your server, and they show up here."
+
+
+def _files_only(items: list[dict[str, Any]], stats: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The library as the store app and the demo see it: titles with a file, in copies (the build is shared with the
+    person's browser). What is downloading counts as not here."""
+    def counts(s: dict[str, Any]) -> dict[str, Any]:
+        return {**s, "missing": s["missing"] + s["downloading"], "downloading": 0} if s.get("downloading") else s
+
+    def one(g: dict[str, Any]) -> dict[str, Any]:
+        up = g.get("next")
+        if up and up.get("status"):
+            up = {**up, "status": playeronly.settled(up["status"])}
+        return {**g, "downloading": [], "summary": counts(g["summary"]), "next": up,
+                "seasons": [counts(s) for s in g["seasons"]]}
+
+    mine = [one(g) for g in items if g["files"]]
+    return mine, {**stats, "series": sum(g["kind"] == "series" for g in mine),
+                  "movies": sum(g["kind"] == "movie" for g in mine),
+                  "empty": None if mine else EMPTY_PLAYER}
 
 
 def _answer(items: list[dict[str, Any]], stats: dict[str, Any], errors: list[str], torrents_error: bool, named: bool,
             *, q: str, kind: str | None, status: str, added_by: str, sort: str, page: int,
-            page_size: int) -> dict[str, Any]:
-    """One page of a library build, filtered and sorted (never changes the build, which a ``q`` read reuses)."""
+            page_size: int, said: Callable[[str], bool] | None = None) -> dict[str, Any]:
+    """One page of a library build, filtered and sorted (never changes the build, which a ``q`` read reuses). ``said``:
+    whether a known title has exactly the name typed (TitleIndex.names), which holds sound-alikes back; None (any page
+    but the search page's library group): sound-alikes are always looked for (#130)."""
+    if playeronly.asked():
+        items, stats = _files_only(items, stats)
+        errors, torrents_error = [], False
     def wanted(g: dict[str, Any], named: Callable[[str, str], bool]) -> bool:
         return (
             (not kind or g["kind"] == kind)
@@ -991,6 +1218,11 @@ def _answer(items: list[dict[str, Any]], stats: dict[str, Any], errors: list[str
     filtered = [g for g in items if wanted(g, name_has)]
     if q and not filtered:
         filtered = [g for g in items if wanted(g, near_name)]
+    # #130 (docs/PLAY-NOW.md "#130: a name spelled as it sounds"): and then the names that sound like it ("blooey" is
+    # Bluey), unless, on the search page, a known title has exactly the name typed: this group goes above its row.
+    if q and not filtered and not (said is not None and said(q)):
+        like = hearing(q)
+        filtered = [g for g in items if wanted(g, lambda _q, name: like(name))]
     filtered.sort(
         key=lambda g: g["name"].casefold() if sort == "title" else -g["size"] if sort == "size" else -g["mtime"]
     )
@@ -1013,6 +1245,8 @@ async def inventory(identity: str, state: StateDep, session: SessionDep) -> dict
     ratings.require(state, session.username, identity)  # day 36
     title = await state.entertainment.detail("series", identity, account=session.username)  # PT-88
     avail = await availability(state, title, set(), session.username)
+    if playeronly.asked():
+        avail = player_answer(avail)
     episodes = episode_inventory(title, avail["local"], avail["downloads"])
     return {
         "title": title.model_dump(),

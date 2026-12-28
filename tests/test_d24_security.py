@@ -103,17 +103,28 @@ def _counting(client: TestClient) -> Counting:
     return q._client._transport
 
 
-def _hammer(client: TestClient, path: str, secs: float) -> list[dict]:
-    stop, bodies = time.monotonic() + secs, []
-    while time.monotonic() < stop:
-        bodies.append(client.get(path).json())
-    return bodies
+def _hammer(client: TestClient, path: str, n: int) -> list[dict]:
+    """``n`` requests back to back. A count, not a time: a loaded box fits fewer into a second, and each bound below
+    is worked out from the time the requests really took."""
+    return [client.get(path).json() for _ in range(n)]
+
+
+def _logins_allowed(secs: float) -> int:
+    """Logins a refused password may send in ``secs``: the first, then one after each wait of 1, 2, 4 … up to
+    qbit.LOGIN_BACKOFF_MAX s, so at 0, 1, 3, 7 … s."""
+    n, at, wait = 1, 0.0, 1.0
+    while at + wait <= secs:
+        n, at, wait = n + 1, at + wait, min(qbit.LOGIN_BACKOFF_MAX, wait * 2)
+    return n
 
 
 def test_pt85_readyz_while_qbittorrent_resets_asks_once_per_hold(authed: TestClient, fake_qbit: FakeQbit) -> None:
     asks = _counting(authed)
     assert authed.get("/api/system/status").json()["qbittorrent"] == "ok"
     asks.reset = True
+    # The status check's torrent list is still shared for its second (``_read``): start from a fresh read, or the
+    # Downloads asks below are answered from before the reset for as long as that second lasts.
+    authed.app.state.cs.qbit.forget_reads()
     assert authed.get("/api/torrents").status_code == 503  # Downloads' read fails: _failed_at > _answered_at
     assert authed.app.state.cs.qbit._down_until == 0.0, "a reset isn't a connect error: the breaker stays closed"
     before, started = len(asks.paths), time.monotonic()
@@ -121,13 +132,16 @@ def test_pt85_readyz_while_qbittorrent_resets_asks_once_per_hold(authed: TestCli
     def allowed() -> int:  # two failed asks, then one more per hold, however slow the machine (the Jetson's CI)
         return 2 + int((time.monotonic() - started) // system.STATUS_FAILED_KEEP)
     anyone = TestClient(authed.app)
-    bodies = _hammer(anyone, "/readyz", 1.5)
+    # At least 40 requests AND about 1.5 s of them (#933 review): a fast box sends 40 in ~0.2 s, and a hold shorter
+    # than that would pass unseen. allowed() grows with the time taken, so the floor adds no flake; no count assert.
+    bodies = _hammer(anyone, "/readyz", 40)
+    while time.monotonic() - started < 1.5:
+        bodies.append(anyone.get("/readyz").json())
     version_asks = asks.paths[before:].count("/api/v2/app/version")
-    assert len(bodies) > 20
     assert version_asks <= allowed(), f"{version_asks} asks for {len(bodies)} /readyz (pt24 t1c: one per request, 1,607 in 5 s)"
     assert all(b["qbittorrent"].startswith("degraded: qBittorrent unreachable: ReadError") for b in bodies), bodies[-1]
     # A member's status shares the hold, and a member's Downloads read still asks qBittorrent itself.
-    status = _hammer(authed, "/api/system/status", 0.3)
+    status = _hammer(authed, "/api/system/status", 10)
     assert asks.paths[before:].count("/api/v2/app/version") <= allowed() and status[-1]["qbittorrent"] != "ok"
     reads = asks.paths.count("/api/v2/torrents/info")
     assert authed.get("/api/torrents").status_code == 503
@@ -176,10 +190,11 @@ def test_pt85_readyz_with_a_refused_login_sends_a_login_per_backoff(client: Test
     asks = _counting(client)
     q = client.app.state.cs.qbit
     q.password, q._logged_in = "not-the-password", False
-    bodies = _hammer(client, "/readyz", 1.5)
+    started = time.monotonic()
+    bodies = _hammer(client, "/readyz", 40)
+    allowed = _logins_allowed(time.monotonic() - started)
     logins = asks.paths.count("/api/v2/auth/login")
-    assert len(bodies) > 20
-    assert logins <= 2, f"{logins} login POSTs for {len(bodies)} /readyz (pt24 t1c: 1,491 in 5 s)"
+    assert logins <= allowed, f"{logins} login POSTs for {len(bodies)} /readyz, {allowed} allowed (pt24 t1c: 1,491 in 5 s)"
     assert all(b["qbittorrent"] == "degraded: qBittorrent rejected the configured credentials" for b in bodies)
 
 

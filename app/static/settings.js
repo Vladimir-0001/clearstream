@@ -4,6 +4,15 @@
 // the account's, kept by the NAS beside its language (app/language.py LOOK): app.js puts it on <html data-sub>, and
 // styles.css sizes and backs the player's words from it, so this card's preview is the player's own words, at the
 // size they will be on this screen.
+// Smart Auto-get's two Settings panels come with this file, not after it: app.js's loadSystem waits for smartReady as
+// for this file, so each panel takes the room of its tallest drawing from the start (smart.js) and nothing below moves
+// when they answer (S10 in tests/d32_smart_sheet_browser.cjs). If smart.js doesn't load, the panels are left out.
+// The player-only page (app/playeronly.py) has no Auto-get, and the server doesn't give it the file.
+let smart = null;
+const pageHas = (name) => globalThis.document?.documentElement?.dataset?.[name] !== undefined;
+const playerOnly = pageHas("playerOnly");
+export const smartReady = playerOnly ? Promise.resolve() : import("/static/smart.js").then((m) => { smart = m; }, () => {});
+
 const LOOKS = [
   ["Size", [["s", "Small"], ["m", "Medium"], ["l", "Large"]]],
   ["Background", [["none", "None"], ["shadow", "Shadow"], ["box", "Box"]]],
@@ -53,7 +62,6 @@ try {
 .settings-index button:focus-visible{background:var(--surface-2);color:var(--text)}
 @media (hover:hover){.settings-index button:hover{background:var(--surface-2);color:var(--text)}}
 .settings-index button[aria-current="true"]{background:var(--accent-soft);border-color:rgb(56 189 248 / 0.35);color:var(--text);font-weight:600}
-.smart-row-account{min-height:6.5rem}.smart-admin-sk{min-height:16.5rem}
 @media (min-width:900px){#view-system .page-header,#view-system .system-foot,#system-cards.has-index{max-width:1100px;margin-inline:auto}.has-index{grid-template-columns:210px minmax(0,1fr);gap:0 44px;align-items:start}.has-index>*{grid-column:2;margin-bottom:32px}
 .has-index>.settings-index{grid-area:1/1/span 9;position:sticky;top:calc(var(--appbar-h) + 16px);display:grid;gap:18px;overflow:visible;padding:0;margin:0;border:0}
 .has-index>.settings-index div{display:grid;gap:4px}.has-index>.settings-index p{display:block;padding-left:12px}
@@ -307,7 +315,7 @@ export function ratings({ h, api, panel, toast, state, formDialog }) {
     list.replaceChildren(...(members.length ? members.map(row) : [h("p", { class: "muted small" }, "No one else has an account yet.")]));
     drawPin(!!data.ratings_pin);
     if (data.ratings_source === false && members.some((a) => a.ratings && a.ratings !== "all")) {
-      list.after(h("p", { class: "muted small" }, "Ratings come from TMDB. Turn it on in Settings → Connectors, or people with a limit will see nothing yet."));
+      list.after(h("p", { class: "muted small" }, playerOnly ? "This server has no ratings yet, so people with a limit will see nothing." : "Ratings come from TMDB. Turn it on in Settings → Connectors, or people with a limit will see nothing yet."));
     }
   }).catch((ex) => list.replaceChildren(h("p", { class: "muted small" }, ex.message)));
   return panel("lock", "Ratings",
@@ -322,23 +330,25 @@ export function ratings({ h, api, panel, toast, state, formDialog }) {
 // #379 and #401): the Library caretaker card follows (caretaker.js), and while files are held "Forget them" (#401).
 export function health(app, s) {
   const { h, api, panel, toast } = app;
+  if (playerOnly) return [panel("server", "Your server", h("p", { class: "muted small" }, "To look after the server, open it in a web browser.")), forget(app, s)].filter(Boolean);
   const box = h("div", { class: "panel sk", "data-title": "Health" });
   import("/static/health.js").then((m) => box.replaceWith(m.default(app, s)),
     () => box.replaceWith(panel("server", "Health", h("p", { class: "muted small" }, "Couldn’t load. Reload the page."))));
   const care = h("div", { class: "panel sk", "data-title": "Library caretaker" });
   import("/static/caretaker.js").then((m) => care.replaceWith(m.default({ h, api, panel, toast })), () => care.remove());
-  const smart = h("div", { class: "panel sk smart-admin-sk", "data-title": "Smart Auto-get" });
-  import("/static/smart.js").then((m) => smart.replaceWith(m.admin({ h, api, panel, toast })), () => smart.remove());
-  return [box, forget(app, s), care, smart].filter(Boolean);
+  return [box, forget(app, s), care, smart?.admin({ h, api, panel, toast })].filter(Boolean);
 }
 
 // #401: the administrator's word lets held files go, only for held files on a drive that's there, after a confirmation
 // naming the count; the server removes exactly what this page showed (forget_token) or nothing.
+const places = (n, p) => (!p ? "Nobody has a place in " + (n > 1 ? "them." : "it.")
+  : n === 1 ? "Someone has a place in it, and that goes too."
+    : `${p === n ? "All" : p} of them ${p === 1 ? "has" : "have"} someone's place, and ${p === 1 ? "that goes" : "those places go"} too.`);
 function forget({ h, api, panel }, s) {
   const n = s.index?.forget;
   if (!(n > 0)) return null;
   const b = h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: async () => {
-    if (!confirm(`Forget ${n} missing file${n > 1 ? "s" : ""} and everyone's places in them? This can't be undone.`)) return;
+    if (!confirm(`Forget ${n} missing file${n > 1 ? "s" : ""}? ${places(n, s.index.forget_places)} This can't be undone.`)) return;
     b.disabled = true;
     try {
       await api("/api/library/forget", { method: "POST", json: { token: s.index.forget_token, count: n } });
@@ -427,6 +437,15 @@ function deviceGroups(rows) {
   return [...groups.values()];
 }
 function devicesPanel() {
+  // Connect your phone (phone.js, docs/IPHONE-APP.md) shows this server's address as a code for the iPhone app; not
+  // inside that app, which has it.
+  const phone = globalThis.ReactNativeWebView ? null
+    : h("button", { class: "btn btn-secondary btn-sm", type: "button" }, icon("plug"), "Connect your phone");
+  phone?.addEventListener("click", () => import("/static/phone.js").then((m) => m.default({ h, api, toast }),
+    () => toast("Couldn't open that. Try again.", "error")));
+  // The public demo's accounts can't link or sign out anything (app/demo.py refuses both), so it never asks for the
+  // list: the card is Connect your phone in a browser, and no card in the app.
+  if (pageHas("demo")) return phone && panel("tv", "Devices", h("div", { class: "device-buttons" }, phone));
   const list = h("div", { class: "device-list" }, h("div", { class: "sk sk-line sk-mid" }));
   const others = h("button", { class: "btn btn-secondary btn-sm", type: "button", hidden: true }, "Sign out everywhere else");
   others.addEventListener("click", () => {
@@ -494,12 +513,7 @@ function devicesPanel() {
     }
   };
   show();
-  // Day 28: no paragraph on how to link; the Link a TV page says it where it's needed. Connect your phone (phone.js,
-  // docs/IPHONE-APP.md) shows this server's address as a code for the iPhone app; not inside that app, which has it.
-  const phone = globalThis.ReactNativeWebView ? null
-    : h("button", { class: "btn btn-secondary btn-sm", type: "button" }, icon("plug"), "Connect your phone");
-  phone?.addEventListener("click", () => import("/static/phone.js").then((m) => m.default({ h, api, toast }),
-    () => toast("Couldn't open that. Try again.", "error")));
+  // Day 28: no paragraph on how to link; the Link a TV page says it where it's needed.
   return panel("tv", "Devices",
     h("div", { class: "device-buttons" },
       h("a", { class: "btn btn-secondary btn-sm device-link", href: "#/link" }, icon("tv"), "Link a TV"), phone, others),
@@ -528,9 +542,8 @@ export function follows(app) {
     }
   };
   show();
-  const smart = h("div", { class: "smart-row smart-row-account" });  // smart.js (day 32): the account's own switch for the shows it watches
-  import("/static/smart.js").then((m) => smart.replaceWith(m.account(app)), () => smart.remove());
-  return panel("bell", "Auto-get shows", h("p", { class: "muted small" }, "New episodes download as they air."), box, smart);
+  // smart.js (day 32): the account's own switch for the shows it watches.
+  return panel("bell", "Auto-get shows", h("p", { class: "muted small" }, "New episodes download as they air."), box, smart?.account(app));
 }
 function followRow({ h, toast, icon, posterEl, openTitle, saveFollow, unfollow, qualityPicker, sizePicker, followDay }, f, fresh, refresh) {
   const title = { kind: "series", id: f.title_id, title: f.title, poster: f.poster, year: "", description: "", genres: [], cast: [], directors: [], episodes: [] };

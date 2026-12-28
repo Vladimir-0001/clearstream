@@ -189,7 +189,8 @@ async def test_a_paused_low_parked_for_a_re_encode_is_recorded_for_its_screen(an
                                                  "gpu_failed", "not_lower",  # not_lower: day 11 follow-up
                                                  "gpu_busy", "gpu_off",  # day 12
                                                  "gpu_size",  # day 12 follow-up
-                                                 "cpu_busy"}  # day 18 (tests/test_d18_server.py)
+                                                 "cpu_busy",  # day 18 (tests/test_d18_server.py)
+                                                 "uplink_busy", "step_down"}  # #256 steps (test_256_quality_steps.py)
 
 
 def test_route_the_parked_phone_s_next_low_says_why_with_a_code(mkv_client, fake_hls, monkeypatch,  # noqa: F811

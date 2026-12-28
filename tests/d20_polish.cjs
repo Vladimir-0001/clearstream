@@ -23,6 +23,18 @@ const { clockLimit } = require('./virtual_clock.js');
 
 // D20P_APP: another app.js to run these against (the code before this change, to see them fail there).
 const SOURCE = fs.readFileSync(process.env.D20P_APP || 'app/static/app.js', 'utf8');
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = (process.env.D20P_APP || 'app/static/app.js').replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync((process.env.D20P_APP || 'app/static/app.js'), 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
+// updateDownloads asks downloads.js beside the list (downloadsView): here, the functions already run in the context.
+const DL_VIEW = 'var downloadsJs = null; var downloadsView = async () => ({ showRemoved: (l, r) => showRemoved(l, r), '
+  + 'renderTorrents: (l, t) => renderTorrents(l, t) });';
 const between = (from, to) => {
   const at = SOURCE.indexOf(from);
   assert.ok(at >= 0, `app.js has ${from}`);
@@ -135,7 +147,7 @@ function libraryPage() {
   vm.runInContext(`${between('function plural(', '// A season pack')}
     ${between('function libraryFiltersActive(', 'function clearLibraryFilters(')}
     ${between('function libraryOverview(', 'function libraryFiltersActive(').includes('librarySummary') ? between('function librarySummary(', 'function libraryFiltersActive(') : between('const LIBRARY_STATS', 'function libraryFiltersActive(')}
-    ${between('const LIBRARY_NEXTS_MS', 'async function openCompletionPlan(')}
+    ${between(SOURCE.includes('const LIBRARY_CLOSE_WAIT_MS') ? 'const LIBRARY_CLOSE_WAIT_MS' : 'const LIBRARY_NEXTS_MS', 'async function openCompletionPlan(')} // 4b: its helpers sit above
     ${between('function continueCards(', 'async function loadContinue(')}
     this.loadLibrary = loadLibrary;`, ctx);
   return { ctx, ids, load: async () => { await ctx.loadLibrary(); await flush(); } };
@@ -147,7 +159,8 @@ test('L. U20-6: a show the catalog doesn\'t know is in the Library\'s Continue w
   const cards = p.ids['#library-grid'].querySelectorAll('.cw-card').map((c) => c.textContent);
   // Before: ["Sandbox Show · S2 E4", "Sandbox Show S02E04"]: its resume card and the up-next point of the same file.
   // Day 21 (U21-8, tests/d21_polish.cjs): its words ("Next: S2 E4") name the episode, so the name doesn't again.
-  assert.deepEqual(cards, ['Sandbox Show']);
+  // 4b (docs/STREAMING.md): the shelf is Home's, from /api/playback: its one point, as Home's continueCard draws it.
+  assert.deepEqual(cards, ['Sandbox Show S02E04']);
 });
 
 test('L. U20-7: the Library opens with one quiet line, no counts dashboard, no bytes, no amber', async () => {
@@ -211,8 +224,9 @@ function downloadsRow({ admin = false, advanced = false } = {}) {
   const ctx = vm.createContext({ state: { admin, advanced, username: 'ana' }, Date, document: d.doc, h: d.h, $: d.$, $$: d.$$ });
   ctx.icon = (name) => d.h('svg', { class: `icon-${name}` });
   vm.runInContext(between('function fmtBytes(', 'function hueFor('), ctx);
-  vm.runInContext(between('const STATE_LABEL = {', 'async function loadDownloads('), ctx);
-  vm.runInContext(between('// Rows are keyed by hash and updated in place', 'function playDownload('), ctx);
+  vm.runInContext(dlBetween('const STATE_LABEL = {', '// Day 21 (PT-71'), ctx);
+  vm.runInContext(dlBetween('// Rows are keyed by hash and updated in place', 'function playDownload(')
+    + between('// Writes only what changed', '// Day 30: the administrator'), ctx);
   return { row: (t) => { const el = ctx.buildTorrentRow(t.hash); ctx.updateTorrentRow(el, t); return el; }, d };
 }
 const torrent = (extra) => ({ hash: 'a'.repeat(40), name: 'The.Godfather.1972.1080p', title: 'The Godfather (1972)', state: 'downloading',
@@ -254,6 +268,8 @@ function downloadsPage({ admin, torrents, transfer }) {
     api: () => Promise.resolve({ torrents, transfer }),
   });
   vm.runInContext(`let downloadsRequest = null, downloadsDelay = 0;\n${between('async function updateDownloads(', '\nfunction ')}
+    ${dlBetween('// Day 21 (PT-71', '// Rows are keyed by hash')}
+    ${DL_VIEW}
     globalThis.run = (request) => { downloadsRequest = request; return updateDownloads(false, request); };`, ctx);
   return { run: () => ctx.run({ controller: new AbortController() }), el };
 }

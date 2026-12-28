@@ -88,7 +88,8 @@ test('F1. Next to an episode no source has: honest words, never the endless "Ask
   const t = nextPress({ releases: { complete: true, sources: 1, choices: [] } });
   await t.context.pressPlay(t.sheet, { season: 2, episode: 4 }, null, undefined, t.guard);
   const shown = text(t.slot);
-  assert.match(shown, /None of your sources can supply this one right now\. Try again later\./, shown);
+  // Texts pass (batch 6): one short line, the rest behind "Details".
+  assert.equal(shown, 'Not available right now.DetailsNone of your sources can supply this one right now. Try again later.');
   assert.doesNotMatch(shown, /Asking your sources/);
   assert.deepEqual(t.played, []);
 });

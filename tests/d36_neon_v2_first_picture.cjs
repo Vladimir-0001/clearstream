@@ -325,7 +325,7 @@ async function runChromePlayback({ duration, gopSeconds, initTime = null, reveal
 
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const chrome = execFile(CHROME, [
-    '--headless=new', '--no-sandbox', '--disable-gpu', '--autoplay-policy=no-user-gesture-required',
+    '--headless=new', '--password-store=basic', '--no-sandbox', '--disable-gpu', '--autoplay-policy=no-user-gesture-required',
     `--user-data-dir=${path.join(dir, 'profile')}`, '--remote-debugging-port=0',
     `http://127.0.0.1:${server.address().port}/`,
   ], { timeout: 35000, env: { ...process.env, TMPDIR: tmpBase } }, () => {});

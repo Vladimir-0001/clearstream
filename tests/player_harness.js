@@ -197,6 +197,7 @@ function elementClass(document, elements, { mediaEvents = false, recordClasses =
       this.listeners.set(name, [...(this.listeners.get(name) || []), fn]);
     }
     removeEventListener(name, fn) { this.listeners.set(name, (this.listeners.get(name) || []).filter((f) => f !== fn)); }
+    dispatchEvent(event) { this.emit(event.type); return true; } // day 48: the player's own `ended` (endWatch)
     emit(name, event = {}) {
       if (name === 'playing' && this._plays.length) for (const p of this._plays.splice(0)) p.resolve();
       for (const fn of [...(this.listeners.get(name) || [])]) fn({ target: this, preventDefault() { this.prevented = true; }, ...event });
@@ -237,6 +238,7 @@ function elementClass(document, elements, { mediaEvents = false, recordClasses =
     get lastChild() { return this.kids.at(-1); }
     append(...kids) { this.appended = [...(this.appended || []), ...kids]; this.kids = [...this._kids, ...kids]; }
     appendChild(kid) { this.kids = [...this._kids, kid]; return kid; }
+    remove() { this.removed = true; } // bug 234: a closed sheet (no parent link: d32 JSON-encodes elements)
     contains(node) { return node === this || (this.focusables || []).includes(node); }
     closest() { return null; }
     getClientRects() { return [{}]; }
@@ -491,6 +493,7 @@ function player(options = {}) {
     h,
     navigator: apple ? { vendor: 'Apple Computer, Inc.', userAgent: 'iPhone Safari' } : { vendor: 'Google Inc.', userAgent: 'Chrome test' },
     Image: class { addEventListener() {} },
+    Event: class { constructor(type) { this.type = type; } },
     icon: () => new Element('svg'), toast() {}, stopCardPreview() {}, presentPlayer: (dialog) => dialog.showModal(), autoPip: () => false, autoPipOffered: () => false, takeWarmStart: () => null,
     greedyWanted: () => false, greedyPref: (key, fallback) => storage.get(key) ?? fallback, greedyPrefSet: (key, value) => storage.set(key, value),
     greedyKeys: { worked: 'w', failures: 'f', failed: 'x', noAltSource: 'n' },
@@ -528,9 +531,9 @@ function player(options = {}) {
   const CALM = /^(Slow connection — it’ll keep going in a moment\.|Lost the connection — it’ll pick up where you were\.|Your library is slow to answer — it’ll keep going\.|Your library isn’t answering right now — trying again\.|Taking a while — it’ll keep going in a moment\.|Still getting it ready…|You seem to be offline — it’ll start when you’re back\.) ?/;
   const noteParts = () => {
     const shown = $('#player-note').shown ?? [], cls = (k) => k?.attrs?.class ?? k?.className ?? '';
-    const btn = shown.find((k) => cls(k) === 'player-more'), facts = shown.find((k) => cls(k) === 'player-facts');
-    return { details: btn, button: btn, sentence: shown.filter((k) => k !== btn && k !== facts).map(text).join(''),
-      more: facts ? text(facts) : '', summary: btn ? text(btn) : '' };
+    const facts = shown.find((k) => cls(k) === 'player-facts'), note = $('#player-note');
+    const quiet = String(note.attrs?.class ?? note.className ?? '').split(/\s+/).includes('is-quiet');
+    return { sentence: shown.filter((k) => k !== facts).map(text).join(''), more: facts ? text(facts) : '', quiet, factsHidden: !facts || !!facts.hidden };
   };
   const t = {
     ctx, requests, clients, timers, alert, video, docListeners, fetched, flush, document, Element, Hls, mediaEvents,
@@ -541,12 +544,16 @@ function player(options = {}) {
     elapsed: () => clock - START,
     now: () => clock,
     client: () => clients.at(-1),
-    // Day 32: a note is a calm sentence with its facts behind a Details disclosure; `note()` is what the tests have always read: the facts
+    // Day 32: a note is a calm sentence with its facts in a hidden node (Playback stats' "Waiting"; docs/CALM.md); `note()` is what the
+    // tests have always read: the facts
     // (the numbers, the cause), then whatever the visible line says beyond its calm sentence ("Building up…", "Pause to let it load
     // ahead."); `say()` the visible line, `all()` everything, `noteParts()` the pieces.
     note: () => { const { more, sentence } = noteParts(); return more ? [more, sentence.replace(CALM, '')].filter(Boolean).join(' ') : sentence; },
     all: () => { const { more, sentence } = noteParts(); return more ? `${sentence} ${more}` : sentence; },
     say: () => noteParts().sentence,
+    // Calm status (docs/CALM.md): `quiet()` = the line is visually hidden (still announced); `word()` = the word under the spinner.
+    quiet: () => noteParts().quiet,
+    word: () => elements.find((e) => (e.attrs?.class ?? '') === 'player-word' && !e.removed)?.textContent ?? '',
     // `fn` runs at every write of the status line: a new set of nodes, or its sentence and facts moving under the same ones.
     watchNote: (fn) => { factsHooks.push(fn); const n = $('#player-note'), base = n.replaceChildren.bind(n); n.replaceChildren = (...k) => { base(...k); fn(); }; },
     noteParts,
@@ -1146,16 +1153,18 @@ function switchTimings() {
 //
 // `greedyApp(opts)`: the iPhone app (WebKit, ManagedMediaSource) on its greedy path, hls.js on the whole-film timeline
 // fed by a stand-in feed (`t.feed`: its options, the onBytes the player gave it, `askedAt`); t.saves (the watch point's
-// PUTs) and t.deletes. `played`: playing at `position` when it returns. Returns { t, v }.
+// PUTs) and t.deletes. `played`: playing at `position` when it returns. `before(t)` (#80): runs before the player opens,
+// so a test can wrap t.ctx.api / t.ctx.fetch for what the open asks (the subtitle list, its .vtt). Returns { t, v }.
 const GREEDY_NAVIGATOR = { vendor: 'Apple Computer, Inc.', userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 clearstream-app' };
-async function greedyApp({ position = 300, info = {}, played = true, intervals = undefined, watchdog = true } = {}) {
-  const t = player({ watchdog, intervals, mediaEvents: true, recordClasses: true, position, limit: 7200,
+async function greedyApp({ position = 300, info = {}, played = true, intervals = undefined, watchdog = true, before = null, ignore = undefined } = {}) {
+  const t = player({ watchdog, intervals, ignore, mediaEvents: true, recordClasses: true, position, limit: 7200,
     info: { mode: 'remux', convertible: true, duration: 600, ...info },
     nas: fakeNas({ others: [], timeline: 'vod' }),
     context: { navigator: GREEDY_NAVIGATOR, greedyWanted: () => true,
       greedyFeed: (options) => (t.feed = { name: 'n', stored: 0, options, position() {}, start() {}, destroy() {}, ranges: () => [],
         asking: () => (t.feed.askedAt ? t.now() - t.feed.askedAt : 0) }) } });
   t.ctx.window.ManagedMediaSource = class {};
+  before?.(t);
   await t.open(); await t.answer();
   assert.ok(t.feed, 'the greedy path');
   const api = t.ctx.api;
@@ -1177,7 +1186,7 @@ async function greedyApp({ position = 300, info = {}, played = true, intervals =
 // after each ask, and hands each to hls.js once it is in (FRAG_LOADING + FRAG_LOADED, no time on the wire), as the
 // sandbox showed. The element plays what is buffered (a stop: `waiting`, readyState 2; its end: `playing`; a paused
 // element stays paused). `ahead`: s buffered at the start; `dieAt`: s after which nothing more arrives; `onTick(t)`
-// after each `step` ms. `holdFirst` N (d19_player, WebKit's first frame waits for the next part, "Day 18: player 2"):
+// after each `step` ms. `kbps`/`bytes`/`lowBytes` may be functions of the part's index (#252). `holdFirst` N (d19_player, WebKit's first frame waits for the next part, "Day 18: player 2"):
 // before the first frame the element plays only once N parts are in; 0 (the default) is d17_player2's link, which
 // never holds. Returns { stops, plays, notes, labels (the Hide button's), played, seconds, framed }.
 async function greedyLink(t, { kbps, bytes, duration = 6, seconds, ahead = 0, step = 250, headersMs = 100, until = () => false,
@@ -1188,11 +1197,12 @@ async function greedyLink(t, { kbps, bytes, duration = 6, seconds, ahead = 0, st
   let at = v.currentTime || 0, to = Math.floor(at / duration) * duration + ahead, current = null, stopped = null, moving = t.now(), held = false;
   if (ahead === 0) to = at;
   const from = at, stops = [], plays = [], notes = [], labels = new Set(), ranges = [[at, to]];
+  const per = (x, i) => (typeof x === 'function' ? x(i) : x); // #252: a part's own size and link speed by its index
   const show = () => { v.buffered = { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] }; };
   const button = () => t.elements.find((e) => e.tag === 'button' && /player-touch-hide/.test(e.attrs.class ?? ''));
   const low = () => lowBytes !== bytes && /[?&]quality=low(&|$)/.test(t.requests.at(-1)?.path ?? '');
   const ask = (kind) => {
-    const i = Math.round(to / duration), size = kind === 'init' ? 2000 : low() ? lowBytes : bytes;
+    const i = Math.round(to / duration), size = kind === 'init' ? 2000 : per(low() ? lowBytes : bytes, i);
     t.feed.askedAt = t.now();
     return { i, kind, size, asked: t.now(), first: 0, loaded: 0 };
   };
@@ -1207,7 +1217,7 @@ async function greedyLink(t, { kbps, bytes, duration = 6, seconds, ahead = 0, st
       t.feed.askedAt = 0;
       onBytes({ i: current.i, kind: current.kind, first: current.first, loaded: 0, size: current.size, done: 0, duration: current.kind === 'media' ? duration : 0 });
     } else if (current.first && !dead) {
-      current.loaded = Math.min(current.size, current.loaded + Math.floor((kbps * step) / 8));
+      current.loaded = Math.min(current.size, current.loaded + Math.floor((per(kbps, current.i) * step) / 8));
       const done = current.loaded >= current.size ? perf() : 0;
       onBytes({ i: current.i, kind: current.kind, first: current.first, loaded: current.loaded, size: current.size, done, duration: current.kind === 'media' ? duration : 0 });
       if (done && current.kind === 'init') current = ask('media');

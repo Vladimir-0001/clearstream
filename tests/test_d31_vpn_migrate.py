@@ -27,7 +27,7 @@ sys.modules["vpn_migrate"] = vpn_migrate
 _spec.loader.exec_module(vpn_migrate)
 
 KEY = "JSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSU=\n"  # made up, a WireGuard key's shape
-ADDRESS = "10.99.0.11/32\n"
+ADDRESS = "10.99.0.12/32\n"
 IMAGE_DEFAULTS = {"VPN_SERVICE_PROVIDER": "pia", "VPN_TYPE": "openvpn", "SERVER_CITIES": "",
                   "VPN_PORT_FORWARDING": "off", "VPN_PORT_FORWARDING_LISTENING_PORT": "0"}
 
@@ -91,7 +91,7 @@ def test_production_s_gluetun_migrates_into_gluetun_env_and_0600_files(tmp_path:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(dest.stat().st_mode) == 0o700
     said = capsys.readouterr()
-    assert KEY.strip() not in said.out + said.err and "10.99.0.11" not in said.out + said.err
+    assert KEY.strip() not in said.out + said.err and "10.99.0.12" not in said.out + said.err
     assert KEY.strip() not in env  # the env file names files, never values
     # Only non-secret variables' values were ever asked for; secrets were streamed, never returned to the script.
     assert not set(docker.read_values) & {"WIREGUARD_PRIVATE_KEY", "WIREGUARD_ADDRESSES", "OPENVPN_PASSWORD",

@@ -134,7 +134,7 @@ for (const stage of ['fetch', 'body']) {
     ctx.showAuth(); // A's session ends (a switch to bee)
     ctx.setIdentity({ username: 'sbx-bee', csrf_token: 'csrf-sbx-bee' });
     await flush();
-    assert.deepEqual(calls, ['A /api/library?q=Q1'], 'A\'s Library search ran again in bee\'s session');
+    assert.deepEqual(calls, ['A /api/library?q=Q1&catalog=1&typing=1'], 'A\'s Library search ran again in bee\'s session');
     assert.equal(ctx.location.hash, '', `bee was sent to A's search results: ${ctx.location.hash}`);
   });
 }

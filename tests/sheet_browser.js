@@ -17,6 +17,9 @@
 // `answers`: { path: body | reply(status, body) | (req) => either }, matched on the path with its query first, then
 // without it; a function gets { method, path, query, body } (and may be async, to hold an answer back). Unanswered API paths get a 404 and are listed in
 // `b.unanswered`. Start-up calls (session, Home's rows, status) have empty defaults: a signed-in member, no rows.
+// `outside`: { 'https://host/path': text(html, 'text/html') | failed(reason) | () => either }, the few addresses off the
+// app's origin a test stands in for (#287: YouTube's player frame), matched like `answers` on the whole address, then
+// without its query. Every other outside request is refused (BlockedByClient), so no test reaches the internet.
 'use strict';
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -26,6 +29,7 @@ const path = require('node:path');
 const STATIC = process.env.CS_STATIC_DIR || path.join(__dirname, '..', 'app', 'static'); // CS_STATIC_DIR: another tree's app/static (a "fail-before" run on the base)
 const ORIGIN = 'http://clearstream.test';
 const REPLY = Symbol('reply');
+const DROP = Symbol('drop'); // an answer that breaks the connection instead (Fetch.failRequest)
 // An answer with its own status (a body alone is a 200).
 const reply = (status, json = null, headers = []) => ({ [REPLY]: true, status, json, headers });
 // A 200 that isn't JSON (round 11: a subtitle track's WebVTT), sent as it is with its own type.
@@ -87,6 +91,14 @@ const INIT = `(() => {
 // Key codes Input.dispatchKeyEvent needs for keys that aren't text.
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, ' ': 32, Space: 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 };
 
+// 12-28: no CDP call waits forever. A page that never answered (a renderer starved under load, a dialog, a promise
+// that never settles) left node --test files waiting in ep_poll with Chrome alive, one for 48 min, never red
+// (docs/SANDBOX.md "12-28: a stuck sheet-browser file ends red"). Each call now fails after SB_CDP_LIMIT_MS, naming
+// the method, so the test's finally closes Chrome; a file still open after SB_FILE_LIMIT_MS ends red (see arm()).
+const CDP_LIMIT = Number(process.env.SB_CDP_LIMIT_MS) || 60000;
+const FILE_LIMIT = Number(process.env.SB_FILE_LIMIT_MS) || 12 * 60000;
+const secs = (ms) => `${+(ms / 1000).toFixed(1)} s`;
+
 class Cdp {
   constructor(proc) {
     this.proc = proc; this.id = 0; this.waiting = new Map(); this.handlers = new Map(); this.buffer = '';
@@ -94,7 +106,7 @@ class Cdp {
     // pipe error that would skip the test's cleanup.
     const gone = (why) => {
       this.dead = why;
-      for (const { reject, method } of this.waiting.values()) reject(new Error(`${method}: Chrome ${why}`));
+      for (const { reject, method } of [...this.waiting.values()]) reject(new Error(`${method}: Chrome ${why}`));
       this.waiting.clear();
     };
     proc.stdio[3].on('error', (e) => gone(`pipe error ${e.code}`));
@@ -109,7 +121,6 @@ class Cdp {
         this.buffer = this.buffer.slice(at + 1);
         if (msg.id && this.waiting.has(msg.id)) {
           const { resolve, reject, method } = this.waiting.get(msg.id);
-          this.waiting.delete(msg.id);
           if (msg.error) reject(new Error(`${method}: ${msg.error.message}`)); else resolve(msg.result);
         } else if (msg.method) {
           for (const fn of this.handlers.get(msg.method) || []) fn(msg.params, msg.sessionId);
@@ -121,14 +132,88 @@ class Cdp {
     const id = ++this.id;
     if (this.dead) return Promise.reject(new Error(`${method}: Chrome ${this.dead}`));
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject, method });
+      const timer = setTimeout(() => {
+        this.waiting.delete(id);
+        reject(new Error(`sheet_browser: Chrome didn't answer ${method} in ${secs(CDP_LIMIT)} (a stuck page or a starved browser)`));
+      }, CDP_LIMIT);
+      const done = (fn) => (v) => { clearTimeout(timer); this.waiting.delete(id); fn(v); };
+      this.waiting.set(id, { resolve: done(resolve), reject: done(reject), method, timer });
       this.proc.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
     });
   }
   on(method, fn) { this.handlers.set(method, [...(this.handlers.get(method) || []), fn]); }
 }
 
-async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, mobile = false, storage = {}, timeout = 15000, args = [], staticDir = STATIC } = {}) {
+// Every exit path takes the browser and its profile with it (12-24: 54 profiles, 4.2 GB, were left in /tmp). close() is
+// the usual way; a test that fails before it, process.exit() (--test-force-exit), an uncaught error, or SIGTERM, SIGINT
+// or SIGHUP end here instead. `timeout` and a cancelled `node --test` file get SIGTERM, which killed the file without
+// any cleanup before. Only SIGKILL can't be caught (the day 37 marker leaves that profile to the host helper's Clean up).
+const live = new Set();
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const reap = () => {
+  for (const b of live) {
+    live.delete(b);
+    try { b.proc?.kill('SIGKILL'); } catch {}
+    // Its helper processes can still be writing the profile for a moment after the browser goes.
+    for (let i = 0; i < 20 && fs.existsSync(b.profile); i++) {
+      try { fs.rmSync(b.profile, { recursive: true, force: true }); } catch { pause(100); continue; }
+      if (fs.existsSync(b.profile)) pause(100);
+    }
+  }
+};
+let guarded = false;
+const guard = () => {
+  if (guarded) return;
+  guarded = true;
+  process.on('exit', reap);
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    const on = () => {
+      reap();
+      // Alone, the file still dies of the signal (its exit status says so); a test's own handler decides otherwise.
+      if (process.listenerCount(sig) === 1) { process.removeListener(sig, on); process.kill(process.pid, sig); }
+    };
+    process.on(sig, on);
+  }
+};
+// What every open browser is still waiting for, for the messages below.
+const pending = () => [...live].flatMap((b) => [...(b.cdp?.waiting.values() ?? [])].map((w) => w.method)).join(', ') || 'no CDP call';
+// A file that ran SB_FILE_LIMIT_MS from its first launch with a browser still open ends red, saying so: a test stuck
+// outside any CDP call (an await that never settles) kept it up forever before. Unref'd, so it never holds a file up.
+let backstop;
+const arm = () => {
+  if (backstop) return;
+  backstop = setTimeout(() => {
+    if (!live.size) return;
+    process.stderr.write(`sheet_browser: this file still had Chrome open ${secs(FILE_LIMIT)} after its first launch `
+      + `(waiting for: ${pending()}); closing it and ending the file red\n`);
+    reap();
+    process.exit(1);
+  }, FILE_LIMIT);
+  backstop.unref();
+};
+// Under node --test: a test that timed out (--test-timeout) never reaches its finally, and its Chrome's pipes kept the
+// file up after its last test. Once the file's tests are done, the browsers still open stop holding it up (unref):
+// the file's own after() hooks can still close them, and the exit reap above takes any left over.
+// Only in a file that is itself a node:test file: NODE_TEST_CONTEXT also reaches the plain node processes a test starts
+// (tests/sheet_browser_cleanup.cjs's), and loading node:test there turned them into test files.
+const testFile = () => {
+  try { return /\bnode:test\b/.test(fs.readFileSync(require.main?.filename ?? '', 'utf8')); } catch { return false; }
+};
+if (process.env.NODE_TEST_CONTEXT && testFile()) {
+  try {
+    require('node:test').after(() => {
+      if (!live.size) return;
+      process.stderr.write(`sheet_browser: ${live.size} browser(s) still open after the file's tests (a test timed out `
+        + `or never called close(); waiting for: ${pending()}); they go when the file exits\n`);
+      for (const b of live) {
+        try { b.proc?.unref(); b.proc?.stdio[3]?.unref?.(); b.proc?.stdio[4]?.unref?.(); } catch {}
+        for (const w of b.cdp?.waiting.values() ?? []) w.timer?.unref?.();
+      }
+    });
+  } catch {}
+}
+
+async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, mobile = false, storage = {}, timeout = 15000, args = [], staticDir = STATIC, outside = {} } = {}) {
   const binary = chrome();
   if (!binary) throw new Error('sheet_browser: no Chrome or Chromium (set CHROME)');
   // Chrome's sockets (its profile's and its TMPDIR's) must fit a unix socket path (108 bytes): under a long TMPDIR
@@ -140,16 +225,30 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
   const made = fs.statSync(profile, { bigint: true });
   fs.writeFileSync(path.join(profile, '.clearstream-cleanable.new'), `${made.dev}:${made.ino}`);
   fs.renameSync(path.join(profile, '.clearstream-cleanable.new'), path.join(profile, '.clearstream-cleanable'));
-  const proc = spawn(binary, ['--headless=new', '--remote-debugging-pipe', '--no-sandbox', '--disable-gpu', '--no-first-run',
+  const entry = { proc: null, profile };
+  live.add(entry);
+  guard();
+  arm();
+  const proc = spawn(binary, ['--headless=new', '--password-store=basic', '--remote-debugging-pipe', '--no-sandbox', '--disable-gpu', '--no-first-run',
     '--no-default-browser-check', '--disable-extensions', '--mute-audio', `--user-data-dir=${profile}`, ...args, 'about:blank'],
   { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, TMPDIR: tmp } });
+  entry.proc = proc;
   const cdp = new Cdp(proc);
+  entry.cdp = cdp;
   const requests = [], unanswered = [];
   let session;
   const send = (method, params) => cdp.send(method, params, session);
   const answer = async (p) => {
     const url = new URL(p.request.url);
-    if (url.origin !== ORIGIN) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, session);
+    if (url.origin !== ORIGIN) {
+      const found = outside[url.origin + url.pathname + url.search] ?? outside[url.origin + url.pathname];
+      const got = typeof found === 'function' ? await found({ url: url.href }) : found;
+      if (!got?.[REPLY]) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, session);
+      if (got.fail) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: got.fail }, session);
+      return cdp.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: got.status,
+        responseHeaders: [{ name: 'Content-Type', value: got.type ?? 'text/plain' }, { name: 'Cache-Control', value: 'no-store' }],
+        body: Buffer.from(got.raw ?? '').toString('base64') }, session);
+    }
     const method = p.request.method, route = url.pathname, query = url.search;
     let status = 200, body, type = 'application/json', headers = [];
     // A file from app/static, unless the test answers it itself (a lazy page's file failing to load: #395's review).
@@ -157,6 +256,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       const file = path.join(staticDir, route === '/' ? 'index.html' : route.slice('/static/'.length));
       if (file.startsWith(staticDir) && fs.existsSync(file) && fs.statSync(file).isFile()) {
         body = fs.readFileSync(file); type = MIME[path.extname(file)] ?? 'application/octet-stream';
+        // The server leaves the public demo's parts out for everybody else (app/playeronly.py), so the page here has none.
+        if (path.basename(file) === 'index.html') body = Buffer.from(body.toString('utf8').replace(/<!--demo-->[^]*?<!--\/demo-->/g, ''));
       } else { status = 404; body = Buffer.from(''); }
     } else {
       const req = { method, path: route, query, body: p.request.postData ? safeJson(p.request.postData) : null };
@@ -165,6 +266,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       requests.push(req);
       const found = answers[route + query] ?? answers[route] ?? (method === 'GET' ? DEFAULTS[route] : undefined);
       let got = typeof found === 'function' ? await found(req) : found;
+      // DROP: the connection breaks with no answer at all (a dropped Wi-Fi link or a NAS restarting).
+      if (got === DROP) return cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'ConnectionReset' }, session);
       if (got === undefined) {
         if (method !== 'GET' && /\/(diagnostic|stats)$/.test(route)) got = reply(204);
         else { unanswered.push(`${method} ${route}${query}`); got = reply(404, { detail: 'Not found' }); }
@@ -184,7 +287,9 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
   cdp.on('Fetch.requestPaused', (p) => { answer(p).catch((e) => { if (process.env.SB_DEBUG) console.error('ANSWER FAILED', p.request.url, String(e).slice(0, 200)); }); });
   const exited = new Promise((resolve) => proc.once('exit', resolve));
   const close = async () => {
-    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    // Unref'd: the race's losing timer used to hold every test file up 3 s after its last close (Chrome's own exit
+    // keeps node up while that matters, and the exit reap above finishes a profile that's still there).
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms).unref());
     cdp.send('Browser.close').catch(() => {}); // it exits without always answering
     if (await Promise.race([exited.then(() => true), wait(3000).then(() => false)]) === false) {
       proc.kill('SIGKILL');
@@ -195,6 +300,7 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       try { fs.rmSync(profile, { recursive: true, force: true }); } catch { await wait(100); }
       if (fs.existsSync(profile)) await wait(100);
     }
+    live.delete(entry);
   };
   try {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -241,12 +347,14 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
   };
   const b = {
     requests, unanswered, evaluate, waitFor, key, close, send,
-    // Load the app at `hash` (a fresh page each time), and wait for it to have started.
-    open: async (hash = '#/home') => {
+    // Load the app at `hash` (a fresh page each time), and wait for it to have started (or for `ready`, signed out).
+    open: async (hash = '#/home', ready = () => document.querySelector('main > section:not(#view-login):not([hidden])')) => {
       const loaded = new Promise((resolve) => cdp.on('Page.loadEventFired', resolve));
       await send('Page.navigate', { url: `${ORIGIN}/${hash}` });
-      await loaded;
-      await waitFor(() => document.querySelector('main > section:not(#view-login):not([hidden])'), { what: 'the app to start' });
+      let timer;
+      await Promise.race([loaded, new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(
+        `sheet_browser: the page didn't finish loading in ${secs(CDP_LIMIT)}`)), CDP_LIMIT); })]).finally(() => clearTimeout(timer));
+      await waitFor(ready, { what: 'the app to start' });
     },
     // A real click at the element's centre (focus moves as it would for the viewer).
     click: async (selector) => {
@@ -285,4 +393,4 @@ function safeJson(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-module.exports = { launch, chrome, reply, text, failed, DEFAULTS, ORIGIN };
+module.exports = { launch, chrome, reply, text, failed, DEFAULTS, ORIGIN, DROP };

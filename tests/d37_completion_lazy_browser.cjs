@@ -119,7 +119,7 @@ test('C2. completion.js failing to load: a plain toast, no dialog; the next pres
     await b.waitFor(() => /Check the connection to Static, then try again\./.test(document.querySelector('.toast')?.textContent ?? ''),
       { what: 'the plain toast' });
     assert.equal(await b.evaluate(() => !!document.querySelector('dialog.completion-dialog')), false, 'no dialog');
-    assert.doesNotMatch(await b.evaluate(() => document.querySelector('.toast').textContent), /module|import|static/i);
+    assert.doesNotMatch(await b.evaluate(() => document.querySelector('.toast').textContent), /module|import|\/static\//i);
     assert.deepEqual((await b.errors()).filter((e) => !/Failed to fetch dynamically imported module|503/.test(e)), []);
     asked.fail = 0; // the network is back
     await press(b);

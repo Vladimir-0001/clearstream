@@ -6,13 +6,15 @@ real qBittorrent 5.1 is the Jetson's ``prototypes/opening-engine/skeleton.sh``."
 from __future__ import annotations
 
 import json
+import struct
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.engine_swarm import KiB, MiB, Running, Seeder, Tracker, make, needs_libtorrent, swarm, until
+from tests.engine_swarm import KiB, MiB, Running, Seeder, Tracker, copy_facts, make, needs_libtorrent, swarm, until
+from tests.same_bytes import same_bytes
 
 pytestmark = needs_libtorrent
 
@@ -78,7 +80,7 @@ def test_a_play_magnet_downloads_through_the_curated_tracker_and_keeps_its_torre
         key = run.engine.add(torrent=None, magnet=made.magnet(), save_path="", category="clearstream", play=True)
         assert key == made.key
         until(lambda: _done(run, key), 60, what="the film downloaded")
-        assert (run.downloads / made.name).read_bytes() == made.files[0].read_bytes()
+        same_bytes(run.downloads / made.name, made.files[0], within=5.0)
         saved = run.state / "torrents" / f"{key}.torrent"
         until(saved.exists, 10, what="the .torrent kept from the metadata")
         assert run.engine.metainfo(key) == saved.read_bytes()
@@ -305,6 +307,47 @@ def test_an_mp4_moov_starting_3_pieces_before_the_end_is_fetched_before_the_midd
         assert not all(middle), "the moov's first piece came only after the middle: no deadline asked for it"
 
 
+def test_an_mp4_moov_past_the_tail_guess_is_found_from_the_mdat_header_with_no_index_from_the_app(tmp_path):
+    """Owner bug #168 (Dec 25): no index came from the app (``index: None``), the engine guessed 2 pieces, and the
+    6.3 MB moov started before them: the TV waited 60 s. Now the engine reads the mdat's header once the first piece
+    is proved and asks for the moov from its real start: its first piece arrives while the middle hasn't."""
+    piece, size = 256 * KiB, 64 * MiB
+    moov = 4 * piece + 1000  # starts in the 5th piece from the end; the guess is the last 2
+    ftyp = struct.pack(">I4s4sI16s", 32, b"ftyp", b"isom", 0x200, b"isomiso2avc1mp41")
+    patch = {0: ftyp + struct.pack(">I4s", size - 32 - moov, b"mdat"), size - moov: struct.pack(">I4s", moov, b"moov")}
+    with swarm(tmp_path, [size], rate=4 * MiB, piece=piece, name="End.Moov.mp4", patch=patch) as (run, made, _s, _t):
+        e = run.engine
+        key = e.add(torrent=made.torrent, magnet=None, save_path="", category="", play=True)
+        n = made.num_pieces
+        moov_first = (size - moov) // piece
+        assert moov_first == n - 5
+        have = until(lambda: (h := _have(run, key)) and h[moov_first] and h, 60, what="the moov's first piece")
+        middle = have[n // 2 - 8: n // 2 + 8]
+        assert not all(middle), "the moov's first piece came only after the middle: the mdat's header was not read"
+
+
+def test_an_mdat_size_that_lies_goes_back_to_the_tail_guess_and_the_opening_still_comes(tmp_path):
+    """Lead review of #168: a header that lies must never stall a press or fetch the whole file first. The mdat's size
+    names an end 5 pieces from the file's end, but no box starts there. The engine asks for that tail, reads the
+    bytes once they're proved, finds no box, and goes back to today's 2-piece guess: the guess and the opening arrive
+    while the middle hasn't."""
+    piece, size = 256 * KiB, 64 * MiB
+    lie = size - 4 * piece - 1000
+    ftyp = struct.pack(">I4s4sI16s", 32, b"ftyp", b"isom", 0x200, b"isomiso2avc1mp41")
+    patch = {0: ftyp + struct.pack(">I4s", lie - 32, b"mdat"), lie: b"\x00\xff\x01\xfe" * 4}
+    with swarm(tmp_path, [size], rate=4 * MiB, piece=piece, name="Lying.Mdat.mp4", patch=patch) as (run, made, _s, _t):
+        e = run.engine
+        key = e.add(torrent=made.torrent, magnet=None, save_path="", category="", play=True)
+        n = made.num_pieces
+        until(lambda: (x := e.entries.get(key)) and 0 in x.located and x.located[0] is None, 60,
+              what="the lie found")
+        assert e.entries[key].windows[0].index is None, "the lying tail stayed asked for"
+        have = until(lambda: (h := _have(run, key)) and h[0] and h[n - 1] and h[n - 2] and h, 60,
+                     what="the opening and the tail guess")
+        middle = have[n // 2 - 8: n // 2 + 8]
+        assert not all(middle), "the whole file came first"
+
+
 # --- a restart: adopt from the state folder and qBittorrent's row ---
 
 
@@ -338,7 +381,7 @@ def test_a_restart_resumes_from_resume_data_and_downloads_nothing_twice(tmp_path
             until(lambda: _done(again, key), 60, what="the rest downloaded")
             got = again.engine.entry(key).handle.status().total_payload_download
             assert got <= 3 * MiB * (1 - before / made.num_pieces) + 4 * 64 * KiB  # the missing part, a few blocks
-            assert (again.downloads / made.name).read_bytes() == made.files[0].read_bytes()
+            same_bytes(again.downloads / made.name, made.files[0], within=5.0)
         finally:
             again.close()
 
@@ -351,7 +394,12 @@ def _have_from_resume(state: Path, key: str) -> list[bool]:
 
 
 def test_a_restart_without_resume_data_verifies_the_disk_from_the_torrent(tmp_path):
-    with swarm(tmp_path, [6 * MiB], rate=1 * MiB) as (run, made, _seeder, tracker):
+    """Day 47 (KNOWN-FLAKES.md, CI 5480; again CI 6580): the disk check passed, then "not within 60 s: the rest
+    downloaded" in the parallel run. About 4 MiB at 1 MiB/s is some 4 s of work, so the copy had no peer, not a slow
+    one: a restarted engine's announces can be "unreachable" with libtorrent backing off for longer than the wait
+    (the r7 row, CI 4061). The test is about the disk check, so the restarted copy dials the seeder itself and waits
+    for that peer; a timeout says what the copy looked like."""
+    with swarm(tmp_path, [6 * MiB], rate=1 * MiB) as (run, made, seeder, tracker):
         key = run.engine.add(torrent=made.torrent, magnet=None, save_path="", category="clearstream", play=True)
         _half(run, key)
         run.close()
@@ -360,8 +408,12 @@ def test_a_restart_without_resume_data_verifies_the_disk_from_the_torrent(tmp_pa
         again = Running(tmp_path / "engine", tracker, state=run.state)
         try:
             until(lambda: sum(_have(again, key)) >= before, 30, what="the pieces on disk verified again")
-            until(lambda: _done(again, key), 60, what="the rest downloaded")
-            assert (again.downloads / made.name).read_bytes() == made.files[0].read_bytes()
+            again.connected(key, seeder)
+            try:
+                until(lambda: _done(again, key), 60, what="the rest downloaded")
+            except AssertionError as exc:
+                raise AssertionError(f"{exc}; {copy_facts(again.engine, key)}") from None
+            same_bytes(again.downloads / made.name, made.files[0], within=5.0)
             assert (again.state / "resume" / f"{key}.resume").exists()
         finally:
             again.close()
@@ -378,7 +430,7 @@ def test_a_restart_forgets_a_torrent_qbittorrent_holds_complete_and_keeps_its_fi
         try:
             assert key not in again.engine.entries
             assert [p.name for sub in ("torrents", "resume", "meta") for p in (again.state / sub).iterdir()] == []
-            assert (again.downloads / made.name).read_bytes() == made.files[0].read_bytes()
+            same_bytes(again.downloads / made.name, made.files[0], within=5.0)
             assert not any(c[0] == "add" for c in q.calls)
         finally:
             again.close()
@@ -528,5 +580,5 @@ def test_a_finished_film_is_handed_over_once_with_the_same_torrent_and_its_files
         assert add["savepath"] == str(run.downloads)
         torrent = q.added[0]
         assert q.handover.info_hash(torrent[torrent.index(b"4:info") + 6:-1]) == key  # the same info hash
-        assert (run.downloads / made.name).read_bytes() == made.files[0].read_bytes()
+        same_bytes(run.downloads / made.name, made.files[0], within=5.0)
         assert [p.name for sub in ("torrents", "resume", "meta") for p in (run.state / sub).iterdir()] == []

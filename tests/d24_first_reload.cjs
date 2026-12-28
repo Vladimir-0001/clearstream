@@ -67,7 +67,7 @@ async function reloads(fix, { vod = false, wait = 9000 } = {}) {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'cs-d24-reload-'));
-  const chrome = execFile(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', `--user-data-dir=${dir}/profile`,
+  const chrome = execFile(CHROME, ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-gpu', `--user-data-dir=${dir}/profile`,
     '--remote-debugging-port=0', `http://127.0.0.1:${server.address().port}/`], { timeout: 60000 }, () => {});
   try {
     await new Promise((resolve) => setTimeout(resolve, wait));

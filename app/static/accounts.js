@@ -104,7 +104,7 @@ function accountCard(a) {
       tag(a.role === "admin" ? "Admin" : "Member", a.role === "admin" ? "is-accent" : ""),
       a.disabled ? tag("Disabled", "is-warn") : null),
     h("div", { class: "account-stats" },
-      stat(String(a.downloads.count), a.downloads.size ? `downloads · ${fmtBytes(a.downloads.size)}` : "downloads"),
+      state.playerOnly ? null : stat(String(a.downloads.count), a.downloads.size ? `downloads · ${fmtBytes(a.downloads.size)}` : "downloads"),
       stat(String(a.in_progress), "watching"),
       stat(String(a.finished), "finished"),
       stat(fmtHours(a.watched_seconds), "watched"),
@@ -120,10 +120,10 @@ function accountCard(a) {
       member && a.sessions ? btn("Sign out", pendingAction("Signing out…", () => accountAction(name, "POST", "/sign-out", undefined, `${name} signed out.`))) : null,
       member && a.disabled ? btn("Enable", pendingAction("Enabling…", () => accountAction(name, "PATCH", "", { disabled: false }, `${name} enabled.`))) : null,
       member && !a.disabled ? btn("Disable", () => formDialog({ title: `Disable ${name}?`,
-        text: "They’re signed out everywhere and can’t sign in until you enable the account again. Their list, progress and downloads are kept.",
+        text: `They’re signed out everywhere and can’t sign in until you enable the account again. Their list${state.playerOnly ? " and progress" : ", progress and downloads"} are kept.`,
         action: "Disable", busy: "Disabling…", danger: true,
         submit: () => accountAction(name, "PATCH", "", { disabled: true }, `${name} disabled.`) })) : null,
-      member ? btn("Delete", () => formDialog({ title: `Delete ${name}?`, text: "Their list and progress are removed. Their downloads stay in the library and remain attributed to them.",
+      member ? btn("Delete", () => formDialog({ title: `Delete ${name}?`, text: `Their list and progress are removed.${state.playerOnly ? "" : " Their downloads stay in the library and remain attributed to them."}`,
         action: "Delete", busy: "Deleting…", danger: true, submit: () => accountAction(name, "DELETE", "", undefined, `${name} deleted.`) }), "btn-ghost-danger") : null));
 }
 async function loadAccounts() {
@@ -194,8 +194,8 @@ async function openAccount(username) {
   try {
     const d = await api(`/api/admin/accounts/${encodeURIComponent(username)}`);
     body.replaceChildren(h("h2", {}, username),
-      section("Downloads", d.downloads.map((x) => h("li", {}, h("span", { title: x.name || null }, x.title || "Unnamed download"),
-        meta(timeEl(x.created_at), x.in_client ? (x.progress >= 1 ? fmtBytes(x.size) : `${Math.round(x.progress * 100)}% of ${fmtBytes(x.size)}`) : "No longer in downloads"))), "No downloads."),
+      ...(state.playerOnly ? [] : [section("Downloads", d.downloads.map((x) => h("li", {}, h("span", { title: x.name || null }, x.title || "Unnamed download"),
+        meta(timeEl(x.created_at), x.in_client ? (x.progress >= 1 ? fmtBytes(x.size) : `${Math.round(x.progress * 100)}% of ${fmtBytes(x.size)}`) : "No longer in downloads"))), "No downloads.")]),
       section("Watching", d.watching.map((w) => h("li", {}, h("span", {}, w.title),
         meta(w.duration ? `${Math.min(100, Math.round((100 * w.position) / w.duration))}%` : null, timeEl(w.updated_at)))), "Nothing watched yet."),
       section("My List", d.watchlist.map((t) => h("li", {}, h("span", {}, t.title || t.title_id), meta(timeEl(t.added_at)))), "Empty."),

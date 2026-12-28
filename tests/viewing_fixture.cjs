@@ -96,6 +96,8 @@ function viewingFixture({ partial = false, brokenNext = false, holdLibrary = fal
     '/api/torrents/warm': reply(204),
     '/api/entertainment/recommendations': { hero: null, for_you: [] },
     '/api/entertainment/suggest': { movie: [], series: [], library: [] },
+    // Cold search (#925) also asks for episodes a caption names; the server answers none for a show's own title.
+    '/api/entertainment/episodes': { items: [], ready: true },
     '/api/entertainment/catalog': req => {
       const q = new URLSearchParams(req.query);
       return { items: q.get('kind') === 'series' && q.get('q') === show.title ? [show] : [], corrected: null };
@@ -124,6 +126,8 @@ function viewingFixture({ partial = false, brokenNext = false, holdLibrary = fal
     answers[base + '/playback-info'] = { mode: 'direct', duration, video: { codec: 'vp8' }, audio: [], convertible: false };
     answers[base + '/subtitles'] = [];
     answers[base + '/credits'] = { start: 175, guess: null };
+    // No marked opening: the server answers null when Skip Intro is off or the episode has no marker.
+    answers[base + '/intro'] = reply(200, null);
     answers[base + '/thumbnail'] = text('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="64"/>', 'image/svg+xml');
     answers[base + '/warm'] = reply(204);
     answers[base + '/trickplay.json'] = reply(202);

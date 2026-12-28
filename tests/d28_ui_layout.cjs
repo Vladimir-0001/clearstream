@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { dumpDom } = require('./dump_dom.cjs');
 
 const CHROME = [process.env.CHROME, path.join(os.homedir(), '.cache/ms-playwright/chromium-1248/chrome-linux64/chrome'),
   path.join(os.homedir(), '.cache/ms-playwright/chromium-1208/chrome-linux64/chrome'),
@@ -45,9 +45,7 @@ function measure(width, buttons, small = []) {
   const file = path.join(dir, 'page.html');
   fs.writeFileSync(file, html);
   try {
-    const dom = execFileSync(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', `--window-size=${width},900`, `--user-data-dir=${dir}/profile`,
-      '--allow-file-access-from-files', '--virtual-time-budget=3000', '--dump-dom', `file://${file}`],
-    { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const dom = dumpDom(CHROME, `file://${file}`, { args: [`--window-size=${width},900`, '--allow-file-access-from-files'], budget: 3000 });
     const found = /<title>RESULT(.*?)<\/title>/s.exec(dom);
     assert.ok(found, 'the page rendered and measured');
     return JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
@@ -125,9 +123,7 @@ function episodes(width) {
   const file = path.join(dir, 'page.html');
   fs.writeFileSync(file, html);
   try {
-    const dom = execFileSync(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', `--window-size=${width},900`, `--user-data-dir=${dir}/profile`,
-      '--allow-file-access-from-files', '--virtual-time-budget=3000', '--dump-dom', `file://${file}`],
-    { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const dom = dumpDom(CHROME, `file://${file}`, { args: [`--window-size=${width},900`, '--allow-file-access-from-files'], budget: 3000 });
     const found = /<title>RESULT(.*?)<\/title>/s.exec(dom);
     assert.ok(found, 'the page rendered and measured');
     return JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));

@@ -59,7 +59,7 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 
 function hero(title) {
   const node = h('section', { id: 'home-hero' });
-  const ctx = vm.createContext({ h, icon: (n) => h('svg', { class: `icon-${n}` }), $: () => node, openTitle() {}, URLSearchParams,
+  const ctx = vm.createContext({ h, state: {}, icon: (n) => h('svg', { class: `icon-${n}` }), $: () => node, openTitle() {}, URLSearchParams,
     ownedTitles: async () => new Set(), savedKey: (t) => `${t.kind}/${t.id}`, artAttrs: (src) => ({ src }), dismissPick() {},
     toast() {}, watchButton: () => h('button', {}, 'My List') });
   vm.runInContext(`${between('function rating(', '\n}\n')}${between('function runLength(', '\n}\n')}${between('function metaLine(', '\n}\n')}

@@ -8,6 +8,8 @@
 // U5  U18-5: the wait's figures count the whole wait and never go down (a WebKit start over two parts, a WebKit seek
 //     over three, the hold's "N s ready")
 // L3  U18-8's second half: "A lower quality needs about X" is left out where the lower quality wouldn't need less
+// P1  #237: back on a paused player, a newer place saved on another screen wins (never re-saved over); a player
+//     reopened on its own unsent newer place never goes back to the older NAS place it beat
 // A4  a session ask that never answers: given up at 20 s with true words, asked again, then the card; a late answer's
 //     session is ended
 const test = require('node:test');
@@ -422,4 +424,83 @@ test('R1. a NAS hung for 25 s: the abandoned ask\'s late answer is heard and its
   w.requests[1].resolve(same); await w.flush();
   w.requests[0].resolve(same); await w.flush();
   assert.deepEqual(wEnds, [], 'the session in use stays');
+});
+
+// #237 (bugfinder, lost progress): a film paused on the phone, watched further on another screen, then the phone back.
+// The return saved the phone's older place with a fresh stamp (save(true)), over the newer one, so it was lost
+// everywhere. Now a paused player back asks the server first and goes to a newer place saved elsewhere meanwhile.
+async function pausedAway(there) {
+  const { t, v } = await iphoneApp({ position: 300, info: { duration: 3600 } });
+  const api = t.ctx.api, saves = t.saves;
+  let elsewhere = null;
+  t.ctx.api = (url, opts = {}) => {
+    if (!opts.method && url === '/api/playback/1' && elsewhere) return Promise.resolve(elsewhere);
+    return api(url, opts);
+  };
+  await t.advance(5000); v.currentTime = 305;
+  v.pause(); await t.flush();
+  await hide(t);
+  await t.advance(60_000);
+  elsewhere = there(t);
+  const before = saves.length;
+  await show(t); await t.advance(3000);
+  return { t, v, back: saves.slice(before) };
+}
+
+test('#237: back on a paused player, a newer place saved on another screen wins; nothing older is saved over it', async () => {
+  const { v, back } = await pausedAway((t) => ({ position: 1500, duration: 3600, updated_at: t.now() / 1000, server_time: t.now() / 1000 }));
+  assert.ok(Math.abs(v.currentTime - 1500) < 1, `shows the newer place (at ${v.currentTime})`);
+  assert.deepEqual(back.filter((s) => Math.abs(s.position - 305) < 2), [], 'the older place is never saved over it');
+});
+
+// #237 follow-up (lead, from Solid tests' d32 reading): catchUp moved to any NAS place newer than this player's last
+// stamp, and a player that hasn't saved yet has none. The phone watched on offline (its place stayed unsent, on the
+// phone), was reopened on that newer place, and went away before the film was placed: its away-save had no place yet.
+// Placed while away, back paused: it went to the older NAS place it had beaten and saved that over its own.
+async function reopenedAway(elsewhere) {
+  const START = 1_700_000_000;
+  const t = harness.player({ apple: true, watchdog: true, info: { mode: 'transcode', duration: 3600 },
+    session: (r, i) => ({ session: 's' + i, playlist: '/api/media/hls/s' + i + '/index.m3u8', start: 0, timeline: 'vod' }) });
+  // The phone's unsent place (900, 30 s ago) beats the NAS's (300, 10 min ago). The NAS keeps the newest save.
+  t.storage.set('clearstream:resume:viewer:1', JSON.stringify({ position: 900, duration: 3600, updated_at: START - 30 }));
+  let nas = { position: 300, duration: 3600, updated_at: START - 600 };
+  const saves = [], api = t.ctx.api;
+  t.ctx.api = (url, opts = {}) => {
+    if (url !== '/api/playback/1') return api(url, opts);
+    if (opts.method === 'PUT') {
+      const j = opts.json ?? {};
+      saves.push(j.position);
+      if (!(nas.updated_at > j.observed_at)) nas = { position: j.position, duration: 3600, updated_at: j.observed_at };
+      return Promise.resolve(null);
+    }
+    return Promise.resolve({ ...nas, server_time: t.now() / 1000 });
+  };
+  await t.open(); await t.answer();
+  const v = t.video();
+  assert.equal(t.start(t.requests.at(-1)), 900, 'opened on the phone\'s own newer place');
+  await hide(t);
+  assert.deepEqual(saves, [], 'away before it was placed: nothing to save yet');
+  v.duration = 3600; v.readyState = 1; v.emit('loadedmetadata'); await t.flush();
+  v.paused = true;
+  if (elsewhere) nas = { position: elsewhere, duration: 3600, updated_at: t.now() / 1000 };
+  await show(t); await t.advance(3000);
+  return { saves, nas };
+}
+
+test('#237 follow-up: reopened on its own unsent newer place, placed while away, back paused: it stays and keeps it', async () => {
+  const { saves, nas } = await reopenedAway(null);
+  assert.deepEqual(saves.filter((x) => Math.abs(x - 300) < 2), [], 'the older NAS place is never saved over it');
+  assert.ok(Math.abs(nas.position - 900) < 2, `the NAS keeps the newer place (has ${nas.position})`);
+});
+
+test('#237 follow-up guard: the same reopened phone, and another screen saves while it is away: that newer place wins', async () => {
+  const { saves, nas } = await reopenedAway(1500);
+  assert.ok(Math.abs(saves.at(-1) - 1500) < 2, `it goes to the other screen's place (saves ${saves})`);
+  assert.ok(Math.abs(nas.position - 1500) < 2, `the NAS keeps the other screen's place (has ${nas.position})`);
+});
+
+test('#237 guards: the server still has this screen\'s own place: saved as before', async () => {
+  const { v, back } = await pausedAway(() => ({ position: 305, duration: 3600, updated_at: 0, server_time: 0 }));
+  assert.ok(Math.abs(v.currentTime - 305) < 1);
+  assert.ok(back.some((s) => Math.abs(s.position - 305) < 2), 'the return saves this place, as before');
 });

@@ -32,6 +32,7 @@ function downloadDialog() {
   const ctx = vm.createContext({
     state: { admin: false }, $: (sel) => parts[sel], targetLabel: (t) => (t ? `Mr Halfway · S${t.season} E${t.episode} · Champ` : 'Mr Halfway'),
     fmtBytes: (n) => `${Math.round(n / 1e9)} GB`, epShort: (s, e) => `S${s} E${e}`, rightsRemembered: () => false,
+    releaseSubmit() {}, // #295: the dialog's button words (Get & play or Download), not what this test reads
   });
   vm.runInContext(`${between('  const confirmDownload = (r, target, opener) => {', '  const releaseRow = (')}\nglobalThis.confirmDownload = confirmDownload;`, ctx);
   return (r, target) => {

@@ -159,7 +159,7 @@ def _built(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copy: bool) -> dict[
 
     class Recorder:
         def __init__(self, encoders: list[str], build: Any, produced: Any, label: str = "",
-                     stages: tuple[str, ...] = ()) -> None:
+                     stages: tuple[str, ...] = (), **_marks: Any) -> None:
             seen["stages"] = stages
             built.update({stage: build(encoders[0], stage) for stage in stages})
             self.encoder, self.returncode = encoders[0], None

@@ -1067,6 +1067,7 @@ def test_r2_minor_zero_byte_mkv_and_save_resume_failed_alert(tmp_path: Path) -> 
     lt_stub.storage_moved_alert = type("SM", (), {})
     lt_stub.storage_moved_failed_alert = type("SMF", (), {})
     lt_stub.torrent_finished_alert = type("TF", (), {})
+    lt_stub.file_prio_alert = type("FP", (), {})  # (bugfinder #167: the guard reads the 0s back when a job lands)
     lt_stub.torrent_deleted_alert = type("TD", (), {})  # Day 37: _alert reads both (leftover.py)
     lt_stub.torrent_delete_failed_alert = type("TDF", (), {})
     name = "opening_engine._r2_failed_alert_test"

@@ -44,12 +44,12 @@ STEPS = [
      "text": "You're the administrator: you add the people who watch here and look after the library. First, the "
              "language films, shows and subtitles start in."},
     {"id": "library", "title": "Your library folders",
-     "text": "Where your films and shows live, as Static last read them. A drive that goes missing never empties "
-             "your library: its titles and everyone's places are kept until it's back."},
+     "text": "Where your films and shows live. Put a film in one of these folders and it shows up here by itself. If "
+             "a drive goes missing, its titles and everyone's places are kept until it's back."},
     {"id": "sources", "title": "Where films come from",
-     "text": "Static is a smart grabbing service: it finds a film through the sources you choose, downloads it, "
-             "and plays it while it arrives. A source is a place that lists films to download. Start with the "
-             "public-domain films, add your own indexer, or paste a list of magnet links. Your own files always play."},
+     "text": "Your own files always play, so you can skip this page. For other films, Static looks in the places you "
+             "choose here, downloads the one you pick and plays it while it arrives. The public-domain films need "
+             "nothing more. If you already use an indexer or have a list of magnet links, add it below."},
     {"id": "downloads", "title": "Downloads and VPN",
      "text": "Get & play downloads through qBittorrent, which runs behind your VPN. Without a VPN you can play your "
              "own files; downloads need one. Bring your own on its card in Connectors."},
@@ -115,12 +115,14 @@ def folders(state: Any) -> list[dict[str, Any]]:
 CLIENT = "Download client (VPN)"
 
 
-async def _downloads(state: Any) -> dict[str, str]:
+async def _downloads(state: Any) -> dict[str, Any]:
     try:
         version = await asyncio.wait_for(state.qbit.version(), 5)
     except Exception:  # noqa: BLE001 - any failure is "not reachable", said in words (app/grab.py says why)
         if await grab.refused(state) == "vpn":  # it just didn't answer: why (app/grab.py; "vpn" only on evidence)
-            return {"name": CLIENT, "state": "look", "vpn": True,
+            # Never set up is a choice, not something to mend: no amber mark for it (docs/NEWCOMER-TEST.md).
+            never = not await asyncio.to_thread(grab.ever_seen, state)
+            return {"name": CLIENT, "state": "off" if never else "look", "vpn": True, "never": never,
                     "words": f"{grab.VPN_OFF}: the download client runs behind it. {grab.VPN_HOW}"}
         return {"name": CLIENT, "state": "broken", "words": "The download client isn't answering. Settings → Health "
                 "shows why."}
@@ -149,7 +151,7 @@ async def _access_rows(state: Any) -> list[dict[str, str]]:
 
 
 @router.get("")
-async def firstrun_view(state: StateDep, _: AdminDep) -> dict[str, Any]:
+async def firstrun_view(state: StateDep, session: AdminDep) -> dict[str, Any]:
     """Everything the guide shows, in its words; never a secret."""
     store = await asyncio.to_thread(connectors.of, state)
     keys = [{"name": c["name"], "label": c["label"], "use": c["use"], "ready": c["ready"],
@@ -161,11 +163,17 @@ async def firstrun_view(state: StateDep, _: AdminDep) -> dict[str, Any]:
     by = {r["id"]: r for r in rows}
     working = grab.working(state)
     steps = [dict(s) for s in STEPS]
-    name = state.settings.admin_username
     steps[0]["text"] = steps[0]["text"].replace(
-        "You're the administrator:", f"You're the administrator, and your user name is {name}:")
-    free = freefilms.enabled(state)
-    if downloads["state"] != "ok" or not working:
+        "You're the administrator:", f"You're the administrator, and your user name is {session.username}:")
+    # Home's free films step aside once the library has a film of its own (freefilms.shelf), so the last page must not
+    # send anybody there for them (docs/NEWCOMER-TEST.md): with downloads off, those files are what plays.
+    own = await asyncio.to_thread(freefilms.household_has_films, state)
+    free = freefilms.enabled(state) and not own
+    if downloads.get("never"):  # it plays films as it is; downloads are an extra this person hasn't chosen
+        steps[-1] = {**steps[-1], "title": "Ready to watch",
+                     "text": ("Your own files and the free films play already. " if free
+                              else "Your own files play already. ") + f"{grab.VPN_OFF}."}
+    elif downloads["state"] != "ok" or not working:
         # Day 32: never "Everything's ready" beside a download client that is down, or with nothing to grab from.
         off = grab.VPN_OFF if downloads.get("vpn") else "Downloads are off for now"
         steps[-1] = {**steps[-1], "title": "Almost ready",
@@ -179,6 +187,7 @@ async def firstrun_view(state: StateDep, _: AdminDep) -> dict[str, Any]:
     return {
         "steps": steps,
         "free": free,  # the last page's button goes to Home's free films instead of an empty Search
+        "own": own and (downloads["state"] != "ok" or not working),  # ... or to the library, till it can fetch
         "sources": sources,
         "working": len(working),
         "grab": {"state": "ok" if working else "look",

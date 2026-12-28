@@ -135,8 +135,22 @@ class Day19FixTest {
     @Test fun d19_2TheAskEndsWhenTheFileIsGoneOrTheViewerLeftOrActed() = runTest {
         val gone = Card()
         assertNull(gone.ask<String> { throw ApiException(404, "Not Found") })
-        assertEquals("the file gone: one ask, no words", 1, gone.asks)
-        assertEquals(listOf<String?>(null, null), gone.said)
+        assertEquals("the file gone: one ask", 1, gone.asks)
+        // Bugfinder (12-26, Hisense check): before, a gone file left the end card silent (said null) and Next did nothing.
+        assertEquals("the file gone is said in one plain line", listOf(null, NextFetch.MISSING), gone.said)
+        assertEquals("The next episode's file is missing.", NextFetch.MISSING)
+        val stuck = ep.copy(nextWait = NextFetch.MISSING)
+        assertEquals("the end card stays usable", listOf(EndCard.Button.NEXT, EndCard.Button.AGAIN, EndCard.Button.CLOSE), EndCard.buttons(stuck))
+        assertTrue("its words show on the end card", EndCard.shows(stuck))
+        // Next again asks again (the file may be back): its own ask first clears the words.
+        assertEquals("S2 E4", gone.ask { "S2 E4" })
+        assertEquals(listOf<String?>(null, null), gone.said.takeLast(2))
+        // A 404 while the viewer already left says nothing.
+        val goneLeft = Card()
+        assertNull(goneLeft.ask<String> { goneLeft.mine = false; throw ApiException(404, "Not Found") })
+        assertEquals(listOf<String?>(null), goneLeft.said)
+        assertFalse("a 500 is not a missing file", NextFetch.missing(ApiException(500, "x")))
+        assertFalse("no answer is not a missing file", NextFetch.missing(ApiException(0, "timeout")))
         // Close or another film: no longer this viewing. Nothing more is asked or said.
         val left = Card()
         assertNull(left.ask<String> { if (left.asks == 2) left.mine = false; throw ApiException(503, "busy") })

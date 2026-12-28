@@ -20,7 +20,7 @@ from app.routers import media
 from tests.conftest import ADMIN_PASSWORD
 
 PUBLIC = "https://nas.example.ts.net"
-TV_ADDRESS = "192.168.1.22"  # the Samsung TV
+TV_ADDRESS = "192.168.1.24"  # the Samsung TV
 # pragma: allowlist nextline secret
 MEMBER, MEMBER_PASSWORD = "rowan", "member-password-123"
 PROXY_PORT = 8000  # production's PORT: only the host's HTTPS proxies connect to it

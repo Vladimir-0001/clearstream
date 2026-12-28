@@ -7,6 +7,15 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('app/static/app.js', 'utf8');
 
+// Day 47 (docs/FRONTEND-PERFORMANCE.md "Day 47: lazy Downloads"): Downloads' rows, removal notes and magnet form are
+// downloads.js's (beside the app.js it is given; the code before that change has them in app.js itself).
+const DL_PATH = 'app/static/app.js'.replace(/app\.js$/, 'downloads.js');
+const DL = fs.existsSync(DL_PATH) ? fs.readFileSync(DL_PATH, 'utf8') : fs.readFileSync('app/static/app.js', 'utf8');
+const dlBetween = (from, to) => {
+  const at = DL.indexOf(from), end = DL.indexOf(to, at);
+  if (at < 0 || end <= at) throw new Error(`downloads.js has ${from} … ${to}`);
+  return DL.slice(at, end);
+};
 function element() {
   const el = { dataset: {}, hidden: false, style: {}, attrs: {}, textContent: '', className: '', checked: false,
     setAttribute(name, value) { el.attrs[name] = value; }, getAttribute(name) { return el.attrs[name]; },
@@ -27,9 +36,9 @@ function setup(admin) {
   files.label = element();
   const ctx = vm.createContext({ state: { admin }, $, h: () => element(), icon: () => element(), fmtBytes: String,
     fmtSpeed: String, fmtEta: String, timeLeft: () => '', STATE_LABEL: {}, pressing() {}, openPlayer() {}, api() {}, toast() {}, loadDownloads() {} });
-  vm.runInContext(source.slice(source.indexOf('function setText('), source.indexOf('function buildTorrentRow(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('function updateTorrentRow('), source.indexOf('async function togglePause(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('function confirmDelete('), source.indexOf('$("#add-form")')), ctx);
+  vm.runInContext(source.slice(source.indexOf('function setText('), source.indexOf('// Day 30: the administrator')), ctx);
+  vm.runInContext(dlBetween('function updateTorrentRow(', 'async function togglePause('), ctx);
+  vm.runInContext(dlBetween('function confirmDelete(', 'async function addTorrent('), ctx);
   return { ctx, $, files };
 }
 

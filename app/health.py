@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -35,7 +36,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from app import jobs, legalhold
 from app.security import display_client
@@ -81,6 +82,11 @@ PROBLEMS_MAX = 500
 
 class CheckFailed(RuntimeError):
     """The check could not run (tool missing, file gone, timeout): no verdict about the file."""
+
+
+class Settling(LookupError):
+    """#951 review: the file changed after the last scan and was written less than ``SETTLE_SECONDS`` ago (maybe
+    still being written): the background pass checks it later, ``RETRY_DOWNLOADING``."""
 
 
 def clock(seconds: float) -> str:
@@ -478,6 +484,16 @@ def store(db: Any, media_id: int, rel_path: str, size: int, mtime: float, result
              result["checked_at"]))
 
 
+def restamp(db: Any, media_id: int, old: tuple[str, int, float], new: tuple[str, int, float]) -> bool:
+    """Move a current result from the index's old ``(rel_path, size, mtime)`` to ``new``: the file the check read
+    (bugfinder #134). False when the stored row is no longer ``old`` or is from an older VERSION."""
+    with db.connect() as conn:
+        return conn.execute(
+            "UPDATE media_health SET rel_path=?, size=?, mtime=? "
+            "WHERE media_id=? AND rel_path=? AND size=? AND mtime=? AND version=?",
+            (*new, media_id, *old, VERSION)).rowcount == 1
+
+
 _CURRENT = "h.media_id IS NOT NULL AND h.rel_path = m.rel_path AND h.size = m.size AND h.mtime = m.mtime"
 
 
@@ -731,6 +747,141 @@ def scan_cant_start(status: str | None, result: str | None) -> bool:
         and i["at_seconds"] <= SCAN_START_SECONDS)) for i in issues if isinstance(i, dict))
 
 
+# Day 47 follow-up, the lead's Play rule (docs/PLAY-NOW.md "Day 47: Play decides from the disk"). Few allocated blocks
+# (``not_downloaded``) is only a suspicion: a network share, FUSE/mergerfs or a compressing or deduplicating disk can
+# report few or 0 blocks for a whole file. A copy counts as never finished only with a second proof, a real read of
+# this same file (Library health's current verdict) that failed: unreadable or bad.
+READ_FAILED = ("unreadable", "bad")
+DIDNT_FINISH_WORDS = "This copy didn’t finish downloading."
+# The safety net: a recheck that would mark more than this many files and this share of the library at once marks none
+RECHECK_CAP_FILES = 20
+RECHECK_CAP_SHARE = 0.05
+
+
+def didnt_finish(db: Any, media_id: int, path: Path) -> bool:
+    """Is this file mostly unwritten on disk now (a stat) and did Library health's current read of it fail (one indexed
+    read, only when the blocks are few)? Blocking. Either proof missing, or no answer: False (it plays)."""
+    if not not_downloaded(path):
+        return False
+    try:
+        with db.connect() as conn:
+            hit = conn.execute(
+                f"SELECT 1 FROM media m JOIN media_health h ON h.media_id = m.id "  # noqa: S608
+                f"WHERE m.id = ? AND {_CURRENT} AND h.status IN ('unreadable', 'bad')", (int(media_id),)).fetchone()
+    except sqlite3.Error:
+        return False
+    return hit is not None
+
+
+_NET_SAID = [-1e9]  # unfinished(): when the safety net last logged
+# Round 2 of #1053: the failed read must itself show content missing or unreadable. ``too_small`` alone (a size low for
+# the length) is a complete low-bitrate film too, and one on a share reporting few blocks would be hidden by it.
+MISSING_CODES = ("empty", "unreadable", "no_duration", "truncated", "decode_errors", "audio_gap", "video_gap",
+                 "audio_ends", "video_ends")
+_UNFINISHED_SQL = (
+    "h.status IN ('unreadable', 'bad') AND json_extract(h.result, '$.not_downloaded') = 1 "  # noqa: S608 - constants
+    "AND (h.status = 'unreadable' "
+    "OR EXISTS (SELECT 1 FROM json_each(h.result, '$.issues') j WHERE json_extract(j.value, '$.severity') = 'bad' "
+    f"AND json_extract(j.value, '$.code') IN ({', '.join(repr(c) for c in MISSING_CODES)})))")
+
+
+def unfinished(conn: Any, media_ids: Collection[int] | None = None) -> set[int]:
+    """Day 47 PR B (docs/PLAY-NOW.md "Day 47: an unfinished copy isn't yours yet"): which of these files (all, without
+    ``media_ids``) never finished downloading, so the Library, the title page and every "already have it" check stop
+    counting them as owned. Both proofs come from Library health's current verdict: its read failed (unreadable or
+    bad) and that same check found the file mostly unwritten (the day-31 ``not_downloaded`` mark). One indexed read,
+    never a stat. The safety net: more than RECHECK_CAP_FILES such files that are also over RECHECK_CAP_SHARE of the
+    library's videos is a disk reporting few blocks for everything, so none count (logged). ``conn``: the caller's."""
+    ids = None if media_ids is None else sorted({int(i) for i in media_ids})
+    if ids == []:
+        return set()
+    marked = (f"FROM media m JOIN media_health h ON h.media_id = m.id WHERE {_CURRENT} AND m.kind = 'video' "
+              f"AND {_UNFINISHED_SQL}")
+    try:
+        if ids is None:
+            got = {int(r[0]) for r in conn.execute(f"SELECT m.id {marked}")}
+        else:
+            got = set()
+            for at in range(0, len(ids), 900):  # SQLite's bound-variable limit
+                part = ids[at:at + 900]
+                got |= {int(r[0]) for r in conn.execute(
+                    f"SELECT m.id {marked} AND m.id IN ({','.join('?' * len(part))})", part)}
+        if not got:
+            return got
+        total = len(got) if ids is None else int(conn.execute(f"SELECT COUNT(*) {marked}").fetchone()[0])
+        if total > RECHECK_CAP_FILES:
+            videos = int(conn.execute("SELECT COUNT(*) FROM media WHERE kind = 'video'").fetchone()[0])
+            if total > RECHECK_CAP_SHARE * videos:
+                if time.monotonic() - _NET_SAID[0] > 600:  # once in 10 minutes, not on every page
+                    _NET_SAID[0] = time.monotonic()
+                    log.warning("unfinished copies not hidden", extra={"files": total, "videos": videos})
+                return set()
+    except sqlite3.Error:
+        return set()  # no answer: it counts as owned, as before
+    return got
+
+
+def unflagged(result: str | None) -> bool:
+    """A failed verdict stored without the day-31 ``not_downloaded`` mark (checked before it existed or while whole)."""
+    try:
+        return not json.loads(result or "{}").get("not_downloaded")
+    except (ValueError, AttributeError):
+        return True
+
+
+def recheck_unflagged(state: Any) -> int:
+    """Once per start: failed verdicts with no ``not_downloaded`` mark whose file is mostly unwritten now are checked
+    again (their ``version`` set back, so ``candidates`` takes them), and that check marks them, so ``wont_start`` and
+    the title sheet pass them over. A stat per failed video verdict, in the background, never on a page load. The
+    safety net: more than RECHECK_CAP_FILES files that are also over RECHECK_CAP_SHARE of the library's videos mark
+    nothing and log one line (a disk that reports few blocks for everything). Blocking. Returns how many it set back."""
+    with state.db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT m.id, m.root_index, m.rel_path, h.result FROM media m "  # noqa: S608
+            f"JOIN media_health h ON h.media_id = m.id WHERE {_CURRENT} AND m.kind = 'video' "
+            "AND h.status IN ('unreadable', 'bad') AND h.version = ?", (VERSION,)).fetchall()
+        videos = int(conn.execute("SELECT COUNT(*) FROM media WHERE kind = 'video'").fetchone()[0])
+    hits = [int(r["id"]) for r in rows if unflagged(r["result"]) and (root := _root_of(state, r)) is not None
+            and not_downloaded(root / str(r["rel_path"]))]
+    if len(hits) > RECHECK_CAP_FILES and len(hits) > RECHECK_CAP_SHARE * videos:
+        log.warning("never-downloaded recheck skipped", extra={"files": len(hits), "videos": videos})
+        return 0
+    if hits:
+        with state.db.connect() as conn:
+            marks = ",".join("?" * len(hits))
+            conn.execute(f"UPDATE media_health SET version = 0 WHERE media_id IN ({marks})", hits)  # noqa: S608
+        log.info("never-downloaded recheck", extra={"files": len(hits)})
+    return len(hits)
+
+
+def recheck_hidden(state: Any) -> int:
+    """Round 2 of #1053, the way back without a scan: a hidden copy (``unfinished``) repaired in place keeps its size
+    and mtime, so no scan sees a change and its verdict stays current. Each sweep (hourly, and on every poke) stats the
+    hidden copies (never more than the safety net lets through); one whose blocks are whole on disk now has its
+    ``version`` set back, so ``candidates`` reads it first and a fine read lists it again. A file that can't be stat'ed
+    (a share away) is left as it is: UNFINISHED_RECHECK_SECONDS still reads it again. Blocking. Returns how many."""
+    with state.db.connect() as conn:
+        hidden = unfinished(conn)
+        rows = conn.execute(
+            f"SELECT id, root_index, rel_path FROM media WHERE id IN ({','.join('?' * len(hidden))})",  # noqa: S608
+            sorted(hidden)).fetchall() if hidden else []
+    whole = []
+    for r in rows:
+        root = _root_of(state, r)
+        try:
+            st = os.stat(root / str(r["rel_path"])) if root is not None else None
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISREG(st.st_mode) and not sparse(st):
+            whole.append(int(r["id"]))
+    if whole:
+        with state.db.connect() as conn:
+            marks = ",".join("?" * len(whole))
+            conn.execute(f"UPDATE media_health SET version = 0 WHERE media_id IN ({marks})", whole)  # noqa: S608
+        log.info("hidden unfinished copies whole on disk again: read again", extra={"media_ids": whole})
+    return len(whole)
+
+
 def wont_start(conn: Any, media_ids: Collection[int], viewer: str | None = None) -> set[int]:
     """Which of these files can't start, as far as the server knows: Library health's current verdict is unreadable,
     an empty file or no picture, or a bad issue within START_SECONDS of the start, or a player couldn't play through
@@ -763,14 +914,27 @@ def wont_start(conn: Any, media_ids: Collection[int], viewer: str | None = None)
     return out
 
 
+# Day 47 PR B, the way back: a hidden copy (unfinished()) whose bytes never change gets no new check from the rule
+# above, so a share that comes back or a read that only failed for a while would keep it hidden for good. Its verdict
+# is read again once it is this old; a fresh ok (or a verdict without the mark) lists it again on the next page.
+UNFINISHED_RECHECK_SECONDS = 6 * 3600.0
+
+
 def candidates(db: Any, limit: int) -> list[Any]:
-    """Rows to check: never checked or changed since (newest first), then results from an older VERSION."""
+    """Rows to check: never checked or changed since (newest first), then results from an older VERSION, then copies
+    hidden as unfinished whose verdict is over UNFINISHED_RECHECK_SECONDS old (oldest first)."""
     with db.connect() as conn:
         rows: list[Any] = conn.execute(
             f"SELECT m.id, m.root_index, m.rel_path, m.kind, m.size, m.mtime FROM media m "  # noqa: S608
             f"LEFT JOIN media_health h ON h.media_id = m.id WHERE NOT ({_CURRENT}) OR h.version != ? "
             f"ORDER BY CASE WHEN {_CURRENT} THEN 1 ELSE 0 END, m.indexed_at DESC, m.id DESC LIMIT ?",
             (VERSION, limit)).fetchall()
+        if len(rows) < limit and unfinished(conn):  # only what the page hides: never the safety net's whole disk
+            rows += conn.execute(
+                f"SELECT m.id, m.root_index, m.rel_path, m.kind, m.size, m.mtime FROM media m "  # noqa: S608
+                f"JOIN media_health h ON h.media_id = m.id WHERE {_CURRENT} AND h.version = ? AND m.kind = 'video' "
+                f"AND {_UNFINISHED_SQL} AND h.checked_at < ? ORDER BY h.checked_at, m.id LIMIT ?",
+                (VERSION, time.time() - UNFINISHED_RECHECK_SECONDS, limit - len(rows))).fetchall()
     return rows
 
 
@@ -918,6 +1082,44 @@ def notify_play() -> None:
             for event in events:
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(event.set)
+
+
+# Bug #3 (docs/SUBTITLE-LIVE-FIT.md): the watchdog a fit made during playback pauses for. Each way of playing reports
+# how long a viewer waited for the disk or the encoder (``note_wait``); one wait past its path's threshold pauses every
+# fit for SLOW_HOLD seconds (``play_lagging``). Start and seek waits count too: a pause costs only the fit's time, a
+# stall costs the viewer's.
+SLOW_WAITS = {
+    "direct": 0.25,  # one 256 KiB read of the file itself (direct play, ``routers.media._iter_file``)
+    "remux": 2.0,  # a fragment the player asked for and waited on (``vod.file``)
+    "transcode": 2.0,  # a segment the player asked for and waited on (``transcode.hls_file``)
+}
+SLOW_HOLD = 30.0
+_slow_at = -SLOW_HOLD  # monotonic time of the last slow wait
+
+
+def note_wait(kind: str, seconds: float) -> None:
+    """A viewer waited ``seconds`` on the ``kind`` path. Any thread; one comparison, no I/O."""
+    global _slow_at
+    if seconds >= SLOW_WAITS[kind]:
+        _slow_at = time.monotonic()
+        log.debug("playback waited", extra={"path": kind, "seconds": round(seconds, 2)})
+
+
+def play_lagging() -> bool:
+    """True while a viewer waited too long within the last SLOW_HOLD seconds (a fit pauses)."""
+    return time.monotonic() - _slow_at < SLOW_HOLD
+
+
+def watched_media() -> set[int]:
+    """The media ids someone is playing right now, on any path (no I/O): their fits go first (``fit_soon``)."""
+    from app import transcode, vod
+
+    cutoff = time.monotonic() - transcode.HLS_ACTIVE_SECONDS
+    ids = {s.media_id for s in list(transcode._hls.values()) if s.last_access > cutoff}
+    ids |= {s.media_id for s in list(vod._sessions.values()) if s.last_access > cutoff and s.media_id is not None}
+    with _direct_lock:
+        ids |= set(_direct_streams)
+    return ids
 
 
 def busy(state: Any = None) -> str | None:
@@ -1160,6 +1362,9 @@ class EpisodeCaptions(NamedTuple):
     find_ahead: Callable[[int, str, int, str], Awaitable[list[str]]]
 
 
+FitOutcome = Literal["fitted", "failed", "skipped", "deferred"]
+
+
 class HealthMonitor:
     def __init__(self, state: Any) -> None:
         self.state = state
@@ -1168,6 +1373,8 @@ class HealthMonitor:
         self._poke = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._retry: dict[int, float] = {}  # media id -> monotonic time before which it is skipped
+        # media id -> (identity stored, file identity read): checked before a scan recorded the file's change
+        self._unscanned: dict[int, tuple[tuple[str, int, float], tuple[str, int, float]]] = {}
         self.recheck_pass: Callable[[], Awaitable[int]] | None = None
         self.recheck_again = False  # day 41: a recheck batch was cut short; sweep again in RECHECK_AGAIN
         self.captions: EpisodeCaptions | None = None
@@ -1176,6 +1383,9 @@ class HealthMonitor:
         self._fit_retry: dict[Path, tuple[float, tuple[int, int, int] | None]] = {}
         self.current: int | None = None
         self.cleared: int | None = None  # results of unfinished files removed at this start (None: not run yet)
+        # Bug #3: media ids whose found subtitles are fitted now, during playback too (``fit_soon``), in order
+        self._soon: dict[int, None] = {}
+        self._soon_task: asyncio.Task[None] | None = None
 
     async def clear_unfinished(self) -> int | None:
         """Day 8: remove the stored problem results of files checked before their download was complete
@@ -1205,9 +1415,10 @@ class HealthMonitor:
         if self._loop is not None and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._poke.set)
 
-    async def check_media(self, media_id: int) -> dict[str, Any]:
+    async def check_media(self, media_id: int, *, settle: bool = False) -> dict[str, Any]:
         """Check one media row now and store the result. Raises LookupError (no such row or file) or
-        CheckFailed."""
+        CheckFailed; with ``settle`` (the background pass), Settling for a file changed since the scan and written
+        less than ``SETTLE_SECONDS`` ago."""
         from fastapi import HTTPException
 
         from app.routers.media import _resolve
@@ -1216,14 +1427,29 @@ class HealthMonitor:
             path, row = await asyncio.to_thread(_resolve, self.state, media_id)
         except HTTPException as exc:
             raise LookupError(str(exc.detail)) from exc
+        stamp = (str(row["rel_path"]), int(row["size"]), float(row["mtime"]))
         async with self._lock:
             self.current = media_id
             try:
                 st = await asyncio.to_thread(path.stat)
+                read = (stamp[0], int(st.st_size), float(st.st_mtime))
+                # #951 review: the settle wait is the file's own, not the row's: a file changed since the scan and
+                # written just now may be half-written.
+                young = read != stamp and time.time() - st.st_mtime < SETTLE_SECONDS
+                if young and settle:
+                    raise Settling(f"media {media_id} was written less than {SETTLE_SECONDS:.0f} s ago")
                 result = await jobs.run(check, path, str(row["kind"]), _root_of(self.state, row))
             finally:
                 self.current = None
-        await asyncio.to_thread(store, self.state.db, media_id, str(row["rel_path"]), st.st_size, st.st_mtime, result)
+        # Stored under the index row's identity, the one candidates() compares: the file's own stat made a file that
+        # finished between scans a candidate again every few seconds until the next scan (bugfinder #134). A young
+        # changed file's result (a requested check) keeps the identity read, as before #134: never current for the
+        # row, so a half-written file's verdict can't refuse Play (playback-info) before the next scan.
+        await asyncio.to_thread(store, self.state.db, media_id, *(read if young else stamp), result)
+        if read != stamp and not young:  # the next scan records what was read; run_once moves the result
+            self._unscanned[media_id] = (stamp, read)
+        else:
+            self._unscanned.pop(media_id, None)
         if result["status"] != "ok":
             log.warning("library file has problems", extra={"media_id": media_id, "status": result["status"],
                                                            "issues": [i["code"] for i in result["issues"]]})
@@ -1250,6 +1476,10 @@ class HealthMonitor:
             if row is None:
                 return checked + await self.subtitle_pass()
             media_id = int(row["id"])
+            if (seen := self._unscanned.pop(media_id, None)) is not None and seen[1] == (
+                    str(row["rel_path"]), int(row["size"]), float(row["mtime"])) and await asyncio.to_thread(
+                    restamp, self.state.db, media_id, *seen):
+                continue  # the scan caught up with the version already checked
             if time.time() - float(row["mtime"]) < SETTLE_SECONDS:
                 self._retry[media_id] = now + RETRY_DOWNLOADING
                 continue
@@ -1267,12 +1497,15 @@ class HealthMonitor:
                 log.debug("health check waiting", extra={"reason": reason})
                 await asyncio.sleep(BUSY_WAIT)
             try:
-                result = await self.check_media(media_id)
+                result = await self.check_media(media_id, settle=True)
                 checked += 1
                 # Only fresh completed downloads. Never turn the health backlog into an opening sweep.
                 if (self.intros and row["root_index"] == 0 and row["kind"] == "video"
                         and 0 <= time.time() - row["mtime"] < 86400 and result["status"] == "ok"):
                     self.intros.offer(media_id)
+            except Settling:
+                self._retry[media_id] = time.monotonic() + RETRY_DOWNLOADING
+                continue
             except (LookupError, CheckFailed) as exc:
                 log.info("health check skipped", extra={"media_id": media_id, "reason": str(exc)})
                 self._retry[media_id] = time.monotonic() + RETRY_FAILED
@@ -1305,62 +1538,238 @@ class HealthMonitor:
             await asyncio.sleep(PAUSE_SECONDS)
         await self.find_pass()
         async with self.fit_lock:
-            if not await self.fit_pass() and self.recheck_pass is not None:
+            if not await self.fit_pass() and not self.soon_waiting() and self.recheck_pass is not None:
                 await self.recheck_pass()
         return done
+
+    def soon_waiting(self) -> bool:
+        """Bug #3: a found subtitle waits to be fitted now (``fit_soon``): the sweep's fits and rechecks yield to it.
+        Any thread."""
+        return bool(self._soon)
+
+    def fit_soon(self, media_id: int) -> None:
+        """Bug #3 (docs/SUBTITLE-LIVE-FIT.md): fit this file's found subtitles now, during playback too
+        (``subsync.speech``: paced, paused while a viewer waits), not at the next idle sweep. One fit at a time
+        (``fit_lock``), a watched file's first. Safe from any thread; before the monitor runs, the sweep fits it
+        (``fit_pass``)."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def queue() -> None:
+            self._soon[media_id] = None
+            if self._soon_task is None or self._soon_task.done():
+                self._soon_task = loop.create_task(self._fit_soon())
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            queue()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue)
+
+    def _hold(self) -> bool:
+        """A fit made during playback pauses while this says so: a viewer waited too long lately (``play_lagging``,
+        each path's own signal) or the library is being scanned. Asked every ``subsync.TICK`` from the fit's thread."""
+        return play_lagging() or bool(getattr(self.state.indexer, "running", False))
+
+    async def _fit_soon(self) -> None:
+        from app.routers import media
+
+        try:
+            async with self.fit_lock:
+                while self._soon:
+                    watched = await asyncio.to_thread(watched_media)
+                    media_id = next((m for m in self._soon if m in watched), next(iter(self._soon)))
+                    del self._soon[media_id]
+                    now = time.monotonic()
+                    self._fit_retry = {p: retry for p, retry in self._fit_retry.items() if retry[0] > now}
+                    try:
+                        found = await asyncio.to_thread(fit_candidates, self.state)
+                    except Exception:  # the sweep tries again (fit_pass)
+                        log.exception("subtitle fit list failed")
+                        continue
+                    for mid, srt in found:
+                        if mid == media_id and await self._fit_one(mid, srt, None, self._hold) == "deferred":
+                            break  # the app is stopping, or held for hours: the sweep fits it
+                    media._subtitle_tracks.clear()
+        finally:
+            # However this ends (cancelled, or a step above failed), nothing is left waiting: ``soon_waiting`` must
+            # never keep the sweep's fits and rechecks yielding to a task that is gone. The sweep fits what was left.
+            self._soon.clear()
+
+    async def _fit_one(self, media_id: int, srt: Path, stop: Callable[[], bool] | None,
+                       hold: Callable[[], bool] | None = None) -> FitOutcome:
+        """Fit one found subtitle (``subsync.align``) with ``fit_pass``'s backoff and failure records: "fitted",
+        "failed" (recorded as tried), "skipped" (nothing to do, or replaced meanwhile) or "deferred" (stop there).
+        Without ``hold`` (the sweep) it waits while anyone watches and yields to ``fit_soon``."""
+        from app import subfinder, subsync
+        from app.routers import media
+
+        # Capture the attempted identity before even the first fallible record read.
+        # An exception must not charge a replacement for its predecessor's failure.
+        identity = None
+        try:
+            identity = await asyncio.to_thread(subsync.identity, srt)
+            if srt in self._fit_retry:
+                if identity == self._fit_retry[srt][1]:
+                    return "skipped"
+                del self._fit_retry[srt]
+            # Keep metadata I/O inside the per-track backoff. A failed read is never permission
+            # to overwrite an exact match or to scan its soundtrack.
+            needs = await asyncio.to_thread(subsync.needs_fit, srt)
+            # #867 review M1: the walk is the sweep's alone (docs/SECURITY.md); a Find's fit (``hold``) never walks.
+            if not needs and (hold is not None or not await self._walks(media_id, srt)):
+                return "skipped"
+            while hold is None and (reason := await asyncio.to_thread(busy, self.state)) is not None:
+                if self.soon_waiting():
+                    raise subsync.Deferred("a found subtitle is fitted first")
+                log.debug("health check waiting", extra={"reason": reason})
+                await asyncio.sleep(BUSY_WAIT)
+            path, row = await asyncio.to_thread(media._resolve, self.state, media_id)
+            if needs:
+                # Its own thread (``jobs.fit``): a paced fit may take hours and must not hold a shared job thread.
+                await jobs.fit(subsync.align, path, srt, None, stop, identity, *(() if hold is None else (hold,)))
+            if hold is None and await self._walks(media_id, srt):
+                await self._another(media_id, srt, path, row, stop, hold)  # #50: the fit says it may be off
+            return "fitted"
+        except subfinder.OutOfDownloads:
+            return "fitted"  # #50: the walk waits for tomorrow's downloads; the kept subtitle and its fit stand
+        except subsync.Deferred as exc:
+            log.info("subtitle fit deferred", extra={"media_id": media_id, "reason": str(exc)})
+            return "deferred"
+        except subsync.Changed:
+            return "skipped"  # a new Find replaced it: the next pass fits that one
+        except Exception as exc:  # noqa: BLE001 - round 4: any failure is recorded, never read again each pass
+            log.info("subtitle fit skipped", extra={"media_id": media_id, "reason": type(exc).__name__})
+            try:
+                if isinstance(exc, OSError) or identity is None:
+                    raise
+                await asyncio.to_thread(subsync.failed, srt, type(exc).__name__, identity)
+            except subsync.Changed:
+                return "skipped"
+            except OSError:
+                # A failed publication cannot reliably mark itself tried on the same disk.
+                if isinstance(exc, subsync.RecordError):
+                    identity = exc.installed
+                self._fit_retry[srt] = (time.monotonic() + RETRY_FAILED, identity)
+                log.warning("subtitle fit storage error, retry deferred",
+                            extra={"media_id": media_id, "retry_seconds": RETRY_FAILED})
+            return "failed"
+
+    async def _walks(self, media_id: int, srt: Path) -> bool:
+        """#50: the kept fit is poor, its timing was never confirmed (#867 review S1: ``_timing_confirmed``; asked
+        without writing, so the confirmation stands) and its walk may run now (``subsync.wants_another``,
+        ``_may_walk``). Deciding never fails the fit: a check that can't be answered means no walk this pass."""
+        from app import subsync
+
+        try:
+            return (await asyncio.to_thread(subsync.wants_another, srt)
+                    and not await asyncio.to_thread(_timing_confirmed, self.state, media_id, srt)
+                    and await self._may_walk())
+        except Exception as exc:  # noqa: BLE001 - the fit stands; the next pass asks again
+            log.info("another subtitle not checked", extra={"reason": type(exc).__name__})
+            return False
+
+    async def _may_walk(self) -> bool:
+        """#50: the walk may download now: a provider is set up, not paused after a refusal, and today's downloads
+        beyond ``PRESS_RESERVE`` are left (else the next pass walks, with no marker)."""
+        from app import connectors, subfinder
+
+        state = self.state
+        return (subfinder.provider_from(state.settings, connectors.peek(state)) is not None
+                and not await asyncio.to_thread(subfinder.paused_for, state.db)
+                and await asyncio.to_thread(subfinder.remaining, state.db) > subfinder.PRESS_RESERVE)
+
+    async def _another(self, media_id: int, srt: Path, path: Path, row: Any, stop: Callable[[], bool] | None,
+                       hold: Callable[[], bool] | None) -> None:
+        """#50 (docs/SUBTITLE-LIVE-FIT.md "Another subtitle"): the kept subtitle fits poorly (``subsync.poor``), so
+        walk down the provider's list: download the next answers (at most ``subfinder.ANOTHER``, never today's
+        ``PRESS_RESERVE``), fit each to the speech read once (``subsync.hear``), and swap in the first whose fit
+        stands out, keeping the replaced one for "Use the earlier subtitle". Once a walk ends (``another_at``) it never
+        runs again for that file. Raises Deferred (someone started watching: what it downloaded stays tried) and
+        Changed; any other failure ends the walk, never marking the kept subtitle's fit as failed."""
+        from app import subfinder, subsync, titlepick
+
+        state = self.state
+        hold_args = () if hold is None else (hold,)
+        identity = await asyncio.to_thread(subsync.identity, srt)
+        try:
+            if stop is not None and await asyncio.to_thread(stop):  # #867 review N1: a deferred walk asks nobody
+                raise subsync.Deferred("someone is watching")
+            facts = await jobs.probe(subsync.probe, path)
+            pick = titlepick.of(row)
+            provider, ask, results = await _answers(state, row, path, srt.stem, facts)
+            tried, releases = await asyncio.to_thread(_so_far, srt, results, ask)
+            await asyncio.to_thread(subsync.tried, srt, tried, releases, identity)
+            current = await asyncio.to_thread(_bodies, srt)
+            _refs, sums = await asyncio.to_thread(_withheld, srt)
+            was = await asyncio.to_thread(_as_downloaded, srt)
+            heard = None
+            for _ in range(subfinder.ANOTHER):
+                best = subfinder.pick(results, srt.stem, ask, tried, releases)
+                if best is None:
+                    break
+                if stop is not None and await asyncio.to_thread(stop):
+                    raise subsync.Deferred("someone is watching")
+                body = await subfinder.fetch(state.db, provider, best, ask, subfinder.PRESS_RESERVE)
+                tried.add(best.ref)
+                releases |= {k for k in (subfinder.release_key(best.release),) if k}
+                await asyncio.to_thread(subsync.tried, srt, tried, releases, identity)
+                if not _usable(body, current, sums):
+                    continue
+                if heard is None and (heard := await jobs.fit(subsync.hear, path, srt, facts, stop, *hold_args)
+                                      ) is None:
+                    break  # no soundtrack to fit against
+                _facts, steps, cpu = heard
+                if not await jobs.fit(subsync.stands_out, body, steps, facts.get("fps"), was):
+                    continue
+                kept = {"exact": False, "fps": best.fps, "fps_fit": subfinder.fps_fit(best.fps, facts.get("fps")),
+                        "status": "unverified", "ref": best.ref, "tried": sorted(tried),
+                        "releases": sorted(releases), "another_at": time.time()}
+                await asyncio.to_thread(functools.partial(
+                    subsync.swap, srt, body, kept, keep_previous=True, expected=identity,  # #867 N4: undo = this one
+                    still=lambda: titlepick.of(row) == pick))
+                log.info("another subtitle kept", extra={"media_id": media_id, "tried": len(tried)})
+                fresh = await asyncio.to_thread(subsync.identity, srt)
+                await jobs.fit(functools.partial(subsync.align, heard=(steps, cpu)), path, srt, facts, stop, fresh,
+                               *hold_args)
+                return
+            await asyncio.to_thread(subsync.tried, srt, tried, releases, identity, True)
+        except (subsync.Deferred, subsync.Changed, subfinder.OutOfDownloads):
+            raise
+        except subfinder.ProviderError as exc:
+            if await asyncio.to_thread(subfinder.pause, state.db, exc) is None:
+                await asyncio.to_thread(subsync.tried, srt, set(), set(), identity, True)
+        except Exception as exc:  # noqa: BLE001 - the walk ends; the kept subtitle and its fit stay as they are
+            log.info("another subtitle skipped", extra={"media_id": media_id, "reason": type(exc).__name__})
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(subsync.tried, srt, set(), set(), identity, True)
 
     async def fit_pass(self) -> int:
         """Day 30 (owner: "opensub isn't syncing properly"): each found subtitle made for another copy is fitted to
         its file's speech once (app/subsync.py: a whole-file read of one soundtrack at the health check's priority,
         while nobody watches), then the players' track lists are dropped so the next ask gets it. Returns how many it
         fitted. A file that can't be read is recorded as tried, never read again every pass."""
-        from app import subsync
         from app.routers import media
 
         done = 0
         now = time.monotonic()
         self._fit_retry = {p: retry for p, retry in self._fit_retry.items() if retry[0] > now}
         for media_id, srt in await asyncio.to_thread(fit_candidates, self.state):
-            # Capture the attempted identity before even the first fallible record read.
-            # An exception must not charge a replacement for its predecessor's failure.
-            identity = None
-            try:
-                identity = await asyncio.to_thread(subsync.identity, srt)
-                if srt in self._fit_retry:
-                    if identity == self._fit_retry[srt][1]:
-                        continue
-                    del self._fit_retry[srt]
-                # Keep metadata I/O inside the per-track backoff. A failed read is never permission
-                # to overwrite an exact match or to scan its soundtrack.
-                if not await asyncio.to_thread(subsync.needs_fit, srt):
-                    continue
-                while (reason := await asyncio.to_thread(busy, self.state)) is not None:
-                    log.debug("health check waiting", extra={"reason": reason})
-                    await asyncio.sleep(BUSY_WAIT)
-                path, _row = await asyncio.to_thread(media._resolve, self.state, media_id)
-                # Round 4 (the desk): a read stops when someone starts watching, as the health checks wait
-                await jobs.run(subsync.align, path, srt, None, lambda: busy(self.state) is not None, identity)
-                done += 1
-            except subsync.Deferred:
-                log.info("subtitle fit deferred", extra={"media_id": media_id})
+            if self.soon_waiting():
+                break  # bug #3: a found subtitle is fitted first (``fit_soon``); the next pass goes on
+            # Round 4 (the desk): a read stops when someone starts watching, as the health checks wait
+            outcome = await self._fit_one(
+                media_id, srt, lambda: busy(self.state) is not None or self.soon_waiting())
+            if outcome == "deferred":
                 break  # the next pass, once nobody watches
-            except subsync.Changed:
-                continue  # a new Find replaced it: the next pass fits that one
-            except Exception as exc:  # noqa: BLE001 - round 4: any failure is recorded, never read again each pass
-                log.info("subtitle fit skipped", extra={"media_id": media_id, "reason": type(exc).__name__})
-                try:
-                    if isinstance(exc, OSError) or identity is None:
-                        raise
-                    await asyncio.to_thread(subsync.failed, srt, type(exc).__name__, identity)
-                except subsync.Changed:
-                    continue
-                except OSError:
-                    # A failed publication cannot reliably mark itself tried on the same disk.
-                    if isinstance(exc, subsync.RecordError):
-                        identity = exc.installed
-                    self._fit_retry[srt] = (time.monotonic() + RETRY_FAILED, identity)
-                    log.warning("subtitle fit storage error, retry deferred",
-                                extra={"media_id": media_id, "retry_seconds": RETRY_FAILED})
+            if outcome == "skipped":
+                continue
+            done += outcome == "fitted"
             media._subtitle_tracks.clear()
             await asyncio.sleep(PAUSE_SECONDS)
         return done
@@ -1369,7 +1778,7 @@ class HealthMonitor:
         """Day 28: with a subtitle provider set up (app/subfinder.py), fetch the subtitles files lack in the members'
         languages, as many as today's downloads allow. From this sweep only, never from a member's playing (docs/
         SECURITY.md "Day 28: finding subtitles"). Returns how many languages it kept."""
-        from app import connectors, subfinder
+        from app import connectors, subfinder, titlepick
 
         provider = subfinder.provider_from(self.state.settings, connectors.peek(self.state))
         if provider is None:
@@ -1388,6 +1797,7 @@ class HealthMonitor:
                 break
             if await asyncio.to_thread(subfinder.searched_lately, db, media_id):
                 continue
+            titles = titlepick.generation()
             try:
                 kept += len(await find_for(self.state, media_id, provider, reserve=subfinder.PRESS_RESERVE))
             except subfinder.OutOfDownloads:
@@ -1403,6 +1813,8 @@ class HealthMonitor:
                     continue  # round 2 (desk): the provider refused, not this file: asked first once the pause ends
             except Exception as exc:  # noqa: BLE001 - a provider's failure never stops the sweep
                 log.info("subtitle search failed", extra={"media_id": media_id, "error": type(exc).__name__})
+            if titlepick.generation() != titles:
+                continue  # it may have been searched under a title just corrected
             await asyncio.to_thread(subfinder.mark_searched, db, media_id)
             self._retry[-media_id] = time.monotonic() + RETRY_FAILED * 4
             await asyncio.sleep(PAUSE_SECONDS)
@@ -1410,12 +1822,26 @@ class HealthMonitor:
 
     async def run_forever(self) -> None:
         self._loop = asyncio.get_running_loop()
+        try:
+            await self._run_forever()
+        finally:
+            task, self._soon_task = self._soon_task, None
+            if task is not None and not task.done():  # bug #3: the fit under way ends with the app (subsync.close)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _run_forever(self) -> None:
         await asyncio.sleep(STARTUP_DELAY)
+        rechecked = False
         while True:
             self._poke.clear()
             try:
                 if self.cleared is None:  # once for good (CLEARED_KEY), when qBittorrent answers (day-8 review)
                     await self.clear_unfinished()
+                if not rechecked:  # day 47 follow-up: old failed verdicts without the never-downloaded mark, once
+                    rechecked = True
+                    await asyncio.to_thread(recheck_unflagged, self.state)
+                await asyncio.to_thread(recheck_hidden, self.state)  # round 2 of #1053: repaired in place
                 checked = await self.run_once()
                 if checked:
                     log.info("library health pass", extra={"checked": checked})
@@ -1451,11 +1877,12 @@ async def find_for(state: Any, media_id: int, provider: Any | None = None, reser
     """Day 28: fetch the subtitles this file lacks in the members' languages (app/subfinder.py), store them beside it
     (the app's own folder), and drop its cached track list so the players see them. Returns the languages kept.
     ``reserve``: today's downloads it leaves alone (the sweep's ``subfinder.PRESS_RESERVE``; a press uses them all)."""
-    from app import connectors, display, subfinder, subsync
+    from app import connectors, display, subfinder, subsync, titlepick
     from app.routers import media
     from app.routers.library import cached_titles
 
     path, row = await asyncio.to_thread(media._resolve, state, media_id)
+    pick = titlepick.of(row)
     provider = provider or subfinder.provider_from(state.settings, connectors.peek(state))
     if provider is None:
         raise subfinder.NotConfigured("Finding subtitles isn’t set up yet")
@@ -1482,13 +1909,183 @@ async def find_for(state: Any, media_id: int, provider: Any | None = None, reser
                            imdb_id=name.get("title_id") if str(name.get("title_id") or "").startswith("tt") else None,
                            season=name.get("season"), episode=name.get("episode"), languages=tuple(wanted),
                            fps=timing.get("fps"), duration=timing.get("duration"), name=path.name)
-    kept = await subfinder.find(state.db, provider, path, ask, reserve, authorized=authorized)
+    kept = await subfinder.find(state.db, provider, path, ask, reserve, authorized=authorized,
+                                still=lambda: titlepick.of(row) == pick)
     if kept:
         await asyncio.to_thread(_mark_folder, path, media_id)
         media._subtitle_tracks.clear()  # the players' track lists, cached 10 min
         await run(add_subtitles, state.db, row, path, _root_of(state, row))
         service(state).poke()  # day 30: one found for another copy is fitted to the speech by the sweep (fit_pass)
+        service(state).fit_soon(media_id)  # bug #3: now, while it is watched (paced, paused while a viewer waits)
     return kept
+
+
+def title_changed(state: Any, media_ids: Collection[int]) -> None:
+    """Somebody corrected these files' title: the subtitles found under the old one are looked for again. A track
+    somebody picked stays, and so does one matched by the file itself. Blocking."""
+    from app import subfinder
+    from app.paths import UnsafePathError, safe_join
+    from app.routers import media
+
+    ids = set(media_ids)
+    with state.db.connect() as conn:
+        rows = [row for row in conn.execute("SELECT * FROM media WHERE kind = 'video'") if row["id"] in ids]
+        picked: dict[int, set[str]] = {}
+        for said in conn.execute("SELECT media_id, subtitle FROM user_tracks WHERE subtitle IS NOT NULL"):
+            with contextlib.suppress(ValueError, TypeError, AttributeError):
+                track = str(json.loads(said["subtitle"]).get("id") or "")
+                if track.startswith("f"):
+                    picked.setdefault(int(said["media_id"]), set()).add(track[1:])
+    subfinder.forget_searched(state.db, ids)
+    for row in rows:
+        service(state)._retry.pop(-int(row["id"]), None)
+        root = _root_of(state, row)
+        try:
+            path = safe_join(root, str(row["rel_path"])) if root else None
+            if path and subfinder.forget_guessed(path, picked.get(int(row["id"]), set())):
+                add_subtitles(state.db, row, path, root)
+        except (UnsafePathError, OSError, CheckFailed, sqlite3.Error) as exc:
+            log.warning("subtitles of a corrected title not dropped",
+                        extra={"media_id": row["id"], "error": type(exc).__name__})
+    media._subtitle_tracks.clear()
+    service(state).poke()
+
+
+async def _answers(state: Any, row: Any, path: Path, language: str, facts: dict[str, Any]) -> tuple[Any, Any, list]:
+    """#50: the provider's answers for one language of this file, asked as Find asks (``find_for``)."""
+    from app import connectors, display, subfinder
+    from app.routers.library import cached_titles
+
+    provider = subfinder.provider_from(state.settings, connectors.peek(state))
+    if provider is None:
+        raise subfinder.NotConfigured("Finding subtitles isn’t set up yet")
+    name = await display.describe(state, row, await asyncio.to_thread(cached_titles, state))
+    size = int((await asyncio.to_thread(path.stat)).st_size)
+    ask = subfinder.Wanted(moviehash=await jobs.run(subfinder.moviehash, path), size=size,
+                           imdb_id=name.get("title_id") if str(name.get("title_id") or "").startswith("tt") else None,
+                           season=name.get("season"), episode=name.get("episode"), languages=(language,),
+                           fps=facts.get("fps"), duration=facts.get("duration"), name=path.name)
+    return provider, ask, await provider.search(ask)
+
+
+def _so_far(srt: Path, results: list, ask: Any) -> tuple[set[str], set[str]]:
+    """#50: the answers already downloaded for ``srt`` and their releases. A subtitle kept before records named its
+    answer is taken to be the one Find downloads first (``subfinder.first_pick``). Blocking."""
+    from app import subfinder, subsync
+
+    kept = subsync.record(srt)
+    tried, releases = set(subsync._strings(kept.get("tried"))), set(subsync._strings(kept.get("releases")))
+    ref = kept.get("ref")
+    first = (next((f for f in results if f.ref == ref), None) if isinstance(ref, str)
+             else subfinder.first_pick(results, srt.stem, ask))
+    if isinstance(ref, str):
+        tried.add(ref)
+    if first is not None:
+        tried.add(first.ref)
+        releases |= {k for k in (subfinder.release_key(first.release),) if k}
+    tried |= set(_withheld(srt)[0])  # #910 M1: an answer the audio check withheld is never downloaded again
+    return tried, releases
+
+
+def _withheld(srt: Path) -> tuple[frozenset[str], frozenset[str]]:
+    """#910 M1 (the desk): the answers and bodies the audio check withheld for this language (``subsync.withhold``),
+    as Find skips them: provider ids, and sha256 for the same bytes under another id. Blocking."""
+    from app import subsync
+
+    seen = subsync.rejected(srt) if subsync.ONSET else {}
+    return frozenset(seen.get("refs", ())), frozenset(seen.get("sha256", ()))
+
+
+def _usable(body: bytes | None, current: set[bytes], sums: frozenset[str]) -> bool:
+    """#50/#910 M1: a downloaded answer worth trying: neither the kept subtitle nor one the audio check withheld."""
+    return body is not None and body not in current and hashlib.sha256(body).hexdigest() not in sums
+
+
+def _timing_confirmed(state: Any, media_id: int, srt: Path) -> bool:
+    """#867 review S1 (the lead): the speech check confirmed the kept subtitle's timing (the menu shows no "may be
+    out of sync"), so the walk never replaces it. Blocking."""
+    from app import subtitles
+    from app.routers import media
+
+    path, _row = media._resolve(state, media_id)
+    return subtitles._confirmed(srt, path.stat(), state.db, media_id)
+
+
+def _as_downloaded(srt: Path) -> bytes:
+    """#867 review S1: the kept subtitle as downloaded (before its fit), the body a swap's fit must clearly beat."""
+    try:
+        return srt.with_name(f"{srt.stem}.orig.srt").read_bytes()
+    except FileNotFoundError:
+        return srt.read_bytes()
+
+
+def _bodies(srt: Path) -> set[bytes]:
+    """#50: the kept subtitle as served and as downloaded: an answer with either body is no other subtitle."""
+    out = {srt.read_bytes()}
+    with contextlib.suppress(FileNotFoundError):
+        out.add(srt.with_name(f"{srt.stem}.orig.srt").read_bytes())
+    return out
+
+
+async def another_for(state: Any, media_id: int, language: str) -> str:
+    """#50, the press "Try another subtitle": swap the kept ``language`` subtitle for the provider's next answer
+    (``subfinder.pick``), keeping the replaced one for "Use the earlier subtitle" (``subsync.undo``). Its timing is
+    fitted next (``fit_soon``), as for a Find. Spends up to ``subfinder.TRIES`` of today's downloads (all of them, as
+    a press may). Raises NothingFound (fitting=True) when no other answer could be used, subsync.Changed when the kept
+    subtitle or the title changed meanwhile, and what Find raises."""
+    from app import subfinder, subsync
+    from app.routers import media
+
+    path, row = await asyncio.to_thread(media._resolve, state, media_id)
+    where = subfinder.folder(path)
+    srt = where / f"{language}{subfinder.SUFFIX}" if where is not None else None
+    if srt is None or not await asyncio.to_thread(lambda: subfinder.plain(where) and srt.is_file()):
+        raise subfinder.NothingFound([language])
+    try:
+        return await _next_answer(state, media_id, row, path, srt, language)
+    except FileNotFoundError as exc:  # it was there above: the title was corrected meanwhile (``forget_guessed``)
+        raise subsync.Changed(srt.name) from exc
+
+
+async def _next_answer(state: Any, media_id: int, row: Any, path: Path, srt: Path, language: str) -> str:
+    """``another_for``'s search and swap. Raises subsync.Changed when the title was corrected during the search: the
+    answers are for the old one."""
+    from app import subfinder, subsync, titlepick
+    from app.routers import media
+
+    try:
+        facts = await jobs.probe(subsync.probe, path)
+    except CheckFailed:
+        facts = {}
+    pick = titlepick.of(row)
+    provider, ask, results = await _answers(state, row, path, language, facts)
+    if titlepick.of(row) != pick:
+        raise subsync.Changed(srt.name)
+    tried, releases = await asyncio.to_thread(_so_far, srt, results, ask)
+    identity = await asyncio.to_thread(subsync.identity, srt)
+    current = await asyncio.to_thread(_bodies, srt)
+    _refs, sums = await asyncio.to_thread(_withheld, srt)
+    for _ in range(subfinder.TRIES):
+        best = subfinder.pick(results, language, ask, tried, releases)
+        if best is None:
+            break
+        body = await subfinder.fetch(state.db, provider, best, ask)
+        tried.add(best.ref)
+        releases |= {k for k in (subfinder.release_key(best.release),) if k}
+        if not _usable(body, current, sums):
+            continue
+        kept = {"exact": best.exact, "fps": best.fps, "fps_fit": subfinder.fps_fit(best.fps, facts.get("fps")),
+                "status": "exact" if best.exact else "unverified", "ref": best.ref, "tried": sorted(tried),
+                "releases": sorted(releases), "another_at": time.time()}
+        await asyncio.to_thread(functools.partial(
+            subsync.swap, srt, body, kept, keep_previous=True, expected=identity,
+            still=None if best.exact else lambda: titlepick.of(row) == pick))
+        log.info("another subtitle chosen", extra={"media_id": media_id, "tried": len(tried)})
+        media._subtitle_tracks.clear()
+        service(state).fit_soon(media_id)
+        return language
+    await asyncio.to_thread(subsync.tried, srt, tried, releases, identity)
+    raise subfinder.NothingFound([language], fitting=True)
 
 
 MEDIA_MARK = ".media"  # day 30: in a found-subtitles folder, the media id it was found for (fit_pass reads it)

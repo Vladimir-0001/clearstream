@@ -1,6 +1,7 @@
-// "Connect to your Clearstream" (README "Connect the app to your server"): the first screen of a build with no preset
-// server, and Servers → Add a server. Type the address or scan the code in Clearstream's Settings → Devices → Connect
-// your phone; the app checks it's a Clearstream (src/servers.ts checkServer) before saving it.
+// "Connect to Static" (README "Connect the app to your server"): the first screen of a build with no preset server, and
+// Servers → Add a server. Type the address or scan the code: it shows on another screen, in a browser (Settings →
+// Devices → Connect your phone; inside this app that card has no code). The app checks it's a Clearstream
+// (src/store.ts appCheck) before saving it.
 import React, { useLayoutEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -20,25 +21,24 @@ import { GlassAction } from "./Glass";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import {
-  checkServer,
   defaultName,
   normalizeAddress,
-  PROBLEM_WORDS,
   scannedAddress,
   Server,
 } from "./servers";
+import { appCheck, PROBLEMS } from "./store";
 
 export const CONNECT_WORDS = {
   title: "Connect to Static",
-  text: "Enter your server address or scan the code in Settings → Devices → Connect your phone.",
+  text: "Type your server’s address. Or scan its code: open Static in a browser on another screen, then Settings → Devices → Connect your phone.",
   placeholder: "https://static.example.com",
   connect: "Connect",
   checking: "Checking…",
   scan: "Scan QR",
   scanHint:
-    "Point the camera at the code in Static’s Settings → Devices → Connect your phone.",
+    "The code is in Static on another screen: Settings → Devices → Connect your phone.",
   cameraOff:
-    "Static needs the camera only to scan that code. Turn it on in Settings → Static, or type the address.",
+    "Static needs the camera only to scan the code. Turn it on in your phone’s Settings, or type the address.",
   notAnAddress: "That code isn’t a Static address.",
 } as const;
 
@@ -70,16 +70,16 @@ export function ConnectScreen({
   const connect = async (text: string) => {
     if (pending.current) return;
     const origin = normalizeAddress(text);
-    if (!origin) return setProblem(PROBLEM_WORDS.invalid);
+    if (!origin) return setProblem(PROBLEMS.invalid);
     const request = new AbortController();
     pending.current = request;
     setBusy(true);
     setProblem(null);
-    const result = await checkServer(origin, fetch, undefined, request);
+    const result = await appCheck(origin, fetch, undefined, request);
     if (pending.current !== request) return;
     pending.current = null;
     setBusy(false);
-    if (!result.ok) return setProblem(PROBLEM_WORDS[result.problem]);
+    if (!result.ok) return setProblem(PROBLEMS[result.problem]);
     onConnected({ name: defaultName(result.origin), origin: result.origin });
   };
   const scan = async () => {

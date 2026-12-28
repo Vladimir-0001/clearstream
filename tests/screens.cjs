@@ -18,11 +18,22 @@ const SELF = '0'.repeat(32), A = 'a'.repeat(32), B = 'b'.repeat(32), C = 'c'.rep
 
 // ---- a small DOM: what screens.js and h() touch --------------------------------------------------------------------
 function makeDocument() {
-  const doc = { hidden: false, activeElement: null };
+  const doc = { hidden: false, activeElement: null, listeners: {} };
+  // #245: the chip reads the screens list ahead on a press anywhere and on coming back to the page.
+  doc.addEventListener = (type, fn) => { (doc.listeners[type] ??= []).push(fn); };
+  doc.fire = (type) => (doc.listeners[type] || []).forEach((fn) => fn({ type }));
   const camel = (k) => k.replace(/-(\w)/g, (_, c) => c.toUpperCase());
   class El {
     constructor(tag) { this.tag = tag.toLowerCase(); this.attrs = new Map(); this.dataset = {}; this.nodes = []; this.parent = null; this.listeners = {}; this.popoverOpen = false; }
     get className() { return this.attrs.get('class') || ''; }
+    get classList() {
+      const list = () => this.className.split(/\s+/).filter(Boolean);
+      const set = (xs) => this.setAttribute('class', xs.join(' '));
+      return {
+        contains: (c) => list().includes(c),
+        toggle: (c, on = !list().includes(c)) => { set(list().filter((x) => x !== c).concat(on ? [c] : [])); return on; },
+      };
+    }
     set className(v) { this.attrs.set('class', String(v)); }
     setAttribute(k, v) { v = String(v); this.attrs.set(k, v); if (k.startsWith('data-')) this.dataset[camel(k.slice(5))] = v; }
     getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
@@ -292,7 +303,7 @@ test('Play here never plays twice: a pause the other screen declines opens nothi
   pg.done();
 });
 
-test('Pause, Resume and 10 s back or on reach the named play and report the position', async () => {
+test('Pause, Resume and 10 s back or on reach the named play; the row, not a sentence, says what happened (#244)', async () => {
   const pg = await page({ server: server([{ id: A, name: 'Living room TV', media: 5, position: 754.5, paused: false, play: PLAY }],
     { back: () => ({ ok: true, position: 744.5 }) }) });
   pg.$('#menu-screens').click();
@@ -302,15 +313,15 @@ test('Pause, Resume and 10 s back or on reach the named play and report the posi
   back.click();
   await pg.tick(0);
   assert.deepEqual(pg.asked.find((x) => x.body?.action === 'back').body, { action: 'back', target: A, media: 5, play: PLAY, screen: SELF });
-  assert.equal(pg.$('#screens-status').textContent, 'Back 10 seconds on Living room TV · 12:24.');
+  assert.equal(pg.$('#screens-status').textContent, '', 'no "Back 10 seconds on…" line that could go stale against the row');
   assert.equal(pg.doc.activeElement?.dataset?.act, 'back', 'the keyboard stays on the same button after a redraw');
   pg.done();
 });
 
 test('Play there: this screen pauses, the film opens there at here(); an accepted open is not yet "playing"', async () => {
   const p = playerOf(7, { at: 47.25 });
-  let there = null;
-  const pg = await page({ player: p, server: server(() => [{ id: B, name: 'Living room TV', media: there, position: 47.25, paused: true, play: there ? PLAY : null }],
+  let there = null, paused = true;
+  const pg = await page({ player: p, server: server(() => [{ id: B, name: 'Living room TV', media: there, position: 47.25, paused, play: there ? PLAY : null }],
     { open: () => { there = 7; return { ok: true, position: 47.25 }; } }) });
   pg.$('#player-dialog').showModal();
   pg.$('#player-screens').click();
@@ -322,11 +333,118 @@ test('Play there: this screen pauses, the film opens there at here(); an accepte
   assert.deepEqual(pg.asked.find((x) => x.body?.action === 'open').body, { action: 'open', target: B, media: 7, position: 47.25, play: null, screen: SELF });
   assert.equal(p.el.paused, true, 'paused here');
   assert.equal(p.toggles, 1);
-  assert.equal(pg.$('#screens-status').textContent, 'Living room TV is paused. Tap Resume to start.');
   assert.equal(pg.$('#player-dialog').open, false);
   assert.equal(pg.state.player, null);
   assert.ok(pg.$('#screens-dialog').open);
+  // #244: the TV reports the film paused while it loads it. The row says Connecting… (no Resume to press on a film that
+  // is starting) and no line repeats or contradicts it; "Tap Resume to start" stayed up after the TV played.
+  assert.equal(now(pg, B), 'Connecting…');
+  assert.equal(pg.rowOf(B).querySelectorAll('button').length, 0);
+  assert.equal(pg.$('#screens-status').textContent, '');
+  paused = false;
+  await pg.tick(4000);
+  assert.equal(now(pg, B), 'Playing · Film 7 · 0:47');
+  assert.ok(pg.rowOf(B).querySelector('[data-act=pause]'));
+  assert.equal(pg.$('#screens-status').textContent, '');
+  pg.done();
+});
+
+const now = (pg, id) => pg.rowOf(id).querySelector('.screen-now').textContent;
+async function handedOff(report) {
+  const p = playerOf(7, { at: 47.25 });
+  let there = null;
+  const pg = await page({ player: p, server: server(() => [{ id: B, name: 'Living room TV', ...report(there) }],
+    { open: () => { there = 7; return { ok: true, position: 47.25 }; } }) });
+  pg.$('#player-dialog').showModal();
+  pg.$('#player-screens').click();
+  await pg.tick(0);
+  pg.rowOf(B).querySelector('[data-act=open]').click();
+  await pg.tick(0);
+  return pg;
+}
+
+test('#244: the line never disagrees with the row: one state, from the TV\'s last report, through a whole hand-off', async () => {
+  // The TV says paused (loading), then playing, then a person pauses it on the TV.
+  const reports = [true, true, false, false, true, true, true, true, true];
+  let i = 0;
+  const pg = await handedOff((there) => ({ media: there, position: 47.25 + i, paused: there ? reports[Math.min(i, reports.length - 1)] : true,
+    play: there ? PLAY : null }));
+  const seen = [];
+  for (; i < reports.length; i++) {
+    const row = now(pg, B), line = pg.$('#screens-status').textContent;
+    seen.push(row);
+    assert.equal(line, '', `${i}: no sentence beside "${row}"`);
+    await pg.tick(4000);
+  }
+  assert.deepEqual([...new Set(seen.map((x) => x.split(' · ')[0]))], ['Connecting…', 'Playing', 'Paused'],
+    'a pause on the TV within the first 15 s reads Paused: only the first report is taken for loading');
+  assert.ok(pg.rowOf(B).querySelector('[data-act=resume]'), 'paused on the TV: Resume');
+  pg.done();
+});
+
+test('#244: a TV that keeps the film paused shows Paused and Resume after 15 s; one that never takes it gets the only line', async () => {
+  let pg = await handedOff((there) => ({ media: there, position: 47.25, paused: true, play: there ? PLAY : null }));
+  await pg.tick(12000);
+  assert.equal(now(pg, B), 'Connecting…');
+  await pg.tick(4000);
+  assert.equal(now(pg, B), 'Paused · Film 7 · 0:47');
   assert.ok(pg.rowOf(B).querySelector('[data-act=resume]'));
+  assert.equal(pg.$('#screens-status').textContent, '');
+  pg.done();
+
+  pg = await handedOff(() => ({ media: null, position: 0, paused: true, play: null }));
+  assert.equal(now(pg, B), 'Connecting…');
+  await pg.tick(16000);
+  assert.equal(now(pg, B), 'Ready to play');
+  assert.equal(pg.$('#screens-status').textContent, "Living room TV hasn't started it.");
+  pg.done();
+});
+
+// Round 1 review (desk): the hand-off's 15 s ran only on a good list, so a list that kept failing left Connecting… with no
+// buttons at 24 s; and a TV that started at 20 s showed Playing beside "hasn't started it".
+test('#244 r1: a list that keeps failing never leaves Connecting… up; the failure is said and the next good list clears it', async () => {
+  let down = false, took = true;
+  const pg = await handedOff((there) => {
+    if (down) throw fail(0);
+    return { media: took ? there : null, position: 47.25, paused: true, play: took && there ? PLAY : null };
+  });
+  assert.equal(now(pg, B), 'Connecting…');
+  down = true;
+  await pg.tick(4000);
+  assert.equal(pg.$('#screens-status').textContent, "Can't reach Static right now.", 'a failed list says so, rows or not');
+  await pg.tick(12000);
+  assert.equal(now(pg, B), 'Paused · Film 7 · 0:47', 'at 16 s: the last report, not Connecting…');
+  assert.ok(pg.rowOf(B).querySelector('[data-act=resume]'));
+  await pg.tick(8000);
+  assert.equal(now(pg, B), 'Paused · Film 7 · 0:47', 'still at 24 s');
+  assert.equal(pg.$('#screens-status').textContent, "Can't reach Static right now.");
+  down = false;
+  await pg.tick(4000);
+  assert.equal(pg.$('#screens-status').textContent, '', 'the next good list clears it');
+  pg.done();
+
+  // the TV never took it and the list is down at 15 s: the failure stays the line, not a guess that it never started
+  took = false; down = false;
+  const pg2 = await handedOff((there) => {
+    if (down) throw fail(0);
+    return { media: took ? there : null, position: 0, paused: true, play: null };
+  });
+  down = true;
+  await pg2.tick(16000);
+  assert.equal(now(pg2, B), 'Ready to play');
+  assert.equal(pg2.$('#screens-status').textContent, "Can't reach Static right now.");
+  pg2.done();
+});
+
+test('#244 r1: a TV that starts after the 15 s line clears it: never Playing beside "hasn\'t started it"', async () => {
+  let took = false;
+  const pg = await handedOff(() => ({ media: took ? 7 : null, position: 47.25, paused: !took, play: took ? PLAY : null }));
+  await pg.tick(16000);
+  assert.equal(pg.$('#screens-status').textContent, "Living room TV hasn't started it.");
+  took = true;
+  await pg.tick(4000);
+  assert.equal(now(pg, B), 'Playing · Film 7 · 0:47', 'at 20 s it reports playing');
+  assert.equal(pg.$('#screens-status').textContent, '', 'and the line goes with it');
   pg.done();
 });
 
@@ -458,4 +576,142 @@ test('A pending refill gets cancelled even if the video is already paused', asyn
   assert.equal(waiting, false);
   assert.equal(p.toggles, 0);
   pg.done();
+});
+
+// ---- #245: one tap to the person's own TV here (docs/SCREENS-CLIENT.md, "Send to your TV") ------------------------
+// The title sheet's row ends in a chip naming the TV. app.js asks chip() once per sheet, before the row is drawn, and
+// ready() each time Play knows its copy; the chip keeps its place, unseen, until then. The server says which screens
+// are a TV at the same place as this phone ("near", "tv"); anything else gets no chip.
+const TV = { id: A, name: 'Living room TV', media: null, position: 0, paused: true, play: null, tv: true, near: true };
+function sheetRow(pg, chip) {
+  const hint = pg.doc.createElement('p');
+  hint.className = 'play-hint'; hint.hidden = true;
+  const row = pg.doc.createElement('div');
+  row.className = 'hero-actions';
+  if (chip) row.append(chip);
+  const head = pg.doc.createElement('div');
+  head.className = 'title-headline';
+  head.append(row, hint);
+  pg.doc.body.append(head);
+  return hint;
+}
+
+test('#245 nearby only: a TV here gets a chip; away, a TV elsewhere, a busy TV or a phone get none', async () => {
+  const here = await page({ server: server([TV, { ...TV, id: B, name: 'iPhone · Safari', tv: false }]) });
+  const b = here.state.sendChip.chip();
+  assert.ok(b, 'a TV at the same place: a chip');
+  assert.equal(b.querySelector('.send-name').textContent, 'Living room TV', 'just the TV\'s name');
+  assert.equal(b.getAttribute('aria-label'), 'Play on Living room TV');
+  assert.equal(b.getAttribute('type'), 'button');
+  assert.ok(b.classList.contains('is-off'), 'unseen until Play knows a copy');
+  assert.ok(b.querySelector('svg.icon'), 'the icon does the work');
+  here.done();
+  for (const [why, screens] of [
+    ['away (not at the same place)', [{ ...TV, near: false }]],
+    ['a place the server can\'t tell', [{ ...TV, near: undefined }]],
+    ['the TV is busy playing', [{ ...TV, media: 5, play: PLAY }]],
+    ['only a phone here', [{ ...TV, tv: false }]],
+    ['no screens', []],
+  ]) {
+    const pg = await page({ server: server(screens) });
+    assert.equal(pg.state.sendChip.chip(), null, why);
+    pg.done();
+  }
+});
+
+test('#245 nothing moves: an answer after the sheet is drawn adds no chip to it; it counts for the next sheet', async () => {
+  let held = true, release;
+  const gate = new Promise((r) => { release = r; });
+  const base = server([TV]);
+  const pg = await page({ server: async (p, b) => { if (b.action === 'list' && held) await gate; return base(p, b); } });
+  assert.equal(pg.state.sendChip.chip(), null, 'no answer yet: this sheet has no chip');
+  held = false; release();
+  await pg.tick(0);
+  assert.ok(pg.state.sendChip.chip(), 'the next sheet has it');
+  await pg.tick(300_001);
+  assert.equal(pg.state.sendChip.chip(), null, 'an answer older than 5 minutes stands for nothing');
+  const before = pg.lists();
+  pg.doc.fire('pointerdown');
+  await pg.tick(0);
+  assert.equal(pg.lists(), before + 1, 'a press anywhere reads the list again');
+  pg.doc.fire('pointerdown');
+  await pg.tick(0);
+  assert.equal(pg.lists(), before + 1, 'at most once in 15 s');
+  assert.ok(pg.state.sendChip.chip());
+  pg.state.username = 'someone-else';
+  assert.equal(pg.state.sendChip.chip(), null, 'another person on this page: nothing from the last one');
+  pg.done();
+});
+
+test('#245 tap: the ring is the wait, words only after 3 s, then the remote opens connected to that TV', async () => {
+  let answer;
+  const pg = await page({ server: server([TV], { open: (body) => new Promise((r) => { answer = () => r({ ok: true, position: body.position }); }) }) });
+  const b = pg.state.sendChip.chip();
+  const hint = sheetRow(pg, b);
+  b.click();
+  await pg.tick(0);
+  assert.equal(pg.asked.filter((x) => x.body?.action === 'open').length, 0, 'unseen (no copy yet): a tap does nothing');
+  pg.state.sendChip.ready(b, { media: 9, at: 754.5 });
+  assert.equal(b.classList.contains('is-off'), false, 'Play has a copy: the chip shows');
+  b.focus();
+  assert.equal(pg.doc.activeElement, b, 'reachable by keys');
+  b.click();
+  await pg.tick(0);
+  const open = pg.asked.filter((x) => x.body?.action === 'open');
+  assert.equal(open.length, 1);
+  assert.deepEqual({ ...open[0].body, screen: undefined }, { action: 'open', target: A, media: 9, position: 754.5, play: null, screen: undefined });
+  assert.equal(b.getAttribute('aria-busy'), 'true');
+  assert.ok(b.querySelector('.btn-spinner'), 'the ring in the chip');
+  assert.equal(b.querySelector('.send-name').textContent, 'Living room TV', 'the name stays: the chip keeps its size');
+  b.click();
+  await pg.tick(0);
+  assert.equal(pg.asked.filter((x) => x.body?.action === 'open').length, 1, 'a second tap while it waits sends nothing');
+  await pg.tick(2900);
+  assert.equal(hint.hidden, true, 'no words before 3 s');
+  await pg.tick(100);
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, 'Connecting to Living room TV…');
+  answer();
+  await pg.tick(0);
+  assert.equal(hint.hidden, true, 'the words go');
+  assert.equal(b.getAttribute('aria-busy'), null);
+  assert.ok(b.querySelector('svg.icon') && !b.querySelector('.btn-spinner'), 'the icon is back');
+  const dlg = pg.$('#screens-dialog');
+  assert.ok(dlg?.open, 'the remote for that TV opens');
+  await pg.tick(0);
+  assert.match(dlg.textContent, /Living room TV/);
+  dlg.close();
+  pg.done();
+});
+
+test('#245 busy at the tap: the 409 is the last word, said in the same quiet line; the chip comes back', async () => {
+  for (const [why, open] of [['409 busy', () => fail(409)], ['declined (ok false)', () => ({ ok: false })]]) {
+    const pg = await page({ server: server([TV], { open }) });
+    const b = pg.state.sendChip.chip();
+    const hint = sheetRow(pg, b);
+    pg.state.sendChip.ready(b, { media: 9, at: 0 });
+    b.click();
+    await pg.tick(0);
+    assert.equal(hint.hidden, false, why);
+    assert.equal(hint.textContent, screensModule.said(fail(409), 'Living room TV'), why);
+    assert.equal(b.getAttribute('aria-busy'), null);
+    assert.equal(pg.$('#screens-dialog'), null, 'no remote for a TV that said no');
+    assert.equal(pg.toasts.length, 0, 'no toast: the line under the row says it');
+    await pg.tick(5000);
+    assert.equal(hint.textContent, screensModule.said(fail(409), 'Living room TV'), 'no late "Connecting" over the answer');
+    pg.done();
+  }
+});
+
+test('#245 two TVs here: the one this phone sent to last, else the first by name', async () => {
+  const store = new Map();
+  globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+  try {
+    const pg = await page({ server: server([{ ...TV, id: B, name: 'Bedroom TV' }, TV]) });
+    const first = pg.state.sendChip.chip();
+    assert.equal(first.querySelector('.send-name').textContent, 'Bedroom TV');
+    store.set('static.sendTo', 'Living room TV');
+    assert.equal(pg.state.sendChip.chip().querySelector('.send-name').textContent, 'Living room TV');
+    pg.done();
+  } finally { delete globalThis.localStorage; }
 });

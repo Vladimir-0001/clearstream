@@ -54,7 +54,7 @@ const barAlpha = () => {
 };
 
 // Bug 1: CSP style-src 'self' violations on Settings (member + admin) & working anti-CLS height reservation.
-test('Bug 1: Settings triggers zero CSP style-src violations and keeps anti-CLS min-height', { skip }, async () => {
+test('Bug 1: Settings triggers zero CSP style-src violations and keeps its anti-CLS room reserved', { skip }, async () => {
   for (const admin of [false, true]) {
     const b = await launch({
       ...DESKTOP,
@@ -76,15 +76,29 @@ test('Bug 1: Settings triggers zero CSP style-src violations and keeps anti-CLS 
       await b.open('#/settings');
       await b.waitFor(() => document.querySelector('#system-cards .settings-index'), { what: 'Settings rendered' });
       await b.waitFor(() => document.querySelector('#system-cards .smart-row input, #system-cards .smart-row p'), { what: 'smart.js loaded' });
+      await b.waitFor(() => !document.querySelector('#system-cards [aria-busy="true"]'), { what: 'smart panels drawn' });
+      // The room is reserved by layout since 2026-12-24 (docs/WEB-RED-REPAIRS.md "S10"): the shown text of the switch's
+      // line shares one grid cell with a hidden copy of each version it may show. smart.js's stylesheet must apply under
+      // this CSP, or the cell holds no room and the hidden copies show.
       const res = await b.evaluate(() => {
-        const row = document.querySelector('#system-cards .smart-row');
+        const stack = document.querySelector('#system-cards .smart-row .smart-stack');
+        const ghosts = stack ? [...stack.querySelectorAll(':scope > .smart-ghost')] : [];
         return {
           csp: window.__csp,
-          minHeight: row ? parseFloat(getComputedStyle(row).minHeight) : 0,
+          display: stack ? getComputedStyle(stack).display : 'no .smart-stack',
+          height: stack ? stack.getBoundingClientRect().height : 0,
+          ghosts: ghosts.map((g) => ({ visibility: getComputedStyle(g).visibility, height: g.getBoundingClientRect().height })),
         };
       });
       assert.deepEqual(res.csp, [], `admin=${admin}: CSP violations fired: ${res.csp.join(', ')}`);
-      assert.ok(res.minHeight >= 100, `admin=${admin}: anti-CLS min-height must actually apply (got ${res.minHeight}px)`);
+      assert.equal(res.display, 'grid', `admin=${admin}: the reserved room must actually apply`);
+      assert.equal(res.ghosts.length, 2, `admin=${admin}: both versions of the line are kept`);
+      for (const g of res.ghosts) {
+        assert.equal(g.visibility, 'hidden', `admin=${admin}: a hidden copy shows`);
+        assert.ok(g.height > 0, `admin=${admin}: a hidden copy holds no room (got ${g.height}px)`);
+      }
+      assert.ok(res.height >= Math.max(...res.ghosts.map((g) => g.height)),
+        `admin=${admin}: the line is ${res.height}px, shorter than a version it may show`);
       assert.deepEqual(await b.errors(), []);
     } finally {
       await b.close();
@@ -481,6 +495,10 @@ test('Bug 9: player skips trickplay.json when disabled and search does not re-fe
   const b = await launch({
     ...DESKTOP,
     answers: {
+      // #1126: the player asks /health only for an administrator, and that ask is the start work's last (after the
+      // scrub thumbnails' ask), so this test signs in as one. A member's player asks nothing after the thumbnails' ask
+      // that would show the start work has run.
+      '/api/auth/session': { ...DEFAULTS['/api/auth/session'], admin: true },
       // Day 38: a catalog poster is asked of the NAS's art route (the LAN only); its miss is the route's 404.
       '/api/entertainment/art': (req) => { if (req.query.includes('nonexistent-poster-404')) posterHits++; return reply(404); },
       [`/api/entertainment/title/movie/${DRIVE.id}`]: DRIVE,
@@ -519,7 +537,12 @@ test('Bug 9: player skips trickplay.json when disabled and search does not re-fe
     await b.evaluate(() => { document.querySelector('#player-dialog video').dispatchEvent(new Event('playing')); });
     // afterStart runs loadSubtitles, trickplay (if enabled), and /health in order; waiting for the post-play /health
     // hit + two frames proves afterStart ran without betting on wall-clock sleeps.
-    await afterStartPromise;
+    // Bounded: a player that never asks /health (as for a member since #1126) fails here in 15 s with the reason,
+    // instead of hanging the file until its 120 s limit.
+    let limit;
+    await Promise.race([afterStartPromise, new Promise((_, no) => { limit = setTimeout(() => no(new Error(
+      'the player never asked /health after "playing", so its start work did not run (or this session is not an administrator)')), 15000); })])
+      .finally(() => clearTimeout(limit));
     await b.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(trickplayHits, 0, 'player requested /trickplay.json despite info.trickplay === false');
 

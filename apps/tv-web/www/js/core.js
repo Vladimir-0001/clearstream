@@ -660,6 +660,14 @@
     if (n.replace(/ /g, "").indexOf(q.replace(/ /g, "")) >= 0) return 3;
     return String(name || "").toLowerCase().indexOf(String(typed).trim().toLowerCase()) >= 0 ? 2 : -1;
   }
+  // TV team December 26 (docs/TV-FINDING-AND-PLAYER.md "Easier on your phone"): whether `devices` (GET /api/auth/devices) holds a
+  // phone this person used in the last 30 days: a browser or the app on an iPhone or Android phone ("Safari on iPhone",
+  // "Browser on Android"), not a code-linked TV ("device"), an Android TV, or the session asking.
+  function usedPhoneLately(devices, nowMs) {
+    const since = nowMs / 1000 - 30 * 86400;
+    return (Array.isArray(devices) ? devices : []).some((d) => !!d && !d.current && d.kind !== "device"
+      && / on (iPhone|Android)$/.test(String(d.client || "")) && Number(d.last_seen_at) >= since);
+  }
   // The matches of `list` for `typed`, best first: by nameRank, then the ones in `watching` (what the person has been
   // watching, newest first) before the rest, then `list`'s own order (a stable sort on every TV browser).
   function rankByName(list, typed, nameOf, watching) {
@@ -719,7 +727,9 @@
   // Nothing to start. One sentence that is true whether the sources failed or answered without it (the web tells those
   // apart; a TV viewer can do the same about both: try later); an episode only in a season pack needs the phone's chooser.
   function noCopyWords(found) {
-    return (found.packs || []).length ? "This episode is only in a pack. Choose it in Static on your phone."
+    // Bugfinder #280: "Get another copy" left out the copy that won't play (`skipped`), and nothing else is out there.
+    return found.skipped && !(found.play_order || []).length && !(found.packs || []).length ? "No other copy found right now."
+      : (found.packs || []).length ? "This episode is only in a pack. Choose it in Static on your phone."
       : "No copy found right now. Try again later.";
   }
   // The wait in the server's own words for this download (the row's `label`, #153: "Getting file details", "Waiting for
@@ -730,14 +740,25 @@
     const pct = d && d.stream && d.stream.opening;
     return d ? (d.label || "Downloading") + (pct != null ? " · " + pct + "% of the opening" : "") + "." : "Starting the download…";
   }
-  // Stop waiting on the copy this press started (`o.mine`; never one it joined): one with something on the NAS is
-  // paused and kept (/keep: the server removes it after 30 min unless Play is pressed again), else cancelled (the web's
-  // letGo). Back on the TV's wait, a copy the server calls an error, and a press on another title end here.
-  function letGo(o) {
-    if (!o || !o.mine) return;
-    o.api("/api/torrents/" + o.mine + (o.has ? "/keep" : "/cancel"), { method: "POST" }).catch(() => {});
-    o.mine = null;
+  // Stop waiting on the copies this press started (`o.copies`, or `c` alone; never one it joined): one with something
+  // on the NAS is paused and kept (/keep: the server removes it after 30 min unless Play is pressed again), else
+  // cancelled (the web's letGo). Back on the TV's wait, a copy the server calls an error, and a press on another title
+  // end here.
+  function letGo(o, c) {
+    if (!o) return;
+    for (const x of c ? [c] : o.copies || []) {
+      if (x.mine) o.api("/api/torrents/" + x.mine + (x.has ? "/keep" : "/cancel"), { method: "POST" }).catch(() => {});
+      x.mine = null;
+    }
+    o.copies = c ? (o.copies || []).filter((x) => x !== c) : [];
   }
+  // Owner bug #168 (docs/GET-AND-PLAY.md "December 26: the TV wait reacts like the web's"): the web's Play wait rules
+  // (app.js PLAY_SWAP_AFTER, PLAY_MIN_RATE). After 45 s, a copy that is held (its opening hasn't grown for 30 s) or
+  // slower than 400 KiB/s gets one copy alongside it, once; when that one is slow too, the third takes the slower one's
+  // place. A copy with nothing arriving after 45 s is replaced only when a replacement starts. The first ready copy
+  // plays and the others are let go. A fake (#997: the add's 409 "That copy was a fake.", or the wait's `fakes`) is let
+  // go and the next copy is tried.
+  const PLAY_SWAP_AFTER = 45000, PLAY_MIN_RATE = 400 * 1024, FAKE = "That copy was a fake.";
   // One Get & play press (the web's pressPlay, without its version chooser: TV slice 1). `o`: api,
   // title ({kind, id}), target ({season, episode} for an episode, else null), alive() (false once the viewer went
   // back), say(words). The release lookup's `order=true` answer lists the copies in the web's Play order (`play_order`:
@@ -763,7 +784,9 @@
   function getPlayRun(o) {
     const api = o.api, t = o.title, ep = o.target, alive = o.alive, say = o.say, tried = {};
     const q = "/" + t.kind + "/" + t.id + "?" + (ep ? "season=" + ep.season + "&episode=" + ep.episode + "&" : "");
-    const ask = (wait) => api("/api/entertainment/releases" + q + "play=true&order=true&wait=" + wait);
+    // Bugfinder #280: `o.skip`, the library paths of copies that won't play; the server leaves their releases out.
+    const skip = (o.skip || []).filter(Boolean).slice(-4).map((p) => "&skip=" + encodeURIComponent(p)).join("");
+    const ask = (wait) => api("/api/entertainment/releases" + q + "play=true&order=true&wait=" + wait + skip);
     // One call, its dropped connections asked again (above) while alive() and before `until`; else the error.
     function* again(call, until) {
       for (let n = 0; ; n++) {
@@ -781,57 +804,116 @@
       const end = Date.now() + 25000;
       let found = yield* again(() => ask(1.5), end), left = 3, said = ""; // left: copies this press may still start
       while (alive() && !found.complete && !found.play_now && Date.now() < end) found = yield* again(() => ask(4), end);
-      while (alive()) {
-        const r = (found.play_order || []).filter((x) => !tried[x.title])[0];
-        if (!r || !left) { say(said || noCopyWords(found)); return null; }
-        tried[r.title] = 1;
-        left--;
-        let res;
-        try {
-          res = yield* again(() => api("/api/torrents/from-result", { method: "POST",
-            json: { provider: r.provider, torrent_url: r.torrent_url, magnet_url: r.torrent_url ? null : r.magnet_url, title: r.title, attest_rights: true } }));
-        } catch (e) {
-          // Gone back while unanswered: tried again on the next lap's alive(). Else (a name already in use, PT-60's
-          // 409; the magnet cap's 429; a full NAS's 507) the server's words, and the next copy.
-          said = e.message;
-          if (!e.status) { delete tried[r.title]; left++; }
-          continue;
-        }
-        const hash = String(res.info_hash).toLowerCase();
-        o.mine = res.joined ? null : hash; // someone's download (or one already here) is waited on, never cancelled
-        o.has = false;
-        let top = 0, missed = 0; // day 28: the highest share of the opening this copy's wait said; it never goes back
+      // top (day 28): the highest share of the opening the wait said; it never goes back. fakes: adds and waits that
+      // were fakes. quiet: the wait's own words stay up until then (a copy alongside, a fake).
+      let top = 0, missed = 0, fakes = 0, quiet = 0;
+      o.copies = [];
+      const tell = (words) => { say(words); quiet = Date.now() + 3300; };
+      const none = () => (fakes && fakes === Object.keys(tried).length ? "The only copies out there are fakes." : said || noCopyWords(found));
+      // Adds the next copy of Play's order this press hasn't tried: its wait, or null when none is left.
+      function* startNext() {
         while (alive()) {
-          let d;
+          const r = ((o.anyway ? found.play_anyway : found.play_order) || []).filter((x) => !tried[x.title])[0];
+          if (!r || !left) return null;
+          tried[r.title] = 1;
+          left--;
+          let res;
           try {
-            d = ((yield* again(() => api("/api/entertainment/availability" + q + "plan=true&hashes=" + hash))).downloads || []).filter((x) => x.hash === hash)[0];
-          } catch (e) { // a busy NAS (a status): asked again (a sign-out ends alive())
-            if (!alive()) break; // review (#624): gone back during again's wait: a gone press says nothing
-            // Day 41 round 2: a 429's Retry-After is honored and the asks in a row are capped. An unattended Get & play
-            // (the end of an episode with nobody pressing) reached this loop and asked a busy NAS 61 times in 120 s.
-            say(e.message);
-            if (++missed >= GET_MISS_MAX) { letGo(o); return null; } // round 3: its keep/cancel too
-            yield delay(busyWaitMs(e));
+            res = yield* again(() => api("/api/torrents/from-result", { method: "POST",
+              json: { provider: r.provider, torrent_url: r.torrent_url, magnet_url: r.torrent_url ? null : r.magnet_url, title: r.title, attest_rights: true } }));
+          } catch (e) {
+            // Gone back while unanswered: tried again on the next lap's alive(). Else (a name already in use, PT-60's
+            // 409; a fake, #997's 409; the magnet cap's 429; a full NAS's 507) the server's words, and the next copy.
+            said = e.message;
+            if (!e.status) { delete tried[r.title]; left++; } else if (e.status === 409 && e.message === FAKE) { fakes++; tell(FAKE + " Trying the next one."); }
             continue;
           }
-          missed = 0;
+          const hash = String(res.info_hash).toLowerCase();
+          if (o.copies.some((c) => c.hash === hash)) continue; // the same download under another name: already waited on
+          // someone's download (or one already here) is waited on, never cancelled
+          const c = { hash, mine: res.joined ? null : hash, has: false, slow: false, start: Date.now() };
+          o.copies.push(c);
+          return c;
+        }
+        return null;
+      }
+      // Still only in cinemas (docs/GET-AND-PLAY.md): every WEB/BluRay copy was pushed down, so the press takes none by
+      // itself; it says why, and the title page offers "Get & play anyway" (o.anyway: those copies, one press).
+      if (!o.anyway && !(found.play_order || []).length && (found.play_anyway || []).length && found.cinema) {
+        o.cinema = true;
+        say(found.cinema.title + ". " + found.cinema.note);
+        return null;
+      }
+      if (!(yield* startNext()) && alive()) { say(none()); return null; }
+      while (alive() && o.copies.length) {
+        let got;
+        try {
+          got = yield* again(() => api("/api/entertainment/availability" + q + "plan=true&hashes=" + o.copies.map((c) => c.hash).join(",")));
+        } catch (e) { // a busy NAS (a status): asked again (a sign-out ends alive())
+          if (!alive()) break; // review (#624): gone back during again's wait: a gone press says nothing
+          // Day 41 round 2: a 429's Retry-After is honored and the asks in a row are capped. An unattended Get & play
+          // (the end of an episode with nobody pressing) reached this loop and asked a busy NAS 61 times in 120 s.
+          say(e.message);
+          if (++missed >= GET_MISS_MAX) { letGo(o); return null; } // round 3: its keep/cancel too
+          yield delay(busyWaitMs(e));
+          continue;
+        }
+        missed = 0;
+        if (!alive()) break;
+        const row = (h) => (got.downloads || []).filter((x) => x.hash === h)[0];
+        let shown; // the row whose words are said: the one furthest into its opening
+        for (const c of o.copies.slice()) {
           if (!alive()) break;
+          const d = row(c.hash), age = Date.now() - c.start;
           // A paused or fetched-ahead download is resumed so the rest arrives (the web's `watch`). Review: before its
           // opening is in, too: a copy Back kept paused, pressed again, never got ready (asked each poll while it reads so).
-          if (d && (d.phase === "paused" || d.ahead)) api("/api/torrents/" + hash + "/resume", { method: "POST" }).catch(() => {});
+          if (d && (d.phase === "paused" || d.ahead)) api("/api/torrents/" + c.hash + "/resume", { method: "POST" }).catch(() => {});
           // Review: kept once it had data, so a poll that misses the row never turns Back's pause into a cancel
-          o.has = o.has || (!!d && (d.progress > 0 || d.dlspeed > 0 || (!!d.stream && d.stream.fraction > 0)));
+          c.has = c.has || (!!d && (d.progress > 0 || d.dlspeed > 0 || (!!d.stream && d.stream.fraction > 0)));
           if (d && d.stream && d.stream.ready) {
-            o.mine = null;
+            c.mine = null;
+            letGo(o); // the other copies
             return d.stream.media;
           }
-          if (d && d.phase === "error") { said = d.label; letGo(o); break; }
-          if (d && d.stream && (d.stream.opening != null || top)) d.stream.opening = top = Math.max(top, d.stream.opening || 0);
-          say(getPlayWords(d));
-          yield delay(1100);
+          if ((got.fakes || []).includes(c.hash)) {
+            fakes++;
+            said = FAKE;
+            letGo(o, c);
+            tell(FAKE + " Trying the next one.");
+            yield* startNext();
+            continue;
+          }
+          if (d && d.phase === "error") { said = d.label; letGo(o, c); yield* startNext(); continue; }
+          const held = !!d && !!d.stream && !!d.stream.held;
+          if (held || (age >= PLAY_SWAP_AFTER && !(d && d.dlspeed >= PLAY_MIN_RATE))) {
+            if (d && (d.dlspeed > 0 || (d.wait && d.wait.stage === "downloading"))) {
+              // Slow (or held) but moving: kept, with one copy alongside it, once. When the copy alongside is slow
+              // too, the third takes the slower one's place (the web's day 27b); that one is let go.
+              const other = o.copies.filter((x) => x !== c)[0], od = other && row(other.hash);
+              const swap = other && other.slow && od && ((od.stream && od.stream.held) || od.dlspeed < PLAY_MIN_RATE)
+                ? (od.dlspeed < d.dlspeed ? other : c) : null;
+              if (!c.slow && (!other || swap)) {
+                c.slow = true;
+                if (yield* startNext()) {
+                  tell("This copy is " + (held ? "stuck" : "slow") + ", so another is starting " + (swap ? "in its place…" : "alongside it…"));
+                  if (swap) letGo(o, swap);
+                }
+              }
+            } else if (yield* startNext()) { // nothing arriving: replaced only when a replacement starts
+              letGo(o, c);
+              tell("Nothing of this copy is arriving, so another is starting…");
+              continue;
+            }
+          }
+          if (d && o.copies.includes(c) && (!shown || ((d.stream && d.stream.opening) || 0) > ((shown.stream && shown.stream.opening) || 0))) shown = d;
         }
+        if (!alive()) break;
+        if (!o.copies.length) { say(none()); return null; }
+        if (shown && shown.stream && (shown.stream.opening != null || top)) shown.stream.opening = top = Math.max(top, shown.stream.opening || 0);
+        if (Date.now() >= quiet) say(getPlayWords(shown));
+        yield delay(1100);
       }
-      letGo(o); // went back while a copy was being added
+      letGo(o); // went back while a copy was being added or waited on
       return null;
     });
   }
@@ -856,6 +938,23 @@
   function pickupWords(pick, nowMs) {
     const screen = pick.row.saved_from.screen, min = Math.floor((nowMs - pick.at) / 60000);
     return "From " + (screen ? "your " + screen : "another screen") + " · " + (min < 1 ? "just now" : min + " min ago");
+  }
+  // #110 (clearstream-nas/docs/EPISODES.md "#110: Go back to where I fell asleep"): the server's `fell_asleep`
+  // ({media_id, position, ago, season, episode}) as "Go back to 9:14 PM · E3": this TV's own clock (21:14 where the
+  // TV says so), only the episode once it's a day or more ago. `nowMs`: Date.now().
+  function goBackWords(spot, nowMs) {
+    const ep = spot && spot.episode === Math.floor(spot.episode) && spot.episode > 0 ? "E" + spot.episode : "";
+    let when = "";
+    if (spot && spot.ago >= 0 && spot.ago < 86400) {
+      const d = new Date(nowMs - spot.ago * 1000);
+      try {
+        when = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+      } catch (e) { // an engine without Intl's options: a 24-hour "21:14" by hand (clockAt)
+        when = d.getHours() + ":" + (d.getMinutes() < 10 ? "0" : "") + d.getMinutes();
+      }
+    }
+    const parts = [when, ep].filter(Boolean);
+    return parts.length ? "Go back to " + parts.join(" · ") : "Go back";
   }
   // ---------- Day 20, Who's watching? (clearstream-nas/docs/PLAY-NOW.md "Day 20: Who's watching?") ----------
   // A shared living-room TV asks who is watching when it opens, or is used again, after WHO_IDLE_MS unused (never in
@@ -1050,6 +1149,56 @@
       }
     });
     return segments;
+  }
+  // #876 review (README "#80: a film playing through a release"): what a fragment's init (ftyp + moov) says about the
+  // film's encoding, one entry per track: its handler ("vide", "soun") and sample description (the codec, the picture
+  // size or the sound's layout, the codec's own setup: avcC, hvcC, esds…), its bitrate note (btrt) left out. The same
+  // text for two inits: they decode alike. null when it can't be read (no moov, a cut or odd box).
+  function initEncoding(data) {
+    let u8;
+    try {
+      u8 = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    } catch (e) {
+      return null;
+    }
+    const u32 = (o) => u8[o] * 16777216 + (u8[o + 1] << 16) + (u8[o + 2] << 8) + u8[o + 3];
+    const hex = (from, to) => {
+      let out = "";
+      for (let o = from; o < to; o++) out += (u8[o] < 16 ? "0" : "") + u8[o].toString(16);
+      return out;
+    };
+    function boxes(from, to) {
+      const out = [];
+      for (let o = from; o + 8 <= to;) {
+        let size = u32(o), body = o + 8;
+        if (size === 1) {
+          if (o + 16 > to || u32(o + 8)) return out;
+          size = u32(o + 12);
+          body = o + 16;
+        } else if (size === 0) size = to - o;
+        if (size < body - o || o + size > to) return out;
+        out.push({ type: String.fromCharCode(u8[o + 4], u8[o + 5], u8[o + 6], u8[o + 7]), start: o, body, end: o + size });
+        o += size;
+      }
+      return out;
+    }
+    const child = (box, type) => (box ? boxes(box.body, box.end).filter((b) => b.type === type)[0] || null : null);
+    const moov = boxes(0, u8.length).filter((b) => b.type === "moov")[0];
+    if (!moov) return null;
+    const tracks = boxes(moov.body, moov.end).filter((b) => b.type === "trak").map((trak) => {
+      const mdia = child(trak, "mdia"), hdlr = child(mdia, "hdlr");
+      const stsd = child(child(child(mdia, "minf"), "stbl"), "stsd");
+      if (!hdlr || hdlr.body + 12 > hdlr.end || !stsd) return null;
+      const handler = String.fromCharCode(u8[hdlr.body + 8], u8[hdlr.body + 9], u8[hdlr.body + 10], u8[hdlr.body + 11]);
+      const entry = boxes(stsd.body + 8, stsd.end)[0];
+      if (!entry) return null;
+      // A sample entry's fixed part before its own boxes: 78 bytes for a picture, 28 for sound (version 0).
+      const fixed = handler === "vide" ? 78 : handler === "soun" ? 28 : entry.end - entry.body;
+      const inner = Math.min(entry.end, entry.body + fixed);
+      const own = boxes(inner, entry.end).filter((b) => b.type !== "btrt").map((b) => hex(b.start, b.end)).join("");
+      return handler + ":" + entry.type + ":" + hex(entry.body, inner) + ":" + own;
+    });
+    return tracks.length && tracks.every(Boolean) ? tracks.join("|") : null;
   }
   // A film's cache name: the file, its audio choice and the server's fragment plan (the same for every
   // session of the same file), so stored fragments survive reloads, server restarts and app restarts.
@@ -1429,11 +1578,23 @@
   // session the NAS had lost, 55 such 404s ignored). GONE_BEATS of them in a row for the same session call
   // o.onGone(id), optional: the app opens a fresh session where the picture is. Any other answer starts the count again.
   const GONE_BEATS = 2;
+  // 12-28 (docs/STREAMING.md "12-28: a frozen page's player lets go"): the NAS no longer counts a bare playlist read as
+  // watching after 4 minutes, and a paused TV's player only reads its playlist. o.kept() → bool, optional: while the
+  // picture is paused and kept() says so (the app shown, an event session), every KEEP_BEATS beat (the first at once)
+  // asks /stats without playing=1, a sign of life with its answer left alone, so a real pause keeps its session.
+  const KEEP_BEATS = 3;
   function sessionBeat(o) {
-    let busy = false, goneId = null, gone = 0;
+    let busy = false, goneId = null, gone = 0, still = 0;
     return function beat() {
       const id = o.session();
-      if (!id || busy || !o.playing()) return Promise.resolve(false);
+      if (!id || busy) return Promise.resolve(false);
+      if (!o.playing()) {
+        if (!o.kept || !o.kept() || still++ % KEEP_BEATS) return Promise.resolve(false);
+        busy = true;
+        const done = () => { busy = false; return false; };
+        return o.fetch("/api/media/hls/" + encodeURIComponent(id) + "/stats").then(done, done);
+      }
+      still = 0;
       busy = true;
       return o.fetch("/api/media/hls/" + encodeURIComponent(id) + "/stats?playing=1").then((r) => {
         busy = false;
@@ -1475,13 +1636,13 @@
     const segments = o.segments || parseVodPlaylist(o.text, o.playlist);
     const store = o.store || null, name = o.name, fetcher = o.fetcher, wait = o.wait || delay;
     const pacer = o.pacer || sharedPacer;
-    const onChange = o.onChange || (() => {}), onDead = o.onDead || (() => {});
+    const onChange = o.onChange || (() => {}), onDead = o.onDead || (() => {}), onLost = o.onLost || null;
     const budget = o.budget || (() => Infinity);
     const have = new Set(), hot = new Map(), waiters = new Map();
     const memCap = o.memoryCap || (store ? 48 : 192) * MB;
     const stats = { fetched: 0, fetchedBytes: 0, storedBytes: 0, fromStore: 0, fromMemory: 0, aborted: 0, refused: 0 };
     let full = !store, destroyed = false, dead = false, playhead = 0, pumping = false, hotBytes = 0,
-      current = -1, signal = null, wake = null, held = false;
+      current = -1, signal = null, wake = null, held = false, lost = null;
 
     const ready = !store ? Promise.resolve() : task(function* () {
       try {
@@ -1519,7 +1680,7 @@
     function nextIndex() {
       // Day 10 (the web feed's day-9 `hold`): parked as the TV left the app with the film paused. Not even a waiting
       // request: any fragment request revives the session on the NAS.
-      if (held) return -1;
+      if (held || lost) return -1; // #80: lost, nothing until resume() or fail()
       // The newest request first: after a seek, that is where the player waits.
       const asked = Array.from(waiters.keys()).reverse();
       for (let k = 0; k < asked.length; k++) if (!have.has(asked[k]) && !hot.has(asked[k])) return asked[k];
@@ -1640,7 +1801,10 @@
             onChange();
           } catch (ex) {
             if (destroyed) break;
-            if (ex.status === 404) {
+            if (ex.status === 404 && !ex.stopped && !ex.ended && onLost) {
+              lost = ex; // #80: a plain 404, the session maybe forgotten by a restart: its waiters wait
+              onLost(ex);
+            } else if (ex.status === 404) {
               dead = true;
               settle(i, null, ex);
               Array.from(waiters.keys()).forEach((w) => settle(w, null, ex));
@@ -1766,6 +1930,48 @@
         else poke();
       },
       get held() { return held; },
+      // #80 (README "#80: a film playing through a release"): o.onLost(error), optional, hears a plain 404 (no stopped
+      // or ended header) instead of onDead: the feed then fetches nothing and its waiting fragments wait, so the
+      // picture plays on what is held while the app asks. `resume(text, url)` goes on with a new session's playlist
+      // (the same fragment plan, or false and nothing changes): its fragments from now on, what is held kept.
+      // `fail(error)` is the 404 as before: dead, the waiters refused, onDead(error).
+      get lost() { return !!lost; },
+      resume(text, url) {
+        if (destroyed || dead) return false;
+        const fresh = parseVodPlaylist(text, url);
+        if (fresh.length !== segments.length || fresh.some((f, i) => Math.abs(f.duration - segments[i].duration) > 0.0005)) return false;
+        fresh.forEach((f, i) => { segments[i].init = f.init; segments[i].media = f.media; });
+        lost = null;
+        poke();
+        return true;
+      },
+      // #876 review: whether a new session's fragments decode like those held, before `resume`: the new session's
+      // init for the fragment at `seconds` (its first) against the init of the last fragment held from there (what the
+      // picture plays into). After a release the new session can encode otherwise (the copy now converted, the GPU's
+      // session limit sending it to the processor). Promise<boolean>: false when they differ or either can't be read
+      // (in `ms`), and the app reloads.
+      sameEncoding(text, url, seconds, ms) {
+        if (destroyed || dead) return Promise.resolve(false);
+        const fresh = parseVodPlaylist(text, url), j = segmentAt(fresh, seconds);
+        let i = segmentAt(segments, seconds), last = -1;
+        for (; i >= 0 && i < segments.length && (have.has(i) || hot.has(i)); i++) last = i;
+        if (last < 0 || j < 0 || !fresh[j].init) return Promise.resolve(false);
+        const sig = { aborted: false };
+        delay(ms || 20000).then(() => { sig.aborted = true; if (sig.onabort) sig.onabort(); });
+        return Promise.all([read(last, "init"), download(fresh[j].init, sig)]).then((two) => {
+          sig.aborted = true;
+          const held = initEncoding(two[0]);
+          return !!held && held === initEncoding(two[1]);
+        }, () => { sig.aborted = true; return false; });
+      },
+      fail(error) {
+        if (!lost || destroyed) return;
+        const ex = error || lost;
+        lost = null;
+        dead = true;
+        Array.from(waiters.keys()).forEach((w) => settle(w, null, ex));
+        onDead(ex);
+      },
       destroy() {
         destroyed = true;
         abortCurrent();
@@ -1784,6 +1990,20 @@
     hls.on(Events.MANIFEST_LOADED, (_event, data) => ((data && data.levels) || []).forEach((level) => {
       if (level.details && level.details.live) level.details.requestScheduled = -1;
     }));
+  }
+
+  // Day 47 (docs/TV-EDGE-REPLAY.md), as the web player's: when the download stops, the listing (an EVENT playlist)
+  // stays still and the playhead waits just past its last segment. hls.js 1.6.13 then calls synchronizeToLiveEdge on
+  // every reload and, the element not having enough data, seeks back a sync count of segments; the picture replays the
+  // last seconds every few seconds. Inside one target duration past the end of a still EVENT listing, skip that seek.
+  function holdEdgeReplay(hls) {
+    const sc = hls && hls.streamController, sync = sc && sc.synchronizeToLiveEdge;
+    if (typeof sync !== "function") return;
+    sc.synchronizeToLiveEdge = function (details) {
+      const at = this.media && this.media.currentTime;
+      if (details && details.type === "EVENT" && at > details.edge && at < details.edge + details.targetduration) return;
+      return sync.call(this, details);
+    };
   }
 
   // hls.js fragment loader backed by a feed. Playlists still use hls.js's own loader.
@@ -1878,6 +2098,24 @@
       }
     });
     return cues;
+  }
+  // Bug #3 (docs/SUBTITLE-LIVE-FIT.md): the nudge after a fit lands under one made before it, so the lines at the
+  // playhead stay where the viewer put them. The fit's move there is the median of (new start - old start) over lines
+  // whose words are said once within 3 min of t (caption clock) on both sides; the nudge takes it, in half seconds
+  // within +-30 s as the server keeps it. No nudge, or under two lines to match: the nudge is left as it is (a wrong
+  // one is worse than none). Positive shift = earlier, as drawSubs reads it.
+  function refitShift(before, after, t, shift) {
+    if (!shift) return shift;
+    const near = (list) => {
+      const once = new Map();
+      list.forEach((c) => { if (c.end > t - 180 && c.start < t + 180) once.set(c.text, once.has(c.text) ? null : c); });
+      return once;
+    };
+    const a = near(before), b = near(after), moves = [];
+    a.forEach((c, text) => { if (c && b.get(text)) moves.push(b.get(text).start - c.start); });
+    if (moves.length < 2) return shift;
+    moves.sort((x, y) => x - y);
+    return Math.max(-30, Math.min(30, Math.round((shift + moves[moves.length >> 1]) * 2) / 2)) || 0;
   }
   // The server lists picture subtitles (PGS/VobSub, ids like "i3") with `unavailable` set and no language: they
   // can't be shown as text, so the TV never offers them, and a choice remembered as one is ignored.
@@ -2288,17 +2526,19 @@
     openingSeason, // day 16 (D15-6)
     continueRows, nextUpNote, // day 17
     nameWords, nameRank, rankByName, watchingItems, // day 39: finding on the TV
+    usedPhoneLately, // TV team December 26: Search's phone line
     watchNextJson, playParam, WATCH_NEXT_MAX, // day 34: the TV's own home screen
     pickupOf, pickupWords, PICKUP_MAX_MS, // day 20
+    goBackWords, // #110
     WHO_IDLE_MS, whoIdle, whoStillHere, whoTiles, faceOf, // day 20: Who's watching? (day 30: faceOf)
     personName, qrCode, // day 21
-    SeekAccumulator, limitWaitMs, parseVodPlaylist, greedyName, segmentAt,
+    SeekAccumulator, limitWaitMs, parseVodPlaylist, initEncoding, greedyName, segmentAt,
     createPacer, restAfterMs, // #70
     chooseBudget, memoryBudget, MemoryStore, IdbStore,
-    createFeed, greedyLoader, firstReloadOnce, xhrFetch, parseVtt, cueAt,
+    createFeed, greedyLoader, firstReloadOnce, holdEdgeReplay, xhrFetch, parseVtt, refitShift, cueAt,
     textSubtitles, rememberedSubtitle, autoSubtitle,
     pollDeviceLogin, resolveUrl, stoppedBy, playingNow,
-    BEAT_MS, GONE_BEATS, sessionBeat, endedBy, soundNote,
+    BEAT_MS, GONE_BEATS, KEEP_BEATS, sessionBeat, endedBy, soundNote,
     outsidePause, damageReport,
     slowLink, mbps, nextSaid, SLOW_FRAGS, ARRIVING_MS,
     steadyRate, slowSpeeds, filmRate, slowNeed, takenWords, lowForGood, lowHoldMs, // day 12

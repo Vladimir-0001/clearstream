@@ -168,6 +168,23 @@ for (const [width, height] of [[320,568], [375,812], [390,844], [768,1024], [844
   });
 }
 
+// #920 follow-up (the desk): an episode with two copies, only the second started. The row says "13 min left", so its
+// Play opens that copy (resume_media_id), not media_ids[0] from the start. Fail-before: watch=16.
+test('An episode row plays the copy its watch mark describes', { skip }, async () => {
+  const two = seen.map(ep => ep.episode === 2 ? { ...ep, media_ids: [16, 12], resume_media_id: 12 } : ep);
+  const b = await player(1440, 900, false, { [inventory]: { title: show, episodes: two } });
+  try {
+    await b.click('.player-head [aria-haspopup="dialog"]');
+    await b.waitFor(() => document.activeElement.matches('dialog[open] .player-menu-item[aria-current]'));
+    await b.evaluate(() => [...document.querySelectorAll('#player-dialog button.player-menu-item')]
+      .find(row => row.querySelector('small')?.textContent === '13 min left').click());
+    await b.waitFor(() => ['12', '16'].includes(new URLSearchParams(location.hash.split('?')[1]).get('watch')),
+      { what: 'the row opened a copy' });
+    assert.equal(await b.evaluate(() => new URLSearchParams(location.hash.split('?')[1]).get('watch')), '12');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
 test('A title that fits beside the original lock still fits with a long subtitle at 320 px', { skip }, async () => {
   const title = 'W'.repeat(11) + 'iii', subtitle = 'S1 E1 · ' + 'A'.repeat(44);
   const b = await player(320, 568, false, {
@@ -175,13 +192,27 @@ test('A title that fits beside the original lock still fits with a long subtitle
   });
   try {
     await b.waitFor(t => document.querySelector('#player-title').textContent === t, {}, title);
-    const layout = await b.evaluate(playerLayout);
+    // The fixture title is the longest that fits the pre-Episodes layout. A fixed length went stale when the
+    // picture word joined the heading (bug 234, #1096/#1109: the name gives way to the word), so drop one W at
+    // a time until it fits; at 320 px with Inter it keeps 10 or 11 of its 14 letters.
+    let layout = await b.evaluate(playerLayout);
+    for (let i = 0; layout.textWidth > layout.baseWidth && i < 8; i++) {
+      await b.evaluate(() => { const t = document.querySelector('#player-title'); t.textContent = t.textContent.slice(1); });
+      layout = await b.evaluate(playerLayout);
+    }
     assert.ok(layout.textWidth <= layout.baseWidth, 'the title fits on the pre-Episodes layout');
+    assert.ok((await b.evaluate(() => document.querySelector('#player-title').textContent.length)) >= 6,
+      'the fixture title still fills the old heading');
     assert.ok(layout.heading.width >= layout.baseWidth, 'the heading keeps at least its old width');
+    // The app caps the heading so it ends just before the buttons (cb7cd23bc); the cap must not waste the row.
+    const room = layout.episodes.left - layout.heading.right;
+    assert.ok(room >= 0 && room <= 16, `the heading uses the row up to the buttons (${room} px left over)`);
     assert.equal(layout.clipped, false);
     for (const rect of [layout.lock, layout.episodes]) {
       assert.deepEqual([rect.width, rect.height], [44, 44]);
-      assert.ok(rect.top >= layout.heading.bottom + 7, 'the target clears both lines of text');
+      // Since cb7cd23bc the TV and lock stay top right and a long name gives up the room (they used to drop below).
+      assert.ok(rect.top < layout.heading.bottom && rect.left >= layout.heading.right + 7,
+        'the target stays top right, clear of both lines of text');
     }
     assert.ok(layout.episodes.right + 8 <= layout.lock.left, 'the two targets have separate hit areas');
     await shot(b, '320-long-subtitle');
@@ -271,3 +302,55 @@ test('Get & play uses the existing first-title confirmation, with unaired rows d
     assert.deepEqual(await b.errors(), []);
   } finally { await b.close(); }
 });
+
+// #109 (docs/EPISODES.md): back after two months, the player's list says where this viewer is, as the show page does:
+// Watched, the minutes left with a bar, and a started episode's summary in two quiet lines. Never an unwatched one's.
+const story = 'A long way from home, the crew argues about the map while the weather turns, and someone who said they '
+  + 'would never come back is waiting at the crossing with news that changes the plan for everyone on board.';
+const seen = [
+  { season: 1, episode: 1, title: 'Arrival', status: 'ready', media_ids: [11], position: 1290, duration: 1300, overview: story },
+  { season: 1, episode: 2, title: 'The crossing', status: 'ready', media_ids: [12], position: 520, duration: 1300, overview: story },
+  { season: 1, episode: 3, title: 'Beyond the ridge', status: 'ready', media_ids: [13], position: 1280, duration: 1300, overview: 'Short.' },
+  { season: 1, episode: 4, title: 'Home', status: 'ready', media_ids: [14], overview: 'Unwatched words' },
+  { season: 1, episode: 5, title: 'The river', status: 'missing', overview: 'Missing words' },
+];
+for (const [width, height] of [[320, 568], [390, 844], [1440, 900]]) {
+  test('Episodes shows watch marks, progress and only started summaries at ' + width, { skip }, async () => {
+    const b = await player(width, height, false, { [inventory]: { title: show, episodes: seen } });
+    try {
+      await b.click('.player-head [aria-haspopup="dialog"]');
+      await b.waitFor(() => document.activeElement.matches('dialog[open] .player-menu-item[aria-current]'));
+      await shot(b, width + '-watch-marks');
+      const got = await b.evaluate(() => {
+        const dialog = document.querySelector('#player-dialog dialog');
+        const box = el => el.getBoundingClientRect();
+        return {
+          rows: [...dialog.querySelectorAll('button.player-menu-item')].map(row => {
+            const bar = row.querySelector('.episode-bar'), summary = row.querySelector('.episode-summary');
+            const line = summary && parseFloat(getComputedStyle(summary).lineHeight);
+            return {
+              status: row.querySelector('small')?.textContent,
+              bar: bar && { share: box(bar.firstChild).width / box(bar).width, height: box(bar).height,
+                inside: box(bar).left >= box(row).left && box(bar).right <= box(row).right },
+              summary: summary && { lines: Math.round(box(summary).height / line), clipped: summary.scrollHeight > summary.clientHeight,
+                inside: box(summary).right <= box(row).right },
+              wide: row.scrollWidth > row.clientWidth,
+            };
+          }),
+          text: dialog.innerText,
+          scrolls: dialog.scrollWidth > dialog.clientWidth || document.documentElement.scrollWidth > innerWidth,
+        };
+      });
+      assert.deepEqual(got.rows.map(r => r.status), ['Now playing', '13 min left', 'Watched', 'Ready', 'Get & play']);
+      assert.deepEqual(got.rows.map(r => !!r.bar), [false, true, false, false, false], 'a bar only on the started episode');
+      assert.ok(Math.abs(got.rows[1].bar.share - 0.4) < 0.02, JSON.stringify(got.rows[1].bar));
+      assert.ok(Math.round(got.rows[1].bar.height) >= 3 && got.rows[1].bar.inside, JSON.stringify(got.rows[1].bar));
+      assert.deepEqual(got.rows.map(r => !!r.summary), [true, true, true, false, false], 'started or watched rows only');
+      for (const r of got.rows.filter(r => r.summary)) assert.ok(r.summary.lines <= 2 && r.summary.inside, JSON.stringify(r.summary));
+      assert.ok(got.rows[1].summary.clipped || width === 1440 && got.rows[1].summary.lines <= 2, 'the long summary clamps');
+      assert.ok(!/Unwatched words|Missing words/.test(got.text), 'no unwatched summary');
+      assert.ok(got.rows.every(r => !r.wide) && !got.scrolls, 'nothing runs sideways');
+      assert.deepEqual(await b.errors(), []);
+    } finally { await b.close(); }
+  });
+}

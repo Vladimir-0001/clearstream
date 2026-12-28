@@ -206,7 +206,7 @@ def _door(app, host: str, *, hosts: list[str] | None = None, port: int = 8002) -
 
     served = serve.ProxyPortOnly(app, trusted=["127.0.0.1"], proxy_port=8000, allow=["192.168.1.0/24"],
                                  hosts=[] if hosts is None else hosts)
-    tv = TestClient(served, base_url=f"http://192.168.1.12:{port}", client=("192.168.1.22", 40000))
+    tv = TestClient(served, base_url=f"http://192.168.1.12:{port}", client=("192.168.1.24", 40000))
     tv.headers["Host"] = host  # whatever name the page or the TV wrote
     return tv
 

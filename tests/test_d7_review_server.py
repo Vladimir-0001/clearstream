@@ -232,13 +232,15 @@ def test_a_new_plan_is_not_stored_while_the_plans_lock_is_held_and_play_doesnt_w
 # ----- 5. PT-18 behind a proxy that rewrites Host
 
 WRONG = {"username": "nobody-made-up", "password": "not-the-password-1"}
-TUNNEL = "https://nas.example.ts.net:8451"  # the tailnet-only route
+TUNNEL = "https://prod-box.tail00000.ts.net:8451"  # a tailnet-only route production's Compose file lists itself
 CLOUDFLARE = "https://clearstream.example.com"  # the public door since 2026-11-28 (Funnel's root is off)
 
 
-def test_a_proxy_that_rewrites_host_still_lets_the_apps_own_pages_sign_in(client: TestClient) -> None:
+def test_a_proxy_that_rewrites_host_still_lets_the_apps_own_pages_sign_in(
+        make_client: Callable[[Settings], TestClient], settings: Settings) -> None:
     """cloudflared with httpHostHeader (or any proxy) sends the app's local address as Host: the browser's Origin is
     the public one. Was: 403 for every browser sign-in through it."""
+    client = make_client(settings.model_copy(update={"public_origins": [CLOUDFLARE, TUNNEL]}))
     rewritten = {"Host": "127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"}
     for origin in (TUNNEL, CLOUDFLARE, "https://clearstream.example.com:443"):
         resp = client.post("/api/auth/login", json=WRONG, headers={**rewritten, "Origin": origin})
@@ -272,7 +274,7 @@ def test_public_origins_are_normalized_and_only_origins(settings: Settings) -> N
                 "https://films.example?x=1"):
         with pytest.raises(ValueError, match="CLEARSTREAM_PUBLIC_ORIGINS"):
             Settings(public_origins=bad)
-    assert {CLOUDFLARE, TUNNEL} <= set(settings.public_origins), "production's ways in"
+    assert settings.public_origins == [CLOUDFLARE], "the public door only: no machine's address is a default (12-25)"
     assert "https://nas.example.ts.net" not in settings.public_origins, "Funnel's root is off"
 
 

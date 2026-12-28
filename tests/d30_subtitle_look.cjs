@@ -8,7 +8,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { launch, chrome } = require('./sheet_browser.js');
+const { launch, chrome, reply } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
 const source = fs.readFileSync('app/static/app.js', 'utf8');
@@ -32,6 +32,10 @@ const ANSWERS = {
   '/api/media/42/playback-info': { audio: [], subtitle_streams: [{ index: 2, language: 'eng' }], downloading: false },
   '/api/media/42/subtitles': [{ id: 's2', label: 'English', language: 'eng' }],
   '/api/media/42/hls': () => new Promise(() => {}),
+  // Bug #52: the saved place, as the server answers a file never played (app/routers/playback.py `position`). Left
+  // unanswered it was a 404, a failed ask, and since #827 a failed ask is an unknown place: the player showed
+  // "Couldn't find where you left off" over itself and never drew its Subtitles menu (docs/PHONE-REOPEN.md).
+  '/api/playback/42': (req) => (req.method === 'GET' ? { position: 0, duration: 0, updated_at: 0, server_time: Date.now() / 1000 } : reply(204)),
 };
 const focused = () => document.activeElement?.textContent.trim();
 // The bar's menu button by its words, focused (as Tab would leave it).
@@ -39,15 +43,21 @@ const menuButton = (words) => [...document.querySelectorAll('#player-dialog butt
 
 async function player() {
   const b = await launch({ answers: ANSWERS });
-  await b.open(`#/title/movie/${FILM.id}`);
-  await b.waitFor(() => document.querySelector('#title-dialog .hero-actions .btn-primary:not(.is-pending)'), { what: 'Play' });
-  await b.evaluate(() => document.querySelector('#title-dialog .hero-actions .btn-primary').click());
-  await b.waitFor(() => [...document.querySelectorAll('#player-dialog .player-menu-item')].some((n) => n.textContent === 'Subtitle look…'),
-    { what: 'the player with its Subtitles menu' });
-  return b;
+  // A player that never comes up closes its Chrome before the test fails (bug #52 hung the file with Chrome left open).
+  try {
+    await b.open(`#/title/movie/${FILM.id}`);
+    await b.waitFor(() => document.querySelector('#title-dialog .hero-actions .btn-primary:not(.is-pending)'), { what: 'Play' });
+    await b.evaluate(() => document.querySelector('#title-dialog .hero-actions .btn-primary').click());
+    await b.waitFor(() => [...document.querySelectorAll('#player-dialog .player-menu-item')].some((n) => n.textContent === 'Subtitle look…'),
+      { what: 'the player with its Subtitles menu' });
+    return b;
+  } catch (e) {
+    await b.close();
+    throw e;
+  }
 }
 
-test('the desk\'s BLOCKER on #366: Options opened by keyboard takes the focus, and ↓ moves through Speed', { skip }, async () => {
+test('the desk\'s BLOCKER on #366: Options opened by keyboard takes the focus, and ↓ moves through Speed', { skip, timeout: 60000 }, async () => {
   const b = await player();
   try {
     await b.evaluate(menuButton, 'Options');
@@ -65,7 +75,7 @@ test('the desk\'s BLOCKER on #366: Options opened by keyboard takes the focus, a
   }
 });
 
-test('the Subtitles menu by keyboard: ↓ reaches "Subtitle look…", Space doesn\'t play or pause, Enter opens the look in the player', { skip }, async () => {
+test('the Subtitles menu by keyboard: ↓ reaches "Subtitle look…", Space doesn\'t play or pause, Enter opens the look in the player', { skip, timeout: 60000 }, async () => {
   const b = await player();
   try {
     await b.evaluate(menuButton, 'Subtitles');

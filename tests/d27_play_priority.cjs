@@ -68,7 +68,7 @@ function page(images) {
     showOverlay() {},
     coverSheet: (covered) => calls.push(`coverSheet ${covered}`),
   });
-  vm.runInContext(`${between('function presentPlayer(dialog)', '\n// frontend-perf (round 4)')}
+  vm.runInContext(`${between('function presentPlayer(dialog', '\n// frontend-perf (round 4)')}
     this.presentPlayer = presentPlayer; this.holdArt = holdArt;`, context);
   return { context, dialog, calls };
 }

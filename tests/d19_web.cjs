@@ -81,7 +81,10 @@ function setup({ releases, availability, refusing = [], failing = [], admin = fa
 const added = (calls) => calls.filter((c) => c.startsWith('POST /api/torrents/from-result')).map((c) => c.split(' ').pop());
 const words = (t) => {
   const body = t.context.$('#player-slot').children[0].children.at(-1);
-  return { text: body.children[0].children[0], buttons: body.children.slice(1).map((b) => b.children[0]) };
+  // Texts pass (batch 6): the caption is one short line; the reason sits behind "Details" (`more`).
+  const more = body.children.find((k) => k?.props?.class === 'prep-more');
+  return { text: body.children[0].children[0], more: more?.children[1].children[0] ?? '',
+    buttons: body.children.slice(1).filter((b) => b !== more).map((b) => b.children[0]) };
 };
 const nothing = () => ({ local: [], downloads: [] });
 
@@ -90,10 +93,13 @@ test('N: one copy whose name is already in use says so, and that an administrato
   await t.context.pressPlay(t.sheet, null, null, () => {});
   assert.deepEqual(added(t.calls), ['tok-A']);
   assert.deepEqual(t.played, []);
-  const { text, buttons } = words(t);
-  assert.doesNotMatch(text, /couldn’t hand over|Try again in a moment/, 'not the sources\' fault, and trying again won\'t help');
-  assert.match(text, /already in the downloads folder/);
-  assert.match(text, /administrator can add it/);
+  const { text, more, buttons } = words(t);
+  assert.doesNotMatch(text + more, /couldn’t hand over|Try again in a moment/, 'not the sources\' fault, and trying again won\'t help');
+  // Lead (#1138): the downloads folder means nothing to a member who isn't the administrator: the plain line, the
+  // reason behind Details.
+  assert.equal(text, 'Couldn’t get a copy just now.');
+  assert.match(more, /this copy’s name are already there/);
+  assert.match(more, /administrator can add it/);
   assert.ok(!buttons.includes('Try again'), 'no Try again: the same copy would be refused again');
   assert.ok(buttons.includes('Choose a version'), 'another version stays one press away');
 });
@@ -105,10 +111,10 @@ test('N: every copy refused (3 of 3) says so for all of them', async () => {
   });
   await t.context.pressPlay(t.sheet, null, null);
   assert.deepEqual(added(t.calls), ['tok-A', 'tok-B', 'tok-C']);
-  const { text, buttons } = words(t);
-  assert.match(text, /all 3 copies/i);
-  assert.match(text, /already in the downloads folder/);
-  assert.match(text, /administrator can add them/);
+  const { text, more, buttons } = words(t);
+  assert.equal(text, 'Couldn’t get a copy just now.');
+  assert.match(more, /all 3 copies/i);
+  assert.match(more, /administrator can add them/);
   assert.ok(!buttons.includes('Try again'));
 });
 
@@ -119,11 +125,11 @@ test('N (day 28 round 2): the administrator, whose press is refused too, is told
       availability: nothing, refusing, admin: true,
     });
     await t.context.pressPlay(t.sheet, null, null, () => {});
-    const { text, buttons } = words(t);
-    assert.match(text, /already in the downloads folder/);
+    const { text, more, buttons } = words(t);
+    assert.equal(text, 'Already in the downloads folder.');
     // Round 3 (the desk's NIT): "them" for several copies
-    assert.match(text, refusing.length === 1 ? /Add it in Downloads\./ : /Add them in Downloads\./, 'was: "Only an administrator can add it"');
-    assert.doesNotMatch(text, /Only an administrator/);
+    assert.match(more, refusing.length === 1 ? /Add it in Downloads\./ : /Add them in Downloads\./, 'was: "Only an administrator can add it"');
+    assert.doesNotMatch(more, /Only an administrator/);
     assert.ok(!buttons.includes('Try again'));
   }
 });
@@ -134,8 +140,9 @@ test('N: mixed failures (one name in use, one source error) keep today\'s words 
     availability: nothing, refusing: ['tok-A'], failing: ['tok-B'],
   });
   await t.context.pressPlay(t.sheet, null, null);
-  const { text, buttons } = words(t);
-  assert.equal(text, 'Your sources couldn’t hand over any of the 2 copies just now. Try again in a moment.');
+  const { text, more, buttons } = words(t);
+  assert.equal(text, 'Couldn’t get a copy just now.');
+  assert.equal(more, 'Your sources couldn’t hand over any of the 2 copies just now. Try again in a moment.');
   assert.ok(buttons.includes('Try again'));
 });
 
@@ -172,12 +179,12 @@ function page(opts = {}) {
     ['clearstream-frag:1', new Map([['/', 'fragment']])],
   ]);
   const document = {
-    hidden: false, activeElement: null, body: { dataset: { auth: 'in' } },
+    hidden: false, activeElement: null, pictureInPictureElement: null, body: { dataset: { auth: 'in' } },
     querySelector: (sel) => (sel === 'script[src*="/static/app.js"]' ? (script ? { src: script } : null) : dialogs[sel] ?? null),
     querySelectorAll: (sel) => (sel === 'dialog[open]' ? Object.values(dialogs).filter((d) => d.open) : []),
     addEventListener: (type, fn) => { (listeners.document[type] ??= []).push(fn); },
   };
-  const state = { player: null };
+  const state = { player: null, view: null };
   const context = vm.createContext({
     URL, state, document, console: { warn: (...a) => logs.push(a.join(' ')), info: (...a) => logs.push(a.join(' ')) },
     window: { addEventListener: (type, fn) => { (listeners.window[type] ??= []).push(fn); } },
@@ -212,7 +219,7 @@ function page(opts = {}) {
     await flush();
   };
   const t = {
-    release, context, document, state, dialogs, caches, session, reloads, asked, logs,
+    release, context, document, state, dialogs, caches, session, reloads, asked, logs, listeners,
     start: () => context.watchRelease(),
     // Move the clock on a minute at a time, running every timer that is due (the watch's own 10-minute check).
     advance: async (ms) => {
@@ -324,32 +331,15 @@ test('R: on screen it waits until the page is untouched for 5 minutes; off scree
   assert.equal(t.reloads.length, 1);
 });
 
-// Day 19 review fixes: coming back is someone about to use the page. Before, the return itself reloaded it (a check
-// on visibilitychange, with the last touch hours old): the first tap after it was lost, and the iPhone app came back
-// to a load from the network instead of its own page (the owner's day-17 P0).
-test('R: coming back to a forgotten tab never reloads under the viewer; it waits for the next idle stretch', async () => {
-  const t = page({ release: OLD });
-  t.start();
-  await t.show(true);
-  await t.advance(6 * 60 * MIN); // six hours away, checked every 10 minutes (a desktop tab's timers run): the same release
-  t.release = NEW; // deployed meanwhile
-  await t.advance(5 * MIN);
-  await t.show(false);
-  assert.deepEqual(t.reloads, [], 'back on screen counts as a touch');
-  await t.advance(4 * MIN);
-  t.touch();
-  await t.advance(1 * MIN); // the check 5 minutes after the return: touched a minute ago
-  assert.deepEqual(t.reloads, []);
-  await t.advance(9 * MIN);
-  assert.deepEqual(t.reloads, []);
-  await t.advance(1 * MIN);
-  assert.equal(t.reloads.length, 1, 'once untouched on screen for 5 minutes (the next check)');
-});
-
-test('R: the iPhone app comes back to its own page, not a reload, however its return is told; it reloads once idle', async () => {
+// Day 19 review fixes: a return must not lose the first tap or swap the iPhone app's own page for a load from the
+// network (the owner's day-17 P0). Bugfinder #253: the fix waited for 5 untouched minutes on screen after every
+// return, which never comes on the iPhone (no timers off screen, and people tap within seconds), so a page from
+// 03:56Z outlived the 05:22Z and 05:28Z releases. Now the return asks at once and moves only if nothing was touched.
+test('R: #253 the iPhone app moves to the new release on its return, however the return is told', async () => {
   // iOS runs no timers while the Home Screen app is off screen: the overdue check fires on the return itself, before
-  // or after visibilitychange/pageshow, or with neither (a page frozen and thawed).
-  const ways = [[['visibilitychange'], false], [['visibilitychange'], true], [['pageshow'], false], [['pageshow'], true], [null, true]];
+  // or after visibilitychange/pageshow/focus, or with none of them (a page frozen and thawed).
+  const ways = [[['visibilitychange'], false], [['visibilitychange'], true], [['pageshow'], false], [['pageshow'], true],
+    [['focus'], false], [['visibilitychange', 'pageshow', 'focus'], false], [['visibilitychange', 'pageshow', 'focus'], true], [null, true]];
   for (const [events, timerFirst] of ways) {
     const how = `${events ?? 'no event'}, timer ${timerFirst ? 'first' : 'after'}`;
     const t = page({ frozen: true });
@@ -359,14 +349,80 @@ test('R: the iPhone app comes back to its own page, not a reload, however its re
     await t.advance(60 * MIN); // locked for an hour; the release went live meanwhile
     assert.deepEqual(t.asked, [], `${how}: nothing runs while frozen`);
     await t.wake(events, timerFirst);
-    assert.deepEqual(t.reloads, [], `${how}: no reload on the return`);
-    assert.ok(t.store('clearstream-shell-old').has('/'), `${how}: its stored page stays until the page is idle`);
-    await t.advance(4 * MIN);
-    assert.deepEqual(t.reloads, [], `${how}: not 4 minutes after it`);
-    await t.advance(6 * MIN);
-    assert.equal(t.reloads.length, 1, `${how}: once untouched on screen`);
-    assert.ok(!t.store('clearstream-shell-old').has('/'));
+    assert.deepEqual(t.asked, ['/api/system/release'], `${how}: one ask for the whole return`);
+    assert.equal(t.reloads.length, 1, `${how}: moved at once`);
+    assert.ok(!t.store('clearstream-shell-old').has('/'), `${how}: the worker serves the new page, not its old one`);
   }
+});
+
+test('R: #253 a tap, key or scroll during the return\'s ask keeps the page (no lost first tap, never just before a Play)', async () => {
+  for (const type of ['pointerdown', 'touchstart', 'keydown', 'wheel']) {
+    const t = page({ frozen: true });
+    t.start();
+    await t.show(true);
+    await t.advance(60 * MIN);
+    const api = t.context.api;
+    t.context.api = async (path) => { t.touch(type); return api(path); }; // the tap lands while the ask is out
+    await t.wake(['visibilitychange']);
+    assert.deepEqual(t.reloads, [], `${type}: kept`);
+    assert.equal(t.session.get('clearstream:release-reload'), undefined, `${type}: not counted as tried`);
+    t.context.api = api;
+    await t.advance(4 * MIN);
+    assert.deepEqual(t.reloads, [], `${type}: and not 4 minutes later`);
+    await t.advance(6 * MIN);
+    assert.equal(t.reloads.length, 1, `${type}: the idle path moves it once untouched`);
+  }
+});
+
+test('R: #253 never on a return into the player, paused or in a mini player, a dialog, Downloads or typing', async () => {
+  const cases = {
+    'player paused': (t) => { t.state.player = { paused: true }; t.dialogs['#player-dialog'].open = true; },
+    'waiting for a copy': (t) => { t.dialogs['#player-dialog'].open = true; },
+    'mini player': (t) => { t.state.player = { paused: false }; t.document.pictureInPictureElement = {}; },
+    'picture in picture alone': (t) => { t.document.pictureInPictureElement = {}; },
+    'another dialog': (t) => { t.dialogs.rights.open = true; },
+    Downloads: (t) => { t.state.view = 'downloads'; },
+    typing: (t) => { t.document.activeElement = { tagName: 'INPUT', type: 'search', value: 'du' }; },
+  };
+  for (const [name, set] of Object.entries(cases)) {
+    const t = page({ frozen: true });
+    t.start();
+    await t.show(true);
+    await t.advance(60 * MIN);
+    set(t);
+    await t.wake(['visibilitychange', 'pageshow', 'focus']);
+    assert.equal(t.asked.length, 1, `${name}: asked`);
+    assert.deepEqual(t.reloads, [], `${name}: kept`);
+    assert.ok(t.store('clearstream-shell-old').has('/'), `${name}: nothing dropped`);
+  }
+});
+
+test('R: #253 a window focus right after a click on the page is no return; the click stays', async () => {
+  const t = page();
+  t.start();
+  await t.advance(3 * MIN);
+  t.touch(); // the click that brings the window forward, then its focus
+  await t.wake(['focus']);
+  assert.deepEqual(t.asked, []);
+  assert.deepEqual(t.reloads, []);
+});
+
+test('R: #253 a server that keeps saying "new" (or can\'t be reached) gives one move per release, never a loop', async () => {
+  const t = page({ frozen: true });
+  t.start();
+  for (let i = 0; i < 4; i++) {
+    await t.show(true);
+    await t.advance(30 * MIN);
+    await t.wake(['visibilitychange', 'pageshow']);
+  }
+  assert.equal(t.reloads.length, 1, 'the reload left this tab on OLD (a stale worker): no second try for NEW');
+  const down = page({ frozen: true });
+  down.start();
+  down.context.api = async () => { throw new Error('Failed to fetch'); };
+  await down.show(true);
+  await down.advance(30 * MIN);
+  await down.wake(['visibilitychange']);
+  assert.deepEqual(down.reloads, [], 'no answer, no move (no error page on the return)');
 });
 
 test('R: a desktop tab off screen whose timers run still reloads there, out of sight', async () => {
@@ -414,4 +470,21 @@ test('R: watchRelease runs once, at the top level after the worker registration'
   const calls = source.match(/^\s*watchRelease\(\);/gm) ?? [];
   assert.equal(calls.length, 1);
   assert.ok(source.indexOf('watchRelease();') > source.indexOf('registerShellWorker());'));
+});
+
+test('R: #1101 from the reload decision on, a tap or key on the old page does nothing (no Play the reload throws away)', async () => {
+  const t = page();
+  t.start();
+  const tap = (type) => {
+    const e = { held: 0, preventDefault() { this.held++; }, stopImmediatePropagation() { this.held++; } };
+    (t.listeners.window[type] ?? []).forEach((fn) => fn(e));
+    return e.held;
+  };
+  assert.equal(tap('click'), 0, 'before: a click goes through');
+  await t.advance(10 * MIN);
+  assert.equal(t.reloads.length, 1);
+  assert.equal(t.document.body.inert, true, 'the old page is inert while the new one loads');
+  for (const type of ['pointerdown', 'click', 'keydown', 'touchstart']) {
+    assert.equal(tap(type), 2, `${type}: stopped before any of the page's own handlers (capture on window)`);
+  }
 });

@@ -6,6 +6,7 @@ watching what, and let the administrator create, disable, reset or remove member
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sqlite3
@@ -17,12 +18,13 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from app import connectors, family, ratings, smartget, titleindex
+from app import connectors, family, playeronly, ratings, smartget, titleindex
 from app.attribution import record, record_done, retire_owner
 from app.deps import AdminCsrfDep, AdminDep, StateDep
 from app.display import display_title
 from app.qbit import QbitError
 from app.routers.auth import DISK_BUSY, DISK_BUSY_RETRY_SECONDS
+from app.routers.playback import forget_name as _forget_name
 from app.routers.torrents import invalidate_downloads_view
 from app.security import MIN_PASSWORD_LENGTH, display_client
 from app.security import _busy as _locked
@@ -31,6 +33,11 @@ from app.stepup import RecentAuthDep, require_recent_auth
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 INFO_HASH = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+# What the player-only page's activity list shows (app/playeronly.py): people, sign-ins and accounts, by name, so an
+# action added later stays out until it's added here.
+PEOPLE_ACTIONS = ("create-account", "reset-password", "disable-account", "enable-account", "sign-out-account",
+                  "delete-account", "login-slowed", "ratings-pin-slowed", "signed-in-on", "admin-password-changed",
+                  "set-ratings", "set-ratings-pin", "clear-ratings-pin")
 Username = Annotated[str, Path(min_length=1, max_length=128)]
 
 
@@ -55,8 +62,9 @@ def _per_user(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> dict[str, An
 async def accounts(state: StateDep, _: AdminDep) -> dict[str, Any]:
     admin = state.settings.admin_username
     now = time.time()
+    store = playeronly.asked()  # the player-only page counts no downloads
     try:
-        torrents = {str(t.get("hash", "")).lower(): t for t in await state.qbit.torrents()}
+        torrents = {} if store else {str(t.get("hash", "")).lower(): t for t in await state.qbit.torrents()}
         errors: list[str] = []
     except QbitError:
         torrents, errors = {}, ["Download status is unavailable; sizes may be incomplete."]
@@ -78,10 +86,11 @@ async def accounts(state: StateDep, _: AdminDep) -> dict[str, Any]:
                 "SUM(duration > 0 AND position >= duration * 0.95), SUM(position), MAX(updated_at) "
                 "FROM user_playback GROUP BY username",
             )
-            submissions = conn.execute(
+            submissions = [] if store else conn.execute(
                 "SELECT username, lower(info_hash) AS hash FROM submissions WHERE username IS NOT NULL"
             ).fetchall()
-            unattributed = conn.execute("SELECT COUNT(*) FROM submissions WHERE username IS NULL").fetchone()[0]
+            unattributed = 0 if store else conn.execute(
+                "SELECT COUNT(*) FROM submissions WHERE username IS NULL").fetchone()[0]
         return members, activity, sessions, saved, watching, submissions, unattributed
 
     members, activity, sessions, saved, watching, submissions, unattributed = await asyncio.to_thread(load)
@@ -153,8 +162,10 @@ async def account_detail(username: Username, state: StateDep, _: AdminDep) -> di
     known, downloads, watching, saved = await asyncio.to_thread(load)
     if not known and not downloads:
         raise HTTPException(404, "No such account")
+    if playeronly.asked():
+        downloads = []
     try:
-        torrents = {str(t.get("hash", "")).lower(): t for t in await state.qbit.torrents()}
+        torrents = {} if not downloads else {str(t.get("hash", "")).lower(): t for t in await state.qbit.torrents()}
     except QbitError:
         torrents = {}
     return {
@@ -206,6 +217,15 @@ def activity(
 ) -> list[dict[str, Any]]:
     """Recent accountable actions: downloads added and removed, account changes, newest first (``offset`` pages
     back). ``title`` is what to show: a release as a readable title, a bare info hash as the download's name."""
+    if playeronly.asked():
+        with state.db.connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT created_at, username, action, target, detail FROM audit "
+                "WHERE action IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (json.dumps(PEOPLE_ACTIONS), limit, offset))]
+        return [r | {"username": r["username"] or None, "automatic": False,
+                     "title": display_client(r["target"]) if r["action"] == "signed-in-on" and r["detail"] == "app"
+                     else r["target"] or ""} for r in rows]
     with state.db.connect() as conn:
         # Ready-ahead fetches are automatic, not the account's doing (round-2 audit: 14 of 60 entries credited
         # "admin"), and Play joining a download someone already has adds nothing, so it isn't logged at all.
@@ -268,24 +288,6 @@ def _after(what: str, step: Any) -> None:
         if not _locked(exc):
             raise
         log.warning("%s: a follow-up wasn't saved (the database stayed busy)", what)
-
-
-def _fresh_watching(state: Any, username: str) -> None:
-    """Day 41 review: a read of Continue watching still running (or kept for reuse) for this name was made for the
-    account just removed, or before this one was made: none is shared with the account made next (``_watching``
-    shares by name). Was: a name removed and made again got the old account's 700 s point from a read in flight."""
-    from app.routers.playback import _forget
-
-    _forget(state, username)
-
-
-def _forget_name(state: Any, username: str) -> None:
-    """``create_user``'s and ``delete_user``'s ``forget`` (day 41 rounds 7 and 8): only while that call holds the name
-    and has just confirmed its state (free before a create; removed by this delete), so it never runs late over an
-    account of the name made meanwhile (docs/SECURITY.md "Day 41 round 8")."""
-    _fresh_watching(state, username)
-    titleindex.forget(state, username)  # day 24: a name made again starts with no searched titles
-    ratings.forget(state, username)  # day 41 round 6: nor a level a removed account's request cached
 
 
 @router.post("/accounts", status_code=201)

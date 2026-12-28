@@ -38,6 +38,7 @@ function app(hash = '#/home') {
   const calls = [];
   const ctx = vm.createContext({
     location: t.location, history: t.history, URLSearchParams,
+    document: { visibilityState: 'visible' }, // day 50: a shown page (pageShown); d26 S6 covers a hidden one
     state: { csrf: 'x', view: 'home', sheet: null, browse: { q: '', genre: '', skip: 0 }, library: { page: 1 } },
     ROUTES: { home: 1, movies: 1, series: 1, watchlist: 1, library: 1, link: 1 },
     $: (s) => els[s],
@@ -176,4 +177,31 @@ test('the player of a title still being fetched is not restored', async () => {
   await run('syncOverlays(parseHash().params)');
   assert.deepEqual(plain(calls), [['openTitle', 'movie/603']]);
   assert.equal(location.hash, '#/home?title=movie/603');
+});
+
+// Bugfinder #255: a watch link opened while the player is open did nothing (no request went out).
+test('#255 a link to another film while the player is open opens it, paused; the same film or a pending one does nothing', async () => {
+  const { run, calls, els, ctx } = app('#/home?watch=12');
+  els['#player-dialog'].open = true;
+  els['#player-dialog']._watch = '12';
+  const asked = [], api = ctx.api;
+  ctx.api = async (path) => { asked.push(path); return api(path); };
+  await run('syncOverlays(parseHash().params)');
+  assert.deepEqual(asked, [], 'the film already open');
+  await run('syncOverlays(new URLSearchParams("watch=40"))');
+  assert.deepEqual(asked, ['/api/media/40']);
+  assert.deepEqual(plain(calls), [['openPlayer', 40, { paused: true }]]);
+  await run('syncOverlays(new URLSearchParams("watch="))');
+  assert.equal(asked.length, 1, 'a title still being fetched (watch=) is no link');
+});
+
+test('#255 a dead link while the player is open says so in a few words; the player and its URL stay', async () => {
+  const { run, calls, els, ctx, location } = app('#/home?watch=40');
+  els['#player-dialog'].open = true;
+  els['#player-dialog']._watch = '12';
+  ctx.api = async () => { throw Object.assign(new Error('Not Found'), { status: 404 }); };
+  await run('syncOverlays(parseHash().params)');
+  assert.deepEqual(plain(calls), [['toast', 'Not available any more.']]);
+  assert.equal(location.hash, '#/home?watch=12');
+  assert.equal(els['#player-dialog'].open, true);
 });

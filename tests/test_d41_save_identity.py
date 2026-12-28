@@ -306,8 +306,8 @@ def test_undo_never_gives_a_deleted_accounts_point_to_the_name_made_again(tmp_pa
     state, small, _got = finished_pair(tmp_path, monkeypatch)
     auth = accounts(state, "kid", "mum")
     through_router(state)
-    progress(state, small["id"], "kid", 1234.0, 1000.0)
-    progress(state, small["id"], "mum", 3000.0, 2000.0)
+    progress(state, small["id"], "kid", 5734.0, 1000.0)
+    progress(state, small["id"], "mum", 5800.0, 2000.0)
     real = caretaker._resume_points
 
     def then_deleted(db: Any, media_id: int) -> list[list[Any]]:
@@ -320,7 +320,7 @@ def test_undo_never_gives_a_deleted_accounts_point_to_the_name_made_again(tmp_pa
     action = caretaker.lately(state.db)[0][0]["id"]
     auth.create_user("kid", "another long password")
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"mum": (3000.0, 2000.0)}, "the new kid got the old kid's place"
+    assert points(state, small["rel"]) == {"mum": (5800.0, 2000.0)}, "the new kid got the old kid's place"
 
 
 def test_undo_still_gives_back_a_stamp_written_before_the_generation(tmp_path, monkeypatch) -> None:
@@ -335,7 +335,7 @@ def test_undo_still_gives_back_a_stamp_written_before_the_generation(tmp_path, m
     state, small, _got = finished_pair(tmp_path, monkeypatch)
     accounts(state, "mum")
     through_router(state)
-    progress(state, small["id"], "mum", 3000.0, 2000.0)
+    progress(state, small["id"], "mum", 5800.0, 2000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     action = caretaker.lately(state.db)[0][0]["id"]
     with state.db.connect() as conn:
@@ -344,7 +344,7 @@ def test_undo_still_gives_back_a_stamp_written_before_the_generation(tmp_path, m
         stamp["resume"] = [p[:5] for p in stamp["resume"]]
         conn.execute("UPDATE caretaker_actions SET stamp=? WHERE id=?", (json.dumps(stamp), action))
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"mum": (3000.0, 2000.0)}
+    assert points(state, small["rel"]) == {"mum": (5800.0, 2000.0)}
 
 
 def test_undo_reads_a_six_item_stamp_as_provisional_without_a_generation(tmp_path, monkeypatch) -> None:
@@ -360,7 +360,7 @@ def test_undo_reads_a_six_item_stamp_as_provisional_without_a_generation(tmp_pat
     state, small, _got = finished_pair(tmp_path, monkeypatch)
     accounts(state, "mum")
     through_router(state)
-    progress(state, small["id"], "mum", 3000.0, 2000.0)
+    progress(state, small["id"], "mum", 5800.0, 2000.0)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     action = caretaker.lately(state.db)[0][0]["id"]
     with state.db.connect() as conn:
@@ -370,7 +370,7 @@ def test_undo_reads_a_six_item_stamp_as_provisional_without_a_generation(tmp_pat
         stamp["resume"] = [[*p[:5], 0] for p in stamp["resume"]]
         conn.execute("UPDATE caretaker_actions SET stamp=? WHERE id=?", (json.dumps(stamp), action))
     asyncio.run(caretaker.undo(state, action))
-    assert points(state, small["rel"]) == {"mum": (3000.0, 2000.0)}
+    assert points(state, small["rel"]) == {"mum": (5800.0, 2000.0)}
     with state.db.connect() as conn:
         assert {r[0] for r in conn.execute("SELECT provisional FROM user_playback WHERE username='mum'")} == {0}
 
@@ -2126,8 +2126,8 @@ def test_r7_p2_a_level_set_the_moment_the_name_exists_again_is_kept(authed: Test
 
 # ----- Day 41 round 8 (the desk's block of b0843d76): a name's forget runs only while its state is pinned ------------
 class _FirstCreateEntry:
-    """``AuthService._names``, running ``then`` once at the first entry made by ``create_user``: the moment after its
-    first check that the name is free, before it holds the name (``_creating``)."""
+    """``AuthService._names``, running ``then`` once at the first entry made by ``create_user`` (``_create``): the moment
+    after its first check that the name is free, before it holds the name (``_creating``)."""
 
     def __init__(self, inner: Any, then: Callable[[], None]) -> None:
         self.inner, self.then = inner, then
@@ -2135,7 +2135,7 @@ class _FirstCreateEntry:
     def __enter__(self) -> Any:
         import sys
 
-        if self.then is not None and sys._getframe(1).f_code.co_name == "create_user":
+        if self.then is not None and sys._getframe(1).f_code.co_name == "_create":
             then, self.then = self.then, None
             then()
         return self.inner.__enter__()

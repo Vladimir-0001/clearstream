@@ -554,7 +554,9 @@ def test_pack_overhead_never_hurts_quality_seed_health_or_explicit_preferences()
     """Guards:
     1. A weak/rare single episode (2 seeders) never beats a well-shared season pack (40 seeders).
     2. A 720p single episode never beats a well-shared 1080p season pack (quality preserved).
-    3. Explicit prefer='quality' and prefer='seeders' keep their documented semantics."""
+    3. Explicit prefer='quality' and prefer='seeders' keep their documented semantics. #297: under best quality a
+       giant 48 GiB pack's opening is big, so the quick single episode of its tier now leads
+       (tests/test_r297_quick_episode.py)."""
     weak_single = _copy("Show.S01E04.1080p.x264", "1080", 1.2, 2)
     healthy_pack = _copy("Show.S01.1080p.x264", "1080", 1.2, 40, pack_gb=40.0)
     assert _recommended(releases.group([weak_single, healthy_pack], runtime="50 min"))["title"] == healthy_pack["title"]
@@ -566,7 +568,7 @@ def test_pack_overhead_never_hurts_quality_seed_health_or_explicit_preferences()
     small_1080 = _copy("Show.S01E04.1080p.Small.x264", "1080", 1.2, 30)
     popular_1080 = _copy("Show.S01.1080p.Popular.x264", "1080", 1.4, 120, pack_gb=48.0)
     assert _recommended(releases.group([big_1080, small_1080, popular_1080], runtime="50 min",
-                                       prefer="quality"))["title"] == big_1080["title"]
+                                       prefer="quality"))["title"] == small_1080["title"]
     assert _recommended(releases.group([big_1080, small_1080, popular_1080], runtime="50 min",
                                        prefer="seeders"))["title"] == popular_1080["title"]
 

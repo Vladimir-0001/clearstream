@@ -7,7 +7,8 @@ The project’s repository, folders and commands use its earlier name, `clearstr
 
 ## What you need
 
-- A computer that stays on, with about 4 GB free for Static itself. Films need their own space.
+- A computer that stays on, with about 4 GB free on its own disk for Static itself. Films need their own space, there
+  or on another drive. A drive that is nearly full of films is fine: Static just can’t save many more on it.
 - **Linux** for all of this guide. Other systems work with [some limits](#mac-windows-and-nas).
 
 You don’t need a VPN, a graphics card or a subscription.
@@ -31,7 +32,7 @@ It asks two questions:
 - **Should your home network be able to open Static?** Say yes for phones and TVs at home. This connection isn’t
   encrypted, so say no on a rented server or on a network you share with strangers.
 
-You can run it again at any time. To see every option, run `sh install.sh --help` in the `clearstream` folder. To read
+You can run it again at any time. It asks its questions again and skips what is already done. To see every option, run `sh install.sh --help` in the `clearstream` folder. To read
 the script first, [open it here](../install.sh). If you’d rather do each step yourself, see
 [Install it by hand](#install-it-by-hand). [AI-AGENTS.md](../AI-AGENTS.md) has the steps for an AI agent.
 
@@ -46,12 +47,16 @@ The link works once and for one hour, so nobody else can claim your server. If y
 sh install.sh --setup-link
 ```
 
-The page shows your user name, `admin`. You’ll need it when you sign in on another device.
+The page shows your user name, `admin`. That account runs the server. For your phone and TV, make an ordinary one in
+step 3.
 
 ## 3. Open it
 
 On the same computer, open [localhost:8000](http://localhost:8000). If port 8000 was taken, the installer says which one
 it used instead.
+
+**If a `docker` command in this guide says `permission denied`**, put `sudo` in front of it. After a normal
+installation, Docker listens only to the administrator.
 
 **From your phone and TV at home**, open the address the installer shows for your home network. If you said no to that
 question and want it now, add this line to `.env` in the `clearstream` folder and run `docker compose up -d`:
@@ -60,7 +65,12 @@ question and want it now, add this line to `.env` in the `clearstream` folder an
 CLEARSTREAM_BIND=0.0.0.0
 ```
 
-Then open `http://` followed by the server’s address on your network and `:8000`.
+Before you leave the server’s computer, make an ordinary account: open **Accounts**, then **Add account**. `admin` can’t
+sign in with a password from another device at home. That connection isn’t encrypted, so others on your Wi-Fi could read
+the password.
+
+Then, on your phone, open `http://` followed by the server’s address on your network and `:8000`, and sign in with the
+new account.
 
 **From another computer, without opening your network**, make a private tunnel and then open
 [localhost:8000](http://localhost:8000) there:
@@ -75,8 +85,8 @@ Don’t forward the port on your router.
 ## 4. Follow the guide
 
 A short guide opens after you sign in. You can skip any page. The last button, **Watch a free film**, takes you to Home,
-where a row of free films is waiting. Pick one and press **Play**. Static fetches the whole film first, so a small one such
-as *Big Buck Bunny* (59 MB) starts soonest.
+where a row of free films is waiting as long as you have none of your own. Choose one, then press **Play** on its card.
+Static fetches the whole film first, so a small one such as *Big Buck Bunny* (59 MB) starts soonest.
 
 [What each page of the guide does](FIRSTRUN.md) · [About the free films](FREE-FILMS.md)
 
@@ -101,6 +111,11 @@ services:
 
 Check the path carefully: if it’s mistyped, Docker makes an empty folder there and says nothing. Run
 `docker compose up -d`, then scan the library. `:ro` means Static can read the films but never change them.
+
+If the folder is on another drive, that drive has to be connected before Static starts, also after a restart. A drive you
+opened by clicking it in the file manager isn’t. In Ubuntu’s **Disks** app, select the drive, open the gear menu, choose
+**Edit Mount Options**, turn off **User Session Defaults** and keep **Mount at system startup** on. Use the folder shown
+there. Letting the installer [use the drive](#keep-films-on-another-drive) does all of this for you.
 
 If you also keep films on another drive, two things differ. Write the drive’s folder as well, as in
 `CLEARSTREAM_MEDIA_DIRS: /media-drives/NAME,/media/films`, with the name after `STATIC_DRIVE=` in `.env`. Then add
@@ -138,8 +153,9 @@ sudo umount /srv/static-real/NAME
 If that folder doesn’t exist, your system connects the drive itself: eject it there. Plug it in again later, wait a few
 seconds, and `docker compose start` starts Static.
 
-**To use another drive later**, or to move from this computer’s own disk to a drive, isn’t possible yet. Static keeps
-one drive for its films, chosen at the installation.
+**To choose a drive after the installation**, run `sh install.sh --offer-drives` in the `clearstream` folder, then open
+[the guide again](FIRSTRUN.md#leave-and-come-back) at **Your library folders**. This works only while Static uses this
+computer’s own disk and hasn’t saved a film yet. After that, Static can’t move its films to another drive yet.
 
 ## Downloads (optional, needs a VPN)
 
@@ -169,13 +185,14 @@ Use them only for things you have the right to download.
 | --- | --- |
 | The installer stops | It says why and what to do. Run it again afterwards; it goes on where it stopped. |
 | The set-up link doesn’t work | It ends after one hour. Run `sh install.sh --setup-link` in the `clearstream` folder for a new one. |
-| `permission denied` from Docker | Put `sudo` in front of the `docker` command. |
+| `permission denied` from Docker | Put `sudo` in front of the `docker` command, as in `sudo docker compose up -d`. |
 | `clearstream-app` isn’t healthy | Run `docker compose logs app \| grep -v token`. The last lines usually say why. |
 | `port is already allocated` | Another program uses port 8000 or 8001. To move Static off 8000, add `CLEARSTREAM_PORT=8010` to `.env`; off 8001, add `CLEARSTREAM_LAN_PORT=8011`. Then run `docker compose up -d`. |
 | `bind source path does not exist` | The folder in `DOWNLOADS_ROOT` isn’t there. Create it or correct the path in `.env`. |
 | `clearstream-gluetun` keeps restarting with `(78)` | No VPN is set up. Your films still play. |
 | Another device can’t connect | Static answers only on its own computer until you open it to your home network in [step 3](#3-open-it). |
-| The sign-in page asks for a user name | It’s `admin`, unless you changed it. |
+| The sign-in page asks for a user name | On the server’s own computer it’s `admin`, unless you changed it. |
+| “The administrator can’t sign in with a password here” | Sign in with an ordinary account. Make one on the server’s computer under **Accounts**, as in [step 3](#3-open-it). |
 | The library is empty | Check that the drive is plugged in, or that the files are in the folder you connected. Then choose **Library → Scan library**. |
 
 Still stuck? [Ask a question](https://github.com/Vladimir-0001/clearstream/issues/new?template=question.yml). Leave

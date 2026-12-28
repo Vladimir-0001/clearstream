@@ -1037,3 +1037,110 @@ def test_edge_outside_continue_window_does_not_displace_next(authed, shelf, medi
     statuses = [authed.post(URL, json={"pick": episode["pick"]}).status_code for episode in before]
     assert (source["pick"], nxt["pick"], nxt["next"], statuses) == (None, None, True, [409, 409])
     assert second["children"][0]["partway"] == 1
+
+
+# Round 1 (#924): somebody is watching E01 and E02 is already here for them. Autoplay needs it in minutes.
+WATCHING = 60 / DAY
+
+
+def episode_two(client):
+    return read(client)["Drift"]["children"][0]["children"][1]
+
+
+def seeding_episode(state, name="Drift.S01E02", phase="uploading"):
+    state.qbit.listed = [dict(hash=DIGEST, name=f"{name}.mkv", progress=1, state=phase, save_path="/downloads",
+                              content_path=f"/downloads/{name}.mkv", size=2500)]
+
+
+def fetched_ahead(state, phase="primed"):
+    with state.db.connect() as conn:
+        conn.execute("INSERT INTO ready_ahead(username, kind, title_id, season, episode, info_hash, state, created_at) "
+                     "VALUES(?,'series','tt7654321',1,2,?,?,?)", (PRIVATE, DIGEST.upper(), phase, time.time() - 600))
+
+
+@pytest.mark.parametrize(("days", "ahead"), [
+    (WATCHING, "primed"), (WATCHING, None), (1, "primed"), (1, "fetching"), (1, "whole"), (1, "yielded")])
+def test_the_next_episode_stays_while_somebody_watches(authed, shelf, media_root, days, ahead):
+    state, _ = shelf
+    seeding_episode(state)
+    before = episode_two(authed)
+    assert before["pick"] and not before["next"]
+    point(shelf, "Drift.S01E01", 60, days=days)
+    if ahead:
+        fetched_ahead(state, ahead)
+    answer = authed.post(URL, json={"pick": before["pick"], "suggested": False})
+    assert answer.status_code == 409, answer.text
+    assert (media_root / "Drift.S01E02.mkv").exists()
+    now = episode_two(authed)
+    assert now["next"] and now["in_use"] and now["pick"] is None
+
+
+@pytest.mark.parametrize(("position", "days"), [(30, WATCHING), (60, 1)])
+def test_an_episode_nobody_is_about_to_reach_can_go(authed, shelf, position, days):
+    """Early in E01, or stopped yesterday with nothing fetched ahead: E02 is an ordinary copy."""
+    state, _ = shelf
+    seeding_episode(state)
+    point(shelf, "Drift.S01E01", position, days=days)
+    now = episode_two(authed)
+    assert now["pick"] and not now["next"] and not now["in_use"]
+
+
+@pytest.mark.parametrize(("phase", "sharing"), [("uploading", True), ("stalledUP", True), ("queuedUP", True),
+                                               ("forcedUP", True), ("pausedUP", False), ("stoppedUP", False)])
+def test_a_shared_copy_says_so(authed, shelf, phase, sharing):
+    state, _ = shelf
+    assert episode_two(authed)["sharing"] is False
+    seeding_episode(state, phase=phase)
+    titles = read(authed)
+    season = titles["Drift"]["children"][0]
+    assert [e["sharing"] for e in season["children"]] == [False, sharing]
+    assert titles["Drift"]["sharing"] is season["sharing"] is sharing
+    assert titles["Lake"]["sharing"] is False
+
+
+@pytest.mark.parametrize("download", [False, True])
+@pytest.mark.parametrize("slot", [False, True])
+def test_a_linked_holding_folder_is_refused(authed, shelf, media_root, tmp_path, monkeypatch, download, slot):
+    """A copy set aside must stay inside the library: a holding folder that is a link leads out of it."""
+    state, _ = shelf
+    if download:
+        finished_download(state)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    hold = media_root / caretaker.HOLD_FOLDER
+    if slot:
+        hold.mkdir()
+        (hold / "7").symlink_to(outside)
+        monkeypatch.setattr(caretaker, "_slot", lambda *_: 7)
+    else:
+        hold.symlink_to(outside)
+    pick = read(authed)["Lake"]["pick"]
+    answer = authed.post(URL, json={"pick": pick, "suggested": False})
+    assert answer.status_code == 409, answer.text
+    assert (media_root / "Lake.mkv").exists() and not list(outside.iterdir())
+    if download:
+        assert state.qbit.listed[0]["content_path"] == "/downloads/Lake.mkv"
+
+
+def test_a_linked_slot_is_never_offered(shelf, media_root, tmp_path):
+    state, _ = shelf
+    outside = tmp_path / "empty"
+    outside.mkdir()
+    hold = media_root / caretaker.HOLD_FOLDER
+    hold.mkdir()
+    (hold / "7").symlink_to(outside)
+    assert caretaker.free_slot(state, 99) == 99
+    (hold / "8").mkdir()
+    assert caretaker.free_slot(state, 99) == 8
+
+
+def test_the_mover_never_follows_a_linked_holding_folder(media_root, tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    film = media_root / "Film.mkv"
+    film.write_bytes(b"film")
+    (media_root / caretaker.HOLD_FOLDER).symlink_to(outside)
+    with pytest.raises(caretaker.Leave):
+        asyncio.run(caretaker._move(None, {"via": "rename"}, film,
+                                    media_root / caretaker.HOLD_FOLDER / "3" / "Film.mkv", ""))
+    assert film.exists() and not list(outside.iterdir())

@@ -30,7 +30,7 @@ async function playing({ keepalive = false } = {}) {
     t.asked.push(String(url));
     const m = /\/hls\/(s\d+)\/(index\.m3u8|stats)/.exec(url);
     const stopped = m && t.stopped.has(m[1]), status = m && (t.gone.has(m[1]) || stopped) ? 404 : 200;
-    const head = stopped ? { 'x-clearstream-stopped': 'account' } : {};
+    const head = stopped ? { 'x-clearstream-stopped': 'share' } : {};
     return { ok: status === 200, status, headers: { get: (k) => head[String(k).toLowerCase()] ?? null },
       text: async () => (m?.[2] === 'index.m3u8' ? vodList(5658) : '{}'), json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(1) };
   };

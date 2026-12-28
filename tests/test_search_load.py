@@ -103,7 +103,7 @@ def test_no_prefetch_starts_while_the_local_index_is_busy(net, upstream):
         net.client.get("/api/entertainment/releases/series/tt8100006", params={"wait": 0, "season": season,
                                                                                 "episode": 1})
     _wait(lambda: local.busy() >= entertainment.PREFETCH_BUSY, 2.0)
-    assert local.busy() == entertainment.PREFETCH_BUSY
+    assert local.busy() >= entertainment.PREFETCH_BUSY  # #159: an episode asks season+ep beside the season
     asked = len(net.asked("local"))
     busy = net.client.get(URL, params={"wait": 0, "prefetch": "true"}).json()
     assert busy == {"prefetch": "skipped", "retry_after": 1, "complete": False}

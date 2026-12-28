@@ -36,7 +36,7 @@ def test_members_and_strangers_get_no_report(client: TestClient) -> None:
 
 
 def test_errors_are_counted_by_kind_without_their_words(authed: TestClient) -> None:
-    secret = "The Matrix /mnt/media/family-alice 192.168.1.19"
+    secret = "The Matrix /mnt/media/family-alice 192.168.1.20"
     log = logging.getLogger("app.report_probe")
     try:
         raise TimeoutError(secret)
@@ -46,7 +46,7 @@ def test_errors_are_counted_by_kind_without_their_words(authed: TestClient) -> N
     log.info("ignored %s", secret)
     body = authed.get("/api/system/report").json()
     text = json.dumps(body)
-    for word in ("Matrix", "/mnt", "alice", "192.168.1.19", "couldn't", "slow for", "admin"):
+    for word in ("Matrix", "/mnt", "alice", "192.168.1.20", "couldn't", "slow for", "admin"):
         assert word not in text, word
     kinds = [e for e in body["recent_errors"] if e["logger"] == "app.report_probe"]
     assert {(e["level"], e["error"], e["count"]) for e in kinds} == {("ERROR", "TimeoutError", 1), ("WARNING", None, 1)}

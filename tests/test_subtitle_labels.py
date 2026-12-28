@@ -86,3 +86,17 @@ def test_a_native_name_keeps_what_tells_two_tracks_apart():
     assert label("pt", "Português do Brasil", False, False) == "Portuguese (Português do Brasil)"
     assert label("zh", "中文(简体)", False, False) == "Chinese (简体)"
     assert label("es", "Español - Latino", False, False) == "Spanish (Español - Latino)"
+
+
+def test_tracks_the_file_names_in_no_way_are_marked_unnamed_never_guessed(tmp_path):
+    """Batch 7 (the real-iPhone walk): 45 untagged, untitled text tracks read "Subtitles" … "Subtitles 45". They are
+    marked ``unnamed`` (the menu folds them behind one line); a language from a tag, a title (even one that starts "Subtitles", desk round 1) or a sidecar's name is not."""
+    found = _listing(tmp_path, [f"{RELEASE}.srt", f"{RELEASE}.fr.srt"],
+                     [_stream("eng"), _stream("und"), _stream(None), _stream("und", "Commentary"), _stream(None, "Español"),
+                      _stream("und", forced=1), _stream("und", codec="hdmv_pgs_subtitle"),
+                      _stream(None, "Subtitles for commentary")])
+    by_label = {t["label"]: t.get("unnamed", False) for t in found}
+    assert by_label == {"English": False, "Subtitles": True, "Subtitles 2": True, "Commentary": False, "Spanish": False,
+                        "Subtitles (Forced)": True, "French": False, "Subtitles 3": True,
+                        "Subtitles – " + subtitles.PICTURE_NOTE: False,
+                        "Subtitles for commentary": False}, by_label  # a title that starts "Subtitles" still names it

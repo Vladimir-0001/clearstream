@@ -300,7 +300,8 @@ def test_a_vobsub_only_film_gets_a_text_track_once_found(authed: TestClient, med
     assert authed.post(f"/api/media/{ids['Film.mkv']}/subtitles/find").json() == {"found": ["en"]}
     after = [t for t in authed.get(f"/api/media/{ids['Film.mkv']}/subtitles").json() if not t.get("unavailable")]
     # A successful Find makes it playable immediately, before any speech check.
-    assert [(t["id"], t["language"], t["label"], t["timing_unverified"]) for t in after] == [
+    # #50: "Try another subtitle" (an action) is left out here; tests/test_d43_another_subtitle.py covers it
+    assert [(t["id"], t["language"], t["label"], t["timing_unverified"]) for t in after if not t.get("action")] == [
         ("fen", "en", f"English ({subtitles.OUT_OF_SYNC})", True)
     ]
     facts = json.loads(state.db.get_setting(subfinder.DAY_KEY) or "{}")

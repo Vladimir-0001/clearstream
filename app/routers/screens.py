@@ -19,13 +19,14 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass, field
+from ipaddress import IPv4Address, ip_address, ip_network
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
 from app.deps import CsrfDep, StateDep
-from app.middleware import note_held
+from app.middleware import DOOR_KEY, LISTENER_KEY, allowed_networks, lan_ip, note_held
 from app.routers.playback import screen_name
 from app.security import Session, client_name
 
@@ -39,6 +40,13 @@ ACK_TIMEOUT = 6.0  # a command not acked by its target within this answers the s
 LIVE_GRACE = 5.0  # a screen stays listed this long after its last listen ended (the gap between two polls)
 MAX_PER_MEMBER = 12  # a member's 13th open screen drops the one heard from least recently
 MAX_SCREENS = 512  # every member together; past it a new screen is refused 503 until some go quiet
+# #245, "near": the home's own public IPv4, so a phone at home that comes in through the public address (the tunnel)
+# counts as home. Asked of Cloudflare only while a signed-in member's request is coming in by the Cloudflare door (the
+# household goes through Cloudflare anyway): a server nobody reaches through Cloudflare never makes this call. In the
+# background from the app's own way out, never while a request waits; a failure only means no one-tap chip.
+HOME_TRACE = "https://1.1.1.1/cdn-cgi/trace"
+HOME_EVERY = 3 * 3600.0  # at most one read this often, answered or not
+HOME_KEEP = 6 * 3600.0  # an older answer (every read since failed) counts for nothing: no chip rather than a wrong one
 
 Hex32 = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Position = Annotated[float, Field(ge=0, le=1e7, allow_inf_nan=False, strict=True)]
@@ -104,6 +112,7 @@ class _Screen:
     paused: bool = True
     play: str | None = None
     seen: float = 0.0  # monotonic: when a listen last started or ended
+    place: str | None = None  # #245: where its last listen came from (_place); None when the server couldn't tell
     waiter: asyncio.Future[dict[str, Any]] | None = None
     pending: _Command | None = None
 
@@ -138,6 +147,10 @@ class ScreenRelay:
         self.screens: dict[str, _Screen] = {}  # private screen id -> screen
         self.receipts: dict[str, _Command] = {}  # receipt -> the one command in flight to its target
         self._order = itertools.count()
+        self.home_ip: str | None = None  # #245: the home's public IPv4 (HOME_TRACE), when last read
+        self.home_at = float("-inf")
+        self.home_tried = float("-inf")
+        self._home_task: asyncio.Task[None] | None = None
 
     # ----- identity
 
@@ -186,6 +199,31 @@ class ScreenRelay:
         if len(self.screens) >= MAX_SCREENS:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "too_many_screens")
 
+    # ----- the home's public address (#245)
+
+    def home(self, http: Any, now: float) -> str | None:
+        """The home's public IPv4 if read within HOME_KEEP, else None. Called only for a request that came in by the
+        Cloudflare door (``_place``). An answer older than HOME_EVERY starts a read in the background (one at a time,
+        at most one every HOME_EVERY); the caller never waits for it."""
+        if (http is not None and now - self.home_tried >= HOME_EVERY
+                and (self._home_task is None or self._home_task.done())):
+            self.home_tried = now
+            self._home_task = asyncio.get_running_loop().create_task(self._read_home(http))
+        return self.home_ip if now - self.home_at <= HOME_KEEP else None
+
+    async def _read_home(self, http: Any) -> None:
+        try:
+            response = await http.get(HOME_TRACE, timeout=2.0)
+            response.raise_for_status()
+            found = next((line[3:].strip() for line in response.text.splitlines() if line.startswith("ip=")), "")
+            address = ip_address(found)
+            if not isinstance(address, IPv4Address) or not address.is_global:
+                raise ValueError("not a public IPv4 address")
+        except Exception as exc:  # noqa: BLE001 - no answer only means no one-tap chip
+            log.debug("the home's public address couldn't be read", extra={"error": repr(exc)[:200]})
+            return
+        self.home_ip, self.home_at = str(address), time.monotonic()
+
     # ----- names
 
     def names(self, member: tuple[str, int], now: float) -> dict[str, str]:
@@ -227,6 +265,31 @@ async def _friendly_name(state: Any, session: Session, request: Request, tv: boo
     return name or "Browser"
 
 
+def _place(request: Request, state: Any, hub: ScreenRelay, now: float) -> str | None:
+    """#245: where a request came from, as far as the server can tell, so a phone is offered a one-tap send only to
+    a TV at the same place. None when it can't tell (no chip):
+
+    - "home": the LAN port from an allowed LAN address, or the tunnel from the home's own public IPv4 (``home``,
+      the only place the server asks Cloudflare for that address);
+    - "public:<address>": the tunnel from another public address (IPv6 by its /64);
+    - None: the tailnet (Tailscale Serve and Funnel), the host's own probes, an untagged request, a private address."""
+    listener = request.scope.get(LISTENER_KEY)
+    client = request.client.host if request.client else None
+    if listener == "direct":
+        return "home" if lan_ip(client, allowed_networks(tuple(state.settings.direct_allow))) else None
+    if listener != "proxy" or request.scope.get(DOOR_KEY) != "cloudflare":
+        return None
+    try:
+        address = ip_address(client or "")
+    except ValueError:
+        return None
+    if not address.is_global:
+        return None
+    if address.version == 6:
+        return "public:" + str(ip_network(f"{address}/64", strict=False))
+    return "home" if hub.home(getattr(state, "http", None), now) == str(address) else f"public:{address}"
+
+
 async def _wait(fut: asyncio.Future[Any], timeout: float) -> bool:
     """Wait up to ``timeout`` for ``fut`` without cancelling it (an answer set at the deadline is still seen)."""
     started = time.monotonic()
@@ -251,9 +314,10 @@ async def screens(body: ScreensBody, request: Request, state: StateDep, session:
         return await _listen(hub, body, me, member, request, state, session)
     if body.action == "list":
         names = hub.names(member, now)
+        here = _place(request, state, hub, now)
         return {"self": hub.public_id(body.screen), "screens": [
             {"id": s.id, "name": names[s.secret], "media": s.media, "position": s.position, "paused": s.paused,
-             "play": s.play}
+             "play": s.play, "tv": s.tv, "near": here is not None and s.place == here}
             for s in hub.of_member(member, now) if s.secret != body.screen]}
     if body.action == "ack":
         return _ack(hub, body, me)
@@ -273,6 +337,7 @@ async def _listen(hub: ScreenRelay, body: ScreensBody, me: _Screen | None, membe
     me.tv, me.media, me.position, me.paused, me.play = (
         bool(body.tv), body.media, float(body.position or 0.0), bool(body.paused), body.play)
     me.seen = time.monotonic()
+    me.place = _place(request, state, hub, me.seen)
     if me.waiter is not None:  # this page's older listen: answered empty, this one takes over
         _settle(me.waiter, {})
     cmd = me.pending

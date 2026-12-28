@@ -202,7 +202,7 @@ async def test_a_slow_disk_plays_on_the_old_clock_and_leaves_the_row_for_later(d
 async def test_a_film_without_a_copy_index_is_not_read_again(db, tmp_path, monkeypatch):
     path, stamp = tmp_path / "Clock.mkv", (1000, 1.0)
     key = (str(path), *stamp, DURATION)
-    store_old_row(db, key, [], [])
+    vod._store_index(key, vod._NO_COPY, "ValueError: Invalid keyframes")
     assert vod._load_index(key) == vod._NO_COPY
 
     def never(*args):

@@ -16,11 +16,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import sqlite3
 import time
 from functools import cache
 from typing import Any
 
-from app import access
+from app import access, playeronly
 from app.providers.catalog import OUTAGE_STREAK, CatalogProvider
 
 log = logging.getLogger(__name__)
@@ -210,6 +211,22 @@ async def never_set_up(state: Any) -> bool:
     return downloads_known(state) == "vpn" and not await asyncio.to_thread(ever_seen, state)
 
 
+async def nothing_fetched(state: Any) -> bool:
+    """No download client ever answered here, neither since the start nor before (``never_set_up``), and none ever took
+    a download (``submissions``), so no file in the library can be another account's download on its way (PT-57). False
+    on any doubt: a VPN that is out for now, or a client that answered once, keeps the stall rules."""
+    def recorded() -> bool:
+        with state.db.connect() as conn:
+            return conn.execute("SELECT 1 FROM submissions LIMIT 1").fetchone() is not None
+
+    if getattr(state, "_coming_known", None) is not None or not await never_set_up(state):
+        return False
+    try:
+        return not await asyncio.to_thread(recorded)
+    except sqlite3.Error:  # a busy database: can't tell
+        return False
+
+
 def downloads_soon(state: Any) -> str:
     """The last reading without waiting ("ok" until one is in); a stale one is read again in the background."""
     kept = getattr(state, "_grab_downloads", None)
@@ -220,9 +237,17 @@ def downloads_soon(state: Any) -> str:
     return str(kept[1]) if kept else "ok"
 
 
+def off_words() -> str:
+    """Why there is nothing to press for a title that isn't here (``no_vpn``)."""
+    return f"{playeronly.NOT_HERE}." if playeronly.asked() else f"{VPN_OFF}."
+
+
 async def cannot_fetch(state: Any) -> bool:
     """Whether answers say so (``no_vpn``): a VPN was never set up here. Asked again in the background each time, so
-    the buttons come back soon after a VPN does. The demo fetches nothing and has its own words."""
+    the buttons come back soon after a VPN does. The store app and the demo (app/playeronly.py) get nothing, whatever
+    is set up."""
+    if playeronly.asked():
+        return True
     return not state.settings.demo and await never_set_up(state) and downloads_soon(state) == "vpn"
 
 

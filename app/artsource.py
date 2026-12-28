@@ -15,6 +15,8 @@ key. So the picks are household state, like Browse's pages (docs/SECURITY.md "Da
 - Logo: the title's logo in the household language (else English), TMDB's best voted PNG, else Fanart.tv's most liked.
 - Card (``poster``): the best voted poster in the household language (else English, else any).
 - Episodes: TMDB's still of each episode (the page shows it where the NAS has no frame of its own).
+- Synopsis (``overview``, bugfinder #266): TMDB's English overview, shown only where Cinemeta has no description
+  (an obscure or foreign film's page said "No synopsis is available" while TMDB had one).
 
 TMDB allows about 50 requests a second; this asks at most 4 (``TMDB_GAP``) and Fanart.tv 1 a second, and a 429 ends
 the round. The picks are kept in one JSON file beside the title index, at most MAX_TITLES, refreshed after FRESH.
@@ -57,6 +59,7 @@ TMDB_GAP = 0.25
 FANART_GAP = 1.0
 DARK = 60.0  # mean luma (0-255) below which a backdrop is too dark for the hero
 LOOKS = 3  # backdrop candidates measured for brightness, best voted first
+OVERVIEW_MAX = 6000  # as the catalog's description
 MAX_SEASONS = 40
 SEASONS_PER_CALL = 20  # TMDB's append_to_response limit
 MAX_JSON = 4 * 1024 * 1024
@@ -205,6 +208,8 @@ class ArtSources:
         found = self.picks.get(identity)
         if found is None:
             return True
+        if not found.get("failed") and not found.get("missing") and "overview" not in found:
+            return True  # picks from before bugfinder #266 carry no synopsis yet: asked again once, most wanted first
         wait = FAILED_RETRY if found.get("failed") else MISSING_RETRY if found.get("missing") else FRESH
         return now - float(found.get("at") or 0) >= wait
 
@@ -334,11 +339,13 @@ class ArtSources:
             if (lumas[url] or 0) >= DARK:
                 break
         backdrop, light = pick_backdrop(candidates, lumas)
-        picks = {"poster": pick_poster(images.get("posters") or [], self.language), "backdrop": backdrop,
+        overview = (tmdb or {}).get("overview")  # no ``language`` asked: TMDB's default, English, as Cinemeta's text
+        picks = {"overview": " ".join(overview.split())[:OVERVIEW_MAX] if isinstance(overview, str) else "",
+                 "poster": pick_poster(images.get("posters") or [], self.language), "backdrop": backdrop,
                  "luma": None if light is None else round(light, 1), "logo": pick_logo(images.get("logos") or [], logos,
                                                                                          self.language),
                  "stills": (tmdb or {}).get("stills") or {}, "at": now}
-        if not any(picks[k] for k in ("poster", "backdrop", "logo", "stills")):
+        if not any(picks[k] for k in ("poster", "backdrop", "logo", "stills", "overview")):
             return {"missing": True, "at": now}
         return picks
 
@@ -365,6 +372,7 @@ class ArtSources:
             before = self.picks.get(identity)
             if found.get("failed") and before and not before.get("failed"):
                 before["at"] = found["at"] - FRESH + FAILED_RETRY  # keep the old picks; try again in an hour
+                before.setdefault("overview", "")  # #1118 r1: pre-#266 picks too (due() asks again at once without it)
                 continue
             self.picks[identity] = found
             if _shown(before) != _shown(found):
@@ -405,7 +413,7 @@ class ArtSources:
 def _shown(picks: dict[str, Any] | None) -> tuple[Any, ...]:
     picks = picks or {}
     stills = tuple(sorted((picks.get("stills") or {}).items()))
-    return (*(picks.get(k) for k in ("poster", "backdrop", "logo")), stills)
+    return (*(picks.get(k) for k in ("poster", "backdrop", "logo", "overview")), stills)
 
 
 def still_url(path: str) -> str:

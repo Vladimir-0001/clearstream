@@ -15,7 +15,7 @@ function hold() {
   return { response, release };
 }
 
-async function start(testCase, { health, pause, refresh, heldPut, overlapping } = {}) {
+async function start(testCase, { early, pause, refresh, heldPut, overlapping } = {}) {
   const errors = [];
   testCase.after(() => assert.deepEqual(errors, [], "no console errors"));
   let reads = 0;
@@ -28,7 +28,8 @@ async function start(testCase, { health, pause, refresh, heldPut, overlapping } 
         if (overlapping && reads === 3) return session("fresh");
         return refresh ? refresh.response : session("fresh");
       },
-      "/api/media/11/health": () => health?.response,
+      // An ordinary read the player sends once per open (bugfinder #273 removed the /health read this used to hold).
+      "/api/media/11/intro": () => early?.response,
       "/api/playback/11": (req) => {
         if (req.method !== "PUT") return;
         if (req.body.position === 31) return pause?.response;
@@ -59,11 +60,11 @@ async function exit(t) {
 }
 
 test("TV credentials: a 401 for a request sent before refresh cannot sign out the new session", async ctx => {
-  const health = hold();
-  const t = await start(ctx, { health });
-  assert.equal(t.asked(/^\/api\/media\/11\/health$/).length, 1);
+  const early = hold();
+  const t = await start(ctx, { early });
+  assert.equal(t.asked(/^\/api\/media\/11\/intro$/).length, 1);
   await exit(t);
-  health.release(reply(401, {}));
+  early.release(reply(401, {}));
   await t.flush();
   assert.equal(t.H.user(), "viewer");
   assert.equal(t.screen(), "home");

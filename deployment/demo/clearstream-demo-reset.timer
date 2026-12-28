@@ -1,6 +1,6 @@
-# 04:10 local every night (before beta's 04:30 build).
+# 04:10 local every night.
 [Unit]
-Description=Clearstream demo nightly reset at 04:10
+Description=Static demo nightly reset at 04:10
 
 [Timer]
 OnCalendar=*-*-* 04:10:00

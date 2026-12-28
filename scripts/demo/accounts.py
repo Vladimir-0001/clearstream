@@ -7,6 +7,7 @@ Run inside the demo image with no network, before the demo first opens the datab
 ``/credentials`` is the 0600 file demo.sh keeps outside Git (``username=...`` and ``password=...`` lines). The account
 is a member, never the administrator: the administrator signs in with ``CLEARSTREAM_ADMIN_PASSWORD_HASH``, a hash of a
 random password nobody keeps (demo.sh), and the demo answers none of the administrator's pages anyway (app/demo.py).
+It is also the guest "Look around" opens without a password: this script alone marks an account so.
 The database must be new: a reset starts from nothing, so no reviewer's list, resume point or sign-in survives a night.
 Prints one JSON line (the account's name, never its password).
 """
@@ -36,7 +37,7 @@ def main() -> None:
         raise SystemExit("the demo account goes into a new database only (demo.sh reset makes one)")
     db = Database(settings.db_path)
     db.initialize(owner=settings.admin_username)
-    AuthService(settings, db).create_user(username, password)
+    AuthService(settings, db).create_demo_guest(username, password)
     with db.connect() as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     db.close()

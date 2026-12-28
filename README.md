@@ -32,8 +32,8 @@ account. The link works once and for one hour. [What the script does](install.sh
 **On a Mac, on Windows or on a NAS**, some of this differs. See
 [what works today](docs/SETUP.md#mac-windows-and-nas).
 
-**Play your first film.** Home has a row of [free films](docs/FREE-FILMS.md). Pick one and press **Play**. Static fetches the
-whole film first, so a slow connection takes longer.
+**Play your first film.** Until you have films of your own, Home has a row of [free films](docs/FREE-FILMS.md). Choose one,
+then press **Play** on its card. Static fetches the whole film first, so a slow connection takes longer.
 
 **Add your own.** Films already on the drive you chose show up in the library by themselves. You can also
 [copy films in or connect a folder](docs/SETUP.md#play-a-film-you-already-have).

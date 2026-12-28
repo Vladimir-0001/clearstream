@@ -57,8 +57,15 @@ import {
   unreachable,
 } from "./src/navigation";
 import { bridgeScript } from "./src/bridge";
+import { dockSides, pageWidth } from "./src/tabs";
 import { ServersPill, TabBar } from "./src/TabBar";
-import { DOCK, dockVisible, serversLabel, serversPillVisible } from "./src/tabs";
+import {
+  dockVisible,
+  pillRoom,
+  pillRoomKept,
+  serversLabel,
+  serversPillVisible,
+} from "./src/tabs";
 import { AUDIO_MODE, splashDone } from "./src/media";
 import {
   addServer,
@@ -74,6 +81,10 @@ import {
 } from "./src/servers";
 import { ConnectScreen } from "./src/ConnectScreen";
 import { ServersSheet } from "./src/ServersSheet";
+import { AGENT, appCheck, SAVED_PROBLEMS, STORE } from "./src/store";
+import { ASK_AGAIN, PAGE_AGAIN, useComeback } from "./src/comeback";
+import { StoreGate } from "./src/StoreGate";
+import { Welcome } from "./src/Welcome";
 
 // Picture in Picture and sound out of sight (src/media.ts). A failure only loses those; the app still plays.
 SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -101,7 +112,9 @@ const GLASS_TOPBAR = process.env.EXPO_PUBLIC_GLASS_TOPBAR === "1";
 // The web draws the glass bar on a portrait phone only (width <= 767, taller than wide); iPad and landscape keep the native band.
 const glassBar = (width: number, height: number) =>
   GLASS_TOPBAR && width < 768 && height > width;
-const PRESETS = parsePresets(process.env.EXPO_PUBLIC_DEFAULT_SERVERS);
+const PRESETS = STORE
+  ? []
+  : parsePresets(process.env.EXPO_PUBLIC_DEFAULT_SERVERS);
 
 const INITIAL = {
   type: "state",
@@ -142,7 +155,7 @@ function Shell({
   const [sourceUri, setSourceUri] = useState<string>(origin + "/#/home");
   const webSource = useMemo(() => ({ uri: sourceUri }), [sourceUri]);
   const [webKey, setWebKey] = useState(0);
-  const { bottom, top } = useSafeAreaInsets();
+  const { bottom, top, left, right } = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const glass = glassBar(width, height);
   const glassTop = glass ? top : 0;
@@ -268,6 +281,13 @@ function Shell({
   // There is no native player (docs/IPHONE-APP.md "The player"): the site's own player plays every film, so the only
   // controls on screen are the site's, never iOS's.
   const immersive = page.player && !error;
+  const pillShown = serversPillVisible(page, {
+    keyboard,
+    immersive,
+    error,
+    loading,
+  });
+  const pillRoomShown = pillRoomKept(page, { immersive, error, loading });
   // Films play in landscape, as in native streaming apps; rotation is free again after closing or unmount.
   const landscape = immersive && page.landscape;
   useEffect(() => {
@@ -389,9 +409,26 @@ function Shell({
     pendingRecover.current = false;
     errorAutoRetried.current = false;
     recoveryAttempts.current = [];
+    cameBack.current = 0;
     reloadAtLastUrl();
   };
+  // The page couldn't open: ask the server quietly, and open the page when it answers. A server that answers while its
+  // page still fails gets one try a minute (PAGE_AGAIN), until it has been away again.
+  const cameBack = useRef(0);
+  useComeback(
+    error ? ASK_AGAIN.unreachable : null,
+    async (request) => {
+      const found = await appCheck(origin, fetch, undefined, request);
+      if (!found.ok) cameBack.current = 0;
+      return found.ok && Date.now() - cameBack.current >= PAGE_AGAIN;
+    },
+    () => {
+      cameBack.current = Date.now();
+      reloadAtLastUrl();
+    },
+  );
   const down = unreachable(server, other);
+  const downText = STORE ? SAVED_PROBLEMS.unreachable : down.text;
   const external = (url: string) => {
     if (navigationPolicy(url, origin) !== "external") return;
     Alert.alert("Open in browser?", new URL(url).hostname, [
@@ -428,11 +465,16 @@ function Shell({
           style={s.web}
           source={webSource}
           originWhitelist={["*"]}
+          applicationNameForUserAgent={STORE ? AGENT : undefined}
           onShouldStartLoadWithRequest={(request) => {
             const policy = navigationPolicy(request.url, origin);
             if (policy === "internal") return true;
             // iOS asks for frames too: the site's trailer player plays in the page.
-            if (request.isTopFrame === false && trailerFrame(request.url))
+            if (
+              !STORE &&
+              request.isTopFrame === false &&
+              trailerFrame(request.url)
+            )
               return true;
             if (
               request.isTopFrame !== false &&
@@ -486,7 +528,8 @@ function Shell({
             setDocumentBack(state.canGoBack);
           }}
           onLoadStart={({ nativeEvent }) => {
-            if (nativeEvent?.url && trailerFrame(nativeEvent.url)) return;
+            if (!STORE && nativeEvent?.url && trailerFrame(nativeEvent.url))
+              return;
             clearPingWatchdog();
             loadingRef.current = true;
             errorRef.current = false;
@@ -559,7 +602,7 @@ function Shell({
           <ScrollView style={s.error} contentContainerStyle={s.errorContent}>
             <Ionicons name="cloud-offline-outline" size={44} color="#71e7cf" />
             <Text style={s.errorTitle}>{down.title}</Text>
-            {down.text && <Text style={s.errorText}>{down.text}</Text>}
+            <Text style={s.errorText}>{downText}</Text>
             <Pressable
               accessibilityRole="button"
               onPress={retry}
@@ -584,22 +627,23 @@ function Shell({
           </ScrollView>
         )}
       </KeyboardAvoidingView>
+      {/* The page ends above the Servers pill (src/tabs.ts pillRoom), so the pill never sits on its controls; the room
+          stays while the keyboard is up (pillRoomKept), so the page doesn't jump. */}
+      <View style={{ height: pillRoom(pillRoomShown, bottom) }} />
       <TabBar
         route={page.route}
-        visible={dockVisible(page, { keyboard, immersive, error }, width)}
+        visible={dockVisible(
+          page,
+          { keyboard, immersive, error },
+          pageWidth(width, { left, right }, immersive),
+        )}
         bottomInset={bottom}
+        sides={dockSides({ left, right }, immersive)}
         onSelect={navigate}
       />
       <ServersPill
-        visible={serversPillVisible(page, {
-          keyboard,
-          immersive,
-          error,
-          loading,
-        })}
+        visible={pillShown}
         bottomInset={bottom}
-        // Wide pages have no dock space below the site's retry button.
-        topInset={page.reachNote && width >= DOCK.breakpoint ? glassTop : undefined}
         label={serversLabel(badge)}
         onPress={onServers}
       />
@@ -634,23 +678,31 @@ function Root() {
   useEffect(() => {
     if (!server) SplashScreen.hideAsync().catch(() => {});
   }, [server]);
-  if (!server) return <ConnectScreen onConnected={connected} />;
+  if (!server)
+    return STORE ? (
+      <Welcome onConnected={connected} />
+    ) : (
+      <ConnectScreen onConnected={connected} />
+    );
+  const showServers = () => {
+    dismissLaunch();
+    setSheet("list");
+  };
   const other = list.servers.find((x) => x.origin !== server.origin) ?? null;
   return (
     <View style={s.root} onTouchStart={launch ? dismissLaunch : undefined}>
-      <Shell
-        launching={launch}
-        dismissLaunch={dismissLaunch}
-        key={server.origin}
-        server={server}
-        other={other}
-        badge={serverBadge(list)}
-        onSwitch={(next) => change({ ...list, current: next.origin })}
-        onServers={() => {
-          dismissLaunch();
-          setSheet("list");
-        }}
-      />
+      <StoreGate server={server} onServers={showServers} onStop={dismissLaunch}>
+        <Shell
+          launching={launch}
+          dismissLaunch={dismissLaunch}
+          key={server.origin}
+          server={server}
+          other={other}
+          badge={serverBadge(list)}
+          onSwitch={(next) => change({ ...list, current: next.origin })}
+          onServers={showServers}
+        />
+      </StoreGate>
       {launch && sheet === "closed" && (
         <LaunchSignal done={dismissLaunch} settle={settle} />
       )}

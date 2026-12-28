@@ -77,6 +77,13 @@ fi
 if $check_only; then
   exit 0
 fi
+# Server move (2026-12-25, docs/SERVER-MOVE.md): on the machine production left, a marker file says where it went and
+# this form (the one that recreates production's app) refuses with its first line. The way back removes the marker.
+moved=${STATIC_PRODUCTION_MOVED:-$HOME/.local/state/clearstream/production-moved}
+if [[ -e "$moved" ]]; then
+  echo "Refusing app update: $(head -n 1 "$moved" 2>/dev/null | cut -c1-200) (marker: $moved)" >&2
+  exit 1
+fi
 # Day 27: the old container's log, saved just before it is recreated (recreating drops it). On day 26 a log saved by
 # hand 14 minutes earlier lost the last 14.5 minutes. `--tail 3000`, never --since (docs/OPERATIONS.md "Day 25"); 0600,
 # as it holds the family's requests. Not `before-*.log`: promote.sh saves that one, and speed-report.py reads it as a

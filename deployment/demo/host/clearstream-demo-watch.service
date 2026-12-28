@@ -1,0 +1,8 @@
+# One look at the public host, from this PC (scripts/demo/watch.sh; docs/PUBLIC-HOST.md).
+[Unit]
+Description=Static public host uptime check
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/clearstream-demo/bin/watch.sh check
+TimeoutStartSec=240

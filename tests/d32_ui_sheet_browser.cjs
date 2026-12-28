@@ -92,8 +92,10 @@ const problem = (id, issues, status = 'bad') => ({ id, title: 'Sandbox Film', su
 const CUT = { code: 'truncated', severity: 'bad', message: 'The file stops at 12:04 of 45:00; the rest is missing' };
 const GLITCH = { code: 'decode_errors', severity: 'bad', message: '3 decoding errors in short samples at 9:49, 49:07, 1:28:25; the picture or sound may glitch there' };
 
-async function filmSheet(items) {
-  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: {
+// Bugfinder #273: the damage words are the administrator's (a member's copy that plays is just a film).
+const SESSION = (admin) => ({ authenticated: true, setup_required: false, username: 'sbx-member', csrf_token: 'x', admin });
+async function filmSheet(items, admin = true) {
+  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: { '/api/auth/session': SESSION(admin),
     [`/api/entertainment/title/movie/${FILM.id}`]: FILM, [`/api/entertainment/availability/movie/${FILM.id}`]: filmAvail(film(7, 2e9), film(8, 1e9)),
     [`/api/follows/${FILM.id}`]: { following: false }, '/api/health': { items, counts: {}, checked_at: 1 } } });
   try {
@@ -130,6 +132,23 @@ test('G4. the copy under Play keeps its own words and no tag; a glitchy other co
     assert.match(rows[1], /^May glitch/);
     const hint = await b.evaluate(() => document.querySelector('#title-dialog .play-hint')?.textContent ?? '');
     assert.match(hint, /This copy stops at 12:04\./, `under Play: ${hint}`);
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+// Desk review r1 of #1126: a copy that stops short is still everyone's news, with Find another copy beside Play.
+test('G4. bugfinder #273: a member sees no glitch tag, but the copy under Play that stops short says so', { skip }, async () => {
+  const b = await filmSheet([problem(7, [CUT]), problem(8, [GLITCH])], false);
+  try {
+    const rows = await listed(b);
+    assert.ok(rows.every((r) => /^Ready to watch/.test(r) && !/Incomplete|glitch|Damaged/i.test(r)), `no tags: ${rows}`);
+    const hint = await b.evaluate(() => document.querySelector('#title-dialog .play-hint')?.textContent ?? '');
+    assert.match(hint, /This copy stops at 12:04\./, `under Play: ${hint}`);
+    assert.doesNotMatch(hint, /glitch/i, `under Play: ${hint}`);
+    const actions = await b.evaluate(() => [...document.querySelectorAll('#title-dialog .hero-actions button')].map((n) => n.textContent.trim()));
+    assert.ok(actions.includes('Find another copy'), `beside Play: ${actions}`);
     assert.deepEqual(await b.errors(), []);
   } finally {
     await b.close();

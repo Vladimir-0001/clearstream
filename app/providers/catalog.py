@@ -13,7 +13,7 @@ import re
 import tempfile
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import date
 from email.utils import parsedate_to_datetime
@@ -742,18 +742,10 @@ class CatalogProvider(Provider):
         local index itself answers: docs/LOCAL-INDEX.md). ``adult``: keep adult results (only an administrator with
         "Show adult results" on, docs/FAMILY-SAFE.md); they are left out before any gets a download token."""
         if self.config.url:
-            params = {"t": "search", "q": query, "offset": str((page - 1) * page_size)}
-            categories = {"video": "2000,5000", "audio": "3000", "text": "7000", "software": "4000"}
-            if media_type:
-                if media_type not in categories:
-                    return SearchPage(provider=self.id, results=[], total=0, page=page, page_size=page_size)
-                params["cat"] = categories[media_type]
-            groups = {int(c) for c in params.get("cat", "").split(",") if c}
-            members = [
-                i for i in await self.indexers()
-                if (not i.modes or i.supports("search", "q")) and (not groups or any(i.covers(g) for g in groups))
-                and not (skip and skip(i))
-            ]
+            params = _typed_params(query, media_type, page, page_size)
+            if params is None:
+                return SearchPage(provider=self.id, results=[], total=0, page=page, page_size=page_size)
+            members = await self._typed_members(params, skip)
             notes: list[str] = []
             if members:
                 found, total, notes = await self._search_members(members, params, page, page_size)
@@ -761,14 +753,7 @@ class CatalogProvider(Provider):
                 found, total = await self._torznab(params, page_size, cap=SEARCH_SECONDS)
                 if total == len(found):
                     total = (page - 1) * page_size + len(found) + (1 if len(found) == page_size else 0)
-            kept = _family(found, adult, self.id)
-            if not adult and not media_type:
-                # Day 32 (lead): the local index's unclassified items stay out of a search without a media type.
-                unsure = [(r, url) for r, url in kept if not r.unclassified]
-                family.counted("unclassified", len(kept) - len(unsure), source=self.id)
-                kept = unsure
-            total, found = max(0, total - (len(found) - len(kept))), kept
-            results = [r.model_copy(update={"torrent_url": self.register_download(url)}) for r, url in found]
+            results, total = self._typed_kept(found, total, adult, media_type)
             return SearchPage(
                 provider=self.id, results=results, total=total, page=page, page_size=page_size, notes=notes
             )
@@ -787,6 +772,147 @@ class CatalogProvider(Provider):
             total = len(results)
             results = results[(page - 1) * page_size : page * page_size]
         return SearchPage(provider=self.id, results=results, total=total, page=page, page_size=page_size)
+
+    async def _typed_members(
+        self, params: dict[str, str], skip: Callable[[SubIndexer], bool] | None
+    ) -> list[SubIndexer]:
+        """The indexers behind an aggregate that a typed search asks (empty: a plain Torznab endpoint)."""
+        groups = {int(c) for c in params.get("cat", "").split(",") if c}
+        return [
+            i for i in await self.indexers()
+            if (not i.modes or i.supports("search", "q")) and (not groups or any(i.covers(g) for g in groups))
+            and not (skip and skip(i))
+        ]
+
+    def _typed_kept(
+        self, found: list[tuple[SearchResult, str | None]], total: int, adult: bool, media_type: str | None
+    ) -> tuple[list[SearchResult], int]:
+        """A typed search's results as shown: no adult ones unless ``adult`` (docs/FAMILY-SAFE.md), no local index
+        unclassified items in a search without a media type, each kept one with its download token."""
+        kept = _family(found, adult, self.id)
+        if not adult and not media_type:
+            # Day 32 (lead): the local index's unclassified items stay out of a search without a media type.
+            unsure = [(r, url) for r, url in kept if not r.unclassified]
+            family.counted("unclassified", len(kept) - len(unsure), source=self.id)
+            kept = unsure
+        total = max(0, total - (len(found) - len(kept)))
+        return [r.model_copy(update={"torrent_url": self.register_download(url)}) for r, url in kept], total
+
+    def _typed_launch(
+        self, members: list[SubIndexer], request: dict[str, str], per: int, stop_previous: bool
+    ) -> tuple[dict[asyncio.Future[Any], SubIndexer], dict[str, tuple[Any, ...]]]:
+        """Each member's query for one typed search, reusing a fresh one still kept (``_search_members``' own rules:
+        one typed search per person, a late answer serves the same search again). ``stop_previous``: stop this
+        person's other running queries first (a new search); off for a follow-up within the same search."""
+        asking = ASKING.get()
+        asked = tuple(sorted(request.items()))
+        keys = {i.id: (asking, i.id, asked, per) for i in members}
+        for key, entry in list(self._typed.items()):
+            if stop_previous and key[0] == asking and key not in keys.values() and not entry[1].done():
+                entry[1].cancel()
+                del self._typed[key]
+        jobs: dict[asyncio.Future[Any], SubIndexer] = {}
+        for i in members:
+            key = keys[i.id]
+            entry = self._typed.get(key)
+            fresh = entry is not None and time.monotonic() - entry[0] <= LATE_SECONDS
+            if not fresh or (entry[1].done() and (entry[1].cancelled() or entry[1].exception() is not None)):
+                task = asyncio.ensure_future(self._member_answer(request, per, i.id))
+                task.add_done_callback(_consume)
+                entry = [time.monotonic(), task, False]
+                self._typed[key] = entry
+                self._trim_typed(asking)
+            self._typed.move_to_end(key)
+            jobs[entry[1]] = i
+        return jobs, keys
+
+    async def search_stream(
+        self, query: str, *, media_type: str | None, page: int, page_size: int,
+        skip: Callable[[SubIndexer], bool] | None = None, only: Callable[[SubIndexer], bool] | None = None,
+        adult: bool = False,
+    ) -> AsyncIterator[SearchPage]:
+        """#163 (docs/SEARCH-AS-THEY-ANSWER.md): a typed search that hands over each indexer's answer the moment it
+        comes, instead of one merged answer after the grace. No grace and no wait for any indexer: a slow one only
+        holds back its own rows, up to SEARCH_SECONDS. The last page carries the notes, without results.
+        ``only``: just these indexers behind an aggregate, nothing at all when none matches (the mirror follow-up).
+        Closing the generator (the person stopped or searched again) stops the queries it started."""
+        if not self.config.url or not await self.indexers():  # a magnet list or a plain endpoint
+            if only is None:
+                yield await self.search(query, media_type=media_type, page=page, page_size=page_size, skip=skip,
+                                        adult=adult)
+            return
+        params = _typed_params(query, media_type, page, page_size)
+        if params is None:
+            yield SearchPage(provider=self.id, results=[], total=0, page=page, page_size=page_size)
+            return
+        members = [i for i in await self._typed_members(params, skip) if only is None or only(i)]
+        if not members:
+            if only is None:
+                yield await self.search(query, media_type=media_type, page=page, page_size=page_size, skip=skip,
+                                        adult=adult)
+            return
+        per = max(1, -(-page_size // len(members)))
+        jobs, keys = self._typed_launch(members, {**params, "offset": str((page - 1) * per)}, per, only is None)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SEARCH_SECONDS
+        pending = set(jobs)
+        seen: set[str] = set()
+        failures: list[BaseException] = []
+        shown = False
+        try:
+            while pending:
+                wait = deadline - loop.time()
+                if wait <= 0:
+                    break
+                done_now, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                for job in done_now:
+                    if job.cancelled():  # a newer search by this person stopped it
+                        failures.append(SourceTimeout(TIMED_OUT))
+                        continue
+                    if job.exception() is not None:
+                        failures.append(job.exception())
+                        continue
+                    found, reported = job.result()
+                    total = reported if reported != len(found) else (page - 1) * per + len(found) + (
+                        1 if len(found) == per else 0
+                    )
+                    fresh = []
+                    for result, url in found:
+                        key = _info_hash(result.magnet_url) or f"{result.title.casefold()}|{result.size_bytes}"
+                        if key not in seen:
+                            seen.add(key)
+                            fresh.append((result, url))
+                    results, total = self._typed_kept(fresh, total - (len(found) - len(fresh)), adult, media_type)
+                    shown = shown or bool(found)
+                    yield SearchPage(provider=self.id, results=results, total=total, page=page, page_size=per)
+        finally:
+            for job in pending:  # the cap, a new search or a closed page: stop this search's own queries
+                entry = self._typed.get(keys[jobs[job].id])
+                if job.done() or entry is None or entry[1] is not job or entry[2]:
+                    continue  # another search's late answer runs on for that search
+                job.cancel()
+                del self._typed[keys[jobs[job].id]]
+                if loop.time() >= deadline:
+                    self.record(jobs[job].id, "slow", TIMED_OUT)
+        unanswered = len(pending) + len(failures)
+        if not shown and unanswered == len(members):
+            if len(pending) + sum(isinstance(e, SourceTimeout) for e in failures) == unanswered:
+                raise SourceTimeout(f"No indexer answered within {SEARCH_SECONDS:.0f} s. Try again shortly.")
+            raise ProviderError(str(next(e for e in failures if not isinstance(e, SourceTimeout))))
+        if unanswered:
+            note = f"{unanswered} of {len(members)} indexers didn’t answer in time; results from the others are shown."
+            yield SearchPage(provider=self.id, results=[], total=0, page=page, page_size=per, notes=[note])
+
+
+def _typed_params(query: str, media_type: str | None, page: int, page_size: int) -> dict[str, str] | None:
+    """A typed search's Torznab query; None for a media type no indexer category covers (an empty answer)."""
+    params = {"t": "search", "q": query, "offset": str((page - 1) * page_size)}
+    categories = {"video": "2000,5000", "audio": "3000", "text": "7000", "software": "4000"}
+    if media_type:
+        if media_type not in categories:
+            return None
+        params["cat"] = categories[media_type]
+    return params
 
 
 LOCAL_INDEX_ID = "catalog_local_index"

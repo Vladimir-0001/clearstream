@@ -198,7 +198,7 @@ test("day 12: the TV's slow words keep their figure while the measure wobbles", 
     }
   };
   fragments(26000, 0); // 338 kbit/s
-  await t.advance(3000, { answer: false });
+  await t.advance(4000, { answer: false }); // owner 12-25: the words wait 3 s of a stop (was 1.5 s)
   const first = t.note();
   assert.match(first, /\(340 kbit/);
   fragments(24500, 3); // 359 kbit/s: within 15 %

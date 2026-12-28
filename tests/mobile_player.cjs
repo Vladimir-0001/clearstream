@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const { timerSorter } = require('./player_harness.js'); // day 8: retries are retries (docs/SANDBOX.md "Day 8")
 
 // Run the real player with a native-HLS media element and delayed session responses.
-function setup({ info = {}, position = 0, platform = null, storage = new Map(), updatedAt = 0, username = "viewer", slowSave = false, pip = false, infoError = null, subtitles = null, trickplay = null, language = undefined, vtts = [], tracks = null } = {}) {
+function setup({ info = {}, position = 0, platform = null, storage = new Map(), updatedAt = 0, username = "viewer", admin = false, slowSave = false, pip = false, infoError = null, subtitles = null, trickplay = null, language = undefined, vtts = [], tracks = null } = {}) {
   const asked = [], vttUrls = [], toasts = [];
   const trackWrites = [], writes = [], lifecycle = new Map(), posted = [];
   const elements = [], nodes = new Map(), requests = [], events = [], manifests = [], retries = [], intervals = [], audioChecks = [], uiTimers = [];
@@ -55,7 +55,7 @@ function setup({ info = {}, position = 0, platform = null, storage = new Map(), 
     for (const prefix of ["d", "w"]) for (const fn of lifecycle.get(prefix + name) || []) fn(detail);
   };
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
-  const state = { player: null, username };
+  const state = { player: null, username, admin };
   const api = (path, options = {}) => {
     asked.push(path);
     if (path.endsWith("/tracks")) trackWrites.push(options);
@@ -392,14 +392,23 @@ test('unavailable local storage does not prevent playback and server saves', asy
 
 // Native HLS can freeze at a gap between converted fragments with data buffered (iPhone stalls).
 const ranges = (...r) => ({ length: r.length, start: i => r[i][0], end: i => r[i][1] });
-const stallAt = async (time, buffered) => {
-  const t = setup(); await t.open(); await t.respond(0);
+const stallAt = async (time, buffered, paused = false) => {
+  const t = setup();
+  // The harness drives the interval manually. Advance only this player's clock with it.
+  let now = Date.now();
+  vm.runInContext('Date', t.ctx).now = () => now;
+  await t.open(); await t.respond(0);
   const v = t.media();
-  v.paused = false; v.seeking = false; v.ended = false; v.currentTime = time; v.buffered = buffered;
-  t.tick(); t.tick(); // notices that the clock is not moving
-  await new Promise(resolve => setTimeout(resolve, 1600));
-  t.tick();
-  return v.currentTime;
+  v.paused = paused; v.seeking = false; v.ended = false; v.currentTime = time; v.buffered = buffered;
+  t.tick(); // first observation of the playhead
+  now += 1000; t.tick(); // first unchanged observation starts the stall timer
+  now += 1499; t.tick();
+  assert.equal(v.currentTime, time, 'no repair at 1499 ms');
+  now += 1; t.tick();
+  const atDeadline = v.currentTime;
+  now += 100; t.tick();
+  assert.equal(v.currentTime, atDeadline, 'the position at 1500 ms holds at 1600 ms');
+  return atDeadline;
 };
 test('the stall watchdog skips a gap between fragments', async () => {
   assert.equal(+(await stallAt(49.9, ranges([0, 49.95], [50.4, 90]))).toFixed(2), 50.45);
@@ -408,10 +417,7 @@ test('the stall watchdog nudges a frozen picture that has data buffered', async 
   assert.equal(+(await stallAt(49.9, ranges([0, 60]))).toFixed(2), 50);
 });
 test('the stall watchdog leaves a paused film alone', async () => {
-  const t = setup(); await t.open(); await t.respond(0);
-  const v = t.media(); v.paused = true; v.currentTime = 10; v.buffered = ranges([0, 60]);
-  t.tick(); await new Promise(resolve => setTimeout(resolve, 1600)); t.tick();
-  assert.equal(v.currentTime, 10);
+  assert.equal(await stallAt(10, ranges([0, 60]), true), 10);
 });
 
 // Native VOD: a jump past the buffer must not let Safari splice data from two server encoders.
@@ -488,6 +494,7 @@ test('a healthy start sends one sample and does not reload', async () => {
   const v = t.media(); v.paused = false; v.audioTracks = { length: 1 };
   const before = t.requests.length;
   v.emit('playing'); v.emit('playing');
+  v.currentTime = 1; v.emit('timeupdate'); // #252: the start report waits for the clock to run
   assert.equal(t.audioChecks.length, 1);
   t.audioChecks.shift()();
   assert.deepEqual(t.diagnostics().map(d => d.event), ['start']);
@@ -708,13 +715,17 @@ test('a seek that reloads the stream shows the scrub frame of where it lands', a
 
 const extras = t => t.asked.filter(p => /\/(subtitles|trickplay\.json|health)$/.test(p)).sort();
 test('subtitles, scrub thumbnails and the health note wait for the first frame', async () => {
-  const t = setup(); await t.open(); await t.respond(0); await t.flush();
+  const t = setup({ admin: true }); await t.open(); await t.respond(0); await t.flush();
   assert.deepEqual(extras(t), [], 'nothing competes with the first segments');
   t.media().emit('loadeddata'); await t.flush();
   assert.deepEqual(extras(t), ['/api/media/1/health', '/api/media/1/subtitles', '/api/media/1/trickplay.json']);
-  const stuck = setup(); await stuck.open(); await stuck.respond(0);
+  const stuck = setup({ admin: true }); await stuck.open(); await stuck.respond(0);
   stuck.uiTimers.find(fn => fn.name === 'deferredFallback')();
   assert.equal(extras(stuck).length, 3, 'a start that hangs still gets them');
+  // Bugfinder #273: the health note is the administrator's; a viewer's player never asks for it.
+  const viewer = setup(); await viewer.open(); await viewer.respond(0); await viewer.flush();
+  viewer.media().emit('loadeddata'); await viewer.flush();
+  assert.deepEqual(extras(viewer), ['/api/media/1/subtitles', '/api/media/1/trickplay.json']);
 });
 
 // Live audit: Hollowmere (Korean audio) started with its English track, flagged default and forced, off.
@@ -810,13 +821,20 @@ test('decoded audio that stops growing while video decodes is a fault; a muted f
 });
 
 test('a fault that survives two repairs is reported once and never loops', async () => {
-  const t = setup(withAudio); await t.open(); await t.respond(0);
+  const t = setup(withAudio);
+  let now = Date.now();
+  vm.runInContext('Date', t.ctx).now = () => now;
+  await t.open(); await t.respond(0);
   const v = t.media();
   const before = t.requests.length;
   for (let i = 0; i < 4; i++) {
     playingAt(v, 50 + i); v.audioTracks = { length: 0 };
     const asked = t.requests.length;
-    t.state.player.checkAudio('seek');
+    // 12-28 (#323): Apple's player gets its grace for a missing track first (tests/native_resume_grace.cjs), while
+    // a repair is still left (#1189 r2: at the cap the fault is reported at once).
+    assert.equal(t.state.player.checkAudio('seek'), i < 2 ? '' : 'no_track', 'Apple\'s player: a moment for its track list');
+    now += 6000;
+    t.state.player.checkAudio('periodic');
     await t.flush();
     if (t.requests.length > asked) await t.respond(t.requests.length - 1); // the repair's new session
   }
@@ -1124,6 +1142,17 @@ test('day 28: the soundtrack in the account\'s language plays, not the file\'s d
   assert.match(t.requests[0]?.path || t.asked.find(p => /\/hls\?/.test(p)) || '', /[?&]audio=1(&|$)/);
 });
 
+// Batch 7: every subtitle pick carries this player's screen name and a rising pick number, so the NAS keeps the
+// person's last choice whatever order it gets to the requests. Checks both are well formed, then compares the rest.
+function bareSub(json) {
+  const { screen, pick, ...rest } = json;
+  if ('subtitle' in json) {
+    assert.match(screen, /^[A-Za-z0-9_-]{8,40}$/, 'a subtitle pick names its screen');
+    assert.ok(Number.isInteger(pick) && pick >= 1, 'a subtitle pick is numbered');
+  } else assert.deepEqual([screen, pick], [undefined, undefined], 'an audio-only write is not numbered');
+  return rest;
+}
+
 // Round 3 (the desk's MAJOR): the hand-off brings back the track, not its language. An anime with "English Signs &
 // Songs" (forced, listed first) and "English Full": Full picked on one screen is Full on the next, by id; with the ids
 // changed, by language and kind; and the pick kept is the track itself.
@@ -1142,7 +1171,8 @@ test('round 3: a hand-off brings back "English Full", never "English Signs & Son
   const a = setup({ info, subtitles: subs });
   await a.open(); await a.respond(0); await a.flush(); await shownSubs(a);
   pressSub(a, 'e1'); await a.flush();
-  assert.deepEqual(JSON.parse(JSON.stringify(a.trackWrites.at(-1))), { method: 'PUT', json: { subtitle: kept } });
+  const w = JSON.parse(JSON.stringify(a.trackWrites.at(-1)));
+  assert.deepEqual({ ...w, json: bareSub(w.json) }, { method: 'PUT', json: { subtitle: kept } });
 });
 
 // Round 2 (the lead: a hand-off or resume carries that playback's exact audio and subtitles, films too; promise 3's
@@ -1161,7 +1191,7 @@ test('round 2: a film switched to Japanese with subtitles Off resumes on another
   await a.flush();
   const kept = a.asked.filter(p => p === '/api/playback/1/tracks');
   assert.ok(kept.length >= 2, 'both explicit picks are kept by the NAS for this film');
-  assert.deepEqual(JSON.parse(JSON.stringify(a.trackWrites.map(w => w.json))), [
+  assert.deepEqual(JSON.parse(JSON.stringify(a.trackWrites.map(w => w.json))).map(bareSub), [
     { audio: { language: 'jpn', title: 'Japanese', commentary: false } }, { subtitle: 'off' }]);
   const b = setup({ info: { mode: 'remux', audio, audio_pick: 0, convertible: true, language: 'en' }, subtitles: subs, position: 600,
     tracks: { audio: { language: 'jpn', title: 'Japanese', commentary: false }, subtitle: 'off' } });
@@ -1184,7 +1214,8 @@ test('recovery: a show keeps Signs & Songs or Full across episodes with differen
     await episodeOf(first, 'Larkspur'); await shownSubs(first);
     pressSub(first, forced ? 'e0' : 'e1'); await first.flush();
     assert.deepEqual(JSON.parse(storage.get('clearstream.player.subtitles:viewer:larkspur')), { language: 'en', forced });
-    assert.deepEqual(JSON.parse(JSON.stringify(first.trackWrites.at(-1))),
+    const w = JSON.parse(JSON.stringify(first.trackWrites.at(-1)));
+    assert.deepEqual({ ...w, json: bareSub(w.json) },
       { method: 'PUT', json: { subtitle: { id: forced ? 'e0' : 'e1', language: 'en', forced } } });
     const next = setup({ ...english, subtitles: subs.map((t, i) => ({ ...t, id: 's' + (1 - i) })), storage });
     await episodeOf(next, 'Larkspur');

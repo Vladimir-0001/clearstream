@@ -1,0 +1,66 @@
+  unreachable,
+} from "./src/navigation";
+import { bridgeScript } from "./src/bridge";
+<<<<<<< mobile/App.tsx
+import { dockSides, pageWidth } from "./src/tabs";
+=======
+import { parseHandOff } from "./src/tv";
+import { TVRemote } from "./src/TVRemote";
+import { useTV } from "./src/useTV";
+>>>>>>> native
+import { ServersPill, TabBar } from "./src/TabBar";
+import {
+
+  // The website's player is full-bleed; native header, tabs and status bar step aside for it.
+  // There is no native player (docs/IPHONE-APP.md "The player"): the site's own player plays every film, so the only
+  // controls on screen are the site's, never iOS's.
+<<<<<<< mobile/App.tsx
+  const immersive = page.player && !error;
+  const pillShown = serversPillVisible(page, {
+    keyboard,
+    immersive,
+    error,
+    loading,
+  });
+  const pillRoomShown = pillRoomKept(page, { immersive, error, loading });
+=======
+  const immersive = page.player && !error && !tv.remote;
+>>>>>>> native
+  // Films play in landscape, as in native streaming apps; rotation is free again after closing or unmount.
+  const landscape = immersive && page.landscape;
+
+      <TabBar
+        route={page.route}
+<<<<<<< mobile/App.tsx
+        visible={dockVisible(
+          page,
+          { keyboard, immersive, error },
+          pageWidth(width, { left, right }, immersive),
+        )}
+=======
+        visible={
+          !tv.remote &&
+          dockVisible(page, { keyboard, immersive, error }, width)
+        }
+>>>>>>> native
+        bottomInset={bottom}
+        sides={dockSides({ left, right }, immersive)}
+
+      />
+      <ServersPill
+<<<<<<< mobile/App.tsx
+        visible={pillShown}
+=======
+        visible={
+          !tv.remote &&
+          serversPillVisible(page, {
+            keyboard,
+            immersive,
+            error,
+            loading,
+          })
+        }
+>>>>>>> native
+        bottomInset={bottom}
+        label={serversLabel(badge)}
+

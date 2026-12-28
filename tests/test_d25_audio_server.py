@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
 from app import transcode, vod
 from tests import fmp4
@@ -144,7 +143,8 @@ def _boundaries(duration: float) -> tuple[tuple[float, ...], tuple[float, ...]]:
 @pytest.fixture
 def indexed(monkeypatch: pytest.MonkeyPatch) -> None:
     async def index(path: Path, duration: float, stamp: tuple[int, float] | None, budget: float,
-                    prefix: tuple[str, ...] = ()) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+                    prefix: tuple[str, ...] = (), media_id: int | None = None,
+                    ) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
         return _boundaries(duration)
 
     monkeypatch.setattr(vod, "_index", index)

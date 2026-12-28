@@ -418,19 +418,20 @@ def held_files(state: Any) -> list[str]:
 
 def test_dedupe_sets_the_lesser_copy_aside_and_undo_restores_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                 ) -> None:
-    """The 720p copy goes to the holding folder with Undo; its row goes and its resume point moves to the copy kept;
-    Undo puts the file back in the library."""
+    """The 720p copy goes to the holding folder with Undo; its row goes and its finished marks move to the copy kept;
+    Undo puts the file back in the library. (Bugfinder #87: a copy someone is partway through stays instead,
+    test_d87_another_copy.)"""
     state = make_state(tmp_path)
     big = add_file(state, "Films/Arrival.2016.1080p.mkv", 3000)
     small = add_file(state, "Arrival (2016) 720p.mkv", 1000)
     with state.db.connect() as conn:
         conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) "
-                     "VALUES('a', ?, 1234, 6000, ?)", (small["id"], time.time() - 2 * 86400))
+                     "VALUES('a', ?, 5800, 6000, ?)", (small["id"], time.time() - 2 * 86400))
         # b has both: the newer resume point wins (the desk's nit), whichever copy it was on
         conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) "
                      "VALUES('b', ?, 50, 6000, ?)", (big["id"], time.time() - 3 * 86400))
         conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) "
-                     "VALUES('b', ?, 3000, 6000, ?)", (small["id"], time.time() - 2 * 86400))
+                     "VALUES('b', ?, 5900, 6000, ?)", (small["id"], time.time() - 2 * 86400))
     probes(monkeypatch, ARRIVAL)
     assert asyncio.run(caretaker.Caretaker(state).dedupe_pass(CFG)) == 1
     assert big["path"].is_file() and not small["path"].exists()
@@ -438,7 +439,7 @@ def test_dedupe_sets_the_lesser_copy_aside_and_undo_restores_it(tmp_path: Path, 
     assert media_ids(state) == {big["id"]}
     with state.db.connect() as conn:
         rows = sorted(tuple(r) for r in conn.execute("SELECT username, media_id, position FROM user_playback"))
-    assert rows == [("a", big["id"], 1234), ("b", big["id"], 3000)]
+    assert rows == [("a", big["id"], 5800), ("b", big["id"], 5900)]
     done, freed = caretaker.lately(state.db)
     assert freed == 0 and done[0]["undo"] and done[0]["detail"] == "kept the 1080p copy"  # freed: once purged
     assert done[0]["said"] == "Set an extra copy aside · kept the 1080p copy · 0.0 GB"
@@ -1571,7 +1572,7 @@ def test_a_set_aside_that_ends_lost_frees_its_library_row(tmp_path: Path, monkey
     small = add_file(state, "Arrival.2016.720p.mkv", 1000)
     with state.db.connect() as conn:
         conn.execute("INSERT INTO user_playback(username, media_id, position, duration, updated_at) "
-                     "VALUES('a', ?, 1234, 6000, ?)", (small["id"], time.time() - 2 * 86400))
+                     "VALUES('a', ?, 5734, 6000, ?)", (small["id"], time.time() - 2 * 86400))  # finished (#87 partway rule)
     probes(monkeypatch, ARRIVAL)
     monkeypatch.setattr(caretaker, "_writable", lambda root: False)
     state.qbit.stall = True
@@ -1581,7 +1582,7 @@ def test_a_set_aside_that_ends_lost_frees_its_library_row(tmp_path: Path, monkey
     asyncio.run(caretaker.settle(state))
     assert caretaker.lately(state.db)[0][0]["state"] == "lost" and media_ids(state) == {big["id"]}
     with state.db.connect() as conn:
-        assert [tuple(r) for r in conn.execute("SELECT media_id, position FROM user_playback")] == [(big["id"], 1234)]
+        assert [tuple(r) for r in conn.execute("SELECT media_id, position FROM user_playback")] == [(big["id"], 5734)]
 
 
 def test_lost_rows_close_only_on_a_mounted_root_and_restore_only_the_same_file(tmp_path: Path,

@@ -228,6 +228,9 @@ test('S2. the start diagnostic carries the start\'s timings: ask→answer, →fi
   await t.fragLoaded(2, 2);
   await t.advance(150);
   await t.plays(0);
+  const v = t.video(); // #252: the start time is the clock's first move (CLOCK_MOVED), here at once
+  v.currentTime = 0.3;
+  v.emit('timeupdate');
   await t.advance(6100);
   const start = posted.find((d) => d.event === 'start');
   assert.ok(start, `a start report (${posted.map((d) => d.event).join(', ')})`);

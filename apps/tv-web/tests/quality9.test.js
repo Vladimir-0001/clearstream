@@ -80,7 +80,7 @@ test("a measured slow link says so, then Auto steps down once at the same spot, 
   await t.advance(4000, { answer: false });
   assert.equal(lowAsks(t).length, 1, "the step down, about 19 s into the stop");
   const ask = lowAsks(t)[0];
-  assert.match(ask.query, /^start=600\.00&audio=0&quality=low$/, "at the same spot, an event session (no native_vod)");
+  assert.match(ask.query, /^start=600\.00&audio=0&quality=low&keep=1$/, "at the same spot, an event session (no native_vod)");
   assert.equal(t.note(), "Your connection is slow. Switching to a lower quality…");
   assert.ok(t.requests.some((r) => r.method === "DELETE" && r.path === "/api/media/hls/s0"), "the old session goes, as a seek's");
   await t.answer();
@@ -108,7 +108,7 @@ test("a measured slow link says so, then Auto steps down once at the same spot, 
   assert.match(t.note(), /^Your connection is slower than this film needs/, "still saying so");
 });
 
-test("a fragment held but not yet playing keeps the words and counts nothing; the picture moving ends them", async () => {
+test("a fragment held but not yet playing keeps the words and counts nothing; the picture moving once keeps them too", async () => {
   // Sandbox at 350 kbit/s: the element waited up to 6 s with the next 2 s fragment held, and the words went mid-stop.
   const { t } = await stalled();
   await t.advance(6000, { answer: false });
@@ -117,9 +117,11 @@ test("a fragment held but not yet playing keeps the words and counts nothing; th
   await t.advance(30000, { answer: false });
   assert.match(t.note(), /^Your connection is slower than this film needs/, "still the words, not a blank");
   assert.equal(lowAsks(t).length, 0, "a stall with data held counts nothing");
+  // Owner 12-25 (no flicker): one second of picture on a link still slower than the film doesn't end them; 5 s of
+  // steady play with enough ahead does (tests/aheadquiet.test.js).
   t.video().currentTime = 601;
   await t.advance(1000, { answer: false });
-  assert.equal(t.note(), "", "the picture moved: the words go");
+  assert.match(t.note(), /^Your connection is slower than this film needs/, "a moment of picture: the words stay");
 });
 
 test("guards: a link that keeps up, a dead link, and a film the NAS can't convert never step down", async () => {
@@ -163,7 +165,7 @@ test("a lower quality that won't start (422) goes on at the film's own quality a
   await t.answer(); // the low ask: 422
   assert.equal(t.note(), "Your library couldn’t start the lower quality. Going on at the film’s own quality…");
   const again = t.sessions.at(-1);
-  assert.match(again.query, /^start=600\.00&audio=0&native_vod=true$/, "the film's own quality, where it was");
+  assert.match(again.query, /^start=600\.00&audio=0&native_vod=true&keep=1$/, "the film's own quality, where it was");
   assert.equal(lowAsks(t).length, 1);
 });
 
@@ -185,7 +187,7 @@ test("the viewer's Lower refused (422): the film's own quality at the same spot,
   await t.key("ok");
   await t.answer(); // the low ask: 422
   assert.equal(t.note(), "Your library couldn’t start the lower quality. Going on at the film’s own quality…");
-  assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&native_vod=true$/, "the film's own quality, where it was");
+  assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&native_vod=true&keep=1$/, "the film's own quality, where it was");
   assert.equal(qualityBtn(t).textContent, "Quality", "not claimed as Lower");
   await t.answer();
   await t.manifest();
@@ -216,7 +218,7 @@ test("the Quality menu: Lower at the same spot with no note, Auto brings the fil
   assert.deepEqual(menu.querySelectorAll(".menu-item").map((m) => m.textContent), ["✓Auto", "Lower"]);
   t.H.nav.current = menu.querySelectorAll(".menu-item")[1];
   await t.key("ok");
-  assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&quality=low$/);
+  assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&quality=low&keep=1$/);
   await t.answer();
   await t.manifest();
   await t.plays(0);
@@ -228,7 +230,7 @@ test("the Quality menu: Lower at the same spot with no note, Auto brings the fil
   assert.deepEqual(items.map((m) => m.textContent), ["Auto", "✓Lower"]);
   t.H.nav.current = items[0];
   await t.key("ok");
-  assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&native_vod=true$/, "Auto: the film's own quality again");
+  assert.match(t.sessions.at(-1).query, /^start=600\.00&audio=0&native_vod=true&keep=1$/, "Auto: the film's own quality again");
   assert.equal(qualityBtn(t).textContent, "Quality");
 });
 
@@ -247,7 +249,7 @@ test("hls.js's own fragments are measured too (no greedy feed)", async () => {
     hls.fire(t.Hls.Events.FRAG_LOADING, { frag });
     hls.fire(t.Hls.Events.FRAG_LOADED, { frag });
   }
-  await t.advance(3000, { answer: false });
+  await t.advance(4000, { answer: false }); // owner 12-25: the words wait 3 s of a stop (was 1.5 s)
   // Day 12: the figures shown are rounded to 10 kbit/s (CS.steadyRate): 338 kbit/s shows as 340.
   assert.match(t.note(), /^Your connection is slower than this film needs \(340 kbit\/⁠s of 2\.2 Mbit\/⁠s\)/);
 });

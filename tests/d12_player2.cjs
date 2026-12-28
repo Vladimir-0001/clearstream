@@ -50,7 +50,8 @@ test('U1. a converted film on a 350 kbit/s link: no step down, and the slow word
   // Day 16, player 3: the second stop is now held (its first measured slow counts), so the reason may come with the
   // hold's words (docs/IOS-PLAYBACK.md "Day 16: player 3").
   // Day 19, player 3 (U19-4): the hold says the part on its way too ("The next part is N % in.").
-  assert.match(why[0], /^Your connection is slower than this film needs \(3\d0.kbit\/.s of 2\.2.Mbit\/.s\)\. (?:Waiting for more… |The next part is \d+ % in\. )?A lower quality/);
+  // Calm player (docs/CALM.md): the hold's "Building up N s…" (P85) moved from the sentence into these facts (Playback stats).
+  assert.match(why[0], /^Your connection is slower than this film needs \(3\d0.kbit\/.s of 2\.2.Mbit\/.s\)\. (?:Building up \d+ s so it stops less often: \d+ s ready\. )?(?:Waiting for more… |The next part is \d+ % in\. )?A lower quality/);
   assert.ok(!said.slice(0, said.indexOf(why[0])).some((s) => s.includes(NO_HELP)) && said.some((s) => !s.includes(NO_HELP) && /slower than this film/.test(s)),
     'the first stops have the plain words: the reason comes when the step would have');
 });

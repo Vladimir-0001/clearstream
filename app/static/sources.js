@@ -2,7 +2,7 @@
 // (sources, catalogs and a source search), moved from app.js as it was: only the administrator opens it, so a start
 // doesn't download it (as accounts.js). app.js's helpers it uses come with the call; its buttons and forms are wired
 // on its first open. The file pickers' "Choose file" dress stays in app.js (Downloads' torrent file uses it too).
-let api, emptyState, formDialog, h, healthStatus, icon, plural, renderReleaseResults, report, skeletonRows, sourceHealthText, state, timeEl, toast, $, $$, wired = false;
+let api, emptyState, formDialog, h, healthStatus, icon, plural, renderReleaseResults, report, skeletonRows, sourceHealthText, state, streamReleaseResults, timeEl, toast, $, $$, wired = false;
 try {
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(`.sh{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);overflow-x:auto}
@@ -45,7 +45,7 @@ function sourceHealthBlock(sh) {
   );
 }
 export default function sources(app) {
-  ({ api, emptyState, formDialog, h, healthStatus, icon, plural, renderReleaseResults, report, skeletonRows, sourceHealthText, state, timeEl, toast, $, $$ } = app);
+  ({ api, emptyState, formDialog, h, healthStatus, icon, plural, renderReleaseResults, report, skeletonRows, sourceHealthText, state, streamReleaseResults, timeEl, toast, $, $$ } = app);
   if (!wired) {
     wired = true;
     wire();
@@ -260,10 +260,16 @@ async function searchSources() {
   skeletonRows(box, 4);
   $("#source-pager").hidden = true;
   try {
-    const url = `/api/search?${new URLSearchParams({ q: $("#source-q").value.trim(), provider: $("#filter-provider").value, page: String(state.sourcePage), page_size: "24" })}`;
-    const data = await api(url);
+    const params = new URLSearchParams({ q: $("#source-q").value.trim(), provider: $("#filter-provider").value, page: String(state.sourcePage), page_size: "24" });
+    // #163: rows as each source answers; an older server without the streamed search answers once, as before.
+    let data = await streamReleaseResults(box, params, () => seq === state.sourceSeq);
     if (seq !== state.sourceSeq) return;
-    renderReleaseResults(box, data, url, () => seq === state.sourceSeq);
+    if (data === false) {
+      const url = `/api/search?${params}`;
+      data = await api(url);
+      if (seq !== state.sourceSeq) return;
+      renderReleaseResults(box, data, url, () => seq === state.sourceSeq);
+    }
     $("#source-pager").hidden = state.sourcePage === 1 && !data.has_more;
     $("#source-prev").disabled = state.sourcePage === 1;
     $("#source-next").disabled = !data.has_more;

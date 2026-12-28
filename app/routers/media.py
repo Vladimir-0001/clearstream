@@ -26,7 +26,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from app import (
+    channels,
     credits,
+    diskguard,
     display,
     gpu,
     grab,
@@ -35,9 +37,11 @@ from app import (
     jobs,
     language,
     partial,
+    playeronly,
     previews,
     ratings,
     subtitles,
+    titlepick,
     transcode,
     trickplay,
     vod,
@@ -171,6 +175,7 @@ LEVEL_TITLE_SECONDS = display.CACHE_SECONDS  # a file's matched title, as long a
 # Library or TV page is a lookup per file, not a describe per file (``display.describe``'s own cache keeps 2,000 rows,
 # fewer than the scan). Twice the scan, so a whole scan always fits.
 _level_titles: dict[tuple[int, str, float], tuple[float, str | None]] = {}
+_level_corrected = 0  # the corrected titles (``titlepick.generation``) _level_titles was made with
 
 
 async def _level_page(state: Any, username: str, clause: str, params: list[Any], order: str, page: int,
@@ -189,6 +194,7 @@ async def level_rows(state: Any, username: str, clause: str, params: list[Any], 
     (``display.describe``, as the player names it) and kept only within the level; unmatched is unrated, so hidden
     (fail closed). Only the newest ``LEVEL_SCAN_MAX`` files of the order are checked; files past it are left out (fail
     closed). Day 37 audit: the file catalog and Library health (``where``: the count's name) share it."""
+    global _level_corrected
     from app.routers.library import cached_titles
 
     def read() -> list[Any]:
@@ -196,6 +202,10 @@ async def level_rows(state: Any, username: str, clause: str, params: list[Any], 
             return conn.execute(f"SELECT * FROM media WHERE {clause} ORDER BY {order} LIMIT ?",  # noqa: S608
                                 [*params, LEVEL_SCAN_MAX]).fetchall()
 
+    corrected = titlepick.generation()
+    if _level_corrected != corrected:
+        _level_titles.clear()
+        _level_corrected = corrected
     rows = await asyncio.to_thread(read)
     now = time.monotonic()
     keys = [(int(r["id"]), str(r["rel_path"]), float(r["mtime"])) for r in rows]
@@ -207,6 +217,7 @@ async def level_rows(state: Any, username: str, clause: str, params: list[Any], 
             titles[key] = hit[1]
         else:
             misses.append((key, row))
+    found: list[tuple[str | None, float]] = []
     if misses:
         cached = await asyncio.to_thread(cached_titles, state)
         gate = asyncio.Semaphore(LEVEL_DESCRIBES)
@@ -219,11 +230,14 @@ async def level_rows(state: Any, username: str, clause: str, params: list[Any], 
             return title_id, min(now, display.described_at(row) or now)
 
         found = await asyncio.gather(*(named(row) for _key, row in misses))
-        for (key, _row), (title_id, stamp) in zip(misses, found, strict=True):
-            titles[key] = title_id
-            _level_titles[key] = (stamp, title_id)
-        for stale in list(_level_titles)[:max(0, len(_level_titles) - 2 * LEVEL_SCAN_MAX)]:
-            _level_titles.pop(stale, None)
+    # A title was corrected meanwhile, during the read alone too: the level goes by the new one.
+    if titlepick.generation() != corrected:
+        return await level_rows(state, username, clause, params, order, where)
+    for (key, _row), (title_id, stamp) in zip(misses, found, strict=True):
+        titles[key] = title_id
+        _level_titles[key] = (stamp, title_id)
+    for stale in list(_level_titles)[:max(0, len(_level_titles) - 2 * LEVEL_SCAN_MAX)]:
+        _level_titles.pop(stale, None)
     keep = ratings.keeper(state, username)
     kept = [r for key, r in zip(keys, rows, strict=True) if keep(titles[key])]
     ratings.counted(where, len(rows) - len(kept))
@@ -415,6 +429,85 @@ def _known_finished(state: Any, row: dict[str, object]) -> bool:
     return kept is not None and kept[1] > time.monotonic() and kept[0] == (row["size"], row["mtime"])
 
 
+def _engine_quiet(state: Any) -> bool:
+    """The opening engine's list hasn't answered (``EngineRouter.engine_answered``; a bare qBittorrent: never)."""
+    return not getattr(getattr(state, "qbit", None), "engine_answered", True)
+
+
+def _engine_unsure(state: Any, row: dict[str, object] | None = None, path: Path | None = None) -> bool:
+    """Day 47 (docs/STREAMING.md "Day 47: a download the engine stops listing"): the opening engine's list hasn't
+    answered (since this app started, or lately) and this library file has few blocks on disk (``health
+    .not_downloaded``): no download listing it then says nothing about it being finished. After an app restart with
+    the engine down or slow, its downloads were in no list, and a half-written film was marked finished (in memory and
+    in ``media_finished`` for 30 days). Round 3: few blocks is only a suspicion (a share, FUSE or a compressing disk
+    can report them for a whole file), so this only holds back a new mark and makes playback-info say "not known yet"
+    while the engine is silent; it never drops or refuses a kept one (``_unwritten``). Blocking (a stat), and only
+    while the engine is unanswered."""
+    if not _engine_quiet(state):
+        return False
+    if path is None:
+        return row is not None and _few_blocks(state, row)
+    return health.not_downloaded(path)
+
+
+def _few_blocks(state: Any, row: dict[str, object]) -> bool:
+    """This downloads-folder (root 0) library file has few blocks allocated on disk (``health.not_downloaded``): a
+    suspicion only. False for another root or a path that can't be read. Blocking (a stat)."""
+    if row.get("root_index") != 0:
+        return False
+    try:
+        path = Path(state.settings.media_roots[0]) / str(row["rel_path"])
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return False
+    return health.not_downloaded(path)
+
+
+UNWRITTEN_PROOF = ("unreadable", "bad")  # health's never-downloaded rule (app/health.py: a real read failed + sparse)
+
+
+def _unwritten(state: Any, row: dict[str, object]) -> bool:
+    """Day 47, round 2: this downloads-folder library file is mostly never written, whatever any download list says:
+    it is never marked finished, and a kept mark goes (a mark never wins over an unwritten file). Round 3: few blocks
+    (``_few_blocks``) is only a suspicion, since a network share, FUSE/mergerfs or a compressing or deduplicating disk
+    can report few or 0 blocks for a whole file. It also needs a second proof, health's never-downloaded rule: a real
+    read of this same file (``media_health``, same id and path) came back unreadable or bad. Without one the file
+    counts as whole, as before day 47. Blocking (a stat, then one indexed read only when the blocks are few)."""
+    if row.get("id") is None or not _few_blocks(state, row):
+        return False
+    try:
+        with state.db.connect() as conn:
+            hit = conn.execute("SELECT status FROM media_health WHERE media_id = ? AND rel_path = ?",
+                               (int(row["id"]), str(row["rel_path"]))).fetchone()  # type: ignore[call-overload]
+    except Exception:  # noqa: BLE001 - no proof read: whole, as before day 47
+        return False
+    return hit is not None and hit["status"] in UNWRITTEN_PROOF
+
+
+def _drop_finished(state: Any, media_id: int, *, kick: bool = True) -> None:
+    """Day 47, round 2: a live "still downloading" answer (a download listing this file unfinished) or an unwritten
+    file: this one id's finished marks go, the memory now and its own ``media_finished`` row in the background (one
+    targeted delete, never a bulk one). Once per mark: an id dropped already this run and not written since asks no
+    second delete. Thread-safe enough to call from a worker thread (outside the loop the delete runs there)."""
+    (getattr(state, "_finished_media", None) or {}).pop(media_id, None)
+    (getattr(state, "_finished_pending", None) or {}).pop(media_id, None)
+    written = getattr(state, "_finished_written", None) or {}
+    dropped: set[int] | None = getattr(state, "_finished_dropped", None)
+    if dropped is None:
+        dropped = state._finished_dropped = set()
+    if media_id in dropped and written.pop(media_id, None) is None:
+        return
+    written.pop(media_id, None)
+    if len(dropped) >= 16 * FINISHED_MEDIA_IDS:
+        dropped.clear()
+    dropped.add(media_id)
+    drops: set[int] | None = getattr(state, "_finished_drops", None)
+    if drops is None:
+        drops = state._finished_drops = set()
+    drops.add(media_id)
+    if kick:  # (the writer itself, already draining: no nested run)
+        _kick_writer(state)
+
+
 def _finished_seen(state: Any, row: dict[str, object], *, keep: bool = True) -> None:
     """qBittorrent found this library file in no unfinished download: kept in memory, and (``keep``) in the
     database. ``keep`` False for a sighting read back from the database, whose age must not be renewed."""
@@ -459,8 +552,13 @@ def _keep_finished(state: Any, rows: Iterable[dict[str, object]]) -> None:
             written.clear()
         written[media_id] = (stamp, now)
         pending[media_id] = (*stamp, now)
-    if not pending:
-        return
+        (getattr(state, "_finished_drops", None) or set()).discard(media_id)
+        (getattr(state, "_finished_dropped", None) or set()).discard(media_id)
+    if pending:
+        _kick_writer(state)
+
+
+def _kick_writer(state: Any) -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # outside the event loop (a thread, a test): written now
@@ -474,19 +572,33 @@ def _keep_finished(state: Any, rows: Iterable[dict[str, object]]) -> None:
 def _start_writer(state: Any, loop: asyncio.AbstractEventLoop) -> None:
     task = loop.create_task(asyncio.to_thread(_write_finished, state))
     # a sighting queued as the thread finished its last batch: written by the next one
-    task.add_done_callback(lambda _done: _start_writer(state, loop) if state._finished_pending else None)
+    task.add_done_callback(lambda _done: _start_writer(state, loop)
+                           if getattr(state, "_finished_pending", None) or getattr(state, "_finished_drops", None)
+                           else None)
     state._finished_writer = task
 
 
 def _write_finished(state: Any) -> None:
     """Drain the queued sightings into ``media_finished``. A busy database drops a batch (logged): its files are
-    queued again at their next sighting, and the 5-minute memory still holds them."""
+    queued again at their next sighting, and the 5-minute memory still holds them. Day 47, round 2: a sighting of a
+    file mostly never written on disk (``_unwritten``: every writer, the Library's whole-folder record and playback's
+    later check too) is not written; its id's row is deleted instead (``_drop_finished``), as are queued drops."""
     pending: dict[int, tuple[str, int, float, float]] = getattr(state, "_finished_pending", None) or {}
-    while pending:
+    while pending or getattr(state, "_finished_drops", None):
+        _delete_finished(state)
         batch = []
         while pending and len(batch) < FINISHED_WRITE_ROWS:
             media_id, (rel_path, size, mtime, seen_at) = pending.popitem()
+            sighting = {"id": media_id, "root_index": 0, "rel_path": rel_path}
+            if _unwritten(state, sighting):
+                _drop_finished(state, media_id, kick=False)
+                continue
+            if _engine_unsure(state, sighting):  # round 3: a suspicion holds back a new row (requeued)
+                (getattr(state, "_finished_written", None) or {}).pop(media_id, None)
+                continue
             batch.append((rel_path, size, mtime, seen_at, media_id))
+        if not batch:
+            continue
         try:
             with state.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -503,6 +615,27 @@ def _write_finished(state: Any) -> None:
             log.info("finished sightings not kept", extra={"rows": len(batch), "error": repr(exc)[:200]})
 
 
+def _delete_finished(state: Any) -> None:
+    """The queued ``_drop_finished`` ids' own ``media_finished`` rows, deleted by id (never a bulk delete). A busy
+    database keeps them queued for the writer's next run."""
+    drops: set[int] = getattr(state, "_finished_drops", None) or set()
+    ids = []
+    while drops and len(ids) < FINISHED_WRITE_ROWS:
+        ids.append(drops.pop())
+    if not ids:
+        return
+    try:
+        with state.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany("DELETE FROM media_finished WHERE media_id = ?", [(i,) for i in ids])
+            conn.execute("COMMIT")
+    except Exception as exc:  # noqa: BLE001 - a busy disk: never a request's error; the next sighting asks again
+        dropped = getattr(state, "_finished_dropped", None) or set()
+        for media_id in ids:
+            dropped.discard(media_id)
+        log.info("finished marks not dropped", extra={"rows": len(ids), "error": repr(exc)[:200]})
+
+
 def _finished_kept(state: Any, rows: Iterable[dict[str, object]], *, any_age: bool = False) -> set[int]:
     """The ids among these library rows that qBittorrent cleared as finished within FINISHED_KEPT_SECONDS (with
     ``any_age``, ever: a stall with no answer since the start), while their indexed path, size and mtime are still
@@ -516,8 +649,14 @@ def _finished_kept(state: Any, rows: Iterable[dict[str, object]], *, any_age: bo
         kept = conn.execute(f"SELECT media_id, rel_path, size, mtime FROM media_finished WHERE seen_at >= ? "  # noqa: S608
                             f"AND media_id IN ({marks})",
                             (0.0 if any_age else time.time() - FINISHED_KEPT_SECONDS, *found)).fetchall()
-    return {int(k["media_id"]) for k in kept
-            if found.get(int(k["media_id"])) == (str(k["rel_path"]), int(k["size"]), float(k["mtime"]))}
+    matched = {int(k["media_id"]) for k in kept
+               if found.get(int(k["media_id"])) == (str(k["rel_path"]), int(k["size"]), float(k["mtime"]))}
+    # Day 47, round 2: a kept mark never wins over a file mostly never written (one already kept for 30 days too):
+    # not finished, and its own row goes (``_drop_finished``)
+    unwritten = {i for i in matched if _unwritten(state, {"id": i, "root_index": 0, "rel_path": found[i][0]})}
+    for media_id in unwritten:
+        _drop_finished(state, media_id)
+    return matched - unwritten
 
 
 def _own_download(state: Any, username: str, rows: Iterable[dict[str, object]]) -> set[int]:
@@ -766,13 +905,20 @@ async def _hidden_by(state: Any, username: str, media_id: int, row: dict[str, ob
     rel_path = str(row["rel_path"]) if row is not None else f"{coming[0][1].rstrip('/')}/{NO_HASH}" if coming else ""
     holders = [digest for digest, rel in coming if rel_path == rel or rel_path.startswith(rel.rstrip("/") + "/")]
     if row is not None and not holders:
-        _finished_seen(state, row)
+        # day 47, round 2: never a mark on a file mostly never written, whether the engine answered or not; round 3:
+        # few blocks with the engine silent only holds the mark back (a suspicion), a proven unwritten file drops it
+        if await asyncio.to_thread(_unwritten, state, row):
+            _drop_finished(state, media_id)
+        elif not await asyncio.to_thread(_engine_unsure, state, row):
+            _finished_seen(state, row)
         return False
     if _handed(state, username, media_id) and row is not None:
         return False
     if rel_path in await finished_files(state, torrents, {rel_path}) and row is not None:
         _keep_finished(state, [row])  # for a stall (day-17 review); the memory asks again, as before
         return False  # an episode complete in a pack that fetches another is a library file
+    if row is not None:  # day 47, round 2: a live "still downloading" answer: no finished mark stays
+        _drop_finished(state, media_id)
     # PT-60: only a download whose own files include it. A missing id asks the same (PT-14) and keeps its holder for
     # the membership query, which reads the same rows as a hidden file's.
     owning = await _owning(state, torrents, holders, rel_path)
@@ -834,10 +980,15 @@ async def _partial_source(state: StateDep, path: Path, row: dict[str, object],
         # 10 s timeout). A file it last listed as downloading is still that (``partial.recall``): read through the
         # gate on /hls, /transcode and playback-info, never from disk as a finished film (its missing pieces as zeros).
         pf = partial.recall(state, path)
+    if pf is None and _engine_quiet(state) and await asyncio.to_thread(_engine_unsure, state, None, path):
+        # Day 47: no list holds it, but the engine (whose downloads those may be) hasn't answered: unanswered, as for a
+        # qBittorrent that didn't answer, so playback-info says "not known yet" and the player keeps asking.
+        partial.late(state, path, gate=False)
+        pf = partial.recall(state, path)
     if pf is None:
         return None, None, None
-    if row.get("id") is not None:
-        (getattr(state, "_finished_media", None) or {}).pop(int(row["id"]), None)  # type: ignore[call-overload]
+    if row.get("id") is not None:  # a download writes it: no finished mark stays (day 47, round 2: nor its row)
+        _drop_finished(state, int(row["id"]))  # type: ignore[call-overload]
     return await partial.gate_for(state).url(pf, playing=playing), pf.key, pf
 
 
@@ -892,13 +1043,17 @@ async def get_media(media_id: int, state: StateDep, session: SessionDep) -> Medi
     item = _item(row)
     if state.auth.is_admin(session.username):
         return item
-    name = await _member_name(state, row)
+    name = await _member_name(state, row, session.username)
     return item.model_copy(update={"title": name, "rel_path": name})
 
 
-async def _member_name(state: StateDep, row: dict[str, object]) -> str:
-    """What a member reads for a file: its catalog name ("The Matrix (1999)", "Show · S2 · E3 · Title")."""
+async def _member_name(state: StateDep, row: dict[str, object], username: str | None = None) -> str:
+    """What a member reads for a file: its catalog name ("The Matrix (1999)", "Show · S2 · E3 · Title").
+    With ``username``, the title named is itself held to their level: ``media_access`` judged the one before, and it
+    may have been corrected since."""
     shown = await display.describe(state, row)
+    if username is not None:
+        ratings.require(state, username, shown.get("title_id"))
     title, subtitle = str(shown.get("title") or row["title"]), str(shown.get("subtitle") or "")
     movie = shown.get("kind") == "movie" and subtitle
     return f"{title} ({subtitle})" if movie else " · ".join(filter(None, (title, subtitle)))
@@ -927,7 +1082,9 @@ async def display_info(media_id: int, state: StateDep, session: SessionDep,
     if subtitles is not None and subtitles != "off" and subtitles not in language.CHOICES:
         raise HTTPException(422, "Unknown subtitle language")
     _path, row = await asyncio.to_thread(_resolve, state, media_id)
+    corrected = titlepick.generation()
     named = await display.describe(state, row)
+    ratings.require(state, session.username, named.get("title_id"))  # it may be corrected since ``media_access``
     captions: dict[int, CaptionSource] = {}
     try:
         upcoming, coming = await asyncio.wait_for(
@@ -942,14 +1099,19 @@ async def display_info(media_id: int, state: StateDep, session: SessionDep,
         worker.offer(mid, session.username, prior, subtitles, named.get("title_id"), verified=verified)
         answer = await worker.status(session.username, {mid: prior}, subtitles)
         coming.update(answer.get(mid, {}))
-    if (coming or {}).get("state") == "missing" and named.get("title_id") and (layer := greedy.of(state)) is not None:
+    if coming and playeronly.asked():
+        coming = playeronly.settled(coming)
+    elif ((coming or {}).get("state") == "missing" and named.get("title_id")
+            and (layer := greedy.of(state)) is not None):
         # Day 27 (app/greedy.py): its progress saves warm the next episode's opening near this one's end.
         layer.watching(session.username, media_id, str(named["title_id"]), int(coming["season"]),  # type: ignore[index]
                        int(coming["episode"]))  # type: ignore[index]
     if (coming or {}).get("state") == "missing" and await grab.cannot_fetch(state):
         # docs/NEWCOMER-TEST.md, finding 3: the players offer no Get & play for it. An install that ever had a VPN
         # never gets the key.
-        coming["no_vpn"] = f"{grab.VPN_OFF}."  # type: ignore[index]
+        coming["no_vpn"] = grab.off_words()  # type: ignore[index]
+    if titlepick.generation() != corrected and ratings.restricted(state, session.username):
+        return await display_info(media_id, state, session, subtitles)  # this title or the next one was corrected
     # day 36: the play-start card's rating
     known = ratings.badge(state, str(named["title_id"]) if named.get("title_id") else None)
     return {**named, "next": upcoming, "next_status": coming,
@@ -1284,10 +1446,19 @@ async def subtitle_tracks(media_id: int, request: Request, state: StateDep,
     found = await _subtitle_list(media_id, state)
     lang = await asyncio.to_thread(language.account, state.db, session.username, state.settings.household_language)
     tracks = sorted(_auto(found, lang), key=lambda t: (bool(t.get("unavailable")), t.get("language") != lang))
-    return tracks + _finding(tracks, lang, state)
+    return tracks + _finding(tracks, lang, state) + await _swapping(media_id, tracks, lang, state)
 
 
 FIND_TRACK = "find"  # day 30: the track id that finds subtitles when picked (subtitle_file)
+ANOTHER_TRACK = "another"  # #50: the track id that swaps the found subtitle for the provider's next one
+UNDO_TRACK = "undo"  # #50: the track id that brings back the subtitle the last swap replaced
+PRESS_TRACKS = (FIND_TRACK, ANOTHER_TRACK, UNDO_TRACK)
+_UNDO_ID = re.compile(rf"{UNDO_TRACK}(?:-[0-9a-f]{{12}})?")
+
+
+def _undo(track: str | None) -> bool:
+    """#910 S3: "undo", or the menu's "undo-<stamp>" (``subsync.undo_stamp``: refused once the files changed)."""
+    return track is not None and _UNDO_ID.fullmatch(track) is not None
 MEMBER_PRESSES = 6  # day 38: a member's "Get … subtitles" presses per day (an administrator's are not counted)
 _member_presses: dict[str, list[float]] = {}  # day 38: account -> its presses' times today (memory only)
 _ahead_tasks: dict[tuple[str, int, int, str], asyncio.Task[list[str]]] = {}
@@ -1310,6 +1481,43 @@ def _finding(tracks: list[dict[str, object]], lang: str, state: StateDep) -> lis
     # (a remembered "en"), and ``action`` keeps it out of automatic picks and warm-ahead (app.js)
     return [{"id": FIND_TRACK, "language": "", "forced": False, "default": False, "action": "find",
              "label": f"Get {name} subtitles"}]
+
+
+async def _swapping(media_id: int, tracks: list[dict[str, object]], lang: str,
+                    state: StateDep) -> list[dict[str, object]]:
+    """#50 (docs/SUBTITLE-LIVE-FIT.md "Another subtitle"): with a found subtitle in the account's language on the
+    menu, "Try another subtitle" when it is not an exact match for this file (the provider's hash) and a provider is
+    set up, and "Use the earlier subtitle" when a swap replaced one. Actions, like ``_finding``'s: never picked by
+    themselves or warmed."""
+    from app import connectors, subfinder, subsync
+
+    found = next((t for t in tracks if t.get("id") == f"f{lang}" and not t.get("unavailable")), None)
+    if found is None:
+        return []
+
+    def look() -> tuple[bool, str | None]:
+        path, _row = _resolve(state, media_id)
+        where = subfinder.folder(path)
+        if where is None or not subfinder.plain(where):
+            return False, None
+        srt = where / f"{lang}{subfinder.SUFFIX}"
+        # #910 S3: the undo id names this pair of files, so a press from a menu read before another swap is refused
+        return not subsync.record(srt).get("exact"), subsync.undo_stamp(srt)  # None with no earlier subtitle
+
+    try:
+        another, earlier = await asyncio.to_thread(look)
+    except (OSError, HTTPException):
+        return []
+    out: list[dict[str, object]] = []
+    # #867 review N2: never offered on a subtitle whose timing the speech check confirmed
+    if (another and found.get("timing_unverified") is not False
+            and subfinder.provider_from(state.settings, connectors.peek(state)) is not None):
+        out.append({"id": ANOTHER_TRACK, "language": "", "forced": False, "default": False, "action": "another",
+                    "label": "Try another subtitle"})
+    if earlier:
+        out.append({"id": f"{UNDO_TRACK}-{earlier}", "language": "", "forced": False, "default": False,
+                    "action": "undo", "label": "Use the earlier subtitle"})
+    return out
 
 
 def _auto(found: list[dict[str, object]], lang: str) -> list[dict[str, object]]:
@@ -1434,9 +1642,17 @@ async def subtitle_file(media_id: int, track: str, request: Request, state: Stat
                                                  description="The playhead in seconds: answer at once with the "
                                                              "cues around it while the rest is read"),
                         ahead: bool = Query(False, description="Warm the window around `at` only (low priority)"),
+                        screen: str | None = Query(None, pattern=r"^[A-Za-z0-9_-]{8,40}$",
+                                                   description="A press: the page's name for its picks' order"),
+                        pick: int | None = Query(None, ge=1, le=2 ** 53,
+                                                 description="A press: its number in that page's subtitle picks"),
                         ) -> Response:
+    order = (screen, pick) if screen and pick else None  # batch 7: playback.keep_tracks
     if track == FIND_TRACK:
-        track = await _find_track(media_id, request, state, session, pressed=not ahead and at is not None)
+        track = await _find_track(media_id, request, state, session, pressed=not ahead and at is not None, order=order)
+    elif track == ANOTHER_TRACK or _undo(track):
+        track = await _swap_track(media_id, track, request, state, session, pressed=not ahead and at is not None,
+                                  order=order)
     path, row = await asyncio.to_thread(_resolve, state, media_id)
     root = (state.settings.cache_dir or state.settings.data_dir / "cache") / "subtitles"
     stamp = (int(row["size"]), float(row["mtime"]))
@@ -1449,6 +1665,8 @@ async def subtitle_file(media_id: int, track: str, request: Request, state: Stat
 
     # Always route downloading MKVs/videos through Gate even when ?at= is omitted (no raw zeros or partial cache).
     source = await _subtitle_source(state, path, row) if track.startswith("e") else None
+    # Bug #3: read before the cues, so a fit landing in between is seen as a newer version on the next ask.
+    timing = await asyncio.to_thread(subtitles.timing, path, track) if track.startswith("f") else None
     try:
         body = await subtitles.vtt(path, track, root, at=at, ahead=ahead, stored=stored, owner=session.username,
                                    media_root=_media_root(state, row), source=source,
@@ -1463,7 +1681,8 @@ async def subtitle_file(media_id: int, track: str, request: Request, state: Stat
     # A partial answer (a cold file still being read) must not be cached: the player asks again for the rest. The
     # mark follows the header, so only the start is looked at (a whole track can be megabytes).
     partial = subtitles.PARTIAL_NOTE in body[:64].lstrip(b"\xef\xbb\xbf")
-    pressed = request.path_params.get("track") == FIND_TRACK
+    asked = request.path_params.get("track")
+    pressed = asked in PRESS_TRACKS or _undo(asked)
     # The idle speech fit can replace a found track at the same URL. The disk cache keys on its mtime.
     cache = "no-store" if partial or pressed or track.startswith("f") else "private, max-age=3600"
     headers = {"Cache-Control": cache}
@@ -1481,6 +1700,10 @@ async def subtitle_file(media_id: int, track: str, request: Request, state: Stat
                        f"Subtitles {subtitles.OUT_OF_SYNC}.")
         if warning:
             headers["X-Subtitle-Warning"] = str(warning)
+    if timing is not None:
+        # Bug #3: "fitting <v>" (a fit may still replace these cues: ask again) or "settled <v>". Never "synced".
+        headers["X-Subtitle-Timing"] = " ".join(timing)
+        body = body.rstrip(b"\n") + f"\n\n{subtitles.TIMING_NOTE} {' '.join(timing)}\n".encode()
     if track.startswith("f") and not ahead and at is not None:
         _schedule_find_ahead(state, media_id, session.username, session.generation, track[1:])
     return Response(body, media_type="text/vtt; charset=utf-8", headers=headers)
@@ -1527,7 +1750,8 @@ async def _find_ahead(state: StateDep, media_id: int, username: str, generation:
     return await worker.find_ahead(media_id, username, generation, code) if worker else []
 
 
-async def _find_track(media_id: int, request: Request, state: StateDep, session: Any, pressed: bool) -> str:
+async def _find_track(media_id: int, request: Request, state: StateDep, session: Any, pressed: bool,
+                      order: tuple[str, int] | None = None) -> str:
     """Day 30: the "Get … subtitles" track picked (``_finding``): Find subtitles, run now (``health.find_for``), and
     the id of the found track to serve in its place. Every failure is a 4xx with words the player shows as they are
     (its ``subFailed``): nothing found, used up, the service refusing. Same-site only: the session cookie is SameSite
@@ -1537,21 +1761,20 @@ async def _find_track(media_id: int, request: Request, state: StateDep, session:
     from app import health, subfinder
     from app.routers.health import _nothing_found, _title
 
-    began = time.time()  # A later pick (including Off) wins even if Find finishes last.
+    # A later pick (including Off) wins even if Find finishes last: by the screen's pick numbers (``order``, batch 7:
+    # this handler may start after an Off pressed later has landed), else by when this request was served
+    began = time.time()
 
-    admin = administers(request, session, state)
-    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Get subtitles from Static itself")
-    if not pressed:  # round 4 (the desk's BLOCKER): a warm-ahead (``ahead``) or a fetch with no playhead isn't a press
-        raise HTTPException(status.HTTP_409_CONFLICT, "Get subtitles runs only when picked")
-    if not admin:
-        now = time.monotonic()
-        recent = [t for t in _member_presses.get(session.username, []) if now - t < 86_400]
-        if len(recent) >= MEMBER_PRESSES:
-            raise HTTPException(429, "You’ve got subtitles for several files today. Try again tomorrow, "
-                                     "or Library health looks for these tonight.")
-        _member_presses[session.username] = [*recent, now]
+    admin = _press_allowed(request, state, session, pressed, counted=False)
     lang = await asyncio.to_thread(language.account, state.db, session.username, state.settings.household_language)
+    path, _row = await asyncio.to_thread(_resolve, state, media_id)
+    if lang in (await asyncio.to_thread(_found_tracks, path))[1]:
+        # #935 R1: the account's language was found already and waits for its soundtrack check (``subfinder.shown``).
+        # Said, never a 404, and not counted: Find has nothing to fetch, and a member's presses stay theirs.
+        health.service(state).fit_soon(media_id)
+        raise HTTPException(422, _checking_words(lang))
+    if not admin:
+        _count_press(session)
     try:
         kept = await health.find_for(state, media_id)
     except HTTPException:
@@ -1569,9 +1792,11 @@ async def _find_track(media_id: int, request: Request, state: StateDep, session:
     except (OSError, health.CheckFailed) as exc:  # round 4: said, never a 500 the player hides
         log.warning("subtitle find failed", extra={"media_id": media_id, "error": type(exc).__name__})
         raise HTTPException(422, "The file couldn’t be read to find subtitles. Try again later.") from exc
-    path, _row = await asyncio.to_thread(_resolve, state, media_id)
-    have = [side.stem for side in await asyncio.to_thread(subfinder.fetched, path)]
-    pick = lang if lang in have else (kept[0] if kept else None)
+    # #935 R1: only a track the menu offers (``subfinder.shown``) can be picked; one waiting for its check is said.
+    have, waiting = await asyncio.to_thread(_found_tracks, path)
+    pick = lang if lang in have else next((code for code in kept if code in have), None)
+    if pick is None and (lang in waiting or any(code in waiting for code in kept)):
+        raise HTTPException(422, _checking_words(lang if lang in waiting else next(c for c in kept if c in waiting)))
     if pick is None:  # all there already (another screen found them a moment ago): the account's own, else any
         pick = have[0] if have else None
     if pick is None:
@@ -1585,8 +1810,97 @@ async def _find_track(media_id: int, request: Request, state: StateDep, session:
 
     await asyncio.to_thread(keep_tracks, state.db, session.username, media_id, None,
                             json.dumps({"id": f"f{pick}", "language": pick, "forced": False}),
-                            owner=(session.username == state.settings.admin_username, session.generation), before=began)
+                            owner=(session.username == state.settings.admin_username, session.generation), before=began,
+                            order=order)
     return f"f{pick}"
+
+
+def _press_allowed(request: Request, state: StateDep, session: Any, pressed: bool, *, counted: bool) -> bool:
+    """The guards every subtitle press shares (Get, and #50's Try another and Use the earlier): same-site only, a
+    real press only, and a member's ``MEMBER_PRESSES`` a day when ``counted`` (it can spend downloads). Whether the
+    session administers. docs/SECURITY.md "Day 38: a member's Get subtitles"."""
+    admin = administers(request, session, state)
+    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Get subtitles from Static itself")
+    if not pressed:  # round 4 (the desk's BLOCKER): a warm-ahead (``ahead``) or a fetch with no playhead isn't a press
+        raise HTTPException(status.HTTP_409_CONFLICT, "Get subtitles runs only when picked")
+    if not admin and counted:
+        _count_press(session)
+    return admin
+
+
+def _count_press(session: Any) -> None:
+    """A member's press, ``MEMBER_PRESSES`` a day: a 429 with words past it."""
+    now = time.monotonic()
+    recent = [t for t in _member_presses.get(session.username, []) if now - t < 86_400]
+    if len(recent) >= MEMBER_PRESSES:
+        raise HTTPException(429, "You’ve got subtitles for several files today. Try again tomorrow, "
+                                 "or Library health looks for these tonight.")
+    _member_presses[session.username] = [*recent, now]
+
+
+def _found_tracks(path: Path) -> tuple[list[str], list[str]]:
+    """The found languages the menu offers (``subfinder.shown``), and those fetched but still waiting for their
+    soundtrack check (docs/PLAY-NOW.md, Day 41, "A replacement is checked")."""
+    from app import subfinder
+
+    have = [side.stem for side in subfinder.shown(path)]
+    return have, [side.stem for side in subfinder.fetched(path) if side.stem not in have]
+
+
+def _checking_words(lang: str) -> str:
+    name = subtitles._LANGUAGES.get(lang, lang.upper())
+    return f"These {name} subtitles are being checked against the soundtrack. They’ll be on the menu in a few minutes."
+
+
+async def _swap_track(media_id: int, how: str, request: Request, state: StateDep, session: Any,
+                      pressed: bool, order: tuple[str, int] | None = None) -> str:
+    """#50: "Try another subtitle" (``health.another_for``: the provider's next answer, the replaced one kept) or "Use
+    the earlier subtitle" (``subsync.undo``), for the account's language; the found track's id to serve in its place.
+    The same guards as Get (``_press_allowed``); Try another counts as a member's press, undo spends nothing and is
+    not counted. Never written to the activity log. Failures are 4xx with words the player shows."""
+    from app import health, subfinder, subsync
+
+    began = time.time()
+    _press_allowed(request, state, session, pressed, counted=how == ANOTHER_TRACK)
+    lang = await asyncio.to_thread(language.account, state.db, session.username, state.settings.household_language)
+    name = subtitles._LANGUAGES.get(lang, lang.upper())
+    try:
+        if how == ANOTHER_TRACK:
+            await health.another_for(state, media_id, lang)
+        else:
+            path, _row = await asyncio.to_thread(_resolve, state, media_id)
+            where = subfinder.folder(path)
+            if where is None or not subfinder.plain(where):
+                raise FileNotFoundError(lang)
+            stamp = how.removeprefix(f"{UNDO_TRACK}-") if how != UNDO_TRACK else None
+            await asyncio.to_thread(subsync.undo, where / f"{lang}{subfinder.SUFFIX}", stamp)
+            _subtitle_tracks.clear()
+    except HTTPException:
+        raise
+    except subfinder.NothingFound as exc:
+        raise HTTPException(422, f"No other {name} subtitles to try for this file. Try again tomorrow.") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(422, f"There are no earlier {name} subtitles for this file.") from exc
+    except subsync.Changed as exc:
+        raise HTTPException(422, "The subtitles just changed. Try again in a moment.") from exc
+    except (subfinder.NotConfigured, subfinder.OutOfDownloads) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except subfinder.ProviderError as exc:
+        log.warning("subtitle search failed", extra={"media_id": media_id, "error": "ProviderError",
+                                                     "status": exc.status, "detail": str(exc)})
+        raise HTTPException(422, "The subtitle service is busy. Try again in a few minutes." if exc.status == 429
+                            else "The subtitle service didn’t answer. Try again later.") from exc
+    except (OSError, health.CheckFailed) as exc:
+        log.warning("subtitle swap failed", extra={"media_id": media_id, "error": type(exc).__name__})
+        raise HTTPException(422, "The subtitles couldn’t be changed. Try again later.") from exc
+    from app.routers.playback import keep_tracks
+
+    await asyncio.to_thread(keep_tracks, state.db, session.username, media_id, None,
+                            json.dumps({"id": f"f{lang}", "language": lang, "forced": False}),
+                            owner=(session.username == state.settings.admin_username, session.generation), before=began,
+                            order=order)
+    return f"f{lang}"
 
 
 @router.get("/{media_id}/poster", response_class=FileResponse, dependencies=[MemberMedia])
@@ -1628,7 +1942,10 @@ async def _iter_file(path: Path, start: int, length: int, *, media_id: int | Non
         await asyncio.to_thread(fh.seek, start)
         remaining = length
         while remaining > 0:
+            began = time.monotonic()
             chunk = await asyncio.to_thread(fh.read, min(CHUNK_SIZE, remaining))
+            if media_id is not None:
+                health.note_wait("direct", time.monotonic() - began)  # bug #3: the fit watchdog
             if not chunk:
                 break
             remaining -= len(chunk)
@@ -1821,14 +2138,16 @@ async def stream(
         remaining = PLAYBACK_QBIT_WAIT if asked is None else asked + PLAYBACK_QBIT_WAIT - time.monotonic()
         if not sure or remaining <= 0:
             pf = partial.recall(state, path)
-            if pf is None and await asyncio.to_thread(health.not_downloaded, path):
+            # Day 47 follow-up: few blocks needs a second proof (a failed read of this file), or a whole film on a
+            # disk that reports few blocks would be refused while qBittorrent is slow (health.didnt_finish)
+            if pf is None and await asyncio.to_thread(health.didnt_finish, state.db, media_id, path):
                 raise HTTPException(status.HTTP_409_CONFLICT, "This file is still downloading")
         else:
             try:
                 pf = await _within(partial.find(state, path), remaining)
             except (QbitError, asyncio.TimeoutError):
                 pf = partial.recall(state, path)
-                if pf is None and await asyncio.to_thread(health.not_downloaded, path):
+                if pf is None and await asyncio.to_thread(health.didnt_finish, state.db, media_id, path):
                     raise HTTPException(status.HTTP_409_CONFLICT, "This file is still downloading") from None
         if pf is not None:
             raise HTTPException(status.HTTP_409_CONFLICT, "This file is still downloading")
@@ -1838,7 +2157,7 @@ async def stream(
     last_mod = formatdate(st.st_mtime, usegmt=True)
     name = path.name
     if download and not state.auth.is_admin(session.username):
-        name = await _member_name(state, row) + path.suffix
+        name = await _member_name(state, row, session.username) + path.suffix
     headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, no-transform",
@@ -1906,9 +2225,15 @@ class PlaybackDiagnostic(BaseModel):
     # link speed it measured in ``kbps``, ``reason`` what moved it).
     # Day 27 P0 (docs/PLAY-NOW.md "Day 27: Get & play starts playing"), logged only: autoplay_refused, the browser
     # refused the start's play() (``error``: its name and message), so the player waits on its Play button.
+    # Day 48 (bugfinder #246, docs/IOS-PLAYBACK.md "Day 48: a Play press that does nothing"), a fault: play_stuck,
+    # a Play press whose film didn't start (``error`` the refusal's name, or ""; ``code`` the element's readyState;
+    # ``reason`` what the player did; ``waited_ms`` since the press): a dead press shows in the log, not only in words.
+    # #276 (docs/IOS-PLAYBACK.md "Stored read deadline (12-27)"), a fault: store_slow, a read of a fragment in the
+    # device's store that missed its deadline (``code`` the feed's count of them, ``waited_ms`` the wait); the NAS
+    # served it.
     event: Literal["start", "no_audio", "audio_gap", "recovered", "still_no_audio", "greedy_failed", "damaged",
                    "copy_refused", "native_failed", "seek_stuck", "left_reload", "pip", "quality", "resume",
-                   "autoplay_refused"]
+                   "autoplay_refused", "play_stuck", "store_slow"]
     # Every text field is bounded (pentest PT-8: 64 KiB ``mode``/``engine`` values rolled the container's logs).
     mode: str = Field("", max_length=32)
     native: bool = False
@@ -1974,6 +2299,16 @@ class PlaybackDiagnostic(BaseModel):
     # start's step-down measure, else its first fragments' bytes over their time on the wire), so a slow start splits
     # into the NAS's part and the network's. None: not measured (Apple's own player, a start from the device's store).
     start_kbps: int | None = Field(None, ge=0, le=START_KBPS_MAX)
+    # Riptide 25 (docs/GET-AND-PLAY.md "Pause source"): what paused the film before a resume, or during a start.
+    # button: the viewer's Pause (ours or the lock screen's); hold: the page's own wait or reload; hidden: a pause
+    # while the page was out of sight; system: anything else (WebKit, Apple's fullscreen controls).
+    paused_by: Literal["button", "system", "hidden", "hold"] | None = None
+
+    @field_validator("paused_by", mode="before")
+    @classmethod
+    def _source_kept_or_dropped(cls, value: object) -> str | None:
+        """A word the field doesn't know becomes None, so a newer player's report is kept."""
+        return value if value in ("button", "system", "hidden", "hold") else None
 
     @field_validator(*START_FIELDS, *RESUME_FIELDS, mode="before")
     @classmethod
@@ -2238,7 +2573,29 @@ def _download_motion(state: StateDep, pf: partial.PartialFile, pieces: list[int]
     older = [n for at, n in mine if now - at >= ARRIVING_MIN_S]
     arriving = landed > older[-1] if older else None
     looks[key] = [*mine, (now, landed)][-16:]
-    return {"speed": speed, "arriving": arriving}
+    if raw is not None and diskguard.drive_full(state, raw):
+        # Error-ends-press (docs/OPENING-ENGINE.md "A full drive ends the press"): the download stopped on a full
+        # drive. A viewer plays on to what is here, then the player says "The drive is full" (app.js edgeWords); the
+        # stream itself keeps waiting, so it plays on by itself once there is room. Additive.
+        return {"speed": speed, "arriving": arriving, "stopped": "disk_full", "stall": "disk_full"}
+    stall = _stall(raw)
+    return {"speed": speed, "arriving": arriving, **({"stall": stall} if stall else {})}
+
+
+# #150 (docs/STREAMING.md "A stalled download says so"): why nothing arrives, in the player's plain words (app.js
+# stallCause). ``engine``: the engine is restarting (app/engine.py's stand-in rows) or checking its files again;
+# ``peers``: stalled with nobody connected to share it. A stop (stoppedDL) is not said: it may be the household's pause.
+STALL_ENGINE_STATES = frozenset({"checkingDL", "checkingResumeData", "moving"})
+
+
+def _stall(raw: dict[str, Any] | None) -> str | None:
+    if raw is None:
+        return None
+    if raw.get("engine_away") or raw.get("state") in STALL_ENGINE_STATES:
+        return "engine"
+    if raw.get("state") == "stalledDL" and not (raw.get("num_seeds") or 0) + (raw.get("num_leechs") or 0):
+        return "peers"
+    return None
 
 
 SLOW_STEP_S = 2.0  # #65: a playback-info or /hls past it logs where its time went ("slow start step")
@@ -2306,7 +2663,7 @@ transcode.step_hook = _step  # #124: the probe's parts (probe_read, probe_ffprob
 
 @router.get("/{media_id}/playback-info", dependencies=[MemberMedia])
 async def playback_info(media_id: int, request: Request, state: StateDep, session: SessionDep,
-                        hevc: bool = False, play: bool = False) -> dict[str, object]:
+                        hevc: bool = False, play: bool = False, channel: bool = False) -> dict[str, object]:
     """``_playback_info``'s answer. Day 19 Android fixes (D19-3, docs/PLAY-NOW.md "Day 19: Android fixes"): device QA
     froze the NAS at an Up next hand-over and this ask's qBittorrent read (the piece map) ran out of time across the
     freeze; the answer said "qBittorrent is unavailable. Check that the container is running." of a running one. A
@@ -2314,7 +2671,11 @@ async def playback_info(media_id: int, request: Request, state: StateDep, sessio
 
     Day 27 review (M1): ``play`` says a player asks, opened by a press (web, TV, Android's start). Only then may a file
     whose start isn't here resume its paused download (``_resume_watched``); a look (Android's prefetch, the title
-    page's warm-up, Get & play's plans) leaves it paused."""
+    page's warm-up, Get & play's plans) leaves it paused.
+
+    Bugfinder #257 (docs/CHANNELS.md): ``channel`` is a TV channel's look; it marks the file so this sign-in's place in
+    it is not written while the channel plays it. A press (``play`` without ``channel``) clears that mark first."""
+    _channel_mark(session, media_id, channel, play)
     if play and (worker := health.service(state).captions):
         worker.foreground()
     steps = _Steps(ACCESS_ASKED.get())
@@ -2334,6 +2695,8 @@ async def playback_info(media_id: int, request: Request, state: StateDep, sessio
     finally:
         START_STEPS.reset(token)
         steps.done("playback-info", media_id, "rest", failed, play)
+        if failed and channel:
+            channels.refused(session.username, session.digest, media_id)
 
 
 async def _playback_info(media_id: int, request: Request, state: StateDep, session: SessionDep,
@@ -2344,7 +2707,8 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
     field is nobody else's business and is left out."""
     path, row = await asyncio.to_thread(_resolve, state, media_id, scan=True)
     _step("resolve")
-    scanned = health.scan_cant_start(row.pop("scan_status"), row.pop("scan_result"))  # type: ignore[arg-type]
+    scan_status = row.pop("scan_status")
+    scanned = health.scan_cant_start(scan_status, row.pop("scan_result"))  # type: ignore[arg-type]
     mime = str(row["mime"])
     if not transcode.available():
         if mime in NEVER_DIRECT:  # the #543 review's nit 4: "direct" would hand the browser bytes it can't play
@@ -2400,6 +2764,17 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
             listed = None  # the speed isn't known; the answer is still the answer
         motion = _download_motion(state, pf, pieces, listed)
     _step("qbit")
+    if (pf is None and not unknown and row["kind"] == "video" and scan_status in health.READ_FAILED
+            and await asyncio.to_thread(health.not_downloaded, path)):
+        # Day 47 follow-up (docs/PLAY-NOW.md "Day 47: Play decides from the disk"): Play never opens a copy that can't
+        # play. Decided at the press from the disk as it is now (a stat, only when the current scan's read failed),
+        # never from the scan alone: mostly unwritten, no client holding it (pf, qBittorrent answered), and Library
+        # health's read of this same file failed (SCAN_JOIN, no extra query). Few blocks alone is no proof (a network
+        # share or a compressing disk can report 0 for a whole file). The 34004 class: a verdict from before the
+        # day-31 not_downloaded mark ("bad", gaps only) passed scan_cant_start and opened a player that stalled. The
+        # web player takes the next good copy (freshCopy), or Get & play; the apps show these words.
+        return {"mode": "unreadable", "reason": health.DIDNT_FINISH_WORDS,
+                "still_downloading": False, "duration": None, "audio": [], "video": None, "convertible": False}
     if scanned and pf is None and not unknown and row["kind"] == "video":
         # Day 42 (docs/STREAMING.md "Day 42: Play from the Library card"): a copy Library health's current scan says
         # has nothing to start (health.scan_cant_start: unreadable, empty, no picture, or stopping within 2 s), with
@@ -2461,6 +2836,8 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
     # Day 16 (U16-2, docs/STREAMING.md "Day 16: streaming"): the most bit/s each quality carries for this film, its
     # source-capped picture included, so a player's slow-link maths needn't assume the ceilings. Additive.
     result["rates"] = transcode.rates(info)
+    # #256 (docs/GPU-ENCODING.md "Quality steps for away from home"): the same for ``quality=720`` and ``1080``.
+    result["step_rates"] = transcode.step_rates(info)
     if transcode.low_not_lower(info, int(row["size"]) if source is None else None):
         # Day 11 follow-up (U11-3, docs/STREAMING.md): no lower quality is offered for this film, ever (a player can
         # leave Lower out and Auto need not step down). Additive: today's players ignore it. Day 17: a film auto
@@ -2472,7 +2849,8 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
         # gets one (on the CPU). Not said for a GPU switched off for now or still being checked. Day 18: nor for a
         # picture the CPU can take (``cpu_low_fits``): event /hls gives its ``low`` on the CPU while a core is free
         # (a busy processor is said by /hls, "cpu_busy", which may change), and NVENC's sizes don't matter here. Day 19:
-        # native VOD (Apple's own player) gives it too, so this answer and an Apple client's /hls agree.
+        # native VOD (Apple's own player) gives it too, so this answer and an Apple client's /hls agree. #229: a 4K
+        # copy at up to 30 frames/s fits too (one at a time, which /hls says as "cpu_busy").
         if not transcode.cpu_low_fits(info):
             result |= {"low_code": transcode.LOW_CODES[transcode.LOW_NO_GPU], "low_reason": transcode.LOW_NO_GPU}
     elif info.get("copy_video") and info.get("video") and not transcode.gpu_sizes(info | transcode.LOW)[1]:
@@ -2483,6 +2861,9 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
         stamp = (int(row["size"]), float(row["mtime"]))
         cached = transcode.cached_plans(path, stamp, mime)  # the cache on the event loop, only SQLite in the thread
         result["copy_refused"] = await asyncio.to_thread(transcode.refused_marks, path, stamp, mime, state.db, cached)
+    # #256 (docs/STREAMING.md "Automatic quality steps"): the player's automatic 720/1080 steps, on unless the server
+    # turns them off (``settings.auto_steps``). Additive: a player that knows no steps ignores it.
+    result["auto_steps"] = bool(state.settings.auto_steps)
     if result["mode"] == "direct" and pf is None and not unknown and row["kind"] == "video":
         # Day 29 P0 (docs/STREAMING.md "Day 29: a slow line starts through HLS"): how big the file's index is, so a
         # player on a slow line can start through HLS instead (app.js slowLine). Additive; left out when not known.
@@ -2612,6 +2993,26 @@ def _client_id(request: Request) -> str:
     return raw if _CLIENT_ID_RE.match(raw) else ""
 
 
+def _channel_mark(session: Any, media_id: int, channel: bool, play: bool) -> None:
+    """Bugfinder #257 (docs/CHANNELS.md): a channel's ask marks the file for this sign-in; a normal play clears it.
+    A refused channel ask (404, 409, 503, or an answer that started nothing) takes the mark back unless a channel
+    stream of the file already started (``channels.refused``)."""
+    if channel:
+        channels.mark(session.username, session.digest, media_id)
+    elif play:
+        channels.clear(session.username, session.digest, media_id)
+
+
+_START_NUMBER_RE = re.compile(r"^[0-9]{1,16}$")
+
+
+def _start_number(request: Request) -> int:
+    """#185 r2: the screen's rising start number (``X-Clearstream-Start``, the TV app sends it with its client id); 0
+    when absent or malformed. ``transcode.fence_start`` refuses a start older than the newest from that screen."""
+    raw = (request.headers.get("x-clearstream-start") or "").strip()
+    return int(raw) if _START_NUMBER_RE.match(raw) else 0
+
+
 def _signin(request: Request, state: StateDep) -> str:
     """sha256 hex of the request's sign-in token: which screen asks (playback tokens, per-account shares). Day 11,
     PT-34: the digest of the session row it signed in to (AuthService.signin_digest), so a film started with a moved
@@ -2735,17 +3136,24 @@ async def hls_session(
     force: bool = Query(False, description="Re-encode video even if it could be copied"),
     hevc: bool = Query(False, description="Client supports hvc1 HEVC in MP4"),
     native_vod: bool = Query(False, description="Full-timeline native HLS for a completed movie"),
-    quality: Literal["auto", "low"] = Query("auto", description="low: 480p at 1 Mbit/s for a slow link (day 8)"),
+    quality: Literal["auto", "low", "720", "1080"] = Query(
+        "auto", description="low: 480p at 1 Mbit/s for a slow link (day 8); 720 / 1080: a converted step for a screen "
+                            "away from home (#256, docs/GPU-ENCODING.md)"),
     only_low: bool = Query(False, description="Day 12: the player already plays this film; a refused low starts "
                                               "nothing and the answer has no session"),
     warm: bool = Query(False, description="Day 14: a seamless switch; this screen's own session of this film plays on "
                                           "while this one starts, outside the account's count"),
     all_audio: bool = Query(False, description="Day 25: native VOD carries every soundtrack, in the file's order, "
                                                "when it can; the answer's audio_tracks is then \"all\""),
+    keep: bool = Query(False, description="12-28: this client keeps a real pause alive itself (a keep probe or a "
+                                          "paused /stats beat), so a bare playlist read keeps its event session only "
+                                          "transcode.HLS_PLAYLIST_ONLY_SECONDS (the web page: X-Clearstream-Keep: 1)"),
     fast_start: bool = Query(False, description="Slice 3: client runs early startup playlist refresh; enable 1 s "
                                                 "opening transcode segment and segment-0 playlist release"),
     exact_start: bool = Query(False, description="Slice 4: forward-only hls.js greedy Native VOD client; start first "
                                                  "resume encoder at the asked fragment without START_BACK pre-encode"),
+    channel: bool = Query(False, description="Bugfinder #257: a TV channel's play (docs/CHANNELS.md): never written "
+                                             "as a place, and never stops another screen's stream"),
 ) -> dict[str, str | float]:
     """Start an HLS conversion session beginning ``start`` seconds in; returns its playlist URL.
 
@@ -2775,14 +3183,17 @@ async def hls_session(
     asked = {"at": start, "audio": audio, "force": force, "hevc": hevc, "native_vod": native_vod,
              "quality_asked": quality, "only_low": only_low, "warm": warm, "all_audio": all_audio,
              **({"fast_start": True} if fast_start else {}),
-             **({"exact_start": True} if exact_start else {})}
+             **({"exact_start": True} if exact_start else {}),
+             **({"channel": True} if channel else {})}
     seen: dict[str, Any] = {}
     steps = _Steps(ACCESS_ASKED.get())
     steps.mark("access")
     token, failed = START_STEPS.set(steps), True
+    _channel_mark(session, media_id, channel, True)
     try:
-        answer = await _hls_start(media_id, request, state, session, start, audio, force, hevc, native_vod, quality,
-                                  only_low, seen, warm, all_audio, fast_start, exact_start)
+        with channels.starting_channel() if channel else contextlib.nullcontext():
+            answer = await _hls_start(media_id, request, state, session, start, audio, force, hevc, native_vod,
+                                      quality, only_low, seen, warm, all_audio, fast_start, exact_start)
         failed = False
     except HTTPException as exc:
         _log_hls_ask(media_id, request, state, asked, None, seen, exc)
@@ -2790,12 +3201,22 @@ async def hls_session(
     finally:
         START_STEPS.reset(token)
         steps.done("hls", media_id, "start", failed, True)
+        if failed and channel:
+            channels.refused(session.username, session.digest, media_id)
     _log_hls_ask(media_id, request, state, asked, answer, seen)
+    if channel and isinstance(answer.get("session"), str):
+        channels.started(str(answer["session"]))
+        channels.played(session.username, session.digest, media_id)
+    elif channel:  # N4: an answer that started nothing (an ``only_low`` refusal)
+        channels.refused(session.username, session.digest, media_id)
     if "session" in answer:
         # Day 27: whichever press opened the player. Review m3: only once a session started, so a 409, 422 or 429
         # (or an ``only_low`` refusal) resumes nothing and moves nothing to the front.
         _resume_watched(state, session.username, seen.get("partial"))
         health.notify_play()
+        # 12-28 (#1171): `is True`, a direct call's Query(False) default is truthy; the web page says it by header.
+        if keep is True or request.headers.get("x-clearstream-keep") == "1":
+            transcode.hls_keeps(str(answer["session"]))
     return answer
 
 
@@ -2893,26 +3314,36 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
     if force:
         info = info | transcode.FORCED
     native = native_vod and source is None
-    if not info["copy_video"] or quality == "low":
+    # #256: ``720`` and ``1080`` (``stepped``) are asked, refused and played as ``low`` is, each by its own numbers.
+    stepped = quality != "auto"
+    if not info["copy_video"] or stepped:
         await _cuda_mark(state, path)  # day 11: a re-encode's start (``low`` of a copy is one too)
-    refused, auto = None, info
-    if quality == "low":
+    refused, down, auto = None, None, info
+    if stepped:
         if info["copy_video"]:
             await gpu.ready()  # whether NVENC works decides (low_refused); the encoder's start would wait for it anyway
             # Day 9: the GPU's failure marks are kept in SQLite too; a low ask reads this film's (one read, rare).
             transcode.use_db(state.db)
             await asyncio.to_thread(transcode.load_low_failed, path)
-        refused = transcode.low_refused(info, account=session.username, signin=_signin(request, state),
-                                        event=not native, path=path,
-                                        size=int(row["size"]) if source is None else None)  # day 11 follow-up
-        if refused is None:
-            info = transcode.low_plan(info)  # day-8 review: GPU only for a film auto copies
-    only_low = only_low and quality == "low"
+        # #256 r1: a 1080 that can't be given plays 720 (``down``: why), never the bigger original.
+        played, why = transcode.step_refused(info, account=session.username, signin=_signin(request, state),
+                                             event=not native, path=path,
+                                             size=int(row["size"]) if source is None else None,  # day 11 follow-up
+                                             step=quality)
+        if played == "auto":
+            refused = why
+        else:
+            down = why
+            info = transcode.low_plan(info, played)  # day-8 review: GPU only for a film auto copies
+    only_low = only_low and stepped
     got: dict[str, str] = {"quality": transcode.quality(info)} | (
-        _low_note(refused, request, state, media_id) if refused else {})
+        _low_note(refused or down, request, state, media_id) if refused or down else {})
     if only_low and refused:
         return got  # day 12: the player plays on with what it has; no copy session for it to end
     client_id = _client_id(request)
+    number = _start_number(request) if client_id else 0
+    if number:  # #185 r2: noted before any start step, so an older start of this screen still under way is refused
+        transcode.note_start(session.username, _signin(request, state), client_id, number)
     if native:
         # The playback token ends with the sign-in that asked for it (security, round-2 audit: it lived 6 h on).
         owner = _signin(request, state)
@@ -2923,6 +3354,7 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
                                     (int(row["size"]), float(row["mtime"])), owner=owner, media_id=media_id,
                                     account=session.username, warm=warm, all_audio=all_audio,
                                     **({"client_id": client_id} if client_id else {}),
+                                    **({"number": number} if number else {}),
                                     **({"exact_start": True} if exact_start else {}))
             movie.budget = _start_budget(state, session.username)  # day 14 (PT-43): its runs use the account's starts
             return movie
@@ -2943,7 +3375,7 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
             raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
         except transcode.TranscodeUnavailable as exc:
             raise HTTPException(422, str(exc)) from exc
-        if quality == "low" and got["quality"] == "low":
+        if stepped and got["quality"] != "auto":
             transcode.forget_parked(owner)  # day 11: low plays here again
         seen.update(mode="native", copy_video=bool(movie.info["copy_video"]), begins=movie.start,
                     gpu_held=movie.id in transcode._gpu_holds)  # day 13: its encoder starts at the first fragment
@@ -2960,6 +3392,7 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
         return await transcode.start_hls(path, info, start, audio, state.settings.hls_cache_dir, media_id, source,
                                          keyframe, account=session.username, signin=_signin(request, state), warm=warm,
                                          **({"client_id": client_id} if client_id else {}),
+                                         **({"number": number} if number else {}),
                                          **({"fast_start": True} if fast_start else {}))
 
     # Day 12 (PT-39): a repeated refused low from this screen gets the copy its last one started, rather than another.
@@ -2967,7 +3400,7 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
     # Day-12 review: a downloading film is keyed by its torrent file (``pf.key``), never by ``source``: the gate URL
     # carries a fresh random token on every call (``partial.Gate.url``), so that key never matched and each refused
     # low of a downloading film still started its own copy (20 per 10 s, then 429s), each record a dead entry.
-    copy_key = (signin, media_id, audio, hevc, pf.key if pf is not None else "") if quality == "low" and signin \
+    copy_key = (signin, media_id, audio, hevc, pf.key if pf is not None else "") if stepped and signin \
         else None
     again = _refused_copy(copy_key, session.username) if copy_key and refused else None
     if again is not None and await asyncio.to_thread(_reaches, again, start) and again.id in transcode._hls:
@@ -3000,7 +3433,7 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
         try:
             event = await begin(info)
         except (transcode.AccountLimit, transcode.TranscodeBusy) as exc:
-            if quality != "low" or refused is not None or not auto["copy_video"]:
+            if not stepped or refused is not None or not auto["copy_video"]:
                 raise
             # A low re-encode the copy wouldn't have needed was refused after all (another start got in first): the
             # copy, once, so asking for less never costs the film (day 8). Day 10: LOW_KEPT when it was the last slot.
@@ -3019,7 +3452,7 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
     note = transcode.audio_note(event.process)
     seen.update(mode="convert" if event.encoding else "copy", copy_video=not event.encoding,
                 encoder=event.process.encoder)  # day 13: the encoder that started (a GPU fallback: the one it fell to)
-    if quality == "low" and got["quality"] == "low":
+    if stepped and got["quality"] != "auto":
         transcode.forget_parked(_signin(request, state))  # day 11: low plays here again
     elif copy_key and not event.encoding:
         _keep_refused_copy(copy_key, event)  # day 12 (PT-39): the copy this refused low started
@@ -3357,6 +3790,8 @@ async def hls_stats(session_id: str, request: Request, state: StateDep, session:
         held = vod.revive(session_id, account=session.username)
     if held is not None and held.account == session.username:
         held.last_access = time.monotonic()
+        if isinstance(held, transcode.HlsSession):
+            held.heard_at = held.last_access  # 12-28: a sign of life, as a fragment (HLS_PLAYLIST_ONLY_SECONDS)
         if playing:
             held.last_fragment = held.last_access
     stats = await vod.stats_checked(session_id) or await transcode.hls_stats_checked(session_id)
@@ -3450,6 +3885,10 @@ async def hls_file(session_id: str, name: str, request: Request, state: StateDep
     ACCOUNT.set(account or (owner.account if owner is not None else "") or None)
     try:
         movie = vod.get(session_id) or _revived(session_id, request, account)
+        # Day 48 (bugfinder #238): any ask for the init section or a fragment, answered or not, is /stats' asked_ago.
+        asked = None if name.endswith(".m3u8") else movie or transcode._hls.get(session_id)
+        if asked is not None:
+            asked.asked_at = time.monotonic()
         if movie is not None:
             if name == "index.m3u8":
                 return Response(await vod.manifest_checked(movie), media_type="application/vnd.apple.mpegurl",
@@ -3469,7 +3908,8 @@ async def hls_file(session_id: str, name: str, request: Request, state: StateDep
                                 media_type="video/mp4", headers=headers)
             movie.served_bytes += len(content)
             return Response(content, media_type="video/mp4", headers=headers)
-        session, path = await transcode.hls_file(session_id, name)
+        session, path = await transcode.hls_file(session_id, name,
+                                                 kept=request.headers.get("x-clearstream-keep") == "1")
         if name.endswith(".m3u8"):
             # ffmpeg rewrites the playlist in place as segments are added; never serve a half-written one.
             body = await transcode.read_playlist(session)

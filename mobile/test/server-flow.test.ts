@@ -432,6 +432,45 @@ test("a slow server gives way to a named wait with a working switcher, then the 
   );
 });
 
+test("a page that couldn't open comes back by itself, and never reloads in a loop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const { tree, web } = await render(t, false);
+  const down = () =>
+    tree.root.findAllByProps({ children: "Can’t reach Home" }).length > 0;
+  const pass = (ms: number) => act(async () => t.mock.timers.tick(ms));
+  const fail = () => act(async () => web().props.onError());
+  let server = false;
+  const asked = t.mock.method(globalThis, "fetch", async () => {
+    if (!server) throw new TypeError("Network request failed");
+    return Response.json({ app: "clearstream", version: "1" });
+  });
+  let page = web();
+  await fail();
+  assert.ok(down());
+  await pass(5_000);
+  assert.equal(asked.mock.callCount(), 1);
+  assert.ok(down(), "the page stays as it is while the server is away");
+  server = true;
+  await pass(5_000);
+  assert.ok(!down());
+  assert.notEqual(web(), page, "a new page, not the failed one");
+  // The server answers but its page fails again: one more try only after a minute.
+  page = web();
+  await fail();
+  for (let i = 0; i < 11; i++) await pass(5_000);
+  assert.ok(down());
+  assert.equal(web(), page);
+  await pass(5_000);
+  assert.ok(!down());
+  // Away and back within that minute: that's a new recovery, so it opens at once.
+  await fail();
+  server = false;
+  await pass(5_000);
+  server = true;
+  await pass(5_000);
+  assert.ok(!down());
+});
+
 test("a trusted interactive page wins over slow assets and the startup timeout", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { web, tree } = await render(t, false);

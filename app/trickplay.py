@@ -584,7 +584,8 @@ class TrickplayService:
                 return None  # the sweep only fills free space; it never evicts what people used
             await asyncio.to_thread(evict, self.base, self.budget(), keep={key}, need=estimate)
         found = await gpu.ready()
-        cuda = gpu.can_decode(found, info.get("video"))
+        # NVDEC only: thumbnails take no GPU slot (a playing film keeps it) and never ask an Intel host for CUDA.
+        cuda = found.vendor == gpu.NVIDIA and gpu.can_decode(found, info.get("video"))
         renderer = Renderer(self.base, key, path, info, cuda=cuda, busy=lambda: health.busy(self.state))
         self.current = (media_id, renderer)
         started = time.monotonic()

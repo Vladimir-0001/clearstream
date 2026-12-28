@@ -8,11 +8,10 @@ const { tv, film } = require("./tv_harness.js");
 
 const VOD = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n" +
   Array.from({ length: 10 }, (_, i) => `#EXTINF:4.0,\nseg${i}.m4s\n`).join("") + "#EXT-X-ENDLIST\n";
-// What the corner shows, as markup (the day-6 code wrote innerHTML) and as text (h() and fill()).
-const corner = (t) => {
-  const el = t.H.screens.player.el.querySelector(".osd-status");
-  return `${el.innerHTML ?? ""}|${el.textContent}`;
-};
+// Since 12-25 the corner is gone: only trouble is worth words. What the player says
+// beside the clock, as text (primitives only: a failing assert on a fake element renders the whole tree).
+const words = (t) => String(t.H.screens.player.el.textContent);
+const corner = (t) => t.H.screens.player.el.querySelector(".osd-status") === null ? "gone" : "there";
 
 async function playing(options) {
   const t = await tv({ library: [film(1)], ...options });
@@ -26,15 +25,16 @@ async function playing(options) {
   return t;
 }
 
-test("U7-6: a download ahead shows how much is ahead, never the size or the engine", async () => {
+test("U7-6, owner 12-25: a download ahead shows nothing beside the clock, never the size or the engine", async () => {
   const t = await playing({ session: () => ({ session: "s0", playlist: "/api/media/hls/s0/index.m3u8", start: 0, timeline: "vod" }),
     playlist: () => ({ status: 200, body: VOD }) });
-  const shown = corner(t);
-  assert.match(shown, /0:00 ahead on this TV/);
-  assert.doesNotMatch(shown, /hls\.js|greedy|cache|memory|\bMB\b|\bB\b/, shown);
+  assert.equal(corner(t), "gone");
+  const shown = words(t);
+  assert.doesNotMatch(shown, /ahead on this TV|on this TV|hls\.js|greedy|cache|memory|\bMB\b|\bB\b/, shown);
 });
 
-test("U7-6: without a download ahead the corner is empty (it said hls.js)", async () => {
+test("U7-6: without a download ahead nothing shows either (it said hls.js)", async () => {
   const t = await playing({});
-  assert.equal(corner(t), "|");
+  assert.equal(corner(t), "gone");
+  assert.doesNotMatch(words(t), /on this TV|hls\.js/);
 });

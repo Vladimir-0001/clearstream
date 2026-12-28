@@ -30,7 +30,8 @@ SMALL_MAX = 32  # up to this size the plain C (favicon.svg)
 
 GLYPHS = {
     # The player's sprite symbols (app/static/index.html), drawn as the web's .icon class draws them.
-    "play": '<path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="#fff" stroke="none"/>',
+    "play": '<path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" '
+            'fill="#fff" stroke="none"/>',
     "pause": '<rect x="6" y="4.5" width="4" height="15" rx="1" fill="#fff" stroke="none"/>'
              '<rect x="14" y="4.5" width="4" height="15" rx="1" fill="#fff" stroke="none"/>',
     "back": '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 3v5h5"/>{ten}',
@@ -47,9 +48,10 @@ def render(svg_text: str, px: int, work: Path) -> Image.Image:
                     f'<div style="width:{px}px;height:{px}px">{svg_text}</div></body></html>')
     out = work / "shot.png"
     out.unlink(missing_ok=True)
-    subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
-                    f"--user-data-dir={work / 'profile'}", "--force-device-scale-factor=1",
-                    "--default-background-color=00000000", f"--window-size={px},{px + 200}",  # headless viewport is shorter
+    subprocess.run([CHROME, "--headless=new", "--password-store=basic", "--disable-gpu", "--no-first-run",  # noqa: S603
+                    "--hide-scrollbars", f"--user-data-dir={work / 'profile'}", "--force-device-scale-factor=1",
+                    "--default-background-color=00000000",
+                    f"--window-size={px},{px + 200}",  # headless viewport is shorter
                     f"--screenshot={out}", page.as_uri()], check=True, capture_output=True, timeout=120)
     return Image.open(out).convert("RGBA").crop((0, 0, px, px))
 
@@ -110,7 +112,8 @@ def main() -> int:
                        'fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
                        f'{inner}</svg>')
                 px = int(16 * scale)
-                render(svg, 512, work).resize((px, px), Image.LANCZOS).save(assets / f"thumbar-{name}{suffix}.png", optimize=True)
+                render(svg, 512, work).resize((px, px), Image.LANCZOS).save(
+                    assets / f"thumbar-{name}{suffix}.png", optimize=True)
     print("wrote build/icon.ico and src/assets/thumbar-*.png")
     return 0
 

@@ -28,11 +28,13 @@ object NextFetch {
     const val NO_ANSWER = "Waiting for the next episode. Your library hasn’t answered yet…"
     const val BUSY = "Waiting for the next episode. Your library is busy, asking again…"
     const val GAVE_UP = "Your library didn’t send the next episode. Press Next Episode to try again."
+    /** Bugfinder (12-26): the NAS answered 404 (the file was moved or deleted); before, Next did nothing and said nothing. */
+    const val MISSING = "The next episode's file is missing."
 
     /**
      * The next episode's ask ([PlaybackController.playNext]): [fetch] until it answers, [again]'s waits apart, saying
      * [WAITING] after [WORDS_AFTER_MS] and then why ([after]) through [say], and no words (null) at the end. Null when the
-     * NAS has no such file, when the viewing is no longer [mine] (nothing more is said), or when the next ask would come
+     * NAS has no such file ([MISSING] is then left said, [missing]), when the viewing is no longer [mine] (nothing more is said), or when the next ask would come
      * after [GIVE_UP_MS] from the first ([now], ms): [GAVE_UP] is then left said. A new ask first clears those words.
      */
     suspend fun <T : Any> ask(fetch: suspend () -> T, mine: () -> Boolean, say: (String?) -> Unit, now: () -> Long): T? =
@@ -51,7 +53,11 @@ object NextFetch {
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     words.cancel()
-                    val wait = again(e) ?: break
+                    val wait = again(e)
+                    if (wait == null) {
+                        if (missing(e)) end = MISSING
+                        break
+                    }
                     if (!mine()) break
                     if (now() - started + wait > GIVE_UP_MS) {
                         end = GAVE_UP
@@ -80,6 +86,9 @@ object NextFetch {
     fun after(e: Throwable): String = if (e is ApiException && answered(e)) BUSY else NO_ANSWER
 
     internal fun answered(e: ApiException): Boolean = e.status > 0
+
+    /** The NAS answered that the next episode's file isn't there (404: moved, deleted, or its row pruned). */
+    fun missing(e: Throwable): Boolean = e is ApiException && e.status == 404
 
     internal fun busyWait(e: ApiException): Long =
         ((e.retryAfterSeconds ?: (RETRY_MS / 1000.0)).coerceIn(1.0, 10.0) * 1000).toLong()

@@ -9,7 +9,7 @@ import functools
 import logging
 import mimetypes
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import httpx
@@ -25,6 +25,7 @@ from app import (
     artsource,
     arttint,
     caretaker,
+    cinema,
     demo,
     diskguard,
     episodeindex,
@@ -37,6 +38,8 @@ from app import (
     health,
     healthnotes,
     intro,
+    jobs,
+    playeronly,
     ratings,
     readyahead,
     saves,
@@ -97,6 +100,7 @@ from app.routers import intro as intro_routes
 from app.routers import readyahead as readyahead_routes
 from app.routers import screens as screens_routes
 from app.routers import smartget as smartget_routes
+from app.routers import titles as title_routes
 from app.security import AuthService, track_threads
 from app.watch import ReleaseFinder
 
@@ -213,6 +217,13 @@ async def _recover_engine(state: AppState) -> None:
         log.exception("opening engine recovery failed")
 
 
+def disk_wanted(state: AppState) -> bool:
+    """Whether someone needs the library disk now, so the indexer's fingerprints wait (``MediaIndexer.take_prints``):
+    playing or converting (``health.busy``), a film starting, or a download being opened or watched."""
+    return (vod.starting("") or readyahead.service(state)._playback_active()
+            or health.busy(state) is not None)
+
+
 def marker_listed(state: AppState, loop: asyncio.AbstractEventLoop, path: Path) -> bool | None:
     """#401 N1 (revised, lead decision; indexer.py ``_not_a_download``): whether qBittorrent lists ``path``, the
     downloads folder's marker, as one of a torrent's files. A single-file torrent's ``content_path`` is its file; a
@@ -259,6 +270,7 @@ _API_ROUTERS = (
     smartget_routes.router,
     health_routes.router,
     caretaker_routes.router,
+    title_routes.router,
     hosthealth_routes.router,  # day 30: Settings → Health
     media.router,
     intro_routes.router,
@@ -296,8 +308,23 @@ _COMPILED_SIG, _COMPILED_ROUTES = _compile_api_routes()
 # unchanged; saves ~90 ms/app on Jetson without sharing any mutable request/account state.
 _COMPILED_STATIC_DIR = STATIC_DIR
 _COMPILED_ASSETS = Assets(STATIC_DIR)
-_COMPILED_SHELL = Shell(_COMPILED_ASSETS.version_urls((STATIC_DIR / "index.html").read_text()))
-_COMPILED_WORKER = ShellWorker((STATIC_DIR / "sw.js").read_text(), _COMPILED_SHELL, _COMPILED_ASSETS)
+
+
+def _pages(assets: Assets) -> Callable[[bool, bool], tuple[Shell, ShellWorker]]:
+    """The page and its worker for each kind of visitor (app/playeronly.py): everybody's at start, the store app's and
+    the demo's when first asked for."""
+    html, worker = (STATIC_DIR / "index.html").read_text(), (STATIC_DIR / "sw.js").read_text()
+
+    @functools.cache
+    def pages(player_only: bool, demo: bool) -> tuple[Shell, ShellWorker]:
+        shell = Shell(assets.version_urls(playeronly.page(html, player_only, demo)))
+        return shell, ShellWorker(worker, shell, assets, playeronly.MODULES if player_only else frozenset())
+
+    pages(False, False)
+    return pages
+
+
+_COMPILED_PAGES = _pages(_COMPILED_ASSETS)
 
 
 def create_app(
@@ -321,11 +348,13 @@ def create_app(
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         track_threads(asyncio.get_running_loop())  # day 41 round 6: a request's to_thread work counts as the request
+        subsync.closing.clear()  # bug #3: soundtrack reads may start (``close`` below stops them)
         log.info(ffjail.status())
         for d in (settings.config_dir, settings.data_dir):
             d.mkdir(parents=True, exist_ok=True)
         app_state.db.initialize(owner=app_state.settings.admin_username)
         app_state.indexer.marker_listed = functools.partial(marker_listed, app_state, asyncio.get_running_loop())
+        app_state.indexer.disk_wanted = functools.partial(disk_wanted, app_state)
         app_state.auth.ensure_bootstrap_token()
         app_state.auth.sync_admin_credential()  # a changed admin password signs the admin out everywhere
         app_state.auth.record_host_cookie_switch()  # day 10, PT-30: the __Host- switch is this deploy, if not marked
@@ -343,6 +372,7 @@ def create_app(
         if settings.free_films:  # day 32: half files of a fetch a stop interrupted (docs/FREE-FILMS.md)
             await asyncio.to_thread(freefilms.sweep, settings)
         subsync.ONSET = settings.subtitle_onset_fit  # day 41 off switch (docs/PLAY-NOW.md)
+        cinema.attach(app_state, settings.cinema_only)  # docs/GET-AND-PLAY.md "Still only in cinemas"
         monitor = subtitle_recheck.attach(
             health.service(app_state), warm=settings.warmup_enabled and settings.qbit_automation)
         tasks: list[asyncio.Task[None]] = []
@@ -396,13 +426,16 @@ def create_app(
                 tasks.append(asyncio.create_task(trickplay.service(app_state).run_forever()))
         if settings.demo:  # day 39: every seeded picture made once, so the reviewer's first view is a hit
             demo.prewarm(app_state)
+            tasks.append(asyncio.create_task(demo.end_visitors_forever(app_state)))
         log.info("clearstream started", extra={"version": __version__, "providers": app_state.registry.enabled})
         try:
             yield
         finally:
+            subsync.close()  # bug #3: a paused soundtrack read is killed, never left stopped behind the app
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await jobs.close_fit()  # bug #3: the subtitle fit's own thread ends (its read was stopped above)
             await transcode.stop_all_hls()
             await vod.stop_all()
             await media.drain_background()  # day 27 review n1: a player's resume ends before qBittorrent closes
@@ -452,6 +485,7 @@ def create_app(
     app.add_middleware(SiteGuardMiddleware)
     if settings.demo:  # day 39 (app/demo.py): outside the rate limiter and the routes, inside the request id
         app.add_middleware(demo.DemoGuard)
+    app.add_middleware(playeronly.PlayerOnlyGuard, demo=settings.demo)  # day 48: the App Store app, on every server
     app.add_middleware(RequestContextMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -477,11 +511,15 @@ def create_app(
             account = QBIT_ACCOUNT.get()
             admin = bool(account) and request.app.state.cs.auth.is_admin(account)
             return _error(request, 424, grab.VPN_WORDS if admin else grab.VPN_MEMBER)
+        if playeronly.asked():
+            return _error(request, 503, playeronly.NOT_READY)
         return _error(request, 503, "qBittorrent is unavailable. Check that the container is running.")
 
     @app.exception_handler(QbitAuthError)
     async def qbit_auth(request: Request, exc: QbitAuthError) -> JSONResponse:
         log.error("qbittorrent auth failed", extra={"error": str(exc)})
+        if playeronly.asked():
+            return _error(request, 503, playeronly.NOT_READY)
         return _error(request, 502, "qBittorrent rejected Static's credentials. Check QBIT settings.")
 
     @app.exception_handler(QbitRequestError)
@@ -520,11 +558,10 @@ def create_app(
             app.include_router(router)
 
     if STATIC_DIR == _COMPILED_STATIC_DIR:
-        assets, shell, worker = _COMPILED_ASSETS, _COMPILED_SHELL, _COMPILED_WORKER
+        assets, pages = _COMPILED_ASSETS, _COMPILED_PAGES
     else:
         assets = Assets(STATIC_DIR)
-        shell = Shell(assets.version_urls((STATIC_DIR / "index.html").read_text()))
-        worker = ShellWorker((STATIC_DIR / "sw.js").read_text(), shell, assets)
+        pages = _pages(assets)
     app.mount("/static", assets, name="static")
 
     if TV_DIR.is_dir():
@@ -533,12 +570,12 @@ def create_app(
     @app.get("/", include_in_schema=False)
     async def index(request: Request) -> Response:
         # Pre-compressed once, with an ETag: a revisit gets a 304 instead of the 39 KB shell.
-        return shell.response(request.scope)
+        return pages(playeronly.asked(), settings.demo)[0].response(request.scope)
 
     @app.get("/sw.js", include_in_schema=False)
     async def shell_worker(request: Request) -> Response:
         # Day 17: the app-shell service worker, at the root so its scope covers "/" (app/static/sw.js).
-        return worker.response(request.scope)
+        return pages(playeronly.asked(), settings.demo)[1].response(request.scope)
 
     return app
 

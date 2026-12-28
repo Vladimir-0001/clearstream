@@ -69,10 +69,17 @@ function home({ answer }) {
     librarySearchCard: (t) => (seen.cards++, h('div', { class: 'card' }, t.title ?? '')),
     titleCard: (t) => (seen.cards++, Object.assign(h('div', { class: 'card' }, t.title), { _title: t })),
     markOwned() {},
+    // The row's draw waits for a press that is down (app.js whenFree, Day 48); none is down here, so it draws at once.
+    // Off Home's view (state.view), homeMoved measures nothing: d48_home_keep_tap_browser covers the held case.
+    state: { tap: null }, sessionGeneration: 0, performance,
   });
   vm.runInContext(between('function emptyState(', 'function skeletonCard('), ctx);
   // readyRow and readyToWatch, whole, as app.js has them.
   vm.runInContext(between('function readyRow(', '// The first discovery row'), ctx);
+  // The app's own whenFree and free, not a stand-in: #1046 made readyToWatch `await free(shelves)`, and this page
+  // lacked it (every vm case here went red in CI run 6273, the row never drawn).
+  vm.runInContext(between('const cardKey = (c)', "// Day 48 (the desk's c-shift case)"), ctx);
+  vm.runInContext(between('function whenFree(', '// Before the session check'), ctx);
   const run = ctx.readyToWatch;
   const current = () => here;
   return {

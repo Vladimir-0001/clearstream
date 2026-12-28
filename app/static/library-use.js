@@ -40,7 +40,7 @@ css.replaceSync(`
 `);
 document.adoptedStyleSheets = [...document.adoptedStyleSheets, css];
 
-export default function manage({ h, api, changed }, suggested = false) {
+export default function manage({ h, api, changed, full }, suggested = false) {
   if (document.querySelector(".prune")) return;
   const button = (text, onclick, cls = "btn-quiet") => h("button", { class: "btn btn-sm " + cls, type: "button", onclick }, text);
   const heading = h("h2", {}, suggested ? "Free up space" : "Manage library");
@@ -60,7 +60,9 @@ export default function manage({ h, api, changed }, suggested = false) {
     catch { body.replaceChildren("Couldn’t check your library.", button("Try again", () => load())); return; }
     if (!dialog.open) return;
     const chosen = new Set(), controls = new Map();
-    const note = h("p", { class: "muted small", role: "status" }, message);
+    const note = h("p", { class: "muted small", role: "status" }, message || (full && (data.enabled
+      ? `Space is freed ${data.keep_days} days after you set a title aside. To free some now, remove a download in Downloads.`
+      : "The caretaker is off, so setting a title aside frees nothing until you turn it on. To free space now, remove a download in Downloads.")) || "");
     const count = h("span", { "aria-live": "polite" });
     const clear = button("Clear", () => { chosen.clear(); update(); });
     const review = button("Review", () => confirmPicks(), "btn-primary review");
@@ -92,7 +94,7 @@ export default function manage({ h, api, changed }, suggested = false) {
         onchange: () => { eligible.forEach(f => box.checked ? chosen.add(f) : chosen.delete(f)); update(); } });
       controls.set(box, eligible);
       const line = [h("strong", {}, r.name), h("small", {}, bytes(r.size) + " · " + words(r) +
-        (r.pack ? " · Part of a season download" : !eligible.length && !r.in_use ? " · Keeping this copy" : ""))];
+        (r.sharing ? " · Sharing" : "") + (r.pack ? " · Part of a season download" : !eligible.length && !r.in_use ? " · Keeping this copy" : ""))];
       if (!r.children) return h("div", { class: "row" }, box, h("div", {}, line));
       const branch = h("div", { class: "branch" });
       const detail = h("details", { ontoggle: () => {
@@ -142,7 +144,8 @@ export default function manage({ h, api, changed }, suggested = false) {
       data.titles.forEach(t => collect(t));
       body.replaceChildren(h("p", {}, data.enabled ? `Undo is available for ${data.keep_days} days. Space is freed after that.`
         : "The caretaker is off. Set-aside copies keep taking up space until you turn it on."),
-        ...picks.map(r => h("div", { class: "row" }, h("div", {}, r.label), bytes(r.size))));
+        ...(picks.some(r => r.sharing) ? [h("p", {}, "Copies marked Sharing stop being shared when their space is freed.")] : []),
+        ...picks.map(r => h("div", { class: "row" }, h("div", {}, r.label + (r.sharing ? " · Sharing" : "")), bytes(r.size))));
       body.scrollTop = 0;
       footer.replaceChildren(button("Back", show), button("Set aside " + picks.length, async () => {
         footer.replaceChildren();

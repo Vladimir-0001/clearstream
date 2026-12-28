@@ -91,7 +91,8 @@ test('R2. A\'s Library is in, Next Up still out, bee signs in inside the 300 ms 
       resume: { media: { id: 41 }, season: 2, episodes: [3] }, files: [{ media: { id: 41 } }] }] };
   ctx.api = async () => library;
   ctx.cachedApi = (path) => (path === '/api/playback/next-up' ? new Promise(() => {}) : Promise.resolve([])); // Next Up never answers
-  vm.runInContext(between('const LIBRARY_NEXTS_MS', '// Day 37 lean'), ctx);
+  // 4b: the Library's helpers sit above LIBRARY_NEXTS_MS.
+  vm.runInContext(between(source.includes('const LIBRARY_CLOSE_WAIT_MS') ? 'const LIBRARY_CLOSE_WAIT_MS' : 'const LIBRARY_NEXTS_MS', '// Day 37 lean'), ctx);
   vm.runInContext(between('function showAuth(', '// What the sign-in forms say'), ctx);
   const grid = $('#library-grid');
   ctx.loadLibrary();

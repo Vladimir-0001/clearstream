@@ -18,7 +18,7 @@ from typing import Any, BinaryIO
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app import diskguard, ffjail, health, jobs, subtitle_warm, transcode, vod
+from app import diskguard, ffjail, health, jobs, qbit, subtitle_warm, transcode, vod
 from app.paths import safe_join
 
 log = logging.getLogger(__name__)
@@ -456,6 +456,8 @@ class Service:
                     outcome = await analyze(self.state, item, event, again, strikes)
                 except FileNotFoundError:
                     outcome = "done"  # gone: the library scan drops its row, the rest of the season still runs
+                except qbit.QbitError:
+                    outcome = "yield"  # qBittorrent down: no verdict on any file; keep the season for later
                 except (OSError, ValueError, asyncio.TimeoutError):
                     outcome = "failed"  # this file backs off alone, the rest of the season still runs
                 finally:

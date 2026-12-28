@@ -22,10 +22,13 @@ test('a copy with only metadata traffic has no data: closing cancels it', () => 
 const noCopyAt = SOURCE.indexOf('  const noCopy = () => {');
 assert.ok(noCopyAt >= 0, 'app.js has noCopy');
 const noCopySource = SOURCE.slice(noCopyAt, SOURCE.indexOf('\n  };\n', noCopyAt) + 5);
-const noCopy = (notes) => {
+// Texts pass (batch 6): fail(text, retry, link, more) shows `text` as one short line and `more` behind "Details";
+// `text` here is both, as a person reads them with Details open, and `caption` the line alone.
+let caption;
+const noCopy = (notes, carries = false) => {
   const said = [];
-  const run = new Function('notes', 'sheet', 'clientOffline', 'upper', 'fail', `${noCopySource}\nreturn noCopy();`);
-  run(notes, { avail: {} }, () => false, (s) => s.charAt(0).toUpperCase() + s.slice(1), (text, retry = false) => said.push({ text, retry }));
+  const run = new Function('notes', 'carries', 'sheet', 'clientOffline', 'upper', 'fail', `${noCopySource}\nreturn noCopy();`);
+  run(notes, carries, { avail: {} }, () => false, (s) => s.charAt(0).toUpperCase() + s.slice(1), (text, retry = false, link, more) => { caption = text; said.push({ text: [text, more].filter(Boolean).join(' '), retry }); });
   return said[0];
 };
 
@@ -53,4 +56,13 @@ test('guard: copies that failed for other reasons still offer another try', () =
 test('guard: a copy with content on the NAS keeps it', () => {
   assert.equal(copyHasData({ progress: 0.004, dlspeed: 0 }), true);
   assert.equal(copyHasData({ progress: 0, stream: { fraction: 0.01 } }), true);
+});
+
+test('a download that was already here and given up is said to carry on, in one sentence (bugfinder 224)', () => {
+  const one = noCopy(['the download already here: nobody was sending it after 45 s'], true);
+  assert.equal(one.text, 'No working copy found. The download already here: nobody was sending it after 45 s. It stays in your library and carries on by itself, so try again later or choose a different version.');
+  assert.equal(one.retry, true);
+  assert.equal(caption, 'No working copy found.', 'one short line; the reason behind Details');
+  const two = noCopy(['the download already here: nobody was sending it after 45 s', 'copy 1: nobody sharing it could be reached in 45 s'], true);
+  assert.match(two.text, / The download already here stays in your library and carries on by itself, so try again later or choose a different version\.$/);
 });

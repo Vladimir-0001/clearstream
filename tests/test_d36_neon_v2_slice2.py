@@ -78,7 +78,8 @@ def test_pack_warm_focus_passes_index_empty_for_pick_and_adopt(
 
 
 @needs_libtorrent
-def test_pack_warm_fetches_its_head_with_deadlines_and_zero_neighbor_leaks(tmp_path: Path) -> None:
+def test_pack_warm_fetches_its_head_with_deadlines_and_zero_neighbor_leaks(tmp_path: Path,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     """Real libtorrent loopback proof: a season-pack pick warm focused with index=[] (greedy._pick_file, audit item 2)
     assigns deadlines to the selected episode's head only (no tail guess ahead of it), downloads it cleanly, and
     leaks 0 pieces into neighbor episodes both during warm dwell and after adopt_warm."""
@@ -93,20 +94,41 @@ def test_pack_warm_fetches_its_head_with_deadlines_and_zero_neighbor_leaks(tmp_p
             warming=lease.Warm(until=time.monotonic() + 120.0, bytes=256 * KiB, pick=True),
         )
         until(lambda: run.engine.files(key), 30, what="pack metadata")
+        entry = run.engine.entries[key]
+        # Every piece the engine ever gives a deadline, from the focus on. A snapshot of deadlines.set right after
+        # focus() raced the swarm: at 4 MiB/s a 64 KiB head piece lands in ~16 ms, and the next tick drops a piece
+        # it has from the set (bugfinder #112), so "piece 16 has no deadline" meant it had already been met.
+        # before_head: the same, but only while the head (16..19) is still missing. Once the head is in, the warm
+        # leaves its opening and the lookahead may rightly give 30/31 deadlines, so the tail check stops there.
+        # had_first: head pieces already in at the first diff call (focus() to its refresh is ~1 ms), covered too.
+        expected_pcs = {16, 17, 18, 19}
+        given: set[int] = set()
+        before_head: set[int] = set()
+        had_first: set[int] = set()
+        calls = [0]
+        diff = entry.deadlines.diff
+
+        def recording(wanted: dict[int, float], have: Any, now: float) -> Any:
+            if not calls[0]:
+                had_first.update(p for p in expected_pcs if p < len(have) and have[p])
+            calls[0] += 1
+            head_missing = not all(p < len(have) and have[p] for p in expected_pcs)
+            sets, resets = diff(wanted, have, now)
+            given.update(p for p, _ in sets)
+            if head_missing:
+                before_head.update(p for p, _ in sets)
+            return sets, resets
+
+        monkeypatch.setattr(entry.deadlines, "diff", recording)
         # Focus episode 1 (pieces 16..31) with index=[] (matching greedy._pick_file).
         run.engine.focus(key, {"file": 1, "index": [], "need": 256 * KiB, "position": 0})
-        entry = run.engine.entries[key]
-        # Head pieces 16..19 have deadlines, the tail guess (30, 31) none (0 neighbor deadlines).
-        expected_pcs = {16, 17, 18, 19}
-        assert expected_pcs.issubset(set(entry.deadlines.set)), (
-            f"head pieces must receive deadlines during pack warm: {sorted(entry.deadlines.set)}"
-        )
-        assert not {30, 31} & set(entry.deadlines.set), f"no tail guess: {sorted(entry.deadlines.set)}"
-        assert set(entry.deadlines.set).issubset(set(range(16, 32))), (
-            f"neighbor episode pieces leaked into deadlines: {sorted(entry.deadlines.set)}"
-        )
+        # focus() refreshes before it returns: head pieces 16..19 have had their deadlines from then on.
+        assert expected_pcs <= given | had_first, f"head pieces must receive deadlines during pack warm: {sorted(given)}"
         until(lambda: (p := run.engine.piece_states(key)) and all(p[i] == 2 for i in expected_pcs),
               30, what="ep1 head pieces warmed")
+        # Before the head was in, the tail guess (30, 31) got no deadline; through the whole warm, no neighbor any.
+        assert not {30, 31} & before_head, f"no tail guess before the head: {sorted(before_head)}"
+        assert given <= set(range(16, 32)), f"neighbor episode pieces leaked into deadlines: {sorted(given)}"
         states = run.engine.piece_states(key)
         assert not any(states[i] == 2 for i in range(0, 16)), "episode 0 untouched during warm"
         assert not any(states[i] == 2 for i in range(32, 48)), "episode 2 untouched during warm"
@@ -509,6 +531,9 @@ def test_check_warm_resume_monotonic_payload_gated_done_pause_and_move_failed(
 
         def file_size(self, _i: int) -> int:
             return 100 * MiB
+
+        def file_path(self, _i: int) -> str:  # (bugfinder #167: the engine reads each file's name)
+            return "synthetic/film.mkv"
 
     class FakeTI:
         def files(self) -> FakeFiles:
