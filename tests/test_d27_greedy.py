@@ -472,3 +472,21 @@ def test_the_next_episode_s_warm_is_the_press_s_own_add(episodes_net, named_afre
     pressed = _press(client, release)
     assert pressed["joined"] is False and fake_qbit.actions()["add"] == 1
     assert fake_qbit.torrents["4e" * 20]["save_path"] == "/downloads" and not layer._warms
+
+
+def test_a_fake_copy_is_never_warmed(film, fake_qbit, caplog: pytest.LogCaptureFixture) -> None:
+    """P0 #167 (app/fakes.py): a copy on the household's fake list is never warmed, not even out of sight; the film's
+    good copy still is. The name is invented; the hash is the one fake the list starts with."""
+    from app import fakes
+
+    client = film.client
+    layer = _on(client)
+    release = _top(client)
+    fake = {**release, "torrent_url": None, "title": "Quiet.Harbor.2019.1080p.WEB-DL",
+            "magnet_url": "magnet:?xt=urn:btih:" + next(iter(fakes.SEEDED))}
+    with caplog.at_level("INFO", logger="clearstream.greedy"):
+        _start(client, layer, "admin", fake)
+    assert not fake_qbit.warms() and not fake_qbit.actions()["add"], "before: the fake was warmed"
+    assert "greedy warm skipped a fake copy" in [r.getMessage() for r in caplog.records]
+    _start(client, layer, "admin", release)
+    assert wait_until(lambda: fake_qbit.warms(), 5), "the test's own check: a good copy is warmed"

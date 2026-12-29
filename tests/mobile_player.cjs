@@ -944,12 +944,16 @@ test('a mouse click on the picture plays and pauses', async () => {
   assert.equal(v.paused, false, 'an iPhone tap whose click says "mouse" (WebKit bug 282988) too');
 });
 
-test('Resume follows Continue watching: not after a few seconds, from two minutes on', () => {
+// #309: from RESUME_FROM (10 s), where the player itself picks up, no longer Continue watching's two minutes.
+test('Resume: not after a few seconds\' peek, from the player\'s own 10 s on', () => {
   const source = fs.readFileSync('app/static/app.js', 'utf8'), ctx = vm.createContext({});
+  const from = source.indexOf('const RESUME_FROM = ');
+  vm.runInContext(source.slice(from, source.indexOf('\n', from)), ctx);
   vm.runInContext(source.slice(source.indexOf('function isResumable('), source.indexOf('function playButton(')), ctx);
   assert.equal(ctx.isResumable({ position: 8, duration: 3000 }), false);
-  assert.equal(ctx.isResumable({ position: 119, duration: 3000 }), false);
-  assert.equal(ctx.isResumable({ position: 120, duration: 3000 }), true);
+  assert.equal(ctx.isResumable({ position: 9.9, duration: 3000 }), false);
+  assert.equal(ctx.isResumable({ position: 10, duration: 3000 }), true);
+  assert.equal(ctx.isResumable({ position: 60, duration: 3000 }), true, 'a minute in is started');
   assert.equal(ctx.isResumable({ position: 2900, duration: 3000 }), false, 'finished at 95%');
 });
 

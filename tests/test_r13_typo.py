@@ -10,22 +10,19 @@ import pytest
 from app.entertainment import name_has, near_name
 from app.titleindex import TitleIndex
 from tests.test_d24_suggest import _title
-try:
-    from tests.test_library import seed_show
-except ImportError:  # public export: private test tooling, see private_only.txt
-    seed_show = None
+from tests.test_library import seed_show
 
 
 @pytest.mark.parametrize(("typed", "name"), [
     ("matrx", "The Matrix"), ("the matirx", "The Matrix"), ("shogun", "Shōgun"), ("amelie", "Amélie"),
-    ("breaking bda", "Breaking Bad"), ("the offcie", "The Office"), ("sucession", "Succession"), ("larkspr", "Larkspur"),
+    ("breaking bda", "Breaking Bad"), ("the offcie", "The Office"), ("sucession", "Succession"), ("bery", "Berry"),
 ])
 def test_r13_a_typo_finds_the_name(typed: str, name: str) -> None:
     assert near_name(typed, name)
 
 
 @pytest.mark.parametrize(("typed", "name"), [
-    ("harry", "Larkspur"), ("lost", "Last"), ("star trek", "Star Wars"), ("zqxjvwpk", "Larkspur"), ("bq", "Larkspur"),
+    ("ferry", "Berry"), ("lost", "Last"), ("star trek", "Star Wars"), ("zqxjvwpk", "Berry"), ("bq", "Berry"),
 ])
 def test_r13_a_different_name_is_not_a_typo(typed: str, name: str) -> None:
     assert not near_name(typed, name)

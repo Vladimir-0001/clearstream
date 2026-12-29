@@ -64,6 +64,7 @@ READS_REFUSED = re.compile(
     r"/api/(admin|catalogs|caretaker|providers|search|sources|smart-get|ready-ahead)(/.*)?"
     r"|/api/entertainment/releases/.*"
     r"|/api/auth/(devices|tv/.*|device/.*)"
+    r"|/api/playback/[^/]+/copies"  # Switch copy's list names library files; one copy of each free film here
 )
 # Changes the demo makes: signing in and out, the person's own list and resume points, the player's calls.
 WRITES = re.compile(

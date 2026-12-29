@@ -49,6 +49,7 @@ READS_REFUSED = re.compile(
     r"|/api/entertainment/releases/.*"
     r"|/api/system/report"  # the administrator's report names downloads and sources
     r"|/api/library/series/[^/]+/plan"  # the episodes "Get missing episodes" would get
+    r"|/api/playback/[^/]+/copies"  # Switch copy: this app offers no other copy (its player reads none)
 )
 # Changes it may make: the person's sign-in, people, list and place in a film, and what the player asks for.
 WRITES = re.compile(

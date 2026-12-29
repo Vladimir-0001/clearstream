@@ -109,6 +109,7 @@ async def _add_free(state: Any, copies: list[dict[str, Any]]) -> Any:
     press and Follow do; ready-ahead marked the title failed at the first one. Any other failure ends the try."""
     from fastapi import HTTPException
 
+    from app import fakes
     from app.routers.torrents import ALREADY_ON_DISK, add_result
 
     def add(r: dict[str, Any]) -> Any:
@@ -122,7 +123,8 @@ async def _add_free(state: Any, copies: list[dict[str, Any]]) -> Any:
         try:
             return await add(r)
         except HTTPException as exc:
-            if (exc.status_code, exc.detail) != (409, ALREADY_ON_DISK):  # round 3: only a taken name, no other 409
+            # round 3: only a taken name, no other 409; P0 #167: a fake (``fakes.REFUSED``) is skipped the same way
+            if exc.status_code != 409 or exc.detail not in (ALREADY_ON_DISK, fakes.REFUSED):
                 raise
     return await add(tries[-1])
 
@@ -577,6 +579,9 @@ class ReadyAhead:
                 if season == entry["season"] and entry["episode"] in episodes:
                     if worker := health.service(self.state).captions:
                         worker.offer(int(row["id"]), entry["username"], title_id=entry["title_id"])
+                        if worker.find_ready:  # and its subtitles, before Next (day 45)
+                            worker.find_ready(int(row["id"]), entry["username"], entry["title_id"],
+                                              (season, entry["episode"]))
                     return
 
     async def _tend(self, entry: dict[str, Any], torrents: dict[str, dict[str, Any]]) -> None:
@@ -986,6 +991,8 @@ class ReadyAhead:
                 if item.get("season") == season and episode in (item.get("episodes") or []):
                     if worker := health.service(self.state).captions:
                         worker.offer(item["media"]["id"], username, title_id=title.id)
+                        if worker.find_ready:  # and its subtitles, before Next (day 45)
+                            worker.find_ready(item["media"]["id"], username, title.id, (season, episode))
                     break
             return True
         opaque_map: dict[str, str] | None = None

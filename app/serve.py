@@ -54,7 +54,7 @@ _REFUSALS_LOGGED = 64  # distinct refused addresses logged per process: a scan m
 # Day 22, PT-77 (docs/SECURITY.md "Day 22: security"): the direct port served any Host name. A page on the internet that
 # rebinds its own name to the NAS's LAN address talked to it same-origin from a family browser at home (inside
 # CLEARSTREAM_DIRECT_ALLOW): sign-in guessing and device codes from a home address, the poll's token readable by the
-# page. It now answers only names no public DNS can hand out: any IP address (the Samsung TV's http://192.168.1.12:8002, by
+# page. It now answers only names no public DNS can hand out: any IP address (the Samsung TV's http://192.168.1.11:8002, by
 # whatever address DHCP gives the NAS), localhost, single-label and mDNS ``.local`` names, and CLEARSTREAM_LAN_HOSTS.
 # Anything else gets 421 (Misdirected Request), before the app. No Host at all (HTTP/1.0) names nothing to rebind.
 WRONG_HOST = b"This address answers only its own local names. Use the HTTPS address."

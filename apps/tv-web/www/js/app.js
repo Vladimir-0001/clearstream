@@ -116,6 +116,17 @@
     use.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "#i-" + name);
     return sv("svg", { class: "ico " + (cls || ""), viewBox: "0 0 24 24" }, use);
   }
+  // #335 (docs/notes/tv/335-waits-you-can-see.md): the small moving sign on a wait. It is drawn at once but shows
+  // only after 1 s (tv.css .wait), so a quick answer never flashes it, and it goes with whatever holds it. Three dots
+  // that pulse by opacity and scale only (cheap on a TV stick); with reduced motion they still change, in steps.
+  function waitSign() { return span({ class: "wait", "aria-hidden": "true" }, h("i"), h("i"), h("i")); }
+  // #335: the places of cards still on their way (a row's, a grid's): grey cards that pulse after 1 s, never focusable,
+  // so a remote can't land on one and nothing it rests on is replaced under it.
+  function placeholders(n) {
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(div({ class: "skel", "aria-hidden": "true" }));
+    return out;
+  }
   // Day 21 (U21-7): a link as a QR code (CS.qrCode, made on the TV; the link carries a sign-in code, so no outside
   // service draws it). Dark modules on a white card with the four-module quiet zone a phone's camera needs (tv.css .qr).
   function qrImage(text, label) {
@@ -192,6 +203,7 @@
     me = {};
     username = "";
     document.documentElement.setAttribute("data-sub", "");
+    redrawMe(); // #338
   }
   // Day 41 round 2: whose rows this TV holds (Home's, the library, the point just watched). A sign-in as anyone else
   // forgets them first (forgetPerson); the sign-in form after a session ended went straight to account() and showed
@@ -206,6 +218,7 @@
     document.documentElement.setAttribute("data-sub", s.subtitle_look || "");
     if (vpn.gen !== sessionGeneration) askVpn();
     lsSet("pic:" + username, s.avatar);
+    redrawMe(); // #338: the row's picture is this person's
   }
   // Round 5 (docs/STREAMING.md "Day 41: round 5"): one session generation, #626's sessionGeneration, started anew by a
   // sign-in as someone else or with a new CSRF token (account) and by every sign-out (forgetAccount). A request belongs
@@ -230,6 +243,21 @@
   // buttons come back once a VPN is there) and at most every 10 minutes otherwise. No answer, or an older server: as before.
   // `ok` is when the server last answered (#96's card asks again when it never has, or not in 10 minutes).
   const vpn = { off: false, at: 0, ok: 0, gen: -1 };
+  // Bugfinder #326 (docs/TV-LAB.md "#326: a file that's gone isn't the next one you have"): the files the server said
+  // are gone (404 "File is missing" on a title page's warm or the player's start), by media id, with when. A show's page
+  // leaves them out (CS.withoutGone) for half an hour, then trusts the library's list again (a fresh copy may be back).
+  const goneFiles = new Map(), GONE_MS = 30 * 60000;
+  function isGone(id) {
+    const at = goneFiles.get(id);
+    if (at != null && Date.now() - at < GONE_MS) return true;
+    goneFiles.delete(id);
+    return false;
+  }
+  // A show's files as its page offers them: with the point just watched (day 41) and without the gone ones (#326).
+  function pageGroup(g) {
+    const out = CS.withLeft(g, CS.leftFresh(player.left, username));
+    return out && out.kind === "series" ? CS.withoutGone(out, isGone) : out;
+  }
   function askVpn() {
     if (vpn.gen !== sessionGeneration) { vpn.off = false; vpn.ok = 0; }
     vpn.gen = sessionGeneration;
@@ -344,7 +372,14 @@
     return Array.from((root || nav.layer || app).querySelectorAll(".f")).filter(visible);
   }
   function focus(el) {
-    if (nav.current && nav.current !== el) nav.current.classList.remove("is-focus");
+    // A dialog keeps the remote (bugfinder 12-28 and #325; docs/notes/tv/dialog-keeps-the-remote.md): a page that asks
+    // for the focus under an open dialog (a late answer redrawing it, a page shown in the same moment as its dialog: Get
+    // another copy's rights question) only changes where the dialog's Back returns to. Before, the page took the focus
+    // while the dialog kept the keys, and OK pressed the page's Resume under "I have the right: Get & play".
+    // A page redrawn empty under it (focus(null)) leaves the dialog's button lit.
+    if (modal && (!el || !modal.el.contains(el))) { if (el) modal.prevFocus = el; return; }
+    const from = nav.current;
+    if (from && from !== el) from.classList.remove("is-focus");
     nav.current = el;
     warm.focused(el); // day 40: a card the focus rests on is warmed
     if (!el) return;
@@ -359,9 +394,15 @@
       if (node._follow) node._follow(el);
       node = node.parentNode;
     }
-    if (el._onfocus) el._onfocus();
+    if (el._onfocus) el._onfocus(from); // `from`: where the focus was (Cancel's hold, #380 r1)
   }
+  // #300 r2: a focusable can ask to hear that a press moved the focus off it (`_off`: Home's Undo tile, hiddenTile).
   function move(dir) {
+    const cur = nav.current, moved = moveOnce(dir);
+    if (cur && cur._off && nav.current !== cur) cur._off();
+    return moved;
+  }
+  function moveOnce(dir) {
     const cur = nav.current;
     if (cur && cur._move && cur._move(dir) === true) return true;
     if (!cur || !nav.layer.contains(cur) || !visible(cur)) {
@@ -400,6 +441,8 @@
   function activate(el) {
     if (el && el._activate) el._activate();
   }
+  // #335: what a focusable is on its page ("primary", "list", "season 2"), so a redraw can put the focus back on it.
+  function keyed(el, k) { el._k = k; return el; }
   function f(el, onActivate) {
     el.classList.add("f");
     if (onActivate) el._activate = onActivate;
@@ -455,7 +498,7 @@
   function show(name, p, opts) {
     opts = opts || {};
     const prev = stack[stack.length - 1];
-    if (prev) prev.focus = nav.current;
+    if (prev) prev.focus = modal ? modal.prevFocus : nav.current; // Back returns to the page's own place, not a dialog's button
     if (opts.replace) stack.pop();
     if (opts.reset) stack.length = 0;
     stack.push({ name, params: p || {}, focus: null });
@@ -465,6 +508,13 @@
   function activateScreen(name, p, fresh) {
     const boot = document.getElementById("boot");
     if (boot) boot.parentNode.removeChild(boot);
+    // A dialog belongs to the page it opened on: another page closes it (never drawn over a player, with its keys). One
+    // the new page opens as it shows (getPlay after show) comes after this.
+    if (modal && !screens[name].el.classList.contains("active")) {
+      const m = modal;
+      modal = null;
+      if (m.el.parentNode) m.el.parentNode.removeChild(m.el);
+    }
     Object.keys(screens).forEach((k) => {
       const was = screens[k].el.classList.contains("active");
       screens[k].el.classList.toggle("active", k === name);
@@ -509,8 +559,9 @@
     add(box, row);
     modal = { el: div("modal", box), prevLayer: nav.layer, prevFocus: nav.current, onBack };
     add(app, modal.el);
-    nav.layer = modal.el; // the modal is the layer the keys move in, its first button focused
-    focus(focusables(modal.el)[0] || null);
+    nav.layer = modal.el; // the modal is the layer the keys move in, its first button focused (#325: or its `focus` one)
+    const all = focusables(modal.el), first = buttons.findIndex((b) => b.focus);
+    focus(all[first >= 0 ? first : 0] || null);
     if (player.active) player.covered(); // Skip Intro hides under the card (docs/SKIP-INTRO.md)
   }
   function closeModal() {
@@ -641,7 +692,7 @@
   // menu (screens.home.onKey); OK then acts on its release instead of its press. Only once this TV has shown that it
   // sends releases (any key's `keyup`): one that sends none, and the first press after the app opens, keep OK acting on
   // the press, as before. `held`: the card an OK is held on, and the timer that opens its menu.
-  const CONTINUE_UNDO_MS = 6000; // the web's: how long "Hidden … · OK: Undo" stays (screens.home.hide)
+  const TAKE_HOLD_MS = 1500; // #1195 r1: Cancel ignores OK this long after the quicker copy is taken (screens.title.quickBtn)
   const CONTINUE_FOLD_MS = 250; // day 19, apps 2: its last part, the tile narrowing away (foldHidden; tv.css .folding)
   // `menuPress`: the held OK that opened a menu, until its release (keydown above). `gate`: day 24's (CS.PressGate);
   // `repeat`: whether the last keydown was a held key's repeat (the player's seek speeds up on it).
@@ -699,12 +750,13 @@
     if (!force && Date.now() - lib.loadedAt < 60000) return Promise.resolve(lib);
     const gen = sessionGeneration;
     lib.loading = CS.task(function* () {
-      const items = [];
-      for (let page = 1; page < 50; page++) {
-        const data = yield api("/api/library?page_size=100&page=" + page);
-        items.push.apply(items, data.items);
-        if (items.length >= data.total || !data.items.length) break;
-      }
+      // Page 1 builds the library; the server answers the rest from that build (docs/notes/tv/open-one-build.md),
+      // so they are asked together, not one after another.
+      const ask = (page) => api("/api/library?page_size=100&page=" + page);
+      const first = yield ask(1), items = first.items.slice(), more = [], per = first.items.length;
+      const pages = per && per < first.total ? Math.min(49, Math.ceil(first.total / per)) : 1;
+      for (let page = 2; page <= pages; page++) more.push(ask(page));
+      (yield Promise.all(more)).forEach((data) => { items.push.apply(items, data.items); });
       if (gen !== sessionGeneration) return lib; // another person was chosen meanwhile: theirs is loading
       lib.items = items;
       lib.byTitle = {};
@@ -788,7 +840,9 @@
     const state = libState(entry);
     if (state === "ready") add(el, span("pill good", "In your library"));
     else if (state === "downloading") add(el, span("pill coming", dlWord(entry.lib)));
-    else if (entry.title) add(el, span("pill", "Not downloaded"));
+    // #309 (12-28): a title not here no longer says "Not downloaded". "Not in your library" when nothing can fetch it
+    // (no VPN); else no pill: on Home OK opens its page, not Get & play, and on its page the button says Get & play.
+    else if (entry.title && vpn.off) add(el, span("pill", "Not in your library"));
     if (rated) add(el, span({ class: "cert", role: "img", "aria-label": ratedLabel(rated) }, rated.c));
     const parts = metaLine(entry).concat(extra || []);
     parts.forEach((p, i) => {
@@ -888,12 +942,21 @@
       ? CS.episodeShort(spot) : "";
     card._entry = { title: group && group.title, lib: group, name, year: "",
       goBack: { point: CS.goBackWords(Object.assign({}, spot, { episode: null }), Date.now()), episode: ep } };
-    return f(card, () => {
-      const file = group && group.files.find((x) => x.media.id === id);
+    // #380: a file not on this TV's library list is asked for first: the card's line has the wait sign meanwhile, and
+    // OK again asks nothing more (it opened the player twice). On the card pressed (`this`): Home's redraw keeps the
+    // card it drew first and hands it this draw's OK.
+    return f(card, function () {
+      const el = this || card;
+      if (el._asking) return;
+      const file = group && group.files.find((x) => x.media.id === id), sub = el.querySelector(".sub");
+      const sign = !file && sub ? waitSign() : null;
+      if (sign) { add(sub, sign); el._asking = true; }
+      const done = () => { el._asking = false; if (sign) sign.remove(); };
       (file ? Promise.resolve(file.media) : api("/api/media/" + id)).then((media) => {
+        done();
         player.open({ media, group, startAt: spot.position });
         api("/api/playback/fell-asleep", { method: "DELETE" }).catch(() => {});
-      }, (e) => toast(e.status === 404 ? "Not available any more." : e.message, true));
+      }, (e) => { done(); toast(e.status === 404 ? "Not available any more." : e.message, true); });
     });
   }
   // Day 17 (clearstream-nas/docs/PLAY-NOW.md "Day 17: apps"): a show's next episode that isn't on the NAS for this
@@ -930,12 +993,23 @@
     { id: "series", label: "Series", icon: "tv" },
     { id: "channels", label: "Channels", icon: "channels" }, // #257: www/js/channels.js
     { id: "mylist", label: "My List", icon: "bookmark" },
-    { id: "settings", label: "Settings", icon: "settings" },
   ];
+  // #338: Settings left the row, so the row stays uncrowded. It lives behind the person's picture at the row's
+  // right end, by the clock (apps/tv-web/README.md "#338: Settings behind the picture"), as on the web (the avatar menu).
+  // #257 batch 8 (docs/CHANNELS.md "Off by default"): Channels is in every row but shows only once it is On in Settings,
+  // per TV; turning it on or off shows or hides it in the rows already drawn (Home's is drawn once).
+  function channelsOn() { return lsGet("channels-tab", "off") === "on"; }
+  function showChannelsTab() {
+    app.querySelectorAll(".tab").forEach((el) => {
+      if (el.getAttribute("data-tab") !== "channels") return;
+      if (channelsOn() || el.classList.contains("current")) el.classList.remove("hidden"); else el.classList.add("hidden");
+    });
+  }
   function topbar(current) {
     const bar = h("nav", { class: "topbar", "data-group": "" }, h("img", { class: "wordmark", src: "img/wordmark.svg", alt: "Static" }));
     TABS.forEach((t) => {
-      add(bar, f(div({ class: "tab" + (t.id === current ? " current" : ""), "data-tab": t.id }, icon(t.icon), t.label), () => openTab(t.id)));
+      const off = t.id === "channels" && t.id !== current && !channelsOn();
+      add(bar, f(div({ class: "tab" + (t.id === current ? " current" : "") + (off ? " hidden" : ""), "data-tab": t.id }, icon(t.icon), t.label), () => openTab(t.id)));
     });
     const clock = div("clock");
     const tickClock = () => {
@@ -946,7 +1020,42 @@
     tickClock();
     setInterval(tickClock, 30000);
     add(bar, clock);
+    add(bar, meButton(current === "settings"));
     return bar;
+  }
+  // #338: the picture alone; its name shows under it only while it has the focus (nothing in the row moves). Nobody chosen
+  // yet (a page drawn before Who's watching? answers): a plain person mark, and the panel has no Sign out.
+  function meButton(current) {
+    const name = username ? CS.personName(username) : "";
+    return f(div({ class: "me" + (current ? " current" : ""), "data-tab": "me", "aria-label": name || "Settings" },
+      username ? avatar(username) : div("avatar pic none", icon("user")),
+      span("me-name", name || "Settings")), openMe);
+  }
+  // Home's row is drawn once: a switch or a sign-out draws every row's picture again for whoever is on this TV now.
+  function redrawMe() {
+    app.querySelectorAll(".me").forEach((old) => {
+      const el = meButton(old.classList.contains("current"));
+      old.parentNode.replaceChild(el, old);
+      if (nav.current === old) focus(el);
+      if (modal && modal.prevFocus === old) modal.prevFocus = el; // a re-sign-in under the open panel: Back lands on the new one
+    });
+  }
+  // OK on the picture: a small panel under it. Settings first (and focused), Sign out last, so a held key never lands on
+  // it (a held OK acts once, ONCE_KEYS). Back closes it and the focus is on the picture again (closeModal).
+  function openMe() {
+    closeModal();
+    const items = [{ id: "settings", icon: "settings", label: "Settings", run: () => openTab("settings") },
+      { id: "switch", icon: "user", label: "Switch person", run: () => askWho() }];
+    if (username) items.push({ id: "signout", icon: "logout", label: "Sign out", run: signOut });
+    const list = div({ class: "me-menu", role: "menu", "data-group": "" });
+    items.forEach((it) => add(list, f(div({ class: "menu-item", "data-item": it.id, role: "menuitem" }, icon(it.icon), it.label), () => {
+      closeModal();
+      it.run();
+    })));
+    modal = { el: div("modal me-panel", list), prevLayer: nav.layer, prevFocus: nav.current, onBack: null };
+    add(app, modal.el);
+    nav.layer = modal.el;
+    focus(focusables(modal.el)[0] || null);
   }
   function openTab(id) {
     if (id === "home") {
@@ -1004,6 +1113,8 @@
         }
       };
       this.hero.title.textContent = "Welcome back";
+      this.libWaiting = true;
+      add(this.rows, this.waitRows()); // #335: the rows' places at once; they fill in as the answers come
       this.load(true);
     },
     // Day 41 (README "Day 41: Back shows what was just watched"): Continue watching shows the episode just left at once
@@ -1046,8 +1157,9 @@
       ]);
     },
     // The server first (DELETE /api/playback/ID: the file, or for a next-up card the episode watched to the end, as the
-    // web hides it), then the card: "Hidden “Larkspur” · OK: Undo" in its place, with the focus, for CONTINUE_UNDO_MS (the
-    // web's 6 s). A Hide the server refused says so and changes nothing (the next refresh would bring the card back).
+    // web hides it), then the card: "Hidden “Larkspur” · OK: Undo" in its place, with the focus, until a press moves the
+    // focus off it (#300 r2: no timer; foldHidden). A Hide the server refused says so and changes nothing (the next
+    // refresh would bring the card back).
     hide(card) {
       const self = this, r = card._row, name = card._entry.name, gen = sessionGeneration; // round 3: answers for another person do nothing
       const id = r.next_up ? r.after_media_id : r.media.id;
@@ -1067,15 +1179,17 @@
         }
         // Day 19 (clearstream-nas/docs/PLAY-NOW.md "Day 19: apps", item 2): the Hide's Undo lives on the screen
         // (`self.undos`), not in the tile, so a Home redraw (a refresh, recommendations arriving) draws the tile again in
-        // its place, with the focus it had (render). `pos`: its place in the row.
+        // its place, with the focus it had (render). `pos`: its place in the row (a tile still narrowing away isn't one).
         const hd = { id, r, name, gen, entry: card._entry, at, list, indexNow,
-          pos: Array.prototype.indexOf.call(card.parentNode.childNodes, card), timer: 0, busy: false, tile: null };
+          pos: Array.prototype.filter.call(card.parentNode.childNodes, (c) => !c.classList.contains("folding")).indexOf(card),
+          busy: false, tile: null };
         self.undos = (self.undos || []).concat([hd]);
         const tile = self.hiddenTile(hd);
         const had = nav.current === card;
         card.parentNode.replaceChild(tile, card);
         if (had) focus(tile);
-        hd.timer = setTimeout(() => self.foldHidden(hd), CONTINUE_UNDO_MS - CONTINUE_FOLD_MS);
+        // #1241 r1: answered after Home was left (another film opened meanwhile): no Undo there; the row closes up unseen.
+        if (currentScreen() !== self) self.dropHidden();
       }, (e) => toast("Couldn’t hide it: " + e.message, true));
     },
     // "Hidden “Larkspur” from Continue watching · OK: Undo" for the Hide `hd` (hide); OK restores it.
@@ -1085,11 +1199,11 @@
         div("caption", "Hidden “" + name + "” from Continue watching", span("sub", "OK: Undo")));
       tile._entry = hd.entry;
       tile._hidden = hd;
+      tile._off = () => self.foldHidden(hd); // #300 r2: a press took the focus off it (move)
       hd.tile = tile;
       return f(tile, () => {
         if (hd.busy) return;
         hd.busy = true;
-        clearTimeout(hd.timer);
         api("/api/playback/" + hd.id + "/restore", { method: "POST", gen: hd.gen }).then(() => {
           self.undos = (self.undos || []).filter((u) => u !== hd);
           if (player.left && player.left.id === hd.id) player.left.hidden = false;
@@ -1098,62 +1212,64 @@
           self.render();
         }, (e) => {
           hd.busy = false;
-          hd.timer = setTimeout(() => self.foldHidden(hd), CONTINUE_UNDO_MS - CONTINUE_FOLD_MS);
           toast("Couldn’t bring it back: " + e.message, true);
         });
       });
     },
-    // The Undo's time is up: the tile goes, and the focus to its neighbour (the row too, if it was the last card).
-    // Day 19, apps 2 (U19-10): the cards behind it jumped 448 px left in one frame. Now it stops being a card at once
-    // (no "f": the rail counts it no more, so it stays where it is, and the focus is on its neighbour), narrows to
-    // nothing over CONTINUE_FOLD_MS while the row closes up (tv.css .folding), and then leaves the row.
+    // #300 r2 (12-28: the row still moved after a Hide, with no key pressed): the tile used to fold away 6 s after
+    // the Hide by itself, so a different film slid under the focus with no key pressed, and an OK pressed then opened
+    // it instead of Undo. Now nothing under the focus moves without a press: the tile stays, Undo with it, until a
+    // press moves the focus off it (its `_off`, from move). That press closes the gap: the focus is already where the
+    // press went, the tile stops being a card at once (no "f": the rail counts it no more) and narrows to nothing over
+    // CONTINUE_FOLD_MS (tv.css .folding, day 19's U19-10: never a jump), and the rail follows the focus without the
+    // tile in the same frame. A Right from the tile: the rail stays, the next film slides into the tile's place under
+    // the focus as the tile narrows, one step as any Right. Left: the cards right of the tile close up. Up or Down: the
+    // row closes up behind the person, and coming back lands on the film now in the tile's place. The row's only card:
+    // the row goes. Leaving Home takes the tiles with it (dropHidden). The Hide was saved when it was pressed.
     foldHidden(hd) {
-      clearTimeout(hd.timer);
       if ((this.undos || []).indexOf(hd) < 0) return;
       this.undos = this.undos.filter((u) => u !== hd);
       const tile = hd.tile;
       if (!tile || !tile.parentNode || !this.rows.contains(tile)) return;
-      const near = tile.nextSibling || tile.previousSibling;
-      const had = nav.current === tile;
-      if (!near) { // the row's last card: the row goes
+      const kids = Array.prototype.filter.call(tile.parentNode.childNodes, (c) => c === tile || c.classList.contains("f"));
+      const at = kids.indexOf(tile), next = kids[at + 1] || kids[at - 1]; // the film that takes the tile's place
+      if (!next) { // the row's only card: the row goes
         tile.parentNode.removeChild(tile);
         this.render();
         return;
       }
+      const rail = tile.parentNode, g = groupOf(tile);
       tile.classList.remove("f", "is-focus");
       tile.classList.add("folding");
-      const g = groupOf(tile);
-      if (g && nav.memory.get(g) === tile) nav.memory.delete(g); // ▲/▼ back to the row never lands on it
-      if (had) focus(near);
-      else { // #300: the person is on a card of this row right of the tile (or its hold menu is open over it). Without
-        // this every card right of the tile slid one card left by itself, the focused one off the screen's edge. The
-        // tile now goes at once and the rail follows that card in the same frame, so nothing under the focus moves.
-        // Not two glides meant to cancel: on the Hisense the rail's ran ahead of the tile's narrowing, a card's swing.
-        // Only when the rail can move the tile's whole step: in a short row (or near the end) it stays put or moves
-        // part of one, and there the day-19 glide is what keeps the cards right of the tile from jumping.
-        const rail = tile.parentNode;
-        const keep = [nav.current, modal && modal.prevFocus, g && nav.memory.get(g)].find((c) => c && c !== tile && c.parentNode === rail);
-        const kids = Array.prototype.slice.call(rail.childNodes);
-        if (keep && rail._follow && kids.indexOf(keep) > kids.indexOf(tile)) {
-          const x = (t) => { const m = /matrix\(([^)]+)\)/.exec(t || ""); return m ? +m[1].split(",")[4] : (parseFloat(/-?[\d.]+/.exec(t || "") || 0) || 0); };
-          const was = rail.style.transform;
-          const from = x(was); // where a Right's glide is going; at: where it is in this frame
-          rail._follow(keep);
-          const to = rail.style.transform;
-          if (Math.abs(x(to) - from - (keep.offsetWidth + 28)) > 1) rail.style.transform = was; // (cards share a width)
-          else {
-            rail.style.transition = tile.style.transition = "none";
-            const at = typeof getComputedStyle === "function" ? x(getComputedStyle(rail).transform) : from;
-            rail.style.transform = "translateX(" + (at + x(to) - from) + "px)"; // both land in this frame
-            void rail.offsetWidth;
-            rail.style.transition = "";
-            rail.style.transform = to; // and that glide runs on, shifted with the row
-          }
-        }
-      }
+      if (g && nav.memory.get(g) === tile) nav.memory.set(g, next); // back to the row: the film in the tile's place
+      if (rail._follow) rail._follow(nav.current && nav.current.parentNode === rail ? nav.current : next);
       setTimeout(() => { if (tile.parentNode) tile.parentNode.removeChild(tile); }, CONTINUE_FOLD_MS);
     },
+    // #300 r2: Home left (a title page, the player, search, settings) with an Undo tile on it: the tile goes, unseen,
+    // and the place Back comes back to is the film now in its place.
+    dropHidden() {
+      const undos = this.undos || [];
+      if (!undos.length) return;
+      this.undos = [];
+      const entry = stack.find((s) => s.name === "home");
+      undos.forEach((hd) => {
+        const tile = hd.tile;
+        if (!tile || !tile.parentNode) return;
+        const next = [tile.nextSibling, tile.previousSibling].find((c) => c && c.classList.contains("f"));
+        if (entry && entry.focus === tile) entry.focus = next || null;
+        if (nav.current === tile) nav.current = null;
+        const g = groupOf(tile);
+        if (g && nav.memory.get(g) === tile) { if (next) nav.memory.set(g, next); else nav.memory.delete(g); }
+        tile.parentNode.removeChild(tile);
+      });
+    },
+    left() { this.dropHidden(); },
     // Day 34: the film the TV's home row opened, once this person's Continue list is in (plays only what is in it).
+    // #335: the grey places of the library's rows (two rows, no heading words), the first with the wait sign.
+    waitRows() {
+      return [waitSign(), "\u00a0"].map((head) => h("section", { class: "row waiting", "aria-hidden": "true" },
+        h("h2", null, head), div("rail-viewport", div("rail", placeholders(7)))));
+    },
     playPending(rows) {
       const p = pendingPlay;
       if (!p) return;
@@ -1170,13 +1286,15 @@
       // (round 3: nor an older load's answer over a newer one: `seq`)
       CS.task(function* () {
         // Day 41: back on Home (not its first load), the rows are drawn once these answer, not after the library too.
+        // #335 (docs/notes/tv/335-waits-you-can-see.md): the first load too. Its rows come in place, top down: what these answer
+        // first, the library's rows into the grey places below them (waitRows) when it answers.
         const library = loadLibrary(!first).catch(() => null);
+        if (first) self.libWaiting = true;
         const [playback, watchlist, nextUps] = yield Promise.all([
           api("/api/playback").catch(() => null), // day 34: unanswered, the TV's home row is kept (round 4: this load's own)
           api("/api/entertainment/watchlist").catch(() => null), // day 41: unanswered (429): My List stays as shown
           // Day 17: next episodes not on the NAS; the server answers both from one lookup. An older server has no route.
           api("/api/playback/next-up").catch(() => []),
-          first && library,
         ]);
         if (seq !== self.seq) return; // (round 4: another session's asks never answer: api)
         self.playbackFailed = !playback;
@@ -1187,11 +1305,13 @@
         self.watchlist = watchlist || self.watchlist || [];
         self.nextUps = nextUps || [];
         self.render();
-        self.playPending(self.resumeRows);
-        if (!first) { // day 41: the library's word joins when it comes (the cards' pages)
-          yield library;
-          self.render();
-        }
+        if (!first) self.playPending(self.resumeRows);
+        // Day 41: the library's word joins when it comes (the cards' pages); #335: on the first load, its rows too.
+        yield library;
+        if (seq !== self.seq) return;
+        self.libWaiting = false;
+        self.render();
+        if (first) self.playPending(self.resumeRows); // the home-screen row's press opens with its library group
         // Round 4: the refresh is this session's (gen): set out before a newer load can end this one.
         if (first) setTimeout(() => api("/api/entertainment/recommendations", { gen }).then((fresh) => { self.recs = fresh; }, () => {}), 60000);
         const r = yield recs;
@@ -1205,7 +1325,8 @@
     render(resume = this.resumeRows, watchlist = this.watchlist, recs = this.recs || null) {
       // A late row can replace the card behind details. Keep the stack's return address on the new rail.
       const saved = currentScreen() !== this && stack[0] && stack[0].name === "home" && stack[0];
-      const current = saved ? saved.focus : nav.current;
+      // #1241 r1: under an open dialog (Back on Home: "Exit Static?"), the place to keep is the one its Back returns to.
+      const current = saved ? saved.focus : modal && modal.el.contains(nav.current) ? modal.prevFocus : nav.current;
       const keepEntry = current && current._entry;
       const group = current && groupOf(current);
       const keepRow = group && group.getAttribute("data-row");
@@ -1297,7 +1418,8 @@
         return section;
       });
       placeIn(this.rows, sections);
-      if (!rows.length) {
+      if (this.libWaiting) add(this.rows, this.waitRows()); // #335: below what has come, until the library answers
+      else if (!rows.length) {
         add(this.rows, h("section", "row", h("h2", null, "Nothing here yet"),
           h("p", "empty-row", "Add films and series from your phone or computer.")));
       }
@@ -1339,8 +1461,15 @@
       if (first) { loadImages(first); if (first.nextSibling) loadImages(first.nextSibling); }
       if (saved && keepEntry) saved.focus = refocus || sameTitle || current;
       if (screens.home.el.classList.contains("active") && !modal) {
+        // #335: while the library's rows are still on their way, the first card (not the Home tab) takes the focus
+        // when it comes; nothing a late answer brings ever moves a focus the person already has.
         focus(refocus || (nav.current && this.el.contains(nav.current) && visible(nav.current) ? nav.current : null) || sameTitle ||
-          this.rows.querySelector(".f") || focusTab(this.el, "home"));
+          this.rows.querySelector(".f") || (this.libWaiting ? null : focusTab(this.el, "home")));
+      } else if (modal && !saved && current && !this.el.contains(current)) {
+        // #1241 r1: this redraw replaced the place the dialog's Back returns to (an Undo tile drawn again): Back lands on
+        // its new card, so a Right from there moves on from it, not from the page's first card.
+        const to = refocus || sameTitle || this.rows.querySelector(".f");
+        if (to) modal.prevFocus = to;
       }
     },
     preview(entry) {
@@ -1402,6 +1531,10 @@
     resume() { /* keep the list and the focus */ },
     load() {
       const self = this;
+      // #335: the grid's places at once (two rows of grey cards and the wait sign), replaced by the grid in their place.
+      const waiting = div({ class: "cards-grid waiting", "aria-hidden": "true" }, div("section-label", waitSign()), placeholders(12));
+      add(this.page, waiting);
+      const unwait = () => { if (waiting.parentNode) waiting.parentNode.removeChild(waiting); };
       CS.task(function* () {
         yield loadLibrary().catch(() => null);
         let entries, watching = [];
@@ -1421,11 +1554,12 @@
           add(grid, div("section-label", self.tab === "films" ? "All films A–Z" : "All series A–Z"));
         }
         entries.forEach((e) => add(grid, posterCard(e, null, self.tab === "mylist", true)));
+        unwait();
         add(self.page, entries.length ? grid : h("p", "grid-note", self.tab === "mylist"
           ? "Your list is empty." // day 28 round 2: the title page's My List button says how
           : "None in your library yet."));
         loadImages(self.page);
-      }).catch((e) => toast(e.message, true));
+      }).catch((e) => { unwait(); toast(e.message, true); });
     },
   });
 
@@ -1762,21 +1896,26 @@
     },
     paint(t) {
       const self = this;
-      const tiles = t.tiles.map((tile) => personTile(tile, () => self.pick(tile)));
+      const tiles = t.tiles.map((tile) => { const el = personTile(tile, () => self.pick(tile, el)); return el; });
       fill(this.row, tiles, personTile({ add: true }, () => show("whosadd", {})));
       focus(tiles[t.focus] || this.row.firstChild);
     },
-    pick(tile) {
+    pick(tile, el) {
       const self = this;
       if (this.picking) return;
       if (tile.current && username === tile.name) { watchAs(me); return; }
       if (tile.asks) { show("whoskey", { tile }); return; } // day 36: a grown-up's key first
       this.picking = true;
+      const sign = waitSign(); // #335: the switch is on its way, under the picture pressed
+      add(el, sign);
+      const done = () => { if (sign.parentNode) sign.parentNode.removeChild(sign); };
       switchTo(tile).then((s) => {
         self.picking = false;
+        done();
         watchAs(s);
       }, (e) => {
         self.picking = false;
+        done();
         toast(e.status === 404 ? CS.personName(tile.name) + " isn’t on this TV any more." : e.message, true);
         self.resume();
       });
@@ -1822,7 +1961,7 @@
     },
     onType(c) {
       this.key += c;
-      this.error.textContent = "";
+      if (!this.busy) this.error.textContent = ""; // #1241 r1: the wait sign stays while the key is being checked
       this.paint();
     },
     // Back erases first, as at the sign-in; on an empty field it leaves.
@@ -1837,7 +1976,7 @@
       if (this.busy) return;
       if (!this.key) { this.error.textContent = "Enter the " + this.keyWords + "."; return; }
       this.busy = true;
-      this.error.textContent = "";
+      fill(this.error, waitSign()); // #335: the key is being checked; the server's words or the next screen replace it
       switchTo(tile, this.key).then((s) => {
         self.busy = false;
         watchAs(s);
@@ -2017,6 +2156,10 @@
       // (it went to the keyboard, and OK typed a letter).
       const aimed = keepFocus && nav.current._entry;
       const same = (e) => !!e && !!aimed && ((!!e.title && !!aimed.title && e.title.id === aimed.title.id) || sameItem(e.lib, aimed.lib));
+      // #335 (docs/notes/tv/335-waits-you-can-see.md): the catalog's answer keeps the cards already drawn for the same entries (the
+      // library's, painted while it was asked): the card under the focus is the same card, its picture and place kept.
+      const drawn = new Map();
+      this.results.querySelectorAll(".card").forEach((c) => { if (c._entry) drawn.set(c._entry, c); });
       clear(this.results);
       this.results._y = 0;
       this.results.style.transform = "";
@@ -2035,7 +2178,11 @@
       const section = (label, entries) => {
         if (!entries || !entries.length) return;
         add(grid, div("section-label", label));
-        entries.forEach((e) => add(grid, posterCard(e, null, undefined, true)));
+        entries.forEach((e) => {
+          const kept = drawn.get(e);
+          drawn.delete(e);
+          add(grid, kept || posterCard(e, null, undefined, true));
+        });
       };
       section("You’ve been watching", groups.watching); // day 39
       if (groups.recent) section(recentLabel, groups.recent);
@@ -2043,7 +2190,9 @@
       section("In your library", groups.local);
       section("Still downloading", groups.coming); // day 26: your own plays now (title page), not only once finished
       section(vpn.off ? "Not in your library" : "Not downloaded yet: Get & play on its page", (groups.more || []).slice(0, 30)); // day 27
-      if (!grid.firstChild) add(grid, div("section-label", pending ? "Searching…" : "No matches. Try fewer letters."));
+      if (!grid.firstChild) add(grid, div("section-label", pending ? "Searching…" : "No matches. Try fewer letters.", pending ? waitSign() : null));
+      // #335: your own titles came first; the catalog is still being asked: the moving sign where its cards will go.
+      else if (pending) add(grid, div({ class: "section-label waiting", "aria-hidden": "true" }, waitSign()));
       add(this.results, grid);
       loadImages(this.results);
       if (keepFocus) focus(Array.from(grid.querySelectorAll(".card")).filter((c) => same(c._entry))[0] || this.osk.querySelector(".key"));
@@ -2057,12 +2206,13 @@
   }
   // Day 27 (clearstream-nas/docs/GET-AND-PLAY.md "Day 27: Get & play on the TV"): the phone's rights question before a
   // title's first Get & play, asked once per account on this TV (the web keeps its answer per account and device).
+  // #325: it opens on Cancel, the safe choice; the accept is one Left away.
   function getPlay(page, target, extra) {
     if (vpn.off) return toast(CS.NO_VPN);
     const key = "rights:" + username;
     if (lsGet(key)) return page.get(target, extra);
     openModal("Before your first new title", "Titles that aren’t in your library yet are fetched from the sources you connected when you press Get & play. Only play what you have the right to download. You won’t be asked again on this TV.",
-      [{ label: "I have the right: Get & play", primary: true, run: () => { lsSet(key, 1); page.get(target, extra); } }, { label: "Cancel", run: () => {} }]);
+      [{ label: "I have the right: Get & play", primary: true, run: () => { lsSet(key, 1); page.get(target, extra); } }, { label: "Cancel", focus: true, run: () => {} }]);
   }
   // `catalog`: the show's listed episodes (the title page's inventory), for CS.showTarget. Day 10 (U10-4): a show's
   // file is the episode its Play offers, as on the web; null when that episode isn't on this NAS.
@@ -2088,7 +2238,7 @@
   function mainFile(group, catalog, display) {
     const file = bestFile(group, catalog);
     if (file || !group || group.kind !== "series") return file;
-    const w = CS.waitingTarget(CS.showTarget(group.files, catalog), catalog, group.files, display, group.resume); // day 17 apps 2
+    const w = CS.waitingTarget(CS.showTarget(group.files, catalog), catalog, group.files, display, group.resume, isGone); // day 17 apps 2; #326
     return (w && (w.file || (w.instead && w.instead.file))) || null;
   }
   // Where the player starts this file without a startAt: the newer of the server's point and this TV's unsent one
@@ -2142,14 +2292,30 @@
     get(target, extra) {
       const self = this, entry = this.entry, t = entry.title, unattended = (extra && extra.unattended) || 0;
       this.stop();
+      // #380: Get & play turns into Cancel under the focus; a quick second OK never cancels it. Only that button: a press
+      // on an episode's card leaves the focus there, and a Cancel reached from it by Up and Left cancels at once (r1).
+      this.took = nav.current && nav.current._k === "primary" ? Date.now() : 0;
+      this.queued = false; // #380 r2: a Play pressed while the page loaded is this press now, never a later Cancel
       warm.pressed(); // day 40: the copy this page warmed is Get & play's now, not let go on leaving
       // alive(): this press, on this page, for this person (a sign-out or another person ends it).
       // Still only in cinemas (docs/GET-AND-PLAY.md): `extra.anyway`, the one press that may take a pushed-down copy.
       const gen = sessionGeneration, o = this.gp = { api: (p, q) => api(p, Object.assign({ gen }, q)), title: t, target, alive: () => self.gp === o,
         anyway: !!(extra && extra.anyway), skip: extra && extra.skip, // #280: copies that won't play (getMissing)
-        say: (words) => { self.said = words; if (self.gp === o) self.note.textContent = words; } };
+        say: (words) => {
+          self.said = words;
+          if (self.gp !== o) return;
+          // #335: only the words change; the wait sign beside them (render) keeps moving, never restarted.
+          const w = self.note.querySelector(".said");
+          if (w) w.textContent = words; else self.note.textContent = words;
+          // #380: the episode's own card says them too (the note can be off screen above the episodes).
+          if (self.epSaid) self.epSaid.textContent = words;
+        },
+        onOffer: () => { if (self.gp === o) self.quick(o); } };
+      this.gpEp = target ? { season: target.season, episode: target.episode } : null; // #380: the card it is about
+      // #380: started first, so the first drawing already has the wait's first words ("Asking your sources…").
+      const run = CS.getPlayRun(o);
       this.render();
-      CS.getPlayRun(o).then((media) => {
+      run.then((media) => {
         if (self.gp !== o) return;
         self.gp = null;
         if (media) self.said = "";
@@ -2157,10 +2323,32 @@
         self.cinema = !media && !!o.cinema; // the button reads "Get & play anyway" for one press
         self.render(); // before the player, which takes the focus
         // Bugfinder #96: a fresh copy of a file gone from the server plays from where that one was (`extra.at`).
-        if (media) player.open(Object.assign({ media, catalog: t, unattended, subsOff: extra && extra.subsOff, chain: extra && extra.chain }, extra && extra.at != null ? { startAt: extra.at } : {}));
+        // The catalog title carries the asked episode and the copies left out (#280), so a fresh copy that won't play
+        // either offers Get another copy again, without it (docs/notes/tv/ready-copy-plays.md).
+        const catalog = target ? Object.assign({}, t, { season: target.season, episode: target.episode }) : t;
+        if (media) player.open(Object.assign({ media, catalog, unattended, subsOff: extra && extra.subsOff, chain: extra && extra.chain,
+          skipped: extra && extra.skip }, extra && extra.at != null ? { startAt: extra.at } : {}));
       }, (e) => { if (self.gp === o) { self.gp = null; self.said = e.message; self.miss = !!e.message; self.render(); } });
     },
-    stop() { CS.letGo(this.gp); this.gp = null; this.said = ""; this.miss = false; this.cinema = false; },
+    stop() { CS.letGo(this.gp); this.gp = null; this.said = ""; this.miss = false; this.cinema = false; this.gpEp = null; },
+    isGetting(season, episode) { return !!this.gpEp && this.gpEp.season === season && this.gpEp.episode === episode; }, // #380
+    // #297 on the TV (docs/GET-AND-PLAY.md "December 28: the TV offers the quicker copy"): the slow wait's second
+    // button, beside Cancel ("Taking a while — try 1080p"; CS.getPlayRun's `o.offer`). Put in or taken out without a
+    // redraw, so the focus stays where it is (on Cancel: a stray OK never takes it); one Right reaches it. OK starts
+    // that copy (`o.take`) and the focus goes back to Cancel, which ignores OK for TAKE_HOLD_MS (#1195 r1: a quick
+    // second OK never cancels the copy just taken).
+    quickBtn(o) {
+      const self = this, btn = f(div("btn", o.offer.words), () => { const here = nav.current === btn; if (here && self.cancelBtn) focus(self.cancelBtn); self.took = here ? Date.now() : 0; o.take(); });
+      return (this.offerBtn = btn);
+    },
+    quick(o) {
+      const old = this.offerBtn, cancel = this.cancelBtn;
+      if (old && old.isConnected && !o.offer) {
+        if (nav.current === old && cancel && cancel.isConnected) focus(cancel);
+        old.remove();
+        this.offerBtn = null;
+      } else if (o.offer && !(old && old.isConnected) && cancel && cancel.isConnected) cancel.parentNode.insertBefore(this.quickBtn(o), cancel.nextSibling);
+    },
     onKey(action) {
       if (action !== "back" || !this.gp) return false;
       this.stop();
@@ -2181,7 +2369,7 @@
         else if (entry.lib && entry.lib.key) entry.lib = lib.items.find(it => it.key === entry.lib.key) || entry.lib;
         // Day 41: the episode just watched, over a library that can still say the one before it (entry.lib stays the
         // library's own object: Home's focus and the player's "own page" find it by identity).
-        const group = CS.withLeft(entry.lib, CS.leftFresh(player.left, username));
+        const group = pageGroup(entry.lib); // #326: without a file the server said is gone
         let refused = ""; // day 36: a restricted person's refusal ("This one is rated R. Ask a grown-up…"), said as the server did
         // Day 9 follow-up (U9-9): the saved point of the file Play opens, as the player reads it (the server's, or this
         // TV's newer unsent one). The library list can be a minute old, and has no unsent point: the title offered
@@ -2238,14 +2426,23 @@
         // Day 40: Get & play's copy asked for while the page is read; before a press queued below, which then owns it.
         if (!quiet) warm.title(self);
         if (self.queued) { // OK was pressed on Play while it waited: act on what Play is now
+          const asked = self.queued;
           self.queued = false;
-          if (self.primary && currentScreen() === self) self.primary();
+          // #380 r2: never on Cancel. An episode's Get & play pressed meanwhile drops the queue (get); this is the guard.
+          if (self.primary && !self.gp && currentScreen() === self && (asked === true || group)) self.primary();
         }
         if (file && !quiet) {
           // Read the start of the file into the server's memory before Play (as the web app does). Day 40: from where
           // Play starts (its resume point), as a Continue card's warm does.
           const at = self.point && self.point.media === file.media.id ? Math.floor(self.point.at) : 0;
-          api("/api/media/" + file.media.id + "/warm" + (at ? "?at=" + at : ""), { method: "POST" }).catch(() => {});
+          api("/api/media/" + file.media.id + "/warm" + (at ? "?at=" + at : ""), { method: "POST" }).catch((e) => {
+            // Bugfinder #326: the server says the file Play would open is gone ("File is missing"). A show's page asks
+            // again without it, so Play offers the next one that is here, or Get & play, before anyone presses it.
+            // Only the server's own words: a plain 404 (an older server without the route) says nothing about the file.
+            if (!e || e.status !== 404 || !/File is missing/.test(e.message || "") || group.kind !== "series") return;
+            goneFiles.set(file.media.id, Date.now());
+            if (self.seq === me && self.entry === entry && currentScreen() === self) self.refresh(true);
+          });
           // Bugfinder #273 (README "December 27: the check's words are the administrator's"): no Library health line
           // here for anyone; the check's own words are on the web's Library health page.
         }
@@ -2256,8 +2453,13 @@
     },
     render() {
       const self = this, entry = this.entry, t = entry.title || {}, group = entry.lib;
-      const shown = CS.withLeft(group, CS.leftFresh(player.left, username)); // day 41: with the point just watched
-      const keepIndex = focusables(this.el).indexOf(nav.current);
+      const shown = pageGroup(group); // day 41: with the point just watched; #326: without a gone file
+      // #325: under an open dialog the place to keep is the one its Back returns to, not the dialog's button.
+      const under = modal && modal.el.contains(nav.current) ? modal.prevFocus : nav.current;
+      const keepIndex = focusables(this.el).indexOf(under);
+      // #335 (docs/notes/tv/335-waits-you-can-see.md): the late answer keeps the focus on the same button, chip or episode (`_k`),
+      // not on whatever now stands at its index (My List became Start over when Resume came with the saved point).
+      const keepKey = keepIndex >= 0 ? under._k : null;
       // Bug 161: a redraw (the refresh after Back from the player) keeps the backdrop and the episode pictures it
       // already shows, by address: a new backdrop faded in again and each new picture was blank until it decoded.
       const url = t.backdrop ? art(t.backdrop.replace("/background/medium/", "/background/large/"), 1920) : "";
@@ -2284,7 +2486,7 @@
       const catalog = this.inventory && this.inventory.episodes;
       const target = group && group.kind === "series" ? CS.showTarget(playable(shown), catalog) : null;
       // D14-9: the next episode not on this TV's list, by the server's word (CS.waitingTarget); null when it is.
-      const waiting = group && group.files.length ? CS.waitingTarget(target, catalog, shown.files, this.afterLast, shown.resume) : null;
+      const waiting = group && group.files.length ? CS.waitingTarget(target, catalog, shown.files, this.afterLast, shown.resume, isGone) : null;
       if (waiting && vpn.off) waiting.noVpn = CS.NO_VPN;
       const off = vpn.off || !!(waiting && waiting.noVpn); // nothing can fetch it: words, no Get & play
       const file = mainFile(shown, catalog, this.afterLast);
@@ -2302,13 +2504,19 @@
       };
       const first = !group && t.kind === "series" && (t.episodes || []).filter((e) => e.season > 0).sort((a, b) => a.season - b.season || a.episode - b.episode)[0];
       if (this.gp) {
-        add(actions, f(div("btn primary", "Cancel"), this.primary = () => { self.stop(); self.render(); }));
+        add(actions, this.cancelBtn = keyed(f(div("btn primary", "Cancel"), this.primary = () => { if (Date.now() - (self.took || 0) < TAKE_HOLD_MS) return; self.stop(); self.render(); }), "primary"));
+        // #380 r1/r2: the hold is for a Cancel that came under the focus (from the button it replaced, or its redraw).
+        // Arriving from anything else (a key, the Magic Remote's pointer) is a deliberate move: OK cancels at once.
+        this.cancelBtn._onfocus = (from) => { if (!from || from._k !== "primary") self.took = 0; };
+        if (this.gp.offer) add(actions, keyed(this.quickBtn(this.gp), "quicker")); // #297: the quicker copy, beside Cancel
       } else if (!this.ready && (file || target || !group)) {
         // R10-1: which episode Play opens, and from where, waits for the show's own list and saved point (1-2 s).
         // A press meanwhile is kept and acted on when they arrive; nothing plays from a guess. Review: nor downloads: a
         // title not on the NAS (no group) drops it, so a button reading Play never starts a Get & play.
-        add(actions, f(div("btn primary pending", icon("play"), "Play", span("sub", "Loading…")),
-          () => { self.queued = !!group; }));
+        add(actions, keyed(f(div("btn primary pending", icon("play"), "Play", span("sub", "Loading…", waitSign())),
+          // #1241 r1: a page drawn before the library said whether it has the title (a My List film) keeps the press too,
+          // then plays it only if it is on the NAS (ready, below).
+          () => { self.queued = group ? true : "owned"; }), "primary"));
       } else if (ahead) {
         // Day 18 (clearstream-nas/docs/PLAY-NOW.md "Day 18: apps", item 2; the web's U17-10): the episode after the one
         // watched to the end hasn't aired. The big button said "Play S1 E1", so one stray OK restarted the show. It now
@@ -2325,7 +2533,7 @@
           : resumeAt ? "Resume plays " + startLabel + " from " + CS.fmtTime(spot) + "." : "Start over plays the show again from " + startLabel + ".";
         this.primary = () => toast(words.said);
         const main = div({ class: "btn primary disabled", "data-primary": "upcoming", "aria-disabled": "true" }, words.label);
-        add(actions, f(main, this.primary));
+        add(actions, keyed(f(main, this.primary), "primary"));
         if (start) {
           add(actions, f(div({ class: "btn", "data-row": "start-over" }, icon(resumeAt ? "play" : "refresh"), resumeAt ? "Resume" : "Start over",
             resumeAt ? span("sub", startLabel) : null),
@@ -2342,8 +2550,8 @@
         const sub = state === "downloading" ? "downloading" + (typeof waiting.progress === "number" && waiting.progress > 0 && waiting.progress < 1 ? " · " + Math.floor(waiting.progress * 100) + " %" : "")
           : state === "upcoming" ? "not aired yet" : off ? "not in your library" : null;
         this.primary = () => toast(how);
-        add(actions, sub ? f(div("btn primary", "Next: " + heading, span("sub", sub)),
-          this.primary) : getBtn(target));
+        add(actions, keyed(sub ? f(div("btn primary", "Next: " + heading, span("sub", sub)),
+          this.primary) : getBtn(target), "primary"));
         this.note.textContent = how;
       } else if (file) {
         // The player's own rule (CS.resumePoint) decides Resume or Play; it starts a few seconds before the saved
@@ -2361,16 +2569,16 @@
         else if (!group.files.length) this.note.textContent = file.label === "Ready to play" ? "Ready to play." : (file.label || "Downloading")
           + (file.progress > 0 && file.progress < 1 ? " · " + Math.floor(file.progress * 100) + " %" : "") + ". You can watch what has downloaded so far.";
         const sub = CS.resumeLabel(epLabel, spot);
-        add(actions, f(div("btn primary", icon("play"), resumeAt ? "Resume" : "Play",
+        add(actions, keyed(f(div("btn primary", icon("play"), resumeAt ? "Resume" : "Play",
           sub ? span("sub", sub) : null),
           this.primary = () => player.open({ media: file.media, group,
-            seen: resumeAt && { position: spot, duration: file.duration, updated_at: own && this.point.updated_at } }))); // round 4: the point named
-        if (resumeAt) add(actions, f(div("btn", icon("refresh"), "Start over"), () => player.open({ media: file.media, group, startAt: 0 })));
+            seen: resumeAt && { position: spot, duration: file.duration, updated_at: own && this.point.updated_at } })), "primary")); // round 4: the point named
+        if (resumeAt) add(actions, keyed(f(div("btn", icon("refresh"), "Start over"), () => player.open({ media: file.media, group, startAt: 0 })), "start"));
         if (group.kind !== "series" && group.files.length > 1) {
-          add(actions, f(div("btn", "Versions", span("sub", String(group.files.length))), () => self.versions()));
+          add(actions, keyed(f(div("btn", "Versions", span("sub", String(group.files.length))), () => self.versions()), "versions"));
         }
       } else if (!group && t.id && (t.kind !== "series" || first)) {
-        if (!off) add(actions, getBtn(first || null));
+        if (!off) add(actions, keyed(getBtn(first || null), "primary"));
         this.note.textContent = "Not in your library yet. " + (off ? CS.NO_VPN : CS.GET_WAIT);
       } else {
         // Day 9 follow-up (U9-5): a library title still downloading said "Not in your library yet" under its own
@@ -2381,17 +2589,22 @@
           : t.id ? "Not in your library yet." : "This title has no playable file.";
       }
       if (this.said) this.note.textContent = this.said; // day 27: Get & play's words, while it waits and after it stopped
+      // #335: Get & play's wait ("Asking your sources for a copy…" can stand 25 s) has the moving sign beside its words.
+      if (this.gp) fill(this.note, span("said", this.note.textContent), waitSign());
       // Bugfinder #155 (README "December 25: no copy found, read from the sofa"): a Get & play that found nothing to play
       // said so in the small grey note; its answer is big, bright and boxed, and read out (role=status), until a new press.
       if (this.said && this.miss) { this.note.className = "t-note miss"; this.note.setAttribute("role", "status"); }
       if (t.id) {
-        add(actions, f(div("btn", icon(this.saved ? "check" : "plus"), this.saved ? "On My List" : "My List"), () => self.toggleList()));
+        add(actions, keyed(f(div("btn", icon(this.saved ? "check" : "plus"), this.saved ? "On My List" : "My List"), () => self.toggleList()), "list"));
       }
       const head = div("t-head",
         h("h1", null, entry.name || t.title),
         // Day 12 (U12-5): the web's count, specials named apart ("6 episodes + 1 special"), not the files.
         metaEl({ title: t, lib: group, year: entry.year || t.year }, group ? [group.kind === "series" ? CS.episodeCount(CS.libraryEpisodes(group.files, this.inventory)) : ""].filter(Boolean) : [], ratedOf(t)),
-        t.description ? h("p", "desc", t.description) : null,
+        t.description ? h("p", "desc", t.description)
+          // #335: a library title has no description until the title's answer: its place is kept (four grey lines, a
+          // usual description's length), so the buttons under it stay about where they are when it arrives.
+          : !this.ready && t.id ? div({ class: "desc desc-wait", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i")) : null,
         actions, this.note,
         t.cast && t.cast.length ? div("t-people", "With " + t.cast.slice(0, 4).join(", ") + (t.directors && t.directors.length ? " · Directed by " + t.directors.join(", ") : "")) : null);
       add(page, head);
@@ -2402,11 +2615,12 @@
       fill(this.el, backdrop, div("shade"), viewport);
       if (currentScreen() !== this) return; // A late title reply after Back must not clear Home's focus.
       const items = focusables(this.el);
-      focus(items[keepIndex >= 0 ? Math.min(keepIndex, items.length - 1) : 0] || null);
+      focus((keepKey && items.find((x) => x._k === keepKey)) || items[keepIndex >= 0 ? Math.min(keepIndex, items.length - 1) : 0] || null);
     },
     renderEpisodes(page, group, main) {
       const self = this, t = this.entry.title || {};
       const local = CS.sortedEpisodes(group ? group.files : []);
+      this.epSaid = null; // #380: the words on the card of the episode being fetched (o.say)
       // The library's list (with what is here); without it, the catalog's (the title's `episodes`), as the web's list.
       const meta = this.inventory && this.inventory.episodes || t.episodes || [];
       // Day 40: nothing of the show here: no chip dimmed, no card dimmed, no "Not downloaded" on every card (the web's
@@ -2425,11 +2639,11 @@
         const have = local.some(e => e.season === s);
         // Day 28 round 2: one line each (8 seasons wrapped "Season / 1"); a season with nothing here is dimmed, not
         // "· none here"; past 8 seasons a chip is "S9".
-        const chip = f(div({ class: "chip" + (s === self.season ? " current" : "") + (have || none ? "" : " none") }, (list.length > 8 ? "S" : "Season ") + s), () => {
+        const chip = keyed(f(div({ class: "chip" + (s === self.season ? " current" : "") + (have || none ? "" : " none") }, (list.length > 8 ? "S" : "Season ") + s), () => {
           self.season = self.picked = s;
           self.render();
           focus(self.el.querySelector(".chip.current"));
-        });
+        }), "season " + s);
         add(chips, chip);
       });
       add(page, chips);
@@ -2470,17 +2684,26 @@
         // decoded one) is none or exactly that language not forced: Off, another language, forced or unreadable hide it.
         const soon = unaired(e), l = e.subtitle_language, p = JSON.stringify({ language: l, forced: false });
         const where = fileHere ? (fileHere.duration ? CS.fmtTime(fileHere.duration) : "")
-          : soon ? "Coming " + new Date(e.released).toDateString().slice(4) : none ? "" : "Not downloaded";
-        const card = div({ class: "ep" + (fileHere || none ? "" : " missing") }, thumb,
+          : soon ? "Coming " + new Date(e.released).toDateString().slice(4) : none ? "" : vpn.off ? "Not in your library" : "Get & play";
+        // #380 (a TV, 12-28: OK pressed 4 times in 8 s on an episode not here, and nothing on its card changed): the
+        // episode Get & play is getting says so on its own card, the wait's words with its moving sign; the note
+        // under the main button can be off screen above the episodes. A press that found nothing says why there.
+        const mine = !fileHere && !soon && self.isGetting(e.season, n), getting = mine && !!self.gp;
+        const card = div({ class: "ep" + (fileHere || none ? "" : " missing") + (getting ? " getting" : "") }, thumb,
           div("body", h("b", null, n + ". " + (e.title || "Episode " + n)),
-            where ? h("i", "where", where, fileHere && self.cc && fileHere.media.id == e.media_ids && true === e.subtitle_ready &&
+            getting ? h("i", "where", waitSign(), self.epSaid = span("said", self.said))
+            : mine && self.miss ? h("i", "where missed", self.said)
+            : where ? h("i", "where", where, fileHere && self.cc && fileHere.media.id == e.media_ids && true === e.subtitle_ready &&
               l == /^[a-z]{2}$/.exec(l) && CS.languageName(l) != (l || "") && [self.entry.lib.title || t, t].every(n =>
               n.title && lsGet(audioShowKey(n, "series") + ":subs", p) == p)
               && span({ class: "cc", role: "img", "aria-label": "Subtitles ready" }, "CC ✓")) : null,
             e.overview ? span("syn", e.overview) : null));
         // Day 27: an episode not here is its Get & play; one not aired yet says so.
-        add(rail, f(card, fileHere ? () => { self.stop(); player.open({ media: fileHere.media, group: self.entry.lib || group }); }
-          : soon ? () => toast(where + ".") : () => getPlay(self, { season: e.season, episode: n })));
+        add(rail, keyed(f(card, fileHere ? () => { self.stop(); player.open({ media: fileHere.media, group: self.entry.lib || group }); }
+          // #380: OK again on the episode being fetched starts nothing again (it threw the press's copies and their race
+          // away, and its 45 s clock started over); the wait goes on, and Cancel or Back ends it. Another one switches.
+          : soon ? () => toast(where + ".") : () => { if (!(self.gp && self.isGetting(e.season, n))) getPlay(self, { season: e.season, episode: n }); }),
+          "episode " + e.season + " " + n));
         // Day 40: the focus resting on an episode warms it (its resume point, or the local index's copy) and the next
         // one when that isn't here yet, the episode a binge goes to.
         const after = byNumber[n + 1];
@@ -3168,7 +3391,7 @@
         rated: ratedOf(display), pausedAt: 0,
         // Day 41: what Back's pages name (P.left), /display's last ask, the episodes played on with no key pressed.
         sub: null, subsOff: o.subsOff, subSeq: 0, listAsk: 0, listShown: 0,
-        openDisplay: display, unattended: (o.unattended || 0) + 1,
+        openDisplay: display, unattended: (o.unattended || 0) + 1, skipped: o.skipped || null,
       };
       // #110: an episode that played on by itself counts on from the last press (`o.chain`, playNext, getGap); one
       // opened by hand is the press.
@@ -3314,11 +3537,13 @@
     // the title page Get & play opens, Back from there as always.
     // Bugfinder #273 (`bad`): a copy that is here but can't play gets the same card with one short sentence, "Your copy
     // won’t play", and Get another copy (the web's freshCopy), or Back alone without a VPN or a title to look up.
+    // A player Get & play opened has the catalog title as its display: `id`, not /display's `title_id`, and the asked
+    // episode; the file isn't on this TV's library list yet (docs/notes/tv/ready-copy-plays.md).
     function missingOf(cur) {
       const d = cur.openDisplay || {}, g = cur.group, gt = (g && g.title) || {};
       const file = g && (g.files || []).concat(g.downloading || []).find((x) => x.media && x.media.id === cur.media.id);
       const series = (g && g.kind === "series") || d.kind === "series" || gt.kind === "series";
-      const id = d.title_id || gt.id, name = gt.title || d.title || (g && g.name) || cur.media.title || "This title";
+      const id = d.title_id || gt.id || d.id, name = gt.title || d.title || (g && g.name) || cur.media.title || "This title";
       const season = d.season != null ? d.season : file && file.season, episode = d.episode != null ? d.episode : file && (file.episodes || [])[0];
       const num = (x) => x != null && x !== "" && +x >= 0; // not null: null >= 0 is true and read "S null E3"
       const target = series ? (num(season) && num(episode) ? { season, episode } : null) : null;
@@ -3338,7 +3563,7 @@
       openModal(head, bad ? "" : gone + "Get & play fetches a fresh copy and plays it from where you were.", [
         { label: bad ? "Get another copy" : "Get & play", primary: true,
           // #280 (PR #1130): Get another copy leaves the copy that won't play out of the lookup.
-          run: () => { if (cur !== s) return; if (vpn.off) missingCard(cur, start, bad); else getMissing(m, start, bad ? [cur.media.rel_path] : null); } },
+          run: () => { if (cur !== s) return; if (vpn.off) missingCard(cur, start, bad); else getMissing(m, start, bad ? (cur.skipped || []).concat(cur.media.rel_path) : null); } },
         { label: "Back", run: leave },
       ], null, leave);
       // The sign-in check may never have answered, or answered long ago: ask now, and if no VPN was ever set up, this card
@@ -3494,7 +3719,12 @@
           // The screen limit (day 8): which screen took this one's place, and "Play here instead". Not another account's
           // conversion ("Your library converts 2 films at once…", "The NAS converts" before): no screen of this account to take back from.
           if (e.status === 409 && !/^(?:The NAS|Your library) converts \d+ films at once/.test(e.message || "")) { screensTaken(cur, seq, start, e.message); return; }
-          if (e.status === 404) return missingCard(cur, start); // bugfinder #96: not on the server any more
+          if (e.status === 404) { // bugfinder #96: not on the server any more
+            // #326: the show's page, back under it, no longer offers it. Only the server's own words, as on the warm:
+            // "Media not found" also comes for a file still on disk (another account's download still arriving).
+            if (/File is missing/.test(e.message || "")) goneFiles.set(cur.media.id, Date.now());
+            return missingCard(cur, start);
+          }
           hide(spinner);
           note(e.message || "This can’t be played right now.");
           return;
@@ -5133,7 +5363,8 @@
       s.checkpointAt = Date.now();
       // Keep the original stamp when joining an uninterrupted pause. A return
       // to that position after a different PUT is a new observation.
-      const previous = s.inFlight || s.sent;
+      // Solid case 2 (12-28): one whose save failed and waits to go again (pending) too; Back stamped it anew.
+      const previous = s.inFlight || s.pending || s.sent;
       if (previous && previous.position === at && previous.duration === end && !!(previous.awake && previous.awake.asked) === !!(s.asked && chain)
           && (previous.keyAt === keyAt || (!chain && previous.awake && !previous.awake.chain))) s.pending = previous; // #110: a press after autoplay is news
       else {
@@ -5303,6 +5534,23 @@
     return P;
   })();
 
+  // Sign out (#338: from the picture's panel; it was Settings' row).
+  function signOut() {
+    lsSet("cred", null);
+    // Day 9 review fixes (apps): the shows this account picked a soundtrack for (audio:<user>:<show>, the
+    // day-9 follow-up) said what it watched to whoever signs in next; the web forgets its own at sign-out too.
+    if (username) lsSome("audio:" + username + ":", k => { localStorage.removeItem(k); });
+    lsSet("pic:" + username, null); // day 30: and the picture it kept for them
+    lsSet("channels:" + username, null); // #257: and the evening its channels kept (docs/CHANNELS.md)
+    // Day 20: the session ends, so the list drops this person; anyone else on this TV is asked for.
+    return api("/api/auth/logout", { method: "POST", noAuthRedirect: true }).catch(() => {}).then(() => {
+      forgetPerson();
+      forgetAccount();
+      who.chose(null);
+      return askWho();
+    }).then((asked) => { if (!asked) show("signin", {}, { reset: true }); });
+  }
+
   // ---------- settings ----------
   screen("settings", {
     show() {
@@ -5310,7 +5558,7 @@
       const viewport = div("grid-viewport", page);
       makePage(viewport, page, 160);
       fill(this.el, topbar("settings"), viewport);
-      focus(focusTab(this.el, "settings"));
+      focus(this.el.querySelector(".me")); // #338: where Settings was opened from, as its tab had the focus
       this.paint();
     },
     resume() { this.paint(); },
@@ -5330,6 +5578,16 @@
             self.paint();
           }));
         });
+        const engineNow = () => (lsGet("engine", "auto") === "native" ? "native" : "auto");
+        const engine = engineNow();
+        const engines = div({ class: "choices", "data-group": "" });
+        [["auto", "Static"], ["native", "TV’s own player"]].forEach(([c, words]) => {
+          add(engines, f(div(engine === c ? "chip current" : "chip", words), () => {
+            // #1192 r1: against what is saved now; a press before the redraw (a slow storage estimate) still counts
+            if (c !== engineNow()) lsSet("engine", c);
+            self.paint();
+          }));
+        });
         const last = lsJson("lastStart");
         const greedy = greedyOn();
         fill(self.body,
@@ -5337,23 +5595,7 @@
           // Day 21 (U21-6): the person in words; the NAS's address is in About (it read "127.0.0.1:20289" here). Day 30:
           // with their picture.
           div("setting static", username && avatar(username), "Signed in as " + (CS.personName(username) || "…")),
-          // Day 20: Who's watching? from here too (someone else sits down before the TV asks by itself).
-          f(div("setting", icon("user"), " Switch person", span("sub", "Who’s watching?")), () => askWho()),
-          f(div("setting", icon("logout"), " Sign out", span("sub", "Takes " + (CS.personName(username) || "you") + " off this TV")), () => {
-            lsSet("cred", null);
-            // Day 9 review fixes (apps): the shows this account picked a soundtrack for (audio:<user>:<show>, the
-            // day-9 follow-up) said what it watched to whoever signs in next; the web forgets its own at sign-out too.
-            if (username) lsSome("audio:" + username + ":", k => { localStorage.removeItem(k); });
-            lsSet("pic:" + username, null); // day 30: and the picture it kept for them
-            lsSet("channels:" + username, null); // #257: and the evening its channels kept (docs/CHANNELS.md)
-            // Day 20: the session ends, so the list drops this person; anyone else on this TV is asked for.
-            api("/api/auth/logout", { method: "POST", noAuthRedirect: true }).catch(() => {}).then(() => {
-              forgetPerson();
-              forgetAccount();
-              who.chose(null);
-              return askWho();
-            }).then((asked) => { if (!asked) show("signin", {}, { reset: true }); });
-          }),
+          // #338: Switch person and Sign out are the picture's panel now (openMe), not here twice.
           // Day 21 (U21-6): plain words; "greedy cache" was the team's name for it.
           h("h2", null, "Video saved on this TV"),
           f(div("setting", "Download ahead while watching", span("sub", greedy ? "On" : "Off")), () => {
@@ -5368,10 +5610,15 @@
             cache.store.clear().then(() => { toast("Downloaded video cleared."); self.paint(); });
           }),
           h("h2", null, "Playback"),
-          f(div("setting", "Player", span("sub", lsGet("engine", "auto") === "native" ? "TV’s own player" : "Static")), () => { // day 28: not the library's name
-            lsSet("engine", lsGet("engine", "auto") === "native" ? "auto" : "native");
+          f(div("setting", "Channels", span("sub", channelsOn() ? "On" : "Off")), () => { // #257 batch 8: off by default
+            lsSet("channels-tab", channelsOn() ? null : "on");
+            showChannelsTab();
             self.paint();
           }),
+          // Bugfinder #327: two plain choices, the current one marked, as the space above (OK on the row used to switch
+          // at once, and Back can't take a switch back). Day 28: "Static", not the library's name.
+          div("setting static", "Player"),
+          engines,
           // Day 38: the shell's player where this TV has one (planeCaps); its own rule decides unless chosen here.
           planeCaps && planeCaps.hw > 0 ? f(div("setting", "Android player", span("sub", planeOn() ? "On" : "Off")), () => {
             const rule = CS.planeWanted(planeCaps, "auto");
@@ -5432,7 +5679,7 @@
     // (the idle screen ends), or pauses, resumes or moves the one playing; /static/screens-listen.js listens.
     window.ClearstreamTv.screens = { api, player: player.now, idle: home, gen: () => sessionGeneration, open: player.open };
     if (window.ClearstreamChannels) { // #257 (docs/CHANNELS.md): its own file; a send from a phone beats a channel
-      window.ClearstreamChannels.mount({ api, lib, loadLibrary, screen, h, div, add, who, lsJson, lsSet, openTab,
+      window.ClearstreamChannels.mount({ api, lib, loadLibrary, screen, h, div, add, who, lsJson, lsSet, openTab, art,
         user: () => username, gen: () => sessionGeneration, busy: () => !!modal || !!who.asking || who.due() || document.hidden });
     }
   })();

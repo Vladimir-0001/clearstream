@@ -144,3 +144,34 @@ test("the sheet and the listeners go with the player; the word is left empty for
   assert.equal(word.textContent, "", "a closed player's word no longer changes");
   assert.equal(word.hidden, true);
 });
+
+// #330 (docs/PICTURE.md "The picture word"): the viewer chose Lower and the picture is under 720p: the title line says
+// Low, not Bad (the details sheet keeps the plain scale). The same picture nobody chose still says Bad.
+test("#330: a picture the viewer chose smaller says Low on the title line, not Bad; unchosen it still says Bad", async () => {
+  const { t, word, session, picture, tap, rows } = await opened();
+  await picture(854, 480);
+  assert.equal(word.textContent, "Bad", "nobody chose this: the plain scale");
+  await t.choose("Quality", "Lower");
+  await t.answer();
+  await picture(640, 360, "resize");
+  assert.equal(word.textContent, "Low", "chosen smaller: Low");
+  assert.equal(word.getAttribute("aria-label"), "Picture: Low. Details");
+  assert.equal(session.metadata.artist, "Static • Low");
+  await tap();
+  assert.deepEqual(rows()[1], ["This screen", "Bad · SD"], "the details keep the plain scale");
+});
+
+// #1245 r1: the word follows the choice itself. Back to Auto on a slow link, Auto may keep the very same stream, so no
+// loadedmetadata or resize comes: the same small picture must say Bad again at once (it said Low while chosen).
+test("#330: back to Auto with the same small picture, the word says Bad again at once (no picture event needed)", async () => {
+  const { t, word, session, picture } = await opened();
+  await t.choose("Quality", "Lower");
+  await t.answer();
+  await picture(640, 360, "resize");
+  assert.equal(word.textContent, "Low");
+  await t.choose("Quality", "Auto");
+  await t.flush();
+  assert.equal(word.textContent, "Bad", "nobody chose it now: the plain scale");
+  assert.equal(word.getAttribute("aria-label"), "Picture: Bad. Details");
+  assert.equal(session.metadata.artist, "Static • Bad", "the lock screen's line too");
+});

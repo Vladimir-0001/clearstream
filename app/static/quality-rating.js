@@ -61,6 +61,13 @@
     };
   }
 
+  // #330 (docs/PICTURE.md "The picture word"): the title line's word when the viewer chose Lower: a picture they asked
+  // to be smaller is Low, not Bad. A Bad picture nobody chose still says Bad; the details sheet keeps the plain scale.
+  function titleWord(r, chosen) {
+    if (!r || !r.word) return "";
+    return chosen && r.tier === 3 ? WORDS[2] : r.word;
+  }
+
   // One line of the details sheet: "Flawless · 4K HDR · 18 Mbps". Parts that are unknown are left out.
   function line(r) {
     if (!r || !r.word) return "";
@@ -77,7 +84,7 @@
     return REASONS[why] || "";
   }
 
-  var api = { rate: rate, line: line, reason: reason, sizeClass: sizeClass, WORDS: WORDS, REASONS: REASONS };
+  var api = { rate: rate, line: line, reason: reason, titleWord: titleWord, sizeClass: sizeClass, WORDS: WORDS, REASONS: REASONS };
   root.CSQuality = api;
   if (typeof module === "object" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : this);

@@ -9,6 +9,11 @@
   const MIN_TITLES = 3, MIN_FILES = 6, TAG_MS = 3000, START_MS = 45000, STALL_MS = 25000, MISSES = 8;
   // Titles that roll on with no key pressed before the channel asks "Still watching?" (as the player's autoplay).
   const ROLLS = 2;
+  // Batch 8 (docs/CHANNELS.md "The next title, ready"): AHEAD_S before a title ends, the server starts the one next
+  // title of this channel (``/hls?channel=1&ahead=1``), so a converted film also follows with no long black. One title,
+  // only while this channel plays, never when "Still watching?" comes next; let go (DELETE) on a flip, a leave, or
+  // PRE_MS unused. POLL_MS: how often a start asks whether its first playlist is there.
+  const AHEAD_S = 20, PRE_MS = 60000, POLL_MS = 250;
   const genre = (it, name) => !!(it.title && it.title.genres || []).some((g) => String(g).toLowerCase().indexOf(name) >= 0);
   // Mixed first: the one to sit down to. The rest by what a family library holds most of.
   const CHANNELS = [
@@ -69,10 +74,13 @@
     // Its look is css/channels.css: the CSP (style-src 'self') drops a style element made here.
     const video = H("video", { playsinline: "" });
     const tagName = H("b"), tagTitle = H("span"), note = div({ class: "ch-note" });
+    // "Still watching?" is read from a couch: big and white over the last title's picture, dimmed (css/channels.css).
+    const askPic = H("img", { class: "ch-back", alt: "" });
+    askPic.onerror = () => { askPic.removeAttribute("src"); };
     // Small up/down marks at the tag's edge say "flip" without words; they come and go with the tag.
     const tag = div({ class: "ch-tag" }, tagName, tagTitle, div({ class: "ch-flip", "aria-hidden": "true" }, H("i"), H("i")));
     const st = { on: false, list: [], idx: 0, seq: 0, cur: null, data: null, misses: 0, gen: 0, timer: 0, tagTimer: 0, touched: 0, saved: 0, bad: {},
-      key: "", away: false, rolls: 0, asking: false };
+      key: "", away: false, rolls: 0, asking: false, pre: null, lastMid: 0 };
 
     // The key is the person's at load(): a sign-out or a 401 mid-channel (another session) must not write this
     // evening under someone else's name or none (keep() checks the session too). Sign-out removes it (app.js).
@@ -91,7 +99,23 @@
       st.data.played.forEach((mid) => { s[mid] = true; });
       return s;
     }
-    function say(text) { note.textContent = text || ""; }
+    function say(text) {
+      note.textContent = text || "";
+      note.classList.remove("ask");
+      askPic.classList.remove("on");
+    }
+    // The question over the picture of what just played: its backdrop when the library has one, else its own frame.
+    function askLook(mid) {
+      const item = mid && kit.lib.byMedia[mid];
+      const file = item && videoFiles(item).filter((f) => f.media.id === mid)[0];
+      const url = item && item.title && item.title.backdrop && kit.art ? kit.art(item.title.backdrop, 1920)
+        : file ? "/api/media/" + mid + "/thumbnail?v=" + encodeURIComponent(file.media.mtime || "") : "";
+      say("");
+      if (url) { askPic.src = url; askPic.classList.add("on"); }
+      note.classList.add("ask");
+      note.appendChild(H("b", null, "Still watching?"));
+      note.appendChild(H("span", null, "Press OK to carry on."));
+    }
     function showTag(title) {
       const ch = st.list[st.idx];
       tagName.textContent = ch ? ch.name : "";
@@ -113,6 +137,50 @@
       try { video.load(); } catch (e) { /* gone */ }
       if (cur.session) kit.api("/api/media/hls/" + cur.session, { method: "DELETE" }).catch(() => {});
     }
+    function dropPre() {
+      const pre = st.pre;
+      st.pre = null;
+      if (pre && pre.session) kit.api("/api/media/hls/" + pre.session, { method: "DELETE" }).catch(() => {});
+    }
+    // The next title, on the server ahead: its stream started, its playlist read and its first fragment made (a
+    // one-byte ask, which the server counts as no play). Refused (no free room: it never stops a stream), it is
+    // simply not ready, and the title starts as any flip does.
+    // The playlist's fragment holding second `at` (its first when 0).
+    function fragAt(text, at) {
+      let end = 0;
+      let last = "";
+      for (const l of text.split("\n")) {
+        const m = /^#EXTINF:([\d.]+)/.exec(l);
+        if (m) { end += parseFloat(m[1]); continue; }
+        if (!l || l[0] === "#") continue;
+        last = l;
+        if (end > at) return l;
+      }
+      return last;
+    }
+    function prestart(cur) {
+      cur.pre = true;
+      const p = pick(cur.ch, skipped()) || pick(cur.ch, st.bad);
+      if (!p || p.mid === cur.mid) return;
+      const pre = st.pre = { ch: cur.ch, mid: p.mid, session: null, playlist: "", made: Date.now() };
+      const live = () => st.on && st.pre === pre;
+      CS.task(function* () {
+        const info = yield kit.api("/api/media/" + p.mid + "/playback-info?channel=1");
+        if (!live() || !info || info.mode === "unreadable" || info.downloading) return;
+        // a server from before batch 8 never says "opening" and doesn't know ahead=1: at the account's two streams it
+        // would stop this screen's own playing stream for it. The next title then starts at the end as before.
+        if (typeof info.opening !== "number") return;
+        pre.at = info.opening > 0 ? info.opening : 0; // a black opening: from its first real picture
+        const s = yield kit.api("/api/media/" + p.mid + "/hls?start=" + pre.at.toFixed(2) + "&audio=0&native_vod=true&channel=1&ahead=1");
+        if (!live() || s.timeline !== "vod") { kit.api("/api/media/hls/" + s.session, { method: "DELETE" }).catch(() => {}); return; }
+        pre.session = s.session;
+        pre.playlist = s.playlist; // usable from here: its first fragment is made on the first ask
+        const res = yield fetch(s.playlist, { credentials: "same-origin" });
+        if (!live() || !res.ok) return;
+        const first = fragAt(yield res.text(), pre.at);
+        if (first) yield fetch(s.playlist.replace(/[^/?]*(\?.*)?$/, "") + first, { credentials: "same-origin", headers: { Range: "bytes=0-0" } });
+      }).catch(() => {});
+    }
     function here() {
       if (!st.cur || !st.cur.started) return;
       const at = st.data.at[st.cur.ch.id];
@@ -122,6 +190,7 @@
       if (!st.on) return;
       here();
       drop();
+      dropPre();
       st.on = false;
       clearInterval(st.timer);
       if (st.data) keep();
@@ -130,6 +199,7 @@
     function tune(i) {
       here();
       drop();
+      dropPre();
       st.idx = (i + st.list.length) % st.list.length;
       const ch = st.list[st.idx];
       st.data.last = ch.id;
@@ -143,7 +213,7 @@
       start(ch, p.mid, 0);
     }
     // One item on this channel, at `t` (0, or where this channel was left). Failures skip on quietly.
-    function start(ch, mid, t, tries) {
+    function start(ch, mid, t, tries, pre) {
       drop();
       say("");
       st.asking = false;
@@ -158,14 +228,17 @@
       keep();
       showTag(label(item, file));
       const live = () => st.on && seq === st.seq && st.cur === cur;
+      if (pre) { cur.session = pre.session; cur.vod = true; return attach(cur, pre.playlist, pre.at || 0); } // ready on the server: no asks
       CS.task(function* () {
         const info = yield kit.api("/api/media/" + mid + "/playback-info?channel=1");
         if (!live()) return;
         if (!info || info.mode === "unreadable" || info.downloading) return dead(cur);
+        if (!t && info.opening > 0) t = info.opening; // a black opening: begin at the first real picture
         const s = yield kit.api("/api/media/" + mid + "/hls?start=" + t.toFixed(2) + "&audio=0&native_vod=true&channel=1");
         if (!live()) { kit.api("/api/media/hls/" + s.session, { method: "DELETE" }).catch(() => {}); return; }
         cur.session = s.session;
-        cur.offset = s.timeline === "vod" ? 0 : (isFinite(s.start) ? s.start : t);
+        cur.vod = s.timeline === "vod";
+        cur.offset = cur.vod ? 0 : (isFinite(s.start) ? s.start : t);
         const deadline = Date.now() + START_MS;
         for (;;) {
           let res = null;
@@ -174,7 +247,7 @@
           if (res && res.ok) break;
           if (res && res.status !== 503 && res.status !== 0) return dead(cur);
           if (Date.now() > deadline) return dead(cur);
-          yield CS.delay(1000);
+          yield CS.delay(POLL_MS);
         }
         attach(cur, s.playlist, Math.max(0, t - cur.offset));
       }).catch((e) => {
@@ -241,9 +314,14 @@
       // title after title all night. OK or Play carries on; Up/Down flips as usual.
       if (st.rolls >= ROLLS) { ask(); return; }
       st.rolls++;
+      const pre = st.pre;
+      st.pre = null;
+      if (pre && pre.ch === cur.ch && pre.playlist && !st.bad[pre.mid]) return start(cur.ch, pre.mid, 0, 0, pre);
+      if (pre && pre.session) kit.api("/api/media/hls/" + pre.session, { method: "DELETE" }).catch(() => {});
       next(cur.ch);
     });
-    function ask() { drop(); st.asking = true; showTag(""); say("Still watching? Press OK to carry on."); }
+    // st.lastMid: what played last, kept across a trip to the back so a question that comes back keeps its picture.
+    function ask() { if (st.cur) st.lastMid = st.cur.mid; drop(); dropPre(); st.asking = true; showTag(""); askLook(st.lastMid); }
     // The neighbours are ready in a light way: their next pick chosen and its playback-info asked (no flags: it
     // neither marks nor starts anything), no stream, no second video. A pick the server would convert, or that is
     // still downloading, gets one other pick asked about, taken only if that one plays as it is: a flip starts
@@ -279,10 +357,14 @@
       if (!cur) return;
       // a load that never starts (no manifest, no picture): once more, then skip on
       if (!cur.started) { if (cur.attached && now - cur.attached > START_MS) again(cur, 0); return; }
+      if (st.pre && now - st.pre.made > PRE_MS) dropPre(); // made, then not played (paused near the end): let go
       if (video.paused) return;
       if (video.currentTime !== cur.last) { cur.last = video.currentTime; cur.moved = now; }
       else if (now - cur.moved > STALL_MS) { again(cur, 0); return; } // a picture that stopped moving
       if (now - st.saved > 30000) { here(); keep(); }
+      const left = (video.duration || 0) - (video.currentTime || 0);
+      // only on a whole-film (native VOD) playlist: a growing one is "near its end" in the middle of the film
+      if (cur.vod && !cur.pre && !st.pre && st.rolls < ROLLS && isFinite(left) && left > 0 && left <= AHEAD_S) prestart(cur);
     }
 
     // Leave and return: a TV turned off (webOS/Tizen keep the page running) or an app sent to the back (Android
@@ -309,6 +391,7 @@
       st.rolls = back ? back.rolls : 0;
       st.asking = false;
       kit.add(def.el, video);
+      kit.add(def.el, askPic);
       kit.add(def.el, tag);
       kit.add(def.el, note);
       say("");

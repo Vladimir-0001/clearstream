@@ -165,7 +165,7 @@ def test_a_heavy_account_s_starting_run_is_not_another_account_s_loss(tmp_path: 
                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     """probe_t1d: mallory's phone's 4K copy is reserved and still starting when her tablet's start needs room. Before,
     member M's TV run was stopped; now the tablet waits, and once the phone's run is live it is the one taken."""
-    monkeypatch.setattr(vod, "_run_bytes", lambda s: COPY_4K if s.account == "mallory" else CONVERTED)
+    monkeypatch.setattr(vod, "_run_bytes", lambda s, kept=0: COPY_4K if s.account == "mallory" else CONVERTED)
     ellis, dad = _vod(tmp_path, "ellis", "tv"), _vod(tmp_path, "dad", "tv")
     phone, tablet = _vod(tmp_path, "mallory", "phone"), _vod(tmp_path, "mallory", "tablet")
     _live(ellis, CONVERTED)
@@ -183,7 +183,7 @@ def test_a_heavy_account_s_starting_run_is_not_another_account_s_loss(tmp_path: 
 def test_a_lone_large_start_still_makes_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No run of its account, live or starting: waiting would never free room, so the largest live account gives
     one up, as before (a run alone always starts)."""
-    monkeypatch.setattr(vod, "_run_bytes", lambda s: COPY_4K if s.account == "mallory" else CONVERTED)
+    monkeypatch.setattr(vod, "_run_bytes", lambda s, kept=0: COPY_4K if s.account == "mallory" else CONVERTED)
     ellis, dad, tablet = _vod(tmp_path, "ellis", "tv"), _vod(tmp_path, "dad", "tv"), _vod(tmp_path, "mallory", "tablet")
     _live(ellis, CONVERTED)
     _live(dad, CONVERTED * 2)

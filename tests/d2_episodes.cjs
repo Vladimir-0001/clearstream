@@ -14,6 +14,7 @@ const slice = (from, to) => {
   return source.slice(start, end);
 };
 const ctx = vm.createContext({});
+vm.runInContext(slice('const RESUME_FROM = ', '\n'), ctx); // #309: started counts from the player's own RESUME_FROM
 vm.runInContext(slice('function isResumable(', 'function playButton('), ctx);
 vm.runInContext(slice('function primaryTarget(', 'function tag('), ctx);
 vm.runInContext(slice('function plural(', '// A season pack'), ctx); // day 29 lean: episodeCount's helper

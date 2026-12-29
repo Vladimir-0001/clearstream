@@ -44,7 +44,8 @@ test('the episode played last, half watched, is resumed even with a later one fi
   assert.deepEqual(pick(larkspur, [at(3, 5, 1700, 1709, 1 * DAY), at(1, 2, 600, 1599, 2 * DAY)]), { season: 1, episode: 2 });
 });
 test('a peek, a hidden half-watched episode and a special are not where the viewer is', () => {
-  const local = [at(3, 5, 1700, 1709, 1 * DAY), at(1, 1, 30, 1821, 2 * DAY), at(2, 6, 900, 1742, 3 * DAY, true),
+  // #309: a peek is under RESUME_FROM (10 s), where the player itself starts over; 30 s in is a start now.
+  const local = [at(3, 5, 1700, 1709, 1 * DAY), at(1, 1, 8, 1821, 2 * DAY), at(2, 6, 900, 1742, 3 * DAY, true),
     { season: 0, episodes: [1], position: 300, duration: 1500, played_at: 4 * DAY }];
   assert.deepEqual(pick(larkspur, local), { season: 3, episode: 6 });
 });
@@ -75,7 +76,9 @@ test('every saved checkpoint goes through watchPoint, with where the credits sta
   // Day 10: a seek saves its target at once (`at`), still through watchPoint.
   const ckpt = slice('const writeCheckpoint = (force = false, at = null) => {', 'const flushProgress');
   // Day 51: with the credits' start whether or not a scene follows them (creditsMark), not the card's start.
-  assert.match(ckpt, /position: watchPoint\(at \?\? now\(\), end, p\.creditsMark\)/);
+  // Solid case 2 (12-28): the place is worked out first, so an unchanged one keeps its stamp.
+  assert.match(ckpt, /const position = watchPoint\(at \?\? now\(\), end, p\.creditsMark\)/);
+  assert.match(ckpt, /pending = lastPoint = \{ position, duration: end,/);
   assert.doesNotMatch(ckpt, /position: Math\.min\(now\(\), end\)/);
   const next = slice('const playNext = async (auto = false, choice = upNext) => {', 'nextBtn.addEventListener');
   assert.match(next, /save\(true\);/); // moving on saves first, through the same checkpoint
@@ -106,7 +109,9 @@ test('an episode row says watched, or how much is left', () => {
   // Day 3 (docs/PLAY-NOW.md "Day 3: per-episode buttons"): "Not available right now" comes before the follow label.
   // Day 16, web 2 (U16-7): a damaged copy's words come first (tests/d16_web2.cjs). Day 47 PR B: "Didn't finish. Get it
   // again." (half) after "Not available right now", before the follow label (tests/d16_web2.cjs renders it).
-  assert.match(list, /const stateLabel = (?:damaged \?\? )?seen\?\.label \?\? unavailable \?\? (?:half \?\? )?followed\?\.label \?\? labels\[status\];/);
+  // The order of the words; what the last place says (#309: "Get & play" where the row's ▶ is that) is rendered by
+  // tests/d3_sheet.cjs.
+  assert.match(list, /const stateLabel = (?:damaged \?\? )?seen\?\.label \?\? unavailable \?\? (?:half \?\? )?followed\?\.label \?\? /);
 });
 test('the season list opens on the season Play is in, until the viewer picks one', () => {
   const list = slice('    renderEpisodes = () => {', 'filter.addEventListener("change", renderEpisodes);');

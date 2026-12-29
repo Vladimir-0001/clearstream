@@ -11,7 +11,7 @@ import java.io.File
  * page on a cold launch only, and anything that matters more ends it at once.
  */
 class TvShellIntroTest {
-    private val server = "http://192.168.1.12:8002"
+    private val server = "http://192.168.1.11:8002"
     private val main = ShellIntro.ACTION_MAIN
 
     @Test

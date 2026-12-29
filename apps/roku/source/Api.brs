@@ -1272,6 +1272,14 @@ function csSavePoint(position as float, duration as float, at as integer) as obj
     return { position: position, duration: duration, at: at }
 end function
 
+' Solid case 2 (12-28; the web's writeCheckpoint, clearstream-nas/docs/notes/playback/lost-places.md):
+' a place that didn't change keeps the time it was really watched, so Back on a paused film never makes its old place
+' look newer than one saved on another screen since. `last`: { id, position, duration, at } of the last point, or invalid.
+function csPlaceAt(last as dynamic, id as dynamic, position as float, duration as float, now as integer) as integer
+    if last <> invalid and last.id = id and last.position = position and last.duration = duration then return last.at
+    return now
+end function
+
 ' A newer point waits (replacing one still waiting). Returns the point to send now, or invalid: one is on its way,
 ' or a retry's wait runs; the waiting point goes then.
 function csSaveOffer(line as object, point as object) as dynamic

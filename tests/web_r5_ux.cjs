@@ -178,6 +178,7 @@ function artwork({ sheetOpen = true, fresh = { kind: 'movie', id: 'tt1', title: 
     markCardPosters: (title, url) => postered.push(url),
   });
   vm.runInContext(slice('async function markArtwork(', 'function renderTitle('), ctx);
+  vm.runInContext(slice('function waitOn(', '// A press that may wait'), ctx); // #335 part 2 PR B: the mark's button shows its wait with it
   return { ctx, focused, rendered, postered, again, newBody };
 }
 

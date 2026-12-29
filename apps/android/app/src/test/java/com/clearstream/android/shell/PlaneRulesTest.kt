@@ -42,10 +42,10 @@ class PlaneRulesTest {
     fun theRefererIsThePlaylistsOriginSoThePlainHttpLanGuardSeesThePage() {
         // Day 38 review: a downloading film's event playlist has no playback token; without this Referer the LAN
         // address's guard (app/middleware.py _unproven_on_plain_http) answered ExoPlayer's Mozilla/ request with 403.
-        assertEquals("http://192.168.1.12:8002/", PlaneRules.referer("http://192.168.1.12:8002/api/media/hls/abc/index.m3u8"))
+        assertEquals("http://192.168.1.11:8002/", PlaneRules.referer("http://192.168.1.11:8002/api/media/hls/abc/index.m3u8"))
         assertEquals("https://tv.example.ts.net/", PlaneRules.referer("https://tv.example.ts.net/api/media/hls/a/index.m3u8?playback_token=x"))
         assertEquals(null, PlaneRules.referer("file:///sdcard/x.m3u8"))
-        assertEquals(null, PlaneRules.referer("http://user@192.168.1.12:8002/x"))
+        assertEquals(null, PlaneRules.referer("http://user@192.168.1.11:8002/x"))
         assertEquals(null, PlaneRules.referer("not a url"))
     }
 }

@@ -27,8 +27,8 @@ const nonDecreasing = (xs) => xs.every((x, i) => i === 0 || x >= xs[i - 1]);
 
 // The iPhone app (WebKit, ManagedMediaSource) on its greedy path: hls.js on the whole-film timeline, fed by a feed of
 // our own (`t.feed`). As tests/d17_player2.cjs's, with t.saves (the PUTs of the watch point).
-async function iphoneApp({ position = 300, info = {}, played = true, intervals = undefined, watchdog = true } = {}) {
-  const t = harness.player({ watchdog, intervals, mediaEvents: true, recordClasses: true, position, limit: 7200,
+async function iphoneApp({ position = 300, info = {}, played = true, intervals = undefined, watchdog = true, saved = null } = {}) {
+  const t = harness.player({ watchdog, intervals, mediaEvents: true, recordClasses: true, position, saved, limit: 7200,
     info: { mode: 'remux', convertible: true, duration: 600, ...info },
     nas: harness.fakeNas({ others: [], timeline: 'vod' }),
     context: { navigator: APPLE, greedyWanted: () => true,
@@ -497,6 +497,71 @@ test('#237 follow-up guard: the same reopened phone, and another screen saves wh
   const { saves, nas } = await reopenedAway(1500);
   assert.ok(Math.abs(saves.at(-1) - 1500) < 2, `it goes to the other screen's place (saves ${saves})`);
   assert.ok(Math.abs(nas.position - 1500) < 2, `the NAS keeps the other screen's place (has ${nas.position})`);
+});
+
+// Solid's lost places (12-28; tests/exit_save_browser.js restoreRaces). The rule for both: a place that didn't change
+// keeps the time it was really watched, and only times on the server's clock are compared. `nas` keeps the newest
+// stamp, as the NAS does (a save stamped before the place there changes nothing); `skew` s: the phone's clock is that
+// far ahead of the server's, and the open's answer had no server_time (the player never calibrated).
+async function lostPlace({ skew = 0, failPause = false } = {}) {
+  const server = (t) => t.now() / 1000 - skew;
+  const { t, v } = await iphoneApp({ position: 300, info: { duration: 3600 },
+    saved: skew ? { position: 300, duration: 3600, updated_at: 0 } : null });
+  let nas = { position: 300, duration: 3600, updated_at: 0 }, failing = false;
+  const sent = [], api = t.ctx.api;
+  t.ctx.api = (url, opts = {}) => {
+    if (url !== '/api/playback/1') return api(url, opts);
+    if (opts.method !== 'PUT') return Promise.resolve({ ...nas, server_time: server(t) });
+    const j = opts.json ?? {};
+    sent.push({ position: j.position, observed_at: j.observed_at });
+    if (failing) return Promise.reject(new TypeError('Failed to fetch'));
+    const stamp = Math.min(j.observed_at, server(t));
+    if (stamp >= nas.updated_at) nas = { position: j.position, duration: 3600, updated_at: stamp };
+    return Promise.resolve(null);
+  };
+  await t.advance(5000); v.currentTime = 305;
+  failing = failPause;
+  v.pause(); await t.flush();
+  failing = false;
+  const paused = sent.at(-1);
+  await t.advance(30_000);
+  nas = { position: 1500, duration: 3600, updated_at: server(t) }; // another screen, during the pause
+  return { t, v, sent, paused, nas: () => nas };
+}
+
+test('Solid case 2: a paused place hidden again keeps the time it was watched; a place saved elsewhere since stays', async () => {
+  const { t, sent, paused, nas } = await lostPlace({ failPause: true });
+  assert.equal(paused.position, 305, 'the pause saved its place (and the save failed on the way)');
+  await hide(t); await t.advance(1000);
+  const again = sent.filter((s) => s !== paused && s.position === 305);
+  assert.ok(again.length, 'the place is sent again');
+  assert.ok(again.every((s) => s.observed_at === paused.observed_at), `stamped when it was watched, not now (${again.map((s) => s.observed_at - paused.observed_at)} s later)`);
+  assert.equal(nas().position, 1500, 'before: the unchanged place wrote over the newer one');
+});
+
+test('Solid case 2 guard: a place that moved is stamped anew', async () => {
+  const { t, v, sent, paused } = await lostPlace();
+  v.currentTime = 400; v.emit('seeked'); await t.flush();
+  const moved = sent.filter((s) => s.position === 400);
+  assert.ok(moved.length && moved.every((s) => s.observed_at > paused.observed_at + 20), 'a new place, a new time');
+});
+
+test('Solid case 1: opened without the server\'s clock on a phone 5 min fast, back paused: a place saved elsewhere since wins', async () => {
+  const { t, v, sent, nas } = await lostPlace({ skew: 300 });
+  await hide(t); await t.advance(30_000);
+  nas().updated_at; // the other screen's place stands
+  await show(t); await t.advance(3000);
+  assert.ok(Math.abs(v.currentTime - 1500) < 1, `before: it stayed on its own place (at ${v.currentTime})`);
+  assert.deepEqual(sent.filter((s) => s.position === 305 && s.observed_at - 300 > nas().updated_at), [], 'nothing older saved over it');
+  assert.equal(nas().position, 1500);
+});
+
+test('Solid case 1 guard: the same fast phone, and the place there is older than its pause: it stays', async () => {
+  const { t, v, nas } = await lostPlace({ skew: 300 });
+  nas().updated_at -= 3600; // saved elsewhere an hour before this phone's pause
+  await hide(t); await t.advance(30_000);
+  await show(t); await t.advance(3000);
+  assert.ok(Math.abs(v.currentTime - 305) < 1, `stays on its own newer place (at ${v.currentTime})`);
 });
 
 test('#237 guards: the server still has this screen\'s own place: saved as before', async () => {

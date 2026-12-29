@@ -10,19 +10,28 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
+// `clock.sleep()` (#352): the next 1.5 s timer set after it fires as iOS's does after the page slept: the page's clock
+// has moved on by `ms` (200 s on the live phone) when it runs. `times`: that many 1.5 s timers in a row sleep so.
 function feedApi() {
   const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'app.js'), 'utf8');
   const block = source.slice(source.indexOf('const greedyKeys'), source.indexOf('// The player is a full-viewport dialog'));
   const storage = new Map();
+  const clock = { offset: 0, armed: 0, times: 0, sleep(ms = 200000, times = 1) { this.armed = ms; this.times = times; } };
+  class PageDate extends Date { static now() { return Date.now() + clock.offset; } }
+  const timer = (fn, ms, ...args) => {
+    const slept = ms === 1500 && clock.times > 0 ? clock.armed : 0;
+    if (slept) clock.times--;
+    return setTimeout(() => { clock.offset += slept; fn(...args); }, ms);
+  };
   const ctx = vm.createContext({
     localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
-    URL, Response, AbortController, Promise, Math, JSON, Date, Set, Map, Error, Number,
+    URL, Response, AbortController, Promise, Math, JSON, Date: PageDate, Set, Map, Error, Number,
     location: { href: 'https://nas.test/' }, navigator: { userAgent: 'test', storage: { persist: async () => true } },
-    document: { addEventListener() {} }, performance: { now: () => Date.now() }, setTimeout,
+    document: { addEventListener() {} }, performance: { now: () => PageDate.now() }, setTimeout: timer, clearTimeout,
   });
   ctx.globalThis = ctx;
   vm.runInContext(`${block}; this.api = { greedyKeys, greedyFeed };`, ctx);
-  return { ...ctx.api, storage };
+  return { ...ctx.api, storage, clock };
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // A store holding fragments `stored` from an earlier watch; reads of `stuck` never answer, reads of `late` answer
@@ -69,8 +78,8 @@ const nas = () => ({ asked: [], fetcher: async function fetcher(url) {
 const range = (a, b) => Array.from({ length: b - a }, (_, k) => a + k);
 
 // The live walk: resumed at 865 s (fragment 288 of 3 s), 0..295 stored from an earlier watch.
-async function resumed({ stuck = [], late = [], slow = [] }) {
-  const api = feedApi(), name = 'clearstream-frag:9';
+async function resumed({ stuck = [], late = [], slow = [], api = feedApi() }) {
+  const name = 'clearstream-frag:9';
   api.storage.set(api.greedyKeys.index, JSON.stringify({ [name]: { bytes: 296 * 128, used: 0 } }));
   const s = store({ stored: range(0, 296), stuck, late }), link = nas(), p = vodPlaylist(400);
   const feed = api.greedyFeed({ playlist: p.url, text: p.text, name, store: s, fetcher: (...a) => link.fetcher(...a),
@@ -129,6 +138,103 @@ test('#276: after two stored reads that missed their deadline the store is suspe
   assert.ok(Date.now() - at < 700, `before: every stored fragment waited the deadline again (${Date.now() - at} ms)`);
   assert.ok(link.asked.includes('seg00006'), 'the NAS served it');
   assert.equal(slow.length, 2, 'no wait, no third diagnostic');
+  feed.destroy();
+});
+
+test('#352: a stored read whose deadline fired late because the page slept (live: waited_ms 200846) gets a fresh deadline: served from the store, not logged, the NAS not asked', async () => {
+  const slow = [], api = feedApi();
+  const { feed, link } = await resumed({ late: [0], slow, api });
+  feed.position(0);
+  api.clock.sleep(); // the read starts, then the page sleeps 200 s; its stored answer comes 0.5 s after the wake
+  const media = feed.get(0, 'media');
+  assert.equal(await within(media, 4000), 'answered');
+  assert.equal(String(Buffer.from(await media)), 'media0', 'before: the NAS bytes, the stored copy dropped');
+  assert.deepEqual(slow, [], `before: store_slow with waited_ms ${slow.map(([, ms]) => ms)}`);
+  assert.ok(!link.asked.includes('seg00000'), 'before: the NAS was asked (and its parked session revived)');
+  feed.destroy();
+});
+
+test('#352: two sleeps in a row (lock-screen Play, away again, Play again) leave the stored film trusted: the next read is the store\'s too', async () => {
+  const slow = [], api = feedApi();
+  const { feed, link } = await resumed({ late: [0, 1], slow, api });
+  feed.position(0);
+  for (const i of [0, 1]) {
+    api.clock.sleep();
+    const media = feed.get(i, 'media');
+    assert.equal(await within(media, 4000), 'answered');
+    assert.equal(String(Buffer.from(await media)), `media${i}`, `sleep ${i + 1}: the stored copy`);
+  }
+  const next = feed.get(2, 'media');
+  assert.equal(await within(next, 4000), 'answered');
+  assert.equal(String(Buffer.from(await next)), 'media2');
+  assert.deepEqual(slow, [], 'before: two store_slow, then every fragment from the NAS (storeSuspect)');
+  assert.ok(!link.asked.some((u) => /seg0000[012]/.test(u)), 'the NAS asked for nothing');
+  feed.destroy();
+});
+
+test('#352 (lead): a store written off after two slow reads is trusted again after three fast ones in a row', async () => {
+  const slow = [];
+  const { feed, link } = await resumed({ stuck: [0, 1], slow });
+  feed.position(0);
+  for (const i of [0, 1]) assert.equal(await within(feed.get(i, 'media'), 3000), 'answered');
+  assert.deepEqual(slow.map(([count]) => count), [1, 2], 'two slow reads: the store is suspect');
+  for (const i of [2, 3, 4]) {
+    assert.equal(await within(feed.get(i, 'media'), 1000), 'answered');
+    await sleep(50); // the side read of the store answers
+  }
+  assert.ok([2, 3, 4].every((i) => link.asked.includes(`seg0000${i}`)), 'while suspect the NAS serves at once');
+  const next = feed.get(5, 'media');
+  assert.equal(String(Buffer.from(await next)), 'media5');
+  assert.ok(!link.asked.includes('seg00005'), 'before: the NAS for the rest of the film');
+  feed.destroy();
+});
+
+test('#1223 r1 (desk): a store trusted again once and then suspected again stays suspect: the NAS serves the rest of the film', async () => {
+  const slow = [];
+  const { feed, link, s } = await resumed({ stuck: [0, 1, 6, 7], slow });
+  feed.position(0);
+  for (const i of [0, 1]) assert.equal(await within(feed.get(i, 'media'), 3000), 'answered');
+  for (const i of [2, 3, 4]) {
+    assert.equal(await within(feed.get(i, 'media'), 1000), 'answered');
+    await sleep(50); // the side read of the store answers
+  }
+  assert.equal(String(Buffer.from(await feed.get(5, 'media'))), 'media5', 'trusted again once');
+  assert.ok(!link.asked.includes('seg00005'));
+  for (const i of [6, 7]) assert.equal(await within(feed.get(i, 'media'), 3000), 'answered');
+  assert.deepEqual(slow.map(([count]) => count), [1, 2, 1, 2], 'suspect again after two more slow reads');
+  const sideReads = s.reads.length;
+  for (const i of [8, 9, 10, 11]) {
+    assert.equal(await within(feed.get(i, 'media'), 1000), 'answered');
+    await sleep(50);
+  }
+  assert.ok([8, 9, 10, 11].every((i) => link.asked.includes(`seg000${String(i).padStart(2, '0')}`)),
+    'before: three fast side reads trusted it again, and two more hangs cost 2×1.5 s and two store_slow, over and over');
+  assert.equal(s.reads.length, sideReads, 'no more side reads of the store');
+  assert.equal(slow.length, 4);
+  feed.destroy();
+});
+
+test('#1223 r1 (desk): a read whose fresh deadline sleeps again gets another: a miss after that counts the wait since the last wake', async () => {
+  const slow = [], api = feedApi();
+  const { feed, link } = await resumed({ stuck: [0], slow, api });
+  feed.position(0);
+  api.clock.sleep(200000, 2);
+  assert.equal(await within(feed.get(0, 'media'), 6000), 'answered');
+  assert.deepEqual(slow.map(([count]) => count), [1]);
+  assert.ok(slow[0][1] >= 1400 && slow[0][1] < 3000, `the wait since the last wake, not a sleep (before: ${slow[0][1]} ms)`);
+  assert.ok(link.asked.includes('seg00000'));
+  feed.destroy();
+});
+
+test('#352 guard: a read that also misses the fresh deadline after the wake counts, is logged with the wait since the wake, and goes to the NAS', async () => {
+  const slow = [], api = feedApi();
+  const { feed, link } = await resumed({ stuck: [0], slow, api });
+  feed.position(0);
+  api.clock.sleep();
+  assert.equal(await within(feed.get(0, 'media'), 4000), 'answered');
+  assert.deepEqual(slow.map(([count]) => count), [1]);
+  assert.ok(slow[0][1] >= 1400 && slow[0][1] < 3000, `the wait since the wake, not the sleep (${slow[0][1]} ms)`);
+  assert.ok(link.asked.includes('seg00000'));
   feed.destroy();
 });
 

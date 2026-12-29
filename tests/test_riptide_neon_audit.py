@@ -174,6 +174,8 @@ def test_a_capped_warm_adopted_over_choked_peers_marks_its_carried_speed(tmp_pat
         assert info["dlspeed"] > real, f"the carry is still reported (moderate-tier guard): {info} real={real}"
         assert info.get("dlspeed_carried") is True, (
             f"info() reports the warm's old peak as dlspeed with nothing saying it is historical: {info}")
+        assert 0 < info["payload"] <= entry.handle.status().total_payload_download, (
+            f"info() carries the received-bytes counter the race's stall wake reads: {info}")
         # Round 2 (full tier, parallel load): a choked peer still serves its allowed-fast pieces, so some KiB can
         # arrive after the adopt. That trickle is not a sending swarm: while every peer chokes us, the peak stays
         # carried. Polls are paced by ``until`` (no sub-second sleeps).
@@ -1161,12 +1163,15 @@ def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_thre
         # pass every check above): the bytes verified on disk before the read, at most what the engine counted, and
         # that at most what the seeder sent. The transfer stops first: libtorrent folds wire bytes into a handle's
         # totals on its own ticks, so mid-transfer the seeder's total can trail even the verified bytes on disk
-        # (#917 R1: 26066944 on disk, 26034176 sent). Once nothing moves, the three counts are exact; the gaps left are
-        # unverified pieces. A plain wait for the seeder to catch up would let a counter x1.1 pass, so none.
+        # (#917 R1: 26066944 on disk, 26034176 sent). It stops by upload mode (the downloader asks for nothing more),
+        # never by a pause: a pause drops the peers, and bytes already in the seeder's socket are then never counted
+        # as sent, by its torrent or its session (CI 3842: 25362432 on disk and sent, 25375478 counted; a rented probe,
+        # 1 round in 12: 10076160 on disk, 9986685 sent). With the peers kept, the requests in flight land, and every
+        # rented probe round read on disk = received = sent (docs/notes/tests/neon-counter-stop.md). Once nothing
+        # moves, the three counts are exact; any gap left is unverified pieces. A plain wait for the seeder to catch up
+        # would let a counter x1.1 pass, so none.
         before = (entry.handle.status().total_payload_download, sum(h.status().total_payload_upload for h in seeder.handles))
-        entry.handle.pause()
-        for h in seeder.handles:
-            h.pause()
+        entry.handle.set_flags(lt.torrent_flags.upload_mode)
         totals: list[tuple[int, int]] = []
 
         def settled() -> bool:
@@ -1175,16 +1180,19 @@ def test_a_healthy_capped_warm_adopted_in_place_passes_the_fast_tier_within_thre
                            sum(h.status().total_payload_upload for h in seeder.handles)))
             return len(totals) > 1 and totals[-1] == totals[-2]
 
-        until(settled, 15, every=1.0, what="the paused swarm's totals settle")
-        print(f"counter totals before the pause {before}, paused {totals}")
+        until(settled, 15, every=1.0, what="the stopped swarm's totals settle")
+        print(f"counter totals before the stop {before}, stopped {totals}")
         on_disk = entry.handle.status().total_done
         with entry.lock:
-            judged.got = None
+            # Its own calls list: the last poll's row holds the list it judged, and info() on a stopped (not paused)
+            # handle judges the speed again (a stalled 0), which must not land in that poll's row.
+            judged.got, judged.calls = None, []
         run.engine.info(key, entry)
         with entry.lock:
             assert judged.got is not None, "info() noted the counter"
             counted = judged.got + entry.warm_resume_payload
         seeded = sum(h.status().total_payload_upload for h in seeder.handles)
+        assert entry.handle.status().flags & lt.torrent_flags.upload_mode, "the stop held: nothing lifted upload mode"
         print(f"counter: on disk {on_disk}, engine {counted}, seeder sent {seeded}")
         assert on_disk <= counted <= seeded, f"the engine's counter is the swarm's: {on_disk} {counted} {seeded}"
         kinds = [_check_honest(p, grace) for p in polls]

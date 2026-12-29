@@ -83,13 +83,20 @@ for (const [name, viewport, mobile, box] of [['a laptop', { width: 1280, height:
       '/api/entertainment/availability/movie/tt0000004': NOTHING }, viewport, mobile });
     try {
       await b.open('#/title/movie/tt0000004');
-      const got = await b.waitFor(() => {
+      await b.waitFor(() => !!document.querySelector('#title-dialog-heading > span.title-logo'),
+        { what: 'the name in place of the logo' });
+      const got = await b.evaluate(async () => {
+        await document.fonts.ready;
         const el = document.querySelector('#title-dialog-heading > span.title-logo');
-        if (!el) return null;
         const r = el.getBoundingClientRect(), text = document.createRange();
         text.selectNodeContents(el);
-        return { box: el.offsetHeight, top: r.top, textTop: text.getBoundingClientRect().top };
-      }, { what: 'the name in place of the logo' });
+        // A Range includes Inter's extra ascent. Measure the top of the ink on the first line.
+        const css = getComputedStyle(el), ctx = document.createElement('canvas').getContext('2d');
+        ctx.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+        const m = ctx.measureText(el.textContent);
+        const textTop = text.getClientRects()[0].top + m.fontBoundingBoxAscent - m.actualBoundingBoxAscent;
+        return { box: el.offsetHeight, top: r.top, textTop };
+      });
       assert.ok(got.box >= box, `at least the logo's box (${got.box} px)`);
       assert.ok(got.textTop >= got.top - 1, `the name starts inside its box, not above it (before: ${long} rose 45-76 px)`);
     } finally {

@@ -105,3 +105,14 @@ test("the details line and the reason, only when the player shows less than the 
   assert.equal(Q.rate({ width: 3840, height: 2160 }).top, true);
   assert.equal(Q.rate({ width: 1920, height: 1080 }).top, false);
 });
+
+test("#330: titleWord: chosen Lower turns Bad into Low and nothing else; unchosen keeps the word", () => {
+  const Q = require("../app/static/quality-rating.js");
+  const at = (w, h) => Q.rate({ width: w, height: h });
+  assert.equal(Q.titleWord(at(640, 360), true), "Low");
+  assert.equal(Q.titleWord(at(640, 360), false), "Bad");
+  assert.equal(Q.titleWord(at(1280, 720), true), "Low");
+  assert.equal(Q.titleWord(at(1920, 1080), true), "Good");
+  assert.equal(Q.titleWord(at(3840, 2160), true), "Flawless");
+  assert.equal(Q.titleWord(at(0, 0), true), "");
+});

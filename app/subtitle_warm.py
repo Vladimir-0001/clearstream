@@ -10,6 +10,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,9 @@ MAX_CACHED = 128
 RETRY = 30.0
 TTL = 1800.0
 STATUS_LIMIT = .05
+READY_RETRY = 1800.0  # day 45: seconds before a next episode that had its look (``find_ready``) gets another
+READY_LOOKS = 10  # day 45: looks while a picture starts before ``find_ready`` leaves it to the next sighting
+READY_WAIT = 30.0
 
 
 @dataclass
@@ -58,7 +62,8 @@ class Queue:
     retry: dict[int, float] = field(default_factory=dict)
     slot: asyncio.Lock = field(default_factory=asyncio.Lock)
     quiet_until: float = 0
-    searching: bool = False
+    ready: dict[tuple[int, str], asyncio.Task[list[str]]] = field(default_factory=dict)
+    ready_retry: dict[tuple[int, str], float] = field(default_factory=dict)
 
 
 def queue(state: Any) -> Queue:
@@ -497,49 +502,143 @@ async def find_ahead(state: Any, media_id: int, username: str, generation: int, 
             return []
         next_id = int(nxt["id"])
         only = await jobs.run(wanted, next_id)
-        if only not in language.CHOICES or await jobs.run(subfinder.paused_for, db) > 0:
-            return []
-        found = await jobs.run(_file, state, next_id, username, prior, None)
-        if not found:
-            return []
-        target_path, _, stamp, _ = found
-        search_key = json.dumps(["ahead", next_id, *stamp, only])
-        if await jobs.run(subfinder.searched_lately, db, search_key) or queue(state).searching:
-            return []  # only one background provider lookup at a time
-        queue(state).searching = True
-        titles = titlepick.generation()
-        try:
-            with health.watch_play() as event:
-                def current() -> bool:
-                    return (not event.is_set() and not _busy(state)
-                            and subsync.identity(target_path) == stamp and subsync.identity(path) == source)
 
-                def authorized() -> bool:
-                    return (current() and wanted(next_id) == only and not _pressure()
-                            and ratings.allowed(state, username, named.get("title_id")))
+        def still() -> bool:
+            return (subsync.identity(path) == source and wanted(next_id) == only
+                    and ratings.allowed(state, username, named.get("title_id")))
 
-                try:
-                    kept = await asyncio.wait_for(health.find_for(
-                        state, next_id, reserve=subfinder.PRESS_RESERVE, only=only,
-                        episode=target, authorized=authorized), 30)
-                finally:
-                    event.set()  # a timed-out worker thread must not publish later
-            if kept and titlepick.generation() == titles:
-                await jobs.run(subfinder.mark_searched, db, search_key)
-        except subfinder.NothingFound:
-            # Only a completed search with no usable match earns the negative cache.
-            if titlepick.generation() == titles:
-                await jobs.run(subfinder.mark_searched, db, search_key)
-            return []
-        except subfinder.ProviderError as exc:
-            await jobs.run(subfinder.pause, db, exc)
-            raise
-        finally:
-            queue(state).searching = False
-        if kept:
-            queue(state).retry.pop(next_id, None)
-            offer(state, next_id, username, prior, title_id=named.get("title_id"))
-        return kept
+        return await _search(state, next_id, username, only, target, named.get("title_id"), prior, still)
     except Exception as exc:  # noqa: BLE001 - a find-ahead is a nicety
         log.info("subtitles not found ahead", extra={"media_id": media_id, "error": type(exc).__name__})
+        return []
+
+
+async def _search(state: Any, mid: int, username: str, only: str | None, episode: tuple[int, int],
+                  title_id: str | None, prior: int | None, still: Callable[[], bool]) -> list[str]:
+    """One bounded provider lookup for a complete next episode, shared by ``find_ahead`` and ``find_ready``: one at a
+    time, never a press's reserve, never while a picture starts, never past a pause, and the same ``"ahead"`` key so
+    the two never search one file twice. ``health.find_for`` keeps only a track for ``episode`` that fits its timing;
+    the warm fit (``offer``) still confirms it before any player lists it ready."""
+    db = state.db
+    if only not in language.CHOICES or await jobs.run(subfinder.paused_for, db) > 0:
+        return []
+    found = await jobs.run(_file, state, mid, username, prior, None)
+    if not found:
+        return []
+    target_path, _, stamp, _ = found
+    search_key = json.dumps(["ahead", mid, *stamp, only])
+    slot = health.subtitle_search_slot(state)
+    if slot.locked():
+        return []  # only one background provider lookup at a time
+    titles = titlepick.generation()
+    await slot.acquire()
+    try:
+        # File inspection can outlive another lookup, including its Retry-After.
+        if await jobs.run(subfinder.searched_lately, db, search_key) or await jobs.run(subfinder.paused_for, db):
+            return []
+        with health.watch_play() as event:
+            def authorized() -> bool:
+                return (not event.is_set() and not _busy(state) and subsync.identity(target_path) == stamp
+                        and not _pressure() and still() and not subfinder.paused_for(db))
+
+            try:
+                kept = await asyncio.wait_for(health.find_for(
+                    state, mid, reserve=subfinder.PRESS_RESERVE, only=only,
+                    episode=episode, authorized=authorized), 30)
+            finally:
+                event.set()  # a timed-out worker thread must not publish later
+        if kept and titlepick.generation() == titles:
+            await jobs.run(subfinder.mark_searched, db, search_key)
+    except subfinder.NothingFound:
+        # Only a completed search with no usable match earns the negative cache.
+        if titlepick.generation() == titles:
+            await jobs.run(subfinder.mark_searched, db, search_key)
+        return []
+    except subfinder.ProviderError as exc:
+        await jobs.run(subfinder.pause, db, exc)
+        raise
+    finally:
+        slot.release()
+    if kept:
+        queue(state).retry.pop(mid, None)
+        offer(state, mid, username, prior, title_id=title_id)
+    return kept
+
+
+def find_ready(state: Any, mid: int, username: str, title_id: str | None, episode: tuple[int, int]) -> None:
+    """The next episode is here ahead (ready-ahead finished it, or found it local), so
+    look for its subtitles now, not at the hourly sweep that waits for nobody watching. Deduplicated and bounded like
+    ``offer``; a viewer waits ``READY_RETRY`` between offers of the same file."""
+    from app.routers import media
+
+    key = mid, username
+    q = queue(state)
+    now = time.monotonic()
+    if key in q.ready or len(q.ready) >= MAX_PENDING or now < q.ready_retry.get(key, 0):
+        return
+    if len(q.ready_retry) >= MAX_CACHED:
+        q.ready_retry.pop(next(iter(q.ready_retry)))
+    q.ready_retry[key] = now + READY_RETRY
+    task = q.ready[key] = asyncio.create_task(_find_ready(state, mid, username, title_id, episode))
+    media._background.add(task)
+    task.add_done_callback(media._finish)
+    task.add_done_callback(lambda _: q.ready.pop(key, None))
+
+
+def _video_row(db: Any, mid: int) -> Any:
+    """The finished video row, read off the event loop (``jobs.run``)."""
+    with db.connect() as conn:
+        return conn.execute("SELECT * FROM media WHERE id=? AND kind='video'", (mid,)).fetchone()
+
+
+async def _find_ready(state: Any, mid: int, username: str, title_id: str | None,
+                      episode: tuple[int, int]) -> list[str]:
+    from app.routers.playback import account_is, bound_generation
+
+    db = state.db
+    generation = bound_generation(username)
+
+    def current_generation() -> int | None:
+        with db.connect() as conn:
+            row = conn.execute("SELECT generation FROM users WHERE username=?", (username,)).fetchone()
+            return row[0] if row else None
+
+    def wanted() -> str | None:
+        """The file's own choice, else the account's language (as the sweep finds for every member). Off, forced or
+        an account that changed: nothing."""
+        with db.connect() as conn:
+            conn.execute("PRAGMA busy_timeout=10")
+            choice, _, _ = _choice(conn, username, mid, None, None)
+            if choice == "off" or not account_is(conn, state, username, generation):
+                return None
+            if choice:
+                return None if choice.get("forced") else language.of(choice.get("language"))
+        return language.account(db, username, state.settings.household_language)
+
+    try:
+        # Ready-ahead ordinarily runs outside the request that started it.
+        if generation is None and username != state.settings.admin_username:
+            generation = await jobs.run(current_generation)
+            if generation is None:
+                return []
+        for look in range(READY_LOOKS):
+            if look:
+                await asyncio.sleep(READY_WAIT)
+            if not await jobs.run(ratings.allowed, state, username, title_id):
+                return []
+            if not (_busy(state) or await jobs.run(_pressure)):
+                break
+        else:
+            return []  # a picture kept starting: the next sighting (or the sweep) looks again
+        row = await jobs.run(_video_row, db, mid)
+        if not row or not await _complete(state, row):
+            return []
+        only = await jobs.run(wanted)
+
+        def still() -> bool:
+            return wanted() == only and ratings.allowed(state, username, title_id)
+
+        return await _search(state, mid, username, only, episode, title_id, None, still)
+    except Exception as exc:  # noqa: BLE001 - a nicety, never a viewer's failure
+        log.info("subtitles not found for the ready episode", extra={"media_id": mid, "error": type(exc).__name__})
         return []

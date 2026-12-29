@@ -177,7 +177,7 @@ def test_play_picks_the_feature_for_a_film_and_the_current_episode_for_a_pack() 
     skalvan = [  # the real Skälvan release: extras and a 1968 re-edit come first in the torrent
         {"index": 0, "name": "Extras/Bibliotheque diabolique.mkv", "size": 14_338_228, "progress": 1},
         {"index": 3, "name": "Extras/Witchcraft Through the Ages (1968).mkv", "size": 887_901_449, "progress": 0.27},
-        {"index": 4, "name": "Skalvan (1922) (1080p BluRay x265 10bit Reelsmith).mkv", "size": 4_387_099_013, "progress": 0.48},
+        {"index": 4, "name": "Skalvan (1922) (1080p BluRay x265 10bit Reelsmith).mkv", "size": 4_376_088_024, "progress": 0.48},
         {"index": 5, "name": "Skalvan.nfo", "size": 9_000, "progress": 1},
     ]
     assert pick_file(skalvan, film=True)["index"] == 4

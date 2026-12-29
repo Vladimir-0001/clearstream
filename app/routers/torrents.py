@@ -25,7 +25,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Respon
 from fastapi import Path as PathParam
 from pydantic import BaseModel, Field, field_validator
 
-from app import diskguard, family, greedy, legalhold, partial, race, ratings
+from app import diskguard, fakes, family, greedy, indexfiles, legalhold, partial, race, ratings
 from app.attribution import record, record_done, shown_owner
 from app.deps import CsrfDep, SessionDep, StateDep
 from app.display import (
@@ -40,6 +40,7 @@ from app.display import (
 from app.indexer import set_aside_download
 from app.providers import host_allowed
 from app.providers.base import ProviderError
+from app.providers.catalog import ASKING
 from app.qbit import ACCOUNT, QbitError, QbitReadOnly
 from app.ratelimit import RateLimiter
 from app.storage import has_free_space
@@ -699,6 +700,7 @@ async def add_magnet(body: MagnetRequest, request: Request, state: StateDep, ses
             finally:
                 if member:
                     _added(state, session.username)
+    await asyncio.to_thread(fakes.hand_added, state.db, meta.info_hash, None, (meta.name,))  # #997: never refused
     await asyncio.to_thread(_audit, state, request, session.username, "joined" if joined else "magnet",
                             body.magnet.strip(), meta.info_hash, meta.name)
     return Submitted(info_hash=meta.info_hash, name=meta.name, joined=joined)
@@ -736,11 +738,18 @@ async def add_torrent_file(
             with placement(state, meta.info_hash, _listed_names(content)):
                 await state.qbit.add_torrent_file(safe_name, content, save_path=s.qbit_save_path,
                                                   category=s.qbit_category)
+    await asyncio.to_thread(_hand_added, state, meta.info_hash, content, meta.name)  # #997: never refused
     await asyncio.to_thread(_audit, state, request, session.username, "joined" if joined else "file", safe_name,
                             meta.info_hash, meta.name)
     return Submitted(info_hash=meta.info_hash, name=meta.name, joined=joined)
 
 
+def _row_keys(body: Any) -> dict[str, Any]:
+    """The press's row keys, as the race's lookup matches them (``race._same_row``)."""
+    return body.model_dump(include={"provider", "title", "torrent_url", "magnet_url"})
+
+
+ON_DISK_REASON = "already-on-disk"  # #380: the refusal's reason on its log lines (``_add_from_result``)
 ALREADY_ON_DISK = ("Files with these names are already in the downloads folder. Only an administrator can add a "
                    "torrent over them.")
 # Day 28 round 2: the administrator's press is refused too, and "only an administrator can" isn't true for them: their
@@ -1149,6 +1158,7 @@ class _Placement:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.lock = asyncio.Lock()
         self.placed: dict[str, tuple[frozenset[str], float]] = {}  # hash -> (top names, until)
+        self.added: dict[str, float] = {}  # hash -> when its add here answered (``_added_meanwhile``)
 
 
 def _placement(state: Any) -> _Placement:
@@ -1184,7 +1194,27 @@ def placed(state: Any, info_hash: str, names: Iterable[str]) -> None:
 def unplaced(state: Any, info_hash: str) -> None:
     """Removed (every Clearstream removal), or its add refused for sure (``placement``): its record goes too, or its
     names stayed taken for PLACED_HOLD."""
-    _placement(state).placed.pop(info_hash.lower(), None)
+    record = _placement(state)
+    record.placed.pop(info_hash.lower(), None)
+    record.added.pop(info_hash.lower(), None)
+
+
+def _just_added(state: Any, info_hash: str) -> None:
+    """Under ``placing``, once the add is answered: when (``_added_meanwhile``)."""
+    record, now = _placement(state), time.monotonic()
+    for key in [k for k, at in record.added.items() if now - at > PLACED_HOLD]:
+        record.added.pop(key)
+    record.added[info_hash.lower()] = now
+
+
+async def _added_meanwhile(state: Any, info_hash: str, since: float | None) -> bool:
+    """#1285 r1 (the desk's blocker 4, older than #380): under ``placing``, was this very copy added since this press
+    read the list (``since``, before its ``_present``)? Two overlapping presses of one copy both read it as absent,
+    then each added it: two adds, two races. Now the later one joins the first one's add, as a press after it does.
+    Only an add answered after this press began counts: a press after it reads the list as ever (a copy removed
+    meanwhile is added again, the day 28 leftover cases)."""
+    at = _placement(state).added.get(info_hash.lower())
+    return (at is not None and since is not None and at >= since) or await _present(state, info_hash)
 
 
 def _abandoned(state: Any) -> Collection[str]:
@@ -1593,6 +1623,7 @@ class AddSteps:
     took: dict[str, float] = field(default_factory=dict)
     digest: str = ""
     joined: bool = False  # already there: nothing of its own was added
+    reason: str = ""  # #380: a planned refusal's reason (ON_DISK_REASON), on its line and on the access line
 
     def __call__(self, name: str) -> None:
         now = time.monotonic()
@@ -1607,6 +1638,78 @@ def _step(name: str) -> None:
     """The seconds since the last step of this ``/from-result``, as ``name`` (ready-ahead's and Follow's adds: none)."""
     if (steps := _ADD_STEPS.get()) is not None:
         steps(name)
+
+
+def _step_digest(info_hash: str) -> None:
+    """The copy this ``/from-result`` is about, once known (before its checks: a 409's line says it too)."""
+    if (steps := _ADD_STEPS.get()) is not None:
+        steps.digest = info_hash.lower()
+
+
+# #380 (docs/notes/get-and-play/repeat-press.md "Measuring the on-disk refusals"): each on-disk refusal of a Play press
+# is logged with whether this same copy was added here before, its place in the account's play order, and its
+# quality and size class; the copy the press then took has a second line. No names. A week of these lines decides
+# whether a pack partly on disk should ever pass (the day 28 rule stays until then).
+ON_DISK_WAIT = 60.0  # s a refusal waits for the copy the same account's press takes next
+SIZE_CLASSES = ((1, "<1GB"), (3, "1-3GB"), (8, "3-8GB"), (20, "8-20GB"))
+
+
+def _size_class(size: Any) -> str | None:
+    gb = (size or 0) / 2**30
+    if not gb:
+        return None
+    return next((label for top, label in SIZE_CLASSES if gb < top), ">20GB")
+
+
+def _placed_in_order(state: Any, username: str, body: dict[str, Any]) -> dict[str, Any]:
+    """The pressed copy's place in this account's own play order (PT-88b, as the race's ``_find``), quality and size
+    class; ``rank`` None when no lookup of this account offered it."""
+    found = race._find(state, username, body)
+    if found is None:
+        return {"rank": None, "tier": None, "size": None}
+    order, row, _key = found
+    return {"rank": order.index(row), "tier": row.get("tier"), "size": _size_class(row.get("size_bytes"))}
+
+
+def _added_before(state: Any, digest: str) -> bool:
+    with state.db.connect() as conn:
+        return conn.execute("SELECT 1 FROM submissions WHERE lower(info_hash) = ? AND kind != 'joined' LIMIT 1",
+                            (digest,)).fetchone() is not None
+
+
+async def _note_on_disk(state: Any, username: str, digest: str, body: dict[str, Any]) -> None:
+    """One refusal's line, kept for the copy this account's press takes next (``_note_taken``)."""
+    try:
+        refused = {"hash": digest[:8], "same_copy": bool(digest) and await asyncio.to_thread(_added_before, state,
+                                                                                               digest),
+                   **_placed_in_order(state, username, body)}
+        log.info("play refused on disk", extra=refused)
+        kept: dict[str, list[dict[str, Any]]] = getattr(state, "_on_disk_refused", None) or {}
+        state._on_disk_refused = kept
+        now = time.monotonic()
+        mine = [r for r in kept.get(username, []) if now - r["at"] <= ON_DISK_WAIT]
+        kept[username] = [*mine, {**refused, "at": now}][-3:]  # (Play tries 3 copies at most)
+    except Exception:  # noqa: BLE001 - a log line never fails the press
+        log.debug("on-disk refusal not noted", exc_info=True)
+
+
+def _note_taken(state: Any, username: str, joined: bool, body: dict[str, Any]) -> None:
+    """The copy this account's press took after on-disk refusals: one line per refusal, the two copies side by side.
+    #1285 r1 (the desk's blocker 5): no download id on it, since the persisted log drops the refusal's ``hash``."""
+    try:
+        kept: dict[str, list[dict[str, Any]]] = getattr(state, "_on_disk_refused", None) or {}
+        now = time.monotonic()
+        refused = [r for r in kept.pop(username, []) if now - r["at"] <= ON_DISK_WAIT]
+        if not refused:
+            return
+        taken = _placed_in_order(state, username, body)
+        for r in refused:
+            log.info("play took instead", extra={
+                "same_copy": r["same_copy"], "refused_rank": r["rank"],
+                "refused_tier": r["tier"], "refused_size": r["size"], "rank": taken["rank"], "tier": taken["tier"],
+                "size": taken["size"], "joined": joined, "after_s": round(now - r["at"], 1)})
+    except Exception:  # noqa: BLE001 - a log line never fails the press
+        log.debug("on-disk refusal's next copy not noted", exc_info=True)
 
 
 @contextlib.contextmanager
@@ -1626,7 +1729,7 @@ def _timed_add(state: Any) -> Iterator[AddSteps]:
         _ADD_STEPS.reset(token)
         total = round(time.monotonic() - steps.began, 3)
         log.info("play add steps", extra={"hash": steps.digest[:8], "outcome": outcome, "total_s": total,
-                                          "steps": steps.took})
+                                          "steps": steps.took, **({"reason": steps.reason} if steps.reason else {})})
         if not steps.joined:  # the desk's review of #364: a join's ~0 s steps never replace the add's own
             note_add_steps(state, steps.digest, steps.took)
 
@@ -1659,13 +1762,31 @@ async def _add_from_result(body: FromResultRequest, request: Request, state: Any
                                        settings.min_free_bytes + (body.size_bytes or 0)):
             raise HTTPException(status.HTTP_507_INSUFFICIENT_STORAGE,
                                 "There isn't room on the server for another copy. Nothing was downloaded.")
+    # #336: a Play press whose own link isn't in hand yet: a fitting partner whose link is starts EARLY_AFTER after
+    # the click (app/race.py ``early_arm``); the pressed add below never waits for it
+    early = (race.early_arm(state, session.username,
+                            body.model_dump(include={"provider", "title", "torrent_url", "magnet_url"}))
+             if body.play and race.enabled(state) else None)
+    ASKING.set(session.username)  # #378 part 2: the add reads this member's index list (this request's context only)
     try:
         added = await add_result(state, body.provider, body.torrent_url, body.magnet_url, body.title, top=True,
                                  member=member, forced=body.play)
     except HTTPException as exc:
+        race.early_drop(state, early)  # no press, no race: its early copy goes
+        if exc.status_code == status.HTTP_409_CONFLICT and exc.detail == ALREADY_ON_DISK:
+            # #380: Play's planned move to its next copy, not a fault: said on both lines so triage can pass it by
+            steps.reason = request.state.refusal = ON_DISK_REASON
+            # any press: the TV's Get & play sends no ``play`` flag
+            await _note_on_disk(state, session.username, steps.digest, _row_keys(body))
         if member is None and exc.status_code == status.HTTP_409_CONFLICT and exc.detail == ALREADY_ON_DISK:
             raise HTTPException(status.HTTP_409_CONFLICT, ADMIN_ON_DISK) from exc  # round 2: their own words
         raise
+    except BaseException:
+        race.early_drop(state, early)
+        raise
+    finally:
+        if early is not None:
+            early.returned()
     steps.digest = added.info_hash.lower()
     if another is not None:  # before the download finishes: the caretaker leaves both copies (survives a restart)
         try:  # the download runs whatever happens here: a busy database never turns the add into an error
@@ -1675,9 +1796,14 @@ async def _add_from_result(body: FromResultRequest, request: Request, state: Any
     if race.enabled(state):  # day 27, CLEARSTREAM_RACE (app/race.py; docs/GET-AND-PLAY.md)
         if added.joined and await race.hand_over(state, session.username, added.info_hash.lower()):
             added.joined = False  # a copy this account's race added for this press: the page's own add now
+            race.early_drop(state, early)  # that race is the press's: no second one
         elif not added.joined:  # raced from the press if its Play wait asks about it
             race.note_add(state, session.username, added.info_hash.lower(),
-                          body.model_dump(include={"provider", "title", "torrent_url", "magnet_url"}))
+                          body.model_dump(include={"provider", "title", "torrent_url", "magnet_url"}), early=early)
+        else:
+            race.early_drop(state, early)  # a join is never raced
+            # #380: unless it is the copy this person's page just let go: the same race, by the first press's clock
+            race.rejoin(state, session.username, added.info_hash.lower(), entry=_row_keys(body))
         steps("race")
     if not added.joined:
         # Day 22: its stages are logged from the wait's availability asks; day 27b: forced in the add (``forced``)
@@ -1692,6 +1818,7 @@ async def _add_from_result(body: FromResultRequest, request: Request, state: Any
     await asyncio.to_thread(_audit, state, request, session.username, "joined" if added.joined else added.kind,
                             added.source, added.info_hash, added.name, added.provider, body.license_name or None)
     steps("audit")
+    _note_taken(state, session.username, added.joined, _row_keys(body))  # #380's measure
     steps.joined = added.joined
     return Submitted(info_hash=added.info_hash, name=added.name, joined=added.joined)
 
@@ -1777,8 +1904,35 @@ async def add_result(state: Any, provider_id: str, torrent_url: str | None, magn
     return added
 
 
+def _hand_added(state: Any, info_hash: str, content: bytes, name: str | None) -> None:
+    """#997 round 1: an uploaded .torrent is the household's say-so, fake-shaped or listed: un-list it (``fakes``)."""
+    fakes.hand_added(state.db, info_hash, fakes.torrent_files(content), (name,))
+
+
+async def _refuse_fake(
+    state: Any, info_hash: str, content: bytes | None = None, names: tuple[str | None, ...] = ()
+) -> None:
+    """P0 #167 (``app/fakes.py``): a listed fake, or a .torrent whose file list shows one, is refused before Static's
+    own add; 409, so Play, the race, Follow and "Get another copy" take their next candidate. Never a hand add
+    (#997)."""
+    files = await asyncio.to_thread(fakes.torrent_files, content) if content is not None else None
+    if files is None:
+        # #378 part 2 (docs/notes/get-and-play/real-copy.md): a magnet's list from the local index, when it has one
+        # (usually already read by the release lookup). Only a refusal is taken from it: a list the index cut short
+        # never says "only in an archive" (indexfiles.unsafe), and an unknown list adds as before
+        index = indexfiles.local_index(getattr(state, "registry", None))
+        # as the member who pressed (``ASKING``, set by /from-result and the race): their release lookup has usually
+        # just read it, so a press costs one index call at most (PT-88b)
+        listed = (await indexfiles.lookup(index, [info_hash])).get(info_hash.lower())
+        if indexfiles.unsafe(listed):
+            files = listed.files if listed is not None else None
+    if await asyncio.to_thread(fakes.refuse, state.db, info_hash, files, names):
+        raise HTTPException(status.HTTP_409_CONFLICT, fakes.REFUSED)
+
+
 async def _add_result(state: Any, provider_id: str, torrent_url: str | None, magnet_url: str | None, title: str, *,
                       top: bool, member: str | None, tag: str | None) -> Added:
+    since = time.monotonic()  # #1285 r1: before this press reads the list (``_added_meanwhile``)
     provider = state.registry.get_enabled(provider_id)
     if provider is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Provider is not enabled")
@@ -1794,13 +1948,15 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
             magnet = validate_magnet(magnet_url)
         except InvalidTorrentError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        await _refuse_fake(state, magnet.info_hash, names=(magnet.name, title))
         _step("link")
         adopted = await _warmed(state, magnet.info_hash)
         _step("warm")
         joined = not adopted and await _present(state, magnet.info_hash)
         _step("listed")
         if not joined and not adopted:
-            await _add_magnet(state, magnet_url.strip(), magnet.info_hash, top=top, tag=tag, guard=member)
+            joined = not await _add_magnet(state, magnet_url.strip(), magnet.info_hash, top=top, tag=tag,
+                                           guard=member, since=since)
         return Added(magnet.info_hash, magnet.name or title or None, "provider-magnet", magnet_url.strip(), provider.id,
                      joined, bool(tag) and not joined and not adopted, adopted)
     from app.providers.catalog import CatalogProvider
@@ -1810,6 +1966,7 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
         _step("link")  # the catalog's .torrent or magnet (round 4's suspect for the 13.4 s add)
         if isinstance(content, str):
             magnet = validate_magnet(content)
+            await _refuse_fake(state, magnet.info_hash, names=(magnet.name, title))
             adopted = await _warmed(state, magnet.info_hash)
             _step("warm")
             joined = not adopted and await _present(state, magnet.info_hash)
@@ -1818,7 +1975,8 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
                 # Day 28: a source's magnet with no name says its names only with its metadata, so a member's gets the
                 # guard (and PT-68's cap) a page-sent one gets; a named one is checked by its name before the add.
                 guard = member if member and not _magnet_names(content) else None
-                await _add_magnet(state, content, magnet.info_hash, top=top, tag=tag, guard=guard)
+                joined = not await _add_magnet(state, content, magnet.info_hash, top=top, tag=tag, guard=guard,
+                                               since=since)
             return Added(magnet.info_hash, magnet.name or title or None, "provider-magnet", content, provider.id,
                          joined, bool(tag) and not joined and not adopted, adopted)
     else:
@@ -1827,42 +1985,52 @@ async def _add_result(state: Any, provider_id: str, torrent_url: str | None, mag
         )
         _step("link")
     meta = _validate(content, s.max_remote_torrent_bytes)
+    await _refuse_fake(state, meta.info_hash, content, (meta.name, title))
     adopted = await _warmed(state, meta.info_hash)
     _step("warm")
     joined = not adopted and await _present(state, meta.info_hash)
     _step("listed")
+    _step_digest(meta.info_hash)  # #380: a refusal's line names its copy too
     if not joined and not adopted:
         async with placing(state):  # day 37 round 4: the checks and the add, one placement at a time
-            # Day 28, any account: file by file (round 2), and its own leftovers don't count (``_own_leftovers``,
-            # proven by its own file list, round 3)
-            hits = await asyncio.to_thread(_files_hit, state, content)
-            if hits is None or (hits and not await _own_leftovers(state, meta.info_hash, hits,
-                                                                  await asyncio.to_thread(_torrent_files, content))):
-                raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
-            # Day 37 (pre-existing, the desk's r2 review): the file-by-file check reads the disk only, so a copy named
-            # like another listed download whose files aren't written yet was added beside it. qBittorrent's list now
-            # refuses it, as a magnet's and an upload's names are (``_taken_by_others``; not knowing the list: the add
-            # fails next).
-            others = await _taken_by_others(state, meta.info_hash)
-            if others and any(w in others or w.strip() in others
-                              for n in _top_names(content) for w in _written_names(n) or {n}):
-                raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
-            _step("names")
-            await asyncio.to_thread(_require_space, state, meta.total_size)
-            _step("space")
-            filename = re.sub(r"[^A-Za-z0-9._-]", "_", meta.name)[:150] + ".torrent"
-            with placement(state, meta.info_hash, _listed_names(content)):
-                await state.qbit.add_torrent_file(filename, content, save_path=s.qbit_save_path,
-                                                  category=s.qbit_category, top=top, forced=tag)
-            _step("add")
+            joined = await _added_meanwhile(state, meta.info_hash, since)  # #1285 r1: an overlapping press's add
+            if not joined:
+                # Day 28, any account: file by file (round 2), and its own leftovers don't count
+                # (``_own_leftovers``, proven by its own file list, round 3)
+                hits = await asyncio.to_thread(_files_hit, state, content)
+                listed = await asyncio.to_thread(_torrent_files, content) if hits else None
+                if hits is None or (hits and not await _own_leftovers(state, meta.info_hash, hits, listed)):
+                    raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+                # Day 37 (pre-existing, the desk's r2 review): the file-by-file check reads the disk only, so a copy
+                # named like another listed download whose files aren't written yet was added beside it.
+                # qBittorrent's list now refuses it, as a magnet's and an upload's names are (``_taken_by_others``;
+                # not knowing the list: the add fails next).
+                others = await _taken_by_others(state, meta.info_hash)
+                if others and any(w in others or w.strip() in others
+                                  for n in _top_names(content) for w in _written_names(n) or {n}):
+                    raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
+                _step("names")
+                await asyncio.to_thread(_require_space, state, meta.total_size)
+                _step("space")
+                filename = re.sub(r"[^A-Za-z0-9._-]", "_", meta.name)[:150] + ".torrent"
+                with placement(state, meta.info_hash, _listed_names(content)):
+                    await state.qbit.add_torrent_file(filename, content, save_path=s.qbit_save_path,
+                                                      category=s.qbit_category, top=top, forced=tag)
+                _just_added(state, meta.info_hash)
+                _step("add")
     return Added(meta.info_hash, meta.name, "provider", torrent_url, provider.id, joined,
                  bool(tag) and not joined and not adopted, adopted)
 
 
-async def _add_magnet(state: Any, uri: str, info_hash: str, *, top: bool, tag: str | None, guard: str | None) -> None:
+async def _add_magnet(state: Any, uri: str, info_hash: str, *, top: bool, tag: str | None,
+                      guard: str | None, since: float | None = None) -> bool:
     """A result's new magnet: refused when a name it gives lands on something there (``_magnet_lands_on_existing``,
-    any account, day 28), else added; ``guard``: the member whose ``guard_metadata`` watches it, in PT-68's cap."""
+    any account, day 28), else added; ``guard``: the member whose ``guard_metadata`` watches it, in PT-68's cap.
+    False: an overlapping press added it meanwhile, so this one joins it (``_added_meanwhile``)."""
+    _step_digest(info_hash)  # #380: a refusal's line names its copy too
     async with placing(state):  # day 37 round 4: the check and the add, one placement at a time
+        if await _added_meanwhile(state, info_hash, since):
+            return False
         if await _magnet_lands_on_existing(state, uri, info_hash):
             raise HTTPException(status.HTTP_409_CONFLICT, ALREADY_ON_DISK)
         _step("names")
@@ -1875,12 +2043,14 @@ async def _add_magnet(state: Any, uri: str, info_hash: str, *, top: bool, tag: s
             with placement(state, info_hash, _magnet_names(uri)):
                 await state.qbit.add_magnet(uri, save_path=s.qbit_save_path, category=s.qbit_category, trackers=True,
                                             top=top, forced=tag)
+            _just_added(state, info_hash)
             _step("add")
             if guard:
                 guard_metadata(state, info_hash, guard)
         finally:
             if guard:
                 _added(state, guard)
+    return True
 
 
 async def _warmed(state: Any, info_hash: str, *, adopt: bool = True) -> bool:
@@ -2676,17 +2846,22 @@ async def keep(info_hash: HashPath, state: StateDep, session: CsrfDep) -> Respon
     ordinary download. Its force start goes (``play_released``), so it waits in qBittorrent's queue like any other.
     Before, it was paused here: the family saw "Downloading", left, came back to "Paused" and took it for broken, and
     ``watch.sweep_kept`` deleted 10 of 17 such copies unplayed. That sweep now only meets a kept copy someone paused
-    since. Pressing Play again finds it (``kept``) and waits on it as its own."""
+    since. Pressing Play again finds it (``kept``) and waits on it as its own.
+
+    #1285 r1 (the desk's blocker 2a): a repeat press of this copy answered while this keep ran is the person's newer
+    wait: its race is not let go (``race.let_go``'s ``since``)."""
+    since = race.clock()
     raw = await _find(state, info_hash)
     if raw is None or not await asyncio.to_thread(cancellable, state, session.username, info_hash, raw):
         # Day 28: the press's own copy may be gone because its race removed it as a loser; Back still reaches the
         # race's winner (``race.let_go``: only this account's own race of this press)
-        race.let_go(state, session.username, info_hash.lower(), back=True)
+        race.let_go(state, session.username, info_hash.lower(), back=True, since=since)
         raise HTTPException(status.HTTP_409_CONFLICT, "Not a download this account just started")
     if not await asyncio.to_thread(_others_took_part, state, session.username, raw, history=False):
         play_released(state, info_hash)  # its force start goes (``sweep_forced``); another's wait keeps theirs
     invalidate_downloads_view()
-    race.let_go(state, session.username, info_hash.lower(), back=True)  # day 27: Play closed: its race's copies go
+    # Day 27: Play closed: its race's copies go
+    race.let_go(state, session.username, info_hash.lower(), back=True, since=since)
     await asyncio.to_thread(record, state.db, session.username, KEPT, str(raw.get("name") or info_hash),
                             info_hash.lower())
     return Response(status_code=204)

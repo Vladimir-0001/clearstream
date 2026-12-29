@@ -2635,6 +2635,8 @@ class Engine:
             "hash": key, "name": name, "state": state, "category": entry.category,
             "progress": (wanted_done / wanted) if wanted else 0.0,
             "dlspeed": rate, "dlspeed_carried": carried, "upspeed": st.upload_rate,
+            # every received byte, before its piece verifies: the race's stall wake (app/race.py ``_stalled``)
+            "payload": int(getattr(st, "total_payload_download", 0) or 0),
             "size": wanted, "total_size": st.total, "amount_left": left,
             "num_seeds": st.num_seeds, "num_leechs": max(0, st.num_peers - st.num_seeds),
             "save_path": st.save_path, "content_path": os.path.join(st.save_path, name),

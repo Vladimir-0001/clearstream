@@ -177,6 +177,19 @@ test('S3-U2. LEVEL_LOADED reschedules early reload, ignores overdue reload (P2 #
 
 // ---------- 2. Real headless Chromium + hls.js + real FFmpeg fMP4 playback (2 s, 10 s GOP, and B2 startPosition > 0)
 
+// The HLS muxer's option for its segment muxer, asked of this FFmpeg as the app asks it (app/transcode.py
+// segment_options_flag): -hls_segment_options where listed, else the 4.4 name -hls_ts_options (FFmpeg 6.1 rejects that
+// one; the laptop's 2026-12-27 run of this file was red on it).
+let segmentOptionsFlag = null;
+function segmentOptions() {
+  if (segmentOptionsFlag === null) {
+    let help = '';
+    try { help = execFileSync('ffmpeg', ['-hide_banner', '-h', 'muxer=hls'], { encoding: 'utf8', timeout: 10000 }); } catch { /* the 4.4 name */ }
+    segmentOptionsFlag = /^\s*-hls_segment_options\b/m.test(help) ? '-hls_segment_options' : '-hls_ts_options';
+  }
+  return segmentOptionsFlag;
+}
+
 function generateHlsFixture(dir, { duration, gopSeconds, initTime = null }) {
   const fps = 24;
   const gopFrames = gopSeconds * fps;
@@ -192,7 +205,7 @@ function generateHlsFixture(dir, { duration, gopSeconds, initTime = null }) {
     '-g', String(gopFrames), '-keyint_min', String(gopFrames), '-sc_threshold', '0',
     '-force_key_frames', kfExpr,
     '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '48000',
-    '-hls_ts_options', 'movflags=+skip_sidx',
+    segmentOptions(), 'movflags=+skip_sidx',
     '-f', 'hls', ...hlsExtra, '-hls_time', String(gopSeconds), '-hls_playlist_type', 'event',
     '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
     '-hls_flags', 'independent_segments',

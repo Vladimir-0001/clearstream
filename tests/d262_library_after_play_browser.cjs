@@ -222,7 +222,10 @@ function showNas(files) {
         items: [{ key: 'series:fixture', kind: 'series', name: 'Fixture Show', year: '2020', title: null, file_count: 2, size: 4e6, mtime: 1,
           added_by: [], resume: resume(), files: [1, 2].map((id) => ({ media: media(id), season: 1, episodes: [id] })), summary: { ready: 2, missing: 0 } }] };
     },
-    '/api/playback': () => [],
+    // Library and Home now share the playback shelf. Read the latest saved episode on each request.
+    '/api/playback': () => [{ ...resume(), display: {
+      kind: 'series', title: 'Fixture Show', subtitle: `S1 · E${latest()}`,
+    } }],
     '/api/playback/next-up': [],
   }, {
     get(target, route) {

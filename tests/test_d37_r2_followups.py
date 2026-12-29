@@ -38,7 +38,7 @@ def test_with_the_switch_off_the_vpn_card_and_its_presses_say_so(authed: TestCli
     running = {"clearstream-gluetun": {"status": "running", "health": "healthy"}}
     fake.answers = {"status": {"ok": True, "snapshot": {"containers": running, "fixes_off": VPN_OPT_IN}},
                     "access-status": {"compose": True, "vpn_managed": True,
-                                      "live_vpn": {"provider": "your-provider", "type": "wireguard", "forwarding": False}}}
+                                      "live_vpn": {"provider": "surfshark", "type": "wireguard", "forwarding": False}}}
     saved = authed.put("/api/admin/access/vpn", json={"provider": "protonvpn", "type": "wireguard", "forward": True,
                                                        "fields": {"private_key": WG_A}})
     assert saved.status_code == 200, saved.text

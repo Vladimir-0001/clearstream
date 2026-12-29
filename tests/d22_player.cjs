@@ -85,7 +85,8 @@ test('U1. a stream that ends while the NAS does not know the download: no "ends 
   assert.equal(t.requests.length, 2, 'a new session');
   assert.ok(Math.abs(t.start(t.requests.at(-1)) - 100) < 1.5, `at the spot (${t.start(t.requests.at(-1))})`);
   assert.notEqual(t.note(), SLOW);
-  assert.match(t.note(), /Still downloading · you can watch up to 2:14/);
+  // #309: 34 s short of what has downloaded, and its rate not yet known: no limit line (the seek bar's fill says it).
+  assert.doesNotMatch(t.note() || '', /you can watch up to/);
   assert.equal(t.card(), undefined);
 });
 

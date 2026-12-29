@@ -156,8 +156,12 @@ module.exports = function exitSaveTests({ open, tv = false, skip, screen = 'TV' 
             assert.ok(Math.abs(diff + 60) < 5, 'save must precede the other screen by one minute, got ' + diff + ' s');
           } else if (scenario === 'reconnect' || seek) {
             await b.waitFor(() => !localStorage.getItem(exitTest.key), { what: 'confirmation clears the checkpoint' });
-            assert.deepEqual(await b.evaluate(() => exitTest.requests.at(-1)),
-              { position: before.position, duration: before.duration, observed_at: before.updated_at });
+            // #110 (docs/EPISODES.md "#110: Go back to where I fell asleep"): the TV player names its last press with
+            // every save. Back is that press, just before the exit point (0 s), and this player was opened by hand, so
+            // no episode played on by itself (chain 0, no question asked). The web player sends no such field.
+            const want = { position: before.position, duration: before.duration, observed_at: before.updated_at };
+            if (tv) want.awake = { ago: 0, chain: 0 };
+            assert.deepEqual(await b.evaluate(() => exitTest.requests.at(-1)), want);
           } else {
             assert.equal(await b.evaluate(() => exitTest.requests.length), count, 'no retry for a superseded point or another viewer');
             if (scenario === 'another tab') assert.equal(await b.evaluate(() => JSON.parse(localStorage.getItem(exitTest.key)).position), 62);
@@ -436,8 +440,18 @@ function restoreRaces({ open, screen, skip, tv }) {
     { name: 'superseded restore without storage', overlap: true, blocked: true },
     { name: '403 settled before restore', stale: 'early' },
     { name: '403 settled before restore on a fast clock', stale: 'early', skew: true },
+    // The lead's d32 question: the phone clock jumps 2 min either way during a long pause, then it comes back.
+    { name: 'phone clock 2 min ahead after a long pause', pause: 1200, jump: 120 },
+    { name: 'phone clock 2 min behind after a long pause', pause: 1200, jump: -120 },
   ];
-  for (const row of rows) test(`Restore race on ${screen}: ${row.name}`, { skip, timeout: 30000 }, async () => {
+  // Each phone row twice: another screen's place older than this pause never moves the person; one saved during the
+  // pause (bugfinder #237) moves a player that comes back while open, and the save that follows keeps it; with no return,
+  // the place there stays. The fake server is legal: a place there carries its own time, never later than the server's
+  // now, and a save stamped before the place there is ignored. TV rows: the TV's own place moves after the pause (149),
+  // so only an older place there is a fair question for them.
+  const both = rows.flatMap(row => (tv ? ['older'] : ['older', 'newer'])
+    .map(there => ({ ...row, there, name: `${row.name}, ${there} place there` })));
+  for (const row of both) test(`Restore race on ${screen}: ${row.name}`, { skip, timeout: 30000 }, async () => {
     const b = await open(row.skew ? 'fast clock' : undefined);
     const settle = () => b.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     try {
@@ -449,14 +463,28 @@ function restoreRaces({ open, screen, skip, tv }) {
         });
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const key = tv ? 'cs-tv:resume:viewer:11' : 'clearstream:resume:sbx-member:42';
-        const t = window.restoreTest = { key, at: tv ? 31 : 155, sessions: [], puts: [], reads: 0 };
-        const start = Date.now();
-        t.now = () => Date.now() / 1000 - (row.skew ? 300 : 0);
-        t.advance = () => { Date.now = () => start + 120000; };
+        const t = window.restoreTest = { key, at: tv ? 31 : 155, sessions: [], puts: [], reads: 0, seeks: [] };
+        const real = Date.now;
+        let shift = 0, jump = 0; // seconds the phone's clock moved on; of that, the jump the server never saw
+        Date.now = () => real() + shift * 1000;
+        t.now = () => Date.now() / 1000 - (row.skew ? 300 : 0) - jump; // the server's clock
+        t.advance = () => { shift = Math.max(shift, 120); };
         t.restore = () => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
-        t.remote = { position: 77, updated_at: t.now() + 60 };
+        // The pause is this screen's own save of its place (a checkpoint at 155 on the phone), as on a real player.
+        shift += 2;
+        const paused = t.paused = t.now(), pause = row.pause ?? 60;
+        t.place = { position: t.at, updated_at: paused - 120 }; // this screen's own last save
+        t.pending = [{ position: 77, updated_at: row.there === 'newer' ? paused + pause / 2 : paused - 60 }];
+        t.server = () => {
+          while (t.pending.length && t.pending[0].updated_at <= t.now()) {
+            const write = t.pending.shift();
+            if (write.updated_at >= t.place.updated_at) t.place = write;
+          }
+          return t.place;
+        };
         Object.defineProperty(v, 'duration', { configurable: true, value: 1320 });
-        Object.defineProperty(v, 'currentTime', { configurable: true, get: () => t.at });
+        Object.defineProperty(v, 'currentTime', { configurable: true, get: () => t.at,
+          set: x => { t.seeks.push(x); t.at = x; } });
         if (row.blocked) {
           const write = Storage.prototype.setItem;
           Storage.prototype.setItem = function (k, value) {
@@ -474,7 +502,7 @@ function restoreRaces({ open, screen, skip, tv }) {
           if (url !== (tv ? '/api/playback/11' : '/api/playback/42')) return original(url, opts);
           if (opts?.method !== 'PUT') {
             t.reads++;
-            return Response.json({ ...t.remote, server_time: t.now() });
+            return Response.json({ ...t.server(), server_time: t.now() });
           }
           const point = JSON.parse(opts.body);
           const fresh = new Headers(opts.headers).get('X-CSRF-Token') === 'fresh';
@@ -483,15 +511,18 @@ function restoreRaces({ open, screen, skip, tv }) {
             if (row.stale === 'held') await new Promise(resolve => { t.release = resolve; });
             return Response.json({ detail: 'Missing or invalid CSRF token' }, { status: 403 });
           }
-          if (fresh && row.skew) {
-            t.diff = Math.round(point.observed_at - t.remote.updated_at);
+          if (fresh) {
+            t.server();
+            t.observed = point.observed_at - t.paused;
             const stamp = Math.min(point.observed_at, t.now());
-            if (stamp >= t.remote.updated_at) t.remote = { position: point.position, updated_at: stamp };
+            if (stamp >= t.place.updated_at) t.place = { position: point.position, updated_at: stamp };
           }
           return new Response(null, { status: 204 });
         };
-        if (tv) v.dispatchEvent(new Event('pause'));
-        else if (!row.stale) t.restore();
+        v.dispatchEvent(new Event('pause'));
+        shift += pause; // the pause, on both clocks
+        shift += row.jump ?? 0, jump += row.jump ?? 0;
+        if (!tv && !row.stale) t.restore();
       }, row, tv);
       await settle();
       if (tv) await b.evaluate(() => { restoreTest.at = 149; });
@@ -522,20 +553,26 @@ function restoreRaces({ open, screen, skip, tv }) {
         await settle();
       }
       const result = await b.evaluate(() => ({
-        puts: restoreTest.puts, reads: restoreTest.reads, diff: restoreTest.diff,
-        remote: restoreTest.remote.position, local: localStorage.getItem(restoreTest.key),
+        puts: restoreTest.puts, reads: restoreTest.reads, observed: restoreTest.observed, seeks: restoreTest.seeks,
+        remote: restoreTest.server().position, local: localStorage.getItem(restoreTest.key),
       }));
       assert.deepEqual(await b.errors(), [], 'no page or console errors');
       const cancelled = row.switchUser || row.switchTitle || row.other;
+      const back = !tv && !row.stale; // the player is still open when the phone comes back
+      const moved = back && row.there === 'newer', place = tv ? 149 : moved ? 77 : 155;
+      assert.deepEqual(result.seeks, moved ? [77] : [], 'only a newer place there moves the person: ' + JSON.stringify(result));
+      // The pause's own save goes out first, on the token the restore then replaces.
       const want = cancelled ? [[31, false], [149, false]] : tv ? [[31, false], [149, false], [149, true]]
-        : row.stale ? [[155, false], [155, true]] : [[155, true]];
+        : row.stale === 'early' ? [[155, false], [155, false], [155, true]] : [[155, false], [place, true]];
       assert.deepEqual(result.puts, want, 'exact PUTs and token freshness');
       assert.deepEqual(before, want, 'the latest restore releases writers before the older reply');
-      assert.equal(saved, row.blocked ? null : tv ? 149 : 155, 'keep the observation until confirmed');
+      assert.equal(saved, row.blocked ? null : place, 'keep the observation until confirmed');
+      const kept = !cancelled && !row.twice; // a fresh save of the place got through
+      assert.equal(result.remote, row.there === 'newer' ? 77 : kept ? place : 77, 'the place the server ends on');
       if (row.skew) {
-        assert.equal(result.remote, 77, JSON.stringify(result));
-        assert.ok(Math.abs(result.diff + 60) < 3, 'the save precedes remote progress by one minute');
-        assert.equal(result.reads, 1, 'calibrate this observation once');
+        assert.ok(result.observed > -3 && result.observed < (row.pause ?? 60) + 3,
+          'the save is stamped on the server clock (a fast clock would be 300 s ahead): ' + result.observed);
+        assert.equal(result.reads, back ? 2 : 1, 'calibrate this observation once (and the return reads the place there)');
       }
       assert.equal(await b.evaluate(() => restoreTest.sessions.length), row.overlap ? 2 : 1, 'bounded refresh');
       if (cancelled || row.twice) assert.equal(JSON.parse(result.local).position, 149);

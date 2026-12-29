@@ -98,6 +98,7 @@ const commonScript = () => `const responses = new Map(); const HEALTH_URL = "/ap
     ${between('function fmtClock(', 'function sheetFor(')}
     ${between('function localFor(', '// "Resume" / "Stopped at"')}
     ${between('function episodeView(', 'const rightsKey = ')}
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('function isResumable(', '// An episode row\'s watch state')}
     ${between('function resumeLeft(', '// Hiding keeps the resume point')}
     ${between('function episodeSeen(', 'function playButton(')}

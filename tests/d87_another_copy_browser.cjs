@@ -17,14 +17,14 @@ const release = (title, resolution, size, rank) => ({ title, provider: 'catalog_
 const CHOICES = { title: FILM, complete: true, settled: true, sources: 1, errors: [], packs: [], excluded: {}, queries: [], local: null, choices: [
   { recommended: true, label: '2160p', release: release('Sandbox.Film.2016.2160p', 2160, 9e9, 1), alternates: [release('Sandbox.Film.2016.720p', 720, 6e8, 2)] }] };
 
-async function page(copies, on, posted = [], { refuse = false, storage } = {}) {
+async function page(copies, on, posted = [], { refuse = false, storage, more = {} } = {}) {
   const b = await launch({ viewport: { width: 1280, height: 800 }, storage, answers: {
     [`/api/entertainment/title/movie/${FILM.id}`]: FILM, [`/api/entertainment/availability/movie/${FILM.id}`]: avail(copies, on),
     [`/api/follows/${FILM.id}`]: { following: false }, [`/api/entertainment/releases/movie/${FILM.id}`]: CHOICES,
     '/api/torrents/from-result': (req) => {
       posted.push(req.body || {});
       return refuse ? reply(409, { detail: 'Files with these names are already in the downloads folder.' }) : { info_hash: 'a'.repeat(40) };
-    } } });
+    }, ...more } });
   try {
     await b.open(`#/title/movie/${FILM.id}`);
     await b.waitFor(() => document.querySelectorAll('#title-dialog[open] .local-match').length > 0, { timeout: 10000, what: 'the copies listed' });
@@ -93,6 +93,27 @@ test('two kept copies say which screens play each; off switch offers nothing', {
     assert.match(rows.find((r) => /8\.4 GB/.test(r)) ?? rows.join(' | '), /Plays on TVs, projectors and computers/);
     assert.match(rows.find((r) => /572 MB/.test(r)) ?? rows.join(' | '), /Plays on phones/);
     assert.equal(await b.evaluate(() => document.querySelectorAll('#title-dialog .another-copy').length), 0, 'off: no offer');
+    assert.deepEqual(await b.errors(), []);
+  } finally {
+    await b.close();
+  }
+});
+
+// docs/LIBRARY-HEALTH.md "Switch copy", round 2 of #1215: a member who switched away and closed the player undoes it
+// on the title page. Only their passed copy gets Use again (no administrator's "Stop using this copy"); the press
+// keeps that copy for them and the note goes.
+test('a member\'s passed copy reads "Passed over for you" with Use again, which keeps it', { skip }, async () => {
+  const sent = [];
+  const b = await page([copy(8, 'Sandbox.Film.2016.720p.mkv', 6e8), copy(7, 'Sandbox.Film.2016.2160p.mkv', 9e9, { passed: true, health_behind: true })],
+    false, [], { more: { '/api/playback/7/copy-kept': (req) => { sent.push({ method: req.method, body: req.body }); return reply(204); } } });
+  try {
+    const before = await b.evaluate(() => document.querySelector('#title-dialog').innerText);
+    assert.match(before, /Passed over for you/);
+    assert.doesNotMatch(before, /Stop using this copy/, 'a member never gets the household mark');
+    assert.equal(await b.evaluate(() => [...document.querySelectorAll('#title-dialog .copy-again button')].map((n) => n.textContent).join('|')), 'Use again');
+    await b.evaluate(() => document.querySelector('#title-dialog .copy-again button').click());
+    await b.waitFor(() => !/Passed over for you/.test(document.querySelector('#title-dialog').innerText), { timeout: 5000, what: 'the note gone' });
+    assert.deepEqual(sent, [{ method: 'PUT', body: { kept: true } }]);
     assert.deepEqual(await b.errors(), []);
   } finally {
     await b.close();

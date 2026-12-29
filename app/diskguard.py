@@ -75,6 +75,25 @@ def _forced(t: dict[str, Any]) -> bool:
     return bool(t.get("force_start")) or t.get("state") in FORCED_STATES or FORCED_TAG in tags
 
 
+def playing_copies(state: Any) -> set[str]:
+    """#390 review S3: the copies someone is playing or waiting to play. Play's waits (``watch._play_stages``), the
+    race's copies, and every copy a player has opened (``partial``'s openings). The disk guard never pauses them and
+    the fake sweep never removes them (#997)."""
+    from app import race, watch
+
+    live = set(watch._play_stages(state))
+    for r in list(race._races(state).values()):
+        live |= set(r.copies) | ({r.handle} if r.handle else set())
+    gate = getattr(state, "_partial_gate", None)
+    if gate is not None:
+        live |= set(gate.openings)
+        # #404 review B2: and every copy being read right now (``_reading``: "hash:index" -> open reads). After a
+        # restart ``openings`` starts empty while a viewer's player reconnects and reads on.
+        live |= {str(key).split(":", 1)[0] for key, count in dict(getattr(gate, "_reading", {})).items()
+                 if count > 0}
+    return {str(h).lower() for h in live}
+
+
 class DiskGuard:
     def __init__(self, state: Any) -> None:
         self.state = state
@@ -121,22 +140,9 @@ class DiskGuard:
         return getattr(self.state.qbit, "opening", None)  # the opening engine (engine.EngineRouter), if there is one
 
     def _playing(self) -> set[str]:
-        """#390 review S3: the copies someone is playing or waiting to play: never paused, whatever the disk says.
-        Play's waits (``watch._play_stages``), the race's copies, and every copy a player has opened
-        (``partial``'s openings); with the force-start tag and state checked per torrent in ``check``."""
-        from app import race, watch
-
-        live = set(watch._play_stages(self.state))
-        for r in list(race._races(self.state).values()):
-            live |= set(r.copies) | ({r.handle} if r.handle else set())
-        gate = getattr(self.state, "_partial_gate", None)
-        if gate is not None:
-            live |= set(gate.openings)
-            # #404 review B2: and every copy being read right now (``_reading``: "hash:index" -> open reads). After a
-            # restart ``openings`` starts empty while a viewer's player reconnects and reads on.
-            live |= {str(key).split(":", 1)[0] for key, count in dict(getattr(gate, "_reading", {})).items()
-                     if count > 0}
-        return {str(h).lower() for h in live}
+        """#390 review S3: never paused, whatever the disk says (``playing_copies``); with the force-start tag and
+        state checked per torrent in ``check``."""
+        return playing_copies(self.state)
 
     def _save(self) -> None:
         self.state.db.set_setting(KEY, json.dumps({"paused": sorted(self.paused), "full": sorted(self.full),

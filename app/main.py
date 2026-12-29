@@ -29,6 +29,7 @@ from app import (
     demo,
     diskguard,
     episodeindex,
+    fakes,
     ffjail,
     follow,
     freefilms,
@@ -402,6 +403,7 @@ def create_app(
                 tasks.append(asyncio.create_task(follow.service(app_state).run_forever()))
                 tasks.append(asyncio.create_task(smartget.service(app_state).run_forever()))  # day 32
                 tasks.append(asyncio.create_task(watch.keep_sweeper(app_state)))  # copies Play kept on close
+                tasks.append(asyncio.create_task(fakes.run_forever(app_state)))  # P0 #167: unfinished fakes
                 tasks.append(asyncio.create_task(diskguard.service(app_state).run_forever()))  # day 31: disk floor
                 # Day 31: the notes up now, for the host helper's phone alerts (health-notes.json; app/healthnotes.py)
                 tasks.append(asyncio.create_task(healthnotes.run_forever(app_state)))

@@ -140,6 +140,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                         "duration_ms": duration_ms,
                         **({"held_ms": held_ms} if held_ms > 0 else {}),  # day 21: of duration_ms, held on purpose
                         **(_refusal(request, response) if status_code == 503 else {}),
+                        # #380: a 409's planned reason, when its route gave one (Play's "already on disk")
+                        **({"refusal": str(request.state.refusal)[:64]}
+                           if status_code == 409 and getattr(request.state, "refusal", None) else {}),
                         "client": request.client.host if request.client else None,
                         **({"door": request.scope[DOOR_KEY]} if DOOR_KEY in request.scope else {}),  # day 28
                         "signed_in": _signed_in(request, status_code),  # day 26, PT-90: yes/no, never the account
@@ -628,12 +631,14 @@ def _known_credential(request: Request, state: object, credential: str) -> bool:
     if auth is not None and auth.recently_valid(credential):
         return True
     path = request.scope["path"]
-    if path.startswith("/api/media/hls/") and request.query_params.get("playback_token") == credential:
+    if path.startswith("/api/media/hls/") and request.query_params.getlist("playback_token") == [credential]:
         from app import vod  # streaming's in-memory session table; imported late to keep middleware light
 
         sid = path.split("/")[4] if path.count("/") >= 5 else ""
         movie = vod.get(sid) or vod.parked(sid)  # day 9 review: a parked one's too (its next request revives it)
-        return movie is not None and movie.authorized(credential)
+        settings = getattr(state, "settings", None)
+        lan = settings is not None and lan_http(request, settings)  # PR A (F3): its own door only
+        return movie is not None and movie.opens(credential, lan=lan)
     return False
 
 
@@ -976,18 +981,35 @@ def _speculative(headers: Headers) -> bool:
 
 def _plays_with_token(scope: Scope) -> bool:
     """An HLS file asked for with the playback token of its own session (media._hls_access checks that before the
-    cookie): an AirPlay or Cast receiver, or the player itself."""
-    path = scope["path"]
-    if not path.startswith("/api/media/hls/") or path.count("/") < 5:
+    cookie): an AirPlay or Cast receiver, or the player itself. PR A (docs/notes/security/link-ends.md, F5): only a GET
+    of a file the token opens (``vod.token_name``: not /stats, /park, /back or a DELETE), with exactly one token, read
+    as ``_hls_access`` reads it, and on its own door (F3). Was any method and any path below a session, and the first
+    of two tokens here but the last there: a same-site page got past the guard and then ran on the cookie."""
+    if scope.get("method") != "GET":
         return False
-    token = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("playback_token", [""])[0]
-    if not token:
+    path = scope["path"]
+    parts = path.split("/", 5)  # "", api, media, hls, sid, name (a subtitle name may hold one more "/")
+    if not path.startswith("/api/media/hls/") or len(parts) != 6:
         return False
     from app import vod  # as in _known_credential
 
-    sid = path.split("/")[4]
-    movie = vod.get(sid) or vod.parked(sid)  # day 9 review: a parked one's too (its next request revives it)
-    return movie is not None and bool(movie.authorized(token))
+    if not vod.token_name(parts[5]):
+        return False
+    token = vod.one_token(parse_qs(scope.get("query_string", b"").decode("latin-1"),
+                                   keep_blank_values=True).get("playback_token", []))
+    if not token:
+        return False
+    movie = vod.get(parts[4]) or vod.parked(parts[4])  # day 9 review: a parked one's too (its next request revives it)
+    return movie is not None and bool(movie.opens(token, lan=_scope_lan(scope)))
+
+
+def _scope_lan(scope: Scope) -> bool:
+    """``lan_http`` for a raw scope (the site guard has no Request): its door, by the app's own settings."""
+    app = scope.get("app")
+    settings = getattr(getattr(getattr(app, "state", None), "cs", None), "settings", None)
+    if settings is None:
+        return False
+    return lan_http(HTTPConnection(scope), settings)
 
 
 class SiteGuardMiddleware:

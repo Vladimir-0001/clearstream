@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import gpu, health, trickplay
-from tests.test_trickplay import library  # noqa: F401 - fixture
+from tests.test_trickplay import library  # noqa: F401 - fixture; skips without ffmpeg (needs_ffmpeg: ci/skips.py)
 
 
 @pytest.mark.parametrize("vendor", [gpu.INTEL, gpu.NVIDIA])

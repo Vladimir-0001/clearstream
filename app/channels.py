@@ -12,6 +12,13 @@ it gives way: its own start never stops another screen's stream (``starting``: `
 the account limit instead), and another screen's start stops a
 channel stream before any film (``transcode.choose_victim``).
 
+Batch 8 (docs/CHANNELS.md "The next title, ready"): ``ahead`` is the channel's next title, started a few seconds
+before the current one ends so it follows with no wait. It only ever uses room nobody else wants: its start stops
+nothing (not even this TV's own stream: ``transcode.account_room`` and the native-VOD room refuse instead; no ghost
+is superseded), its first run takes no other run's place on /hls (``vod._reserve_run`` refuses), and it never holds
+another screen's download-ahead (``vod.starting``). It stays an ahead session until a player asks it for a fragment
+to play (``vod.file``: ``ahead_ended``); until then it is the first stream another screen's start stops.
+
 In memory only, by design: a restart forgets the marks, and the player's own rule still holds."""
 
 from __future__ import annotations
@@ -29,7 +36,9 @@ _SESSIONS_MAX = 256
 _marks: OrderedDict[tuple[str, str, int], float] = OrderedDict()  # (account, sign-in, file) -> monotonic expiry
 _sessions: OrderedDict[str, None] = OrderedDict()  # stream session ids a channel started
 _played: OrderedDict[tuple[str, str, int], None] = OrderedDict()  # (account, sign-in, file) a channel stream started
+_aheads: OrderedDict[str, None] = OrderedDict()  # ahead sessions no player has asked a fragment of yet
 _starting: ContextVar[bool] = ContextVar("channel_starting", default=False)
+_ahead: ContextVar[bool] = ContextVar("channel_ahead", default=False)
 
 
 def _key(username: str, signin: str, media_id: int) -> tuple[str, str, int]:
@@ -107,8 +116,40 @@ def starting() -> bool:
     return _starting.get()
 
 
+@contextmanager
+def ahead_channel() -> Iterator[None]:
+    """Around a channel's start of its next title (``ahead``): it takes no stream's room, its own screen's included."""
+    token = _ahead.set(True)
+    try:
+        yield
+    finally:
+        _ahead.reset(token)
+
+
+def ahead() -> bool:
+    return _ahead.get()
+
+
+def ahead_started(session_id: str) -> None:
+    """This session is a channel's next title, waiting for the current one to end."""
+    _aheads[session_id] = None
+    _aheads.move_to_end(session_id)
+    while len(_aheads) > _SESSIONS_MAX:
+        _aheads.popitem(last=False)
+
+
+def is_ahead(session_id: str) -> bool:
+    return session_id in _aheads
+
+
+def ahead_ended(session_id: str) -> None:
+    """A player asked this session for a fragment to play: from now on it is a channel stream like any other."""
+    _aheads.pop(session_id, None)
+
+
 def forget() -> None:
     """Tests: no marks, no channel sessions."""
     _marks.clear()
     _sessions.clear()
     _played.clear()
+    _aheads.clear()

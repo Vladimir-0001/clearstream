@@ -114,6 +114,20 @@ class Point:
         """Whether the point was written (or failed for good, ``error``) within ``timeout`` seconds."""
         return self.written.wait(timeout)
 
+    def wait_kept(self, timeout: float) -> bool:
+        """Whether, within ``timeout`` seconds, the point was written (or failed for good) or its late journal line
+        landed (``journaled``, set by the append's own thread): either way a restart no longer loses it. CI 3850
+        (docs/notes/saves/late-journal.md): a line just past ANSWER_WAIT held its save the whole SAVE_WAIT_MS, then
+        a 503."""
+        deadline = time.monotonic() + timeout
+        while not self.journaled:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            if self.written.wait(min(left, 0.05)):
+                return True
+        return True
+
 
 class Saves:
     """The server's resume-point writer. ``on_written(account)`` runs after each point lands (Continue watching
@@ -158,6 +172,7 @@ class Saves:
                     self._appending -= 1  # (the point is queued under this same lock, before any emptying)
                 else:
                     job["late"] = True  # its thread ends the append: a line that lands then is emptied later
+                    job["point"] = point  # ... and marks the point journaled (``Point.wait_kept``)
             if not self._older(key, point):
                 self._enqueue(key, point)
         return point
@@ -243,6 +258,7 @@ class Saves:
             job["done"].set()
             if job["late"]:  # its save went on without it (the not-journaled path)
                 if ok:
+                    job["point"].journaled = True  # its save, still waiting for the database, answers now
                     log.info("resume point journaled after its save went on")
                 self._appending -= 1
                 self._empty_journal()

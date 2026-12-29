@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from app import saves
 from app.routers import media
+from tests.helpers import PATIENT
 from tests.test_d22_security import theirs  # noqa: F401 - fixture
 from tests.test_d23_server import _journal, _timed, held_saves, slow_files  # noqa: F401 - fixtures
 
@@ -146,31 +147,91 @@ def _emptied(journal: Path, wait: float) -> None:
     assert journal.stat().st_size == 0
 
 
-def test_a_save_whose_append_is_held_answers_once_its_point_is_written(authed: TestClient, held_journal) -> None:
-    """The route: the journal's drive held, the database not. Before: the save waited the whole held write (3 s)."""
+class _Done(threading.Event):
+    """An append job's ``done`` that records each wait's timeout. A wait without one (the whole held append) is
+    recorded and returns at once, so that mutation turns the test red instead of hanging it."""
+
+    def __init__(self, waits: list[float | None]) -> None:
+        super().__init__()
+        self.waits = waits
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waits.append(timeout)
+        return False if timeout is None else super().wait(timeout)
+
+
+@pytest.fixture
+def append_jobs(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
+    """Every journal append job begun (``Saves._start_append``), and every timeout its save waited on it with.
+    The swap is safe: the job's thread sets ``done`` by key, after its held write."""
+    seen: dict[str, list[Any]] = {"jobs": [], "waits": []}
+    real = saves.Saves._start_append
+
+    def start(self: saves.Saves, record: dict[str, Any]) -> dict[str, Any]:
+        job = real(self, record)
+        job["done"] = _Done(seen["waits"])
+        seen["jobs"].append(job)
+        return job
+
+    monkeypatch.setattr(saves.Saves, "_start_append", start)
+    return seen
+
+
+def test_a_save_whose_append_is_held_answers_once_its_point_is_written(authed: TestClient, held_journal,
+                                                                      append_jobs) -> None:
+    """The route: the journal's drive held, the database not. Before: the save waited the whole held write.
+    CI 6848 (docs/notes/tests/honest-skips.md) timed this on the wall clock and went red on a loaded runner. Now the
+    journal is held until the test ends, and the checks are the path: the save waited ANSWER_WAIT on its append (not
+    longer), took the not-journaled path, and answered with its point written while the line was still held."""
     from tests.test_d22_server import _stored, _video
 
     path, mid = _video(authed)
     assert authed.put(path, json={"position": 10, "duration": 3600}).status_code == 204
     held_journal.set()
-    threading.Timer(3.0, held_journal.clear).start()
-    answer, took = _timed(lambda: authed.put(path, json={"position": 20, "duration": 3600}))
-    assert answer.status_code == 204 and took < saves.ANSWER_WAIT + 0.5, took
+    append_jobs["waits"].clear()
+    answer = authed.put(path, json={"position": 20, "duration": 3600})
+    assert answer.status_code == 204, answer.text
+    assert append_jobs["waits"] == [saves.ANSWER_WAIT], append_jobs["waits"]  # r1 mutation: wait(4) was green
+    job = append_jobs["jobs"][-1]
+    assert job["late"] and not job["done"].is_set(), "answered while its line was still held: written, not journaled"
     assert _stored(authed, mid)["position"] == 20
 
 
-def test_a_save_both_drives_hold_still_waits_for_its_write(authed: TestClient, held_journal,
-                                                           held_saves) -> None:  # noqa: F811
-    """The fallback holds: not journaled in time and not written, the save waits for its write (no early 204)."""
+def test_a_save_both_drives_hold_still_waits_for_its_write(authed: TestClient, held_journal, held_saves,  # noqa: F811
+                                                           append_jobs, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fallback holds: not journaled in time and not written, the save waits for its write (no early 204). CI
+    3880 timed this on the wall clock (2.89 s against 2.5 s). Now the order is the check: the database is released
+    only once the save waits for its write (``Point.wait_kept``), and the answer comes after that release."""
     from tests.test_d22_server import _stored, _video
+
+    order: list[str] = []
+    kept = threading.Event()
+    real_kept = saves.Point.wait_kept
+
+    def wait_kept(self: saves.Point, timeout: float) -> bool:
+        kept.set()
+        return real_kept(self, timeout)
+
+    monkeypatch.setattr(saves.Point, "wait_kept", wait_kept)
+
+    def release() -> None:
+        kept.wait(PATIENT)  # an early 204 never gets here; the release then comes after the answer
+        order.append("released")
+        held_saves.clear()
 
     path, mid = _video(authed)
     held_journal.set()
     held_saves.set()
-    threading.Timer(3.0, held_journal.clear).start()
-    threading.Timer(1.5, held_saves.clear).start()
-    answer, took = _timed(lambda: authed.put(path, json={"position": 300, "duration": 3600}))
-    assert answer.status_code == 204 and 1.4 <= took < 2.5, took  # was 3 s: the held append, then its answer
+    releaser = threading.Thread(target=release, daemon=True)
+    releaser.start()
+    answer = authed.put(path, json={"position": 300, "duration": 3600})
+    order.append("answered")
+    kept.set()
+    releaser.join(5)
+    assert answer.status_code == 204, answer.text
+    assert order == ["released", "answered"], order  # no early 204 while the database held the write
+    assert append_jobs["waits"] == [saves.ANSWER_WAIT], append_jobs["waits"]
+    assert append_jobs["jobs"][-1]["late"]
     assert _stored(authed, mid)["position"] == 300
 
 

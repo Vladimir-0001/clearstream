@@ -32,7 +32,7 @@ end sub
 ' ---------- unit tests (no network) ----------
 
 sub unitTests()
-    eq("normalize adds http", csNormalizeServer(" 192.168.1.17:8000/ "), "http://192.168.1.17:8000")
+    eq("normalize adds http", csNormalizeServer(" 192.168.1.22:8000/ "), "http://192.168.1.22:8000")
     eq("normalize keeps https", csNormalizeServer("https://Host.ts.net"), "https://Host.ts.net")
     eq("normalize drops web route", csNormalizeServer("https://h.ts.net/#/library"), "https://h.ts.net")
     eq("normalize empty", csNormalizeServer("   "), "")
@@ -152,6 +152,7 @@ sub unitTests()
     day40Tests() ' day 40: Roku's trickplay bar gets the server's BIF (Day40Tests.brs)
     bug26Tests() ' bug #26: "Get English subtitles" is not offered as a track (Bug26Tests.brs)
     lostPlaceTests() ' lost place: a failed ask for the saved point never starts at 0:00 (LostPlaceTests.brs)
+    solidPlaceTests() ' Solid case 2: Back keeps an unchanged place's time (LostPlaceTests.brs)
     eq("taken words", csTakenWords("Your other screen (Roku) took it.", ""), "Your other screen (Roku) took it.  OK: play here instead · Back: return")
     eq("taken words said", csTakenWords("Took it.", "That didn't work. Try again."), "Took it.  That didn't work. Try again.  OK: play here instead · Back: return")
     eq("take-back starts", [csTakeBackFailed(204, true, ""), csTakeBackFailed(409, false, "No other screen of yours took this screen's place")], ["", ""])

@@ -366,3 +366,16 @@ test('an episode row played while a press waits on the library: the row keeps th
   await waiting;
   assert.deepEqual(opened, [], 'E10 never takes over E9');
 });
+
+// docs/LIBRARY-HEALTH.md "Switch copy" (a copy that plays wrong kept coming back): a copy the server passed over
+// (`health_behind`: bad, switched away from, or set aside) is Play's last choice even when it is the biggest and
+// holds the same place; the order was place, playable, size, so the 4K kept winning on the web.
+test('Play takes the title\'s other copy over one passed over, whatever its size', () => {
+  const t = setup([]);
+  const copy = (id, size, behind) => ({ season: 5, episodes: [10], position: 900,
+    media: { id, size, browser_playable: true }, ...(behind ? { health_behind: true } : {}) });
+  t.sheet.avail.local = [copy(1, 9e9, true), copy(2, 3e9), copy(3, 1e9)];
+  assert.equal(t.ctx.localFor(t.sheet.avail, target).media.id, 2);
+  t.sheet.avail.local = [copy(1, 9e9), copy(2, 3e9), copy(3, 1e9)];
+  assert.equal(t.ctx.localFor(t.sheet.avail, target).media.id, 1, 'control: nothing passed over, the biggest');
+});

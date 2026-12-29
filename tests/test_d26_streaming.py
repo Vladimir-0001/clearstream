@@ -117,7 +117,7 @@ async def test_a_revival_nobody_asked_a_fragment_of_holds_back_no_download_ahead
     monkeypatch.setattr(vod, "_generate", real_generate)
     reserved = asyncio.Event()
 
-    async def reserve_run(session):  # vod._reserve_run(session): held, as a start making room on /hls
+    async def reserve_run(session, kept=0):  # vod._reserve_run(session, kept): held, as a start making room on /hls
         reserved.set()
         await asyncio.Event().wait()
     monkeypatch.setattr(vod, "_reserve_run", reserve_run)

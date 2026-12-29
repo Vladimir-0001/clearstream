@@ -130,7 +130,8 @@ def test_route_native_vod_low_of_a_copied_film_holds_one_gpu_session_for_its_lif
     movie = vod._sessions[body["session"]]
     assert movie.info[transcode.GPU_ONLY] and movie.boundaries[1] == vod.SEGMENT_SECONDS, "the fixed 6 s grid"
     assert gpu._active == 1 and transcode.encodes_in_use() == 1, "held from the start, before any run"
-    # Day 9 review: 98, where the first run starts (START_BACK before 600 s = fragment 100); the fake encoder writes
+    # Day 9 review: 98, where the first run starts (OTHER_BACK, 2, before 600 s = fragment 100: the test client is no
+    # Apple media engine; 12-28: Apple's goes START_BACK, 3); the fake encoder writes
     # only that one, so asking for 100 waited out WORK_TIMEOUT (90 s) and its answer went unchecked.
     assert _fragment(client, body, 98).status_code == 200
     assert vod_runs[-1] == (gpu.CUDA, "low") and gpu._active == 1, "the first run uses the held session"

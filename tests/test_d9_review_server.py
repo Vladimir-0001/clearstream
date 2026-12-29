@@ -199,12 +199,13 @@ async def test_the_middleware_token_checks_know_a_parked_session(anyio_backend, 
     path = f"/api/media/hls/{session.id}/index.m3u8"
     query = f"playback_token={session.token}".encode()
     try:
-        assert middleware._plays_with_token({"path": path, "query_string": query}), "the same-site guard's"
+        assert middleware._plays_with_token({"method": "GET", "path": path, "query_string": query}), "the same-site guard's"
         request = Request({"type": "http", "method": "GET", "path": path, "query_string": query, "headers": []})
         assert middleware._known_credential(request, object(), session.token), "the rate limiter's own budget"
         wrong = Request({"type": "http", "method": "GET", "path": path, "query_string": b"playback_token=x",
                          "headers": []})
         assert not middleware._known_credential(wrong, object(), "x")
-        assert not middleware._plays_with_token({"path": path, "query_string": b"playback_token=x"})
+        assert not middleware._plays_with_token({"method": "GET", "path": path,
+                                                  "query_string": b"playback_token=x"})
     finally:
         _cleanup()

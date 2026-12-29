@@ -108,7 +108,7 @@ function sheetPage({ title, local, saved = null }) {
     document: { hidden: false, activeElement: null, createElement: () => ({ canPlayType: () => '' }) },
     navigator: { vendor: 'Google Inc.' }, greedyWanted: () => false, ensureHls: () => Promise.resolve(), hevcParam: () => '',
     preloadPlayerEngine() {}, // day 29: warmPlayback's script head start is this one call now
-    getUnavailable: () => null, getWait: () => '', pressing() {}, pressPlay() {}, openChooser() {}, renderEpisodes() {},
+    getUnavailable: () => null, GET_WAIT: 'Plays while it downloads.', getWait: () => '', pressing() {}, pressPlay() {}, openChooser() {}, renderEpisodes() {},
     prepareTitle: (sheet, target) => { asked.push(`prepareTitle ${target ? `S${target.season}E${target.episode}` : 'film'}`); return Promise.resolve(); },
     openPlayer() {}, showOverlay() {}, toast() {}, requestAnimationFrame() {},
     healthProblem: () => null, // day 16, web 2: no damaged copy here (tests/d16_web2.cjs)

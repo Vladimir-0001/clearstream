@@ -30,7 +30,8 @@ function site(who, extra) {
     '/api/auth/session': () => identity(),
     '/api/auth/logout': { ok: true },
     '/api/auth/login': (req) => { who.name = req.body?.username || who.name; who.n += 1; return identity(); },
-    '/api/playback': [],
+    // Continue comes from this viewer's playback. B has no watch point.
+    '/api/playback': () => who.name === 'sbx-a' ? [LIBRARY.items[0].resume] : [],
     '/api/playback/next-up': [],
     ...extra,
   };

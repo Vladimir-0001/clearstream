@@ -60,7 +60,8 @@ async function contrast(b, selector) {
   const p = pixels(Buffer.from(data, 'base64')).map(lum).sort((x, y) => x - y);
   return Math.round(((p[Math.floor(p.length * 0.995)] + 0.05) / (p[p.length >> 1] + 0.05)) * 10) / 10;
 }
-const settled = () => !document.getAnimations().some((a) => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)
+// The cold-launch canvas paints above Home without appearing in getAnimations().
+const settled = () => !document.querySelector('#boot, body > canvas[aria-hidden="true"]') && !document.getAnimations().some((a) => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)
   && [...document.images].every((i) => i.complete);
 
 test('area 13: the title sheet\'s labels on bright art are ≥4.5:1 (laptop)', { skip }, async () => {

@@ -156,7 +156,8 @@ def test_event_hls_native_vod_and_transcode_share_one_budget(mkv_client, copies,
     _fake_runs(monkeypatch)
     assert [_fragment(client, movie["session"], 4 * n).status_code for n in range(15)] == [422] * 15
     monkeypatch.setattr(transcode, "Conversion", real)
-    login(client)
+    # No new sign-in here: replacing this client's sign-in now ends its film (PR A, F1/F9), and the
+    # budget below needs the film alive.
     assert [client.get(f"/api/media/{mid}/transcode", params={"start": n * 30}).status_code
             for n in range(10)] == [200] * 10
     assert (len(copies), len(vod_runs), len(progressive)) == (15, 15, 10)

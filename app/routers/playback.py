@@ -947,6 +947,11 @@ async def _read_watching(state: Any, username: str) -> tuple[list[ContinueItem],
 
     rows, edge, ended, veiled = await asyncio.to_thread(load)
     torrents_of = _torrents_once(state)
+    if swaps:
+        # Audit #4: a healthy copy takes a bad copy's card only when this person may open it (not still downloading,
+        # not another member's download, within their ratings level); otherwise the card stays on the copy as it was
+        may = await _openable(state, username, [s[0] for s in swaps.values()], torrents_of)
+        swaps = {k: v for k, v in swaps.items() if int(v[0]["id"]) in may}
 
     async def downloading() -> set[int]:
         return await _downloading(state, edge + ended, torrents_of) if edge or ended else set()
@@ -1276,7 +1281,8 @@ def position(media_id: int, state: StateDep, session: SessionDep) -> dict[str, A
     # Day 28 round 2 (the lead: a hand-off or resume carries that playback's exact audio and subtitles, films too): what
     # this account picked in this file on any screen. The language rule is for a fresh start only.
     tracks = {"audio": json.loads(picked["audio"]) if picked["audio"] else None,
-              "subtitle": _subtitle_kept(picked["subtitle"])} if picked else None
+              "subtitle": _subtitle_kept(picked["subtitle"])} if picked and (picked["audio"] or picked["subtitle"]) \
+        else None  # bugfinder #156 1b: a row holding only "Use again" picked no tracks
     return {"position": position, "duration": duration, "updated_at": updated_at, "server_time": time.time(),
             **({"tracks": tracks} if tracks else {})}
 
@@ -1362,6 +1368,128 @@ def _write_tracks(db: Any, username: str, media_id: int, audio: str | None, subt
              1 if admin else 0, username, generation, before, before, now)).rowcount > 0
 
 
+@router.get("/{media_id}/copies", dependencies=[MemberMedia])
+async def switch_copies(media_id: int, state: StateDep, session: SessionDep, at: float = 0.0) -> dict[str, Any]:
+    """Switch copy (bugfinder #156 1b, docs/LIBRARY-HEALTH.md "Switch copy"): the other copies of this title the player
+    may change to at ``at`` seconds (healthy, same sound, fully downloaded, biggest first, each with its own second
+    and the library item the player opens),
+    and the server's own evidence about this one: ``no_sound``, ``short`` (a complete film >10% shorter than its
+    catalog runtime and than another copy; an unknown runtime is never short) and ``kept`` (this account chose it).
+    The player decides from these plus what it sees itself; nothing here prompts. Never fails the player: an
+    unreadable answer is no copies and no evidence."""
+    from app.watch import SHORT_SHARE
+    from app.watch import switch_copies as find
+
+    empty: dict[str, Any] = {"copies": [], "reasons": [], "kept": False}
+    at = min(max(float(at), 0.0), 1e6) if math.isfinite(at) else 0.0
+
+    def read() -> tuple[list[dict[str, Any]], dict[str, Any], Any]:
+        with state.db.connect() as conn:
+            here = conn.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone()
+            return (*find(conn, session.username, media_id, at), dict(here) if here else None)
+
+    try:
+        copies, known, here = await asyncio.to_thread(read)
+        length, others = known["length"], [o for o in known["others"] if o]
+        short = False
+        if here is not None and length and others and max(others) * SHORT_SHARE > length:
+            runtime = await _catalog_runtime(state, here)
+            short = bool(runtime and runtime * SHORT_SHARE > length)
+        if short and known.get("longer"):
+            # Audit #6: the copy run longer that makes this one "cut short" is the one to offer (was always left out:
+            # over 1/SHORT_SHARE as long is past carry_place's CARRY_SPREAD)
+            copies = sorted(copies + known["longer"], key=lambda c: c["media"].get("size") or 0, reverse=True)
+        # Review: only copies this member may open (media_access's own rules: PT-14, and audit #4 the ratings level),
+        # also when qBittorrent didn't answer (``_downloading`` then drops nothing; ``_hidden_from`` keeps the stall
+        # rule). A copy still downloading is never offered.
+        may = await _openable(state, session.username, [c["media"] for c in copies])
+        copies = [c for c in copies if int(c["media"]["id"]) in may]
+    except Exception as exc:  # noqa: BLE001 - the player plays on without the offer
+        log.info("switch copy: copies unreadable", extra={"media_id": media_id, "error": repr(exc)[:200]})
+        return empty
+    reasons = ["no_sound"] if known["no_sound"] else []
+    if short or known["truncated"]:
+        reasons.append("short")  # shorter than its runtime and another copy, or the check found the file cut off
+    return {"copies": [{"id": int(c["media"]["id"]), "at": round(float(c["position"]), 1), "duration": c["duration"],
+                        "size": c["media"].get("size"), "name_only": bool(c.get("name_only")),
+                        "media": _item(c["media"]).model_dump()} for c in copies],
+            "reasons": reasons, "kept": bool(known["kept"])}
+
+
+async def _openable(state: Any, username: str, rows: list[dict[str, Any]],
+                    torrents_of: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None) -> set[int]:
+    """The ids among these copies (media rows) this person may be handed in place of another: not still downloading
+    (``_downloading``), and for a member not hidden from them (``media._hidden_from``, media_access's PT-14 rule:
+    another member's unfinished download) and, with a ratings level, within it (``media.within_level``). Audit #4:
+    Continue watching's healthy copy and Switch copy offered copies media_access then refused (404, 403), with their
+    names and sizes."""
+    from app.routers.media import _hidden_from, within_level
+
+    if not rows:
+        return set()
+    once = torrents_of or _torrents_once(state)
+    ok = {int(r["id"]): dict(r) for r in rows}
+    busy = await _downloading(state, list(ok.values()), once)
+    ok = {i: r for i, r in ok.items() if i not in busy}
+    if ok and not state.auth.is_admin(username):
+        listed = await once()
+        shut = await asyncio.gather(*(_hidden_from(state, username, i, r, torrents=listed) for i, r in ok.items()))
+        ok = {i: r for (i, r), hidden in zip(ok.items(), shut, strict=True) if not hidden}
+    if ok and ratings.restricted(state, username):
+        async def fits(row: dict[str, Any]) -> bool:
+            try:
+                await within_level(state, username, row)
+            except HTTPException:
+                return False
+            return True
+
+        allowed = await asyncio.gather(*(fits(r) for r in ok.values()))
+        ok = {i: r for (i, r), yes in zip(ok.items(), allowed, strict=True) if yes}
+    return set(ok)
+
+
+async def _catalog_runtime(state: Any, row: dict[str, Any]) -> float | None:
+    """A film's runtime in seconds from the catalog, else None (an episode, an unknown title, a slow catalog)."""
+    from app.releases import runtime_minutes
+    from app.routers.library import resolve_title
+
+    try:
+        kind, name, year = file_identity(row)
+        if kind != "movie":
+            return None
+        title = await asyncio.wait_for(resolve_title(state, kind, name, year, cached_titles(state)), 10)
+        minutes = runtime_minutes(getattr(title, "runtime", "") or "", "movie") if title else None
+        return float(minutes) * 60 if minutes else None
+    except Exception as exc:  # noqa: BLE001 - unknown runtime: never short
+        log.info("switch copy: runtime unknown", extra={"media_id": row.get("id"), "error": repr(exc)[:200]})
+        return None
+
+
+class CopyKept(BaseModel):
+    kept: bool = True
+    passed: bool = False  # Switch copy: this account switched away from this copy (Play passes it over from now on)
+
+
+@router.put("/{media_id}/copy-kept", status_code=204, response_class=Response, dependencies=[MemberMedia])
+def keep_copy(media_id: int, body: CopyKept, state: StateDep, session: CsrfDep) -> Response:
+    """"Use again" (bugfinder #156 1b): this account keeps this copy of the title; the player stops offering another
+    unless it sees fresh evidence, and Play no longer passes it over. ``kept: false`` forgets it; with ``passed``
+    (Switch copy) this account switched away from it, so its Play, Continue watching and TV list take another copy of
+    the title (``watch.bad_copies``). Only this account's, with the generation guard."""
+    admin, generation = session.username == state.settings.admin_username, session.generation
+    with state.db.connect() as conn:
+        if conn.execute("SELECT id FROM media WHERE id=?", (media_id,)).fetchone() is None:
+            raise HTTPException(404, "Media not found")
+        conn.execute(
+            "INSERT INTO user_tracks(username, media_id, updated_at, copy_kept, copy_passed) SELECT ?,?,0,?,? "
+            "WHERE ? OR EXISTS (SELECT 1 FROM users u WHERE u.username=? AND u.generation=?) "
+            "ON CONFLICT(username, media_id) DO UPDATE SET copy_kept=excluded.copy_kept, "
+            "copy_passed=excluded.copy_passed",
+            (session.username, media_id, time.time() if body.kept else None,
+             time.time() if body.passed and not body.kept else None, 1 if admin else 0, session.username, generation))
+    return Response(status_code=204)
+
+
 def _subtitle_kept(raw: str | None) -> dict[str, Any] | str | None:
     """The stored subtitle pick: the track (``{id, language, forced}``) or "off"; a row unreadable as either, None."""
     if raw is None or raw == "off":
@@ -1442,12 +1570,14 @@ def save(media_id: int, sure: Annotated[bool, MemberMedia], body: PlaybackPositi
     # Day 23 (the promise-5 gate): the early answer only for a point in the journal, which a restart replays. One that
     # couldn't be journaled waits for its write as before day 22: up to SAVE_WAIT_MS, then the 503 (the player resends).
     # Day-23 review (SHOULD-3): the journal's append counts in the same ANSWER_WAIT (it is bounded by it, ``submit``).
+    # CI 3850 (docs/notes/saves/late-journal.md): a line that lands after ANSWER_WAIT also answers the save
+    # (``wait_kept``: written or journaled, whichever comes first). The 503 is only for a journal that really failed.
     if (layer := getattr(state, "_greedy", None)) is not None:  # day 27: app/greedy.py's next-episode warm
         layer.progress(session.username, media_id, point, body.duration)
     started = time.monotonic()
     saved = _saves(state).submit((session.username, media_id), _rebuilt(record), record)
     left = max(0.0, saves.ANSWER_WAIT - (time.monotonic() - started))
-    if not saved.wait(left) and not saved.journaled and not saved.wait(SAVE_WAIT_MS / 1000):
+    if not saved.wait(left) and not saved.journaled and not saved.wait_kept(SAVE_WAIT_MS / 1000):
         log.warning("resume point not saved yet: the database stayed busy and the journal failed",
                     extra={"media_id": media_id})
         return _disk_busy(request)

@@ -132,7 +132,7 @@ test("P2: hide the just-watched episode, let Undo expire, refresh to an empty li
   answers["/api/playback/42"] = (r) => (r.method === "DELETE" ? reply(204, null) : { position: 315, duration: DURATION, updated_at: t.now() / 1000 });
   t.H.screens.home.hide(card);
   await t.flush();
-  await t.advance(7000); // Undo's 6 s run out
+  await t.advance(7000); // Undo left unused (#300 r2: the tile waits for a press; it is no Continue card)
   answers["/api/playback"] = [];
   t.H.screens.home.load(false);
   await t.flush(); await t.flush();

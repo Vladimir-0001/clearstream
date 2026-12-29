@@ -44,12 +44,22 @@ test("U10-4: the episode played last watched to the end: the next one, here or n
 });
 test("a peek, a hidden part-watched episode and a special don't count; the whole show watched starts over", () => {
   const list = files();
-  list[3] = ep(21, 2, 1, 10, 180, 1100); // 10 s of 3:00: a peek
+  list[3] = ep(21, 2, 1, 9, 180, 1100); // 9 s of 3:00: a peek (#309: under RESUME_FROM, 10 s)
   list.push(ep(31, 0, 1, 300, 1500, 1200), ep(24, 2, 4, 1000, 1500, 1150, true)); // a special, a hidden S2 E4
   assert.deepEqual(pick(list), { season: 1, episode: 4, media: null, resume: false }, "S1 E3, finished, decides");
-  assert.deepEqual(pick([ep(11, 1, 1, 30, 1500, 100)]), { season: 1, episode: 1, media: 11, resume: false }, "30 s of 25 min");
+  assert.deepEqual(pick([ep(11, 1, 1, 9, 1500, 100)]), { season: 1, episode: 1, media: 11, resume: false }, "9 s of 25 min");
   const all = catalog.map((c, i) => ep(100 + i, c.season, c.episode, 180, 180, 10 + i));
   assert.deepEqual(pick(all), { season: 1, episode: 1, media: 100, resume: false });
+});
+test("#309: from 10 s in, the episode played last is where Play goes, as on the web (was 2 minutes or 10 %)", () => {
+  // S1 E3 watched to the end, then a minute of S2 E1 (25 minutes): Play offered the episode after S1 E3.
+  const list = files().filter((f) => f.media.id !== 21);
+  list.push(ep(21, 2, 1, 60, 1500, 1100));
+  assert.deepEqual(pick(list), { season: 2, episode: 1, media: 21, resume: true }, "a minute in");
+  list[list.length - 1] = ep(21, 2, 1, 10, 1500, 1100);
+  assert.deepEqual(pick(list), { season: 2, episode: 1, media: 21, resume: true }, "exactly 10 s in");
+  list[list.length - 1] = ep(21, 2, 1, 9.5, 1500, 1100);
+  assert.deepEqual(pick(list), { season: 1, episode: 4, media: null, resume: false }, "9.5 s is still a peek");
 });
 test("a show the catalog doesn't know: the files on disk stand in for its list", () => {
   assert.deepEqual(pick([ep(11, 1, 1, 20, 20, 5), ep(12, 1, 2, 0, 20), ep(13, 1, 3, 0, 20)], []),

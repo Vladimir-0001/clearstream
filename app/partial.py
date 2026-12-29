@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from app import indexer
 from app.formats import DOWNLOAD_SUFFIXES
 
 log = logging.getLogger(__name__)
@@ -2158,12 +2159,19 @@ VIDEO_SUFFIXES = DOWNLOAD_SUFFIXES  # day 38: one list (app/formats.py)
 SAMPLE_BYTES = 80 * 1024 * 1024  # "sample" clips shipped with releases are not the film
 
 
+def _wanted_video(file: dict[str, Any]) -> bool:
+    """Apply the library exclusions before choosing the largest file or computing the sample cutoff."""
+    path = PurePosixPath(str(file.get("name", "")))
+    if path.suffix.lower() not in VIDEO_SUFFIXES or int(file.get("priority", 1) or 0) <= 0:
+        return False
+    # Use the torrent's declared size. Never stat an untrusted torrent path.
+    return not (indexer.extra_name(path) or (indexer.PROMO_NAME.match(path.stem.strip())
+                                            and int(file.get("size") or 0) <= indexer.PROMO_MAX_BYTES))
+
+
 def pick_file(files: list[dict[str, Any]], *, film: bool) -> dict[str, Any] | None:
     """The torrent file "Play" means: a film's largest video file, or the first unfinished episode."""
-    videos = [
-        f for f in files
-        if PurePosixPath(str(f.get("name", ""))).suffix.lower() in VIDEO_SUFFIXES and int(f.get("priority", 1) or 0) > 0
-    ]
+    videos = [f for f in files if _wanted_video(f)]
     if film:
         return max(videos, key=lambda f: int(f.get("size") or 0), default=None)
     largest = max((int(f.get("size") or 0) for f in videos), default=0)
@@ -2381,8 +2389,7 @@ def last_opening(state: Any, info_hash: str) -> dict[str, Any] | None:
 
 def _episode_videos(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A pack's episode files: wanted videos, not samples (as ``watch.episode_file`` reads a pack)."""
-    videos = [f for f in files if PurePosixPath(str(f.get("name", ""))).suffix.lower() in VIDEO_SUFFIXES
-              and int(f.get("priority", 1) or 0) > 0]
+    videos = [f for f in files if _wanted_video(f)]
     largest = max((int(f.get("size") or 0) for f in videos), default=0)
     return [f for f in videos if int(f.get("size") or 0) >= min(SAMPLE_BYTES, largest)
             and "sample" not in PurePosixPath(str(f.get("name", ""))).stem.lower().replace(".", " ").split()]

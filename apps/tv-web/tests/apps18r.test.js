@@ -151,7 +151,8 @@ test("item 3: a Hide the server answers after a refresh redrew the card hides th
   del.go(reply(204, null));
   await t.flush();
   assert.equal(labels(t)[0], HIDDEN_LARKSPUR, "before the fix: the card stayed, though the server had hidden it");
-  await t.advance(6100);
+  await t.key("right"); // #300 r2: the tile goes at the press that leaves it
+  await t.advance(300);
   assert.deepEqual(labels(t), ["Mr Halfway, Next: S2 E4 · Hard Rain · Not on your NAS yet", "Continue Film 7"]);
 });
 
@@ -164,10 +165,11 @@ test("item 3: a hidden next-up card stays hidden when the row is drawn again (re
   assert.deepEqual(deletes(t), ["DELETE /api/playback/23"]);
   const s = t.H.screens.home;
   s.render(s.resumeRows, s.watchlist, s.recs || null); // the draw the recommendations' arrival makes
-  // Day 19 (item 2): the Undo tile stays in its place through the draw, and goes when its time is up.
+  // Day 19 (item 2): the Undo tile stays in its place through the draw, and (#300 r2) goes at the press that leaves it.
   assert.deepEqual(labels(t), ["Continue Larkspur", "Hidden Mr Halfway from Continue watching. OK: Undo", "Continue Film 7"],
     "before the fix: the next-up card came back (its row is a copy)");
-  await t.advance(6100);
+  await t.key("right");
+  await t.advance(300);
   assert.deepEqual(labels(t), ["Continue Larkspur", "Continue Film 7"]);
 });
 

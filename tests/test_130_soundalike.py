@@ -28,8 +28,8 @@ def test_130_before_no_typo_reached_it() -> None:
 
 
 @pytest.mark.parametrize(("typed", "name"), [
-    ("harry", "Larkspur"), ("lost", "Last"), ("star trek", "Star Wars"), ("glu", "Glooey"), ("gluey dog", "Glooey"),
-    ("hall", "Hill"), ("the cat", "The Cot"), ("fantom", "Fathom"), ("zqxjvwpk", "Larkspur"),
+    ("ferry", "Berry"), ("lost", "Last"), ("star trek", "Star Wars"), ("glu", "Glooey"), ("gluey dog", "Glooey"),
+    ("hall", "Hill"), ("the cat", "The Cot"), ("fantom", "Fathom"), ("zqxjvwpk", "Berry"),
 ])
 def test_130_a_different_name_does_not_sound_like_it(typed: str, name: str) -> None:
     """A one-word name sounds the same or not at all; a short query, another word count or another first sound: no."""

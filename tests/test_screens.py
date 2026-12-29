@@ -392,7 +392,7 @@ def test_screens_privacy_scope_is_the_member() -> None:
 # ----- #245: "near", for the phone's one-tap send to a TV at the same place (docs/SCREENS-API.md "near")
 
 HOME_IP, AWAY_IP = "93.184.216.34", "151.101.1.140"
-LAN_TV, LAN_PHONE = "192.168.1.17", "192.168.1.19"
+LAN_TV, LAN_PHONE = "192.168.1.22", "192.168.1.25"
 
 
 def _request(listener: str | None, door: str | None, client_ip: str) -> Any:
@@ -423,7 +423,7 @@ def _known_home(home_ip: str | None = HOME_IP, *, age: float = 0.0) -> tuple[Any
     ("direct", "lan", "100.64.9.9", None),  # the LAN port from a tailnet address: can't tell
     ("proxy", "cloudflare", HOME_IP, "home"),  # the public address from the home's own: a phone at home
     ("proxy", "cloudflare", AWAY_IP, f"public:{AWAY_IP}"),  # the public address from anywhere else: away
-    ("proxy", "cloudflare", "192.168.1.15", None),  # a private address on the public door: can't tell
+    ("proxy", "cloudflare", "192.168.1.14", None),  # a private address on the public door: can't tell
     ("proxy", "cloudflare", "100.64.9.9", None),
     ("proxy", "tailnet", HOME_IP, None),  # Tailscale Serve / Funnel: can't tell
     ("proxy", "local", "127.0.0.1", None),  # the host's own probes
@@ -541,7 +541,7 @@ def test_245_no_cloudflare_door_means_no_outside_call(client: TestClient, upstre
         waits = r.start("POST", URL, json=listen(tv_id, tv=True), as_=tv, headers={"x-test-way": f"direct,lan,{LAN_TV}"})
         await until(waiting(client, tv_id))
         for way in (f"direct,lan,{LAN_PHONE}", "proxy,tailnet,100.64.9.9", "proxy,local,127.0.0.1",
-                    "proxy,cloudflare,192.168.1.15", "proxy,cloudflare,2a00:1450:4001:80b::200e", None):
+                    "proxy,cloudflare,192.168.1.14", "proxy,cloudflare,2a00:1450:4001:80b::200e", None):
             listed = await r.post(URL, json={"screen": phone_id, "action": "list"}, as_=phone,
                                   headers={"x-test-way": way} if way else None)
             assert listed.status_code == 200, listed.text

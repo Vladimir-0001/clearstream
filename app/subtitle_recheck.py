@@ -236,6 +236,7 @@ def attach(monitor: health.HealthMonitor, *, warm: bool = True) -> health.Health
         status=functools.partial(subtitle_warm.status, monitor.state),
         availability=functools.partial(subtitle_warm.availability, monitor.state),
         find_ahead=functools.partial(subtitle_warm.find_ahead, monitor.state),
+        find_ready=functools.partial(subtitle_warm.find_ready, monitor.state),
     )
 
     def warm_fit(mid: int, srt: Path, identity: subsync.Identity, stop: Callable[[], bool]) -> bool | None:

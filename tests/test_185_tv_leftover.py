@@ -72,7 +72,7 @@ def test_a_profile_switch_ends_the_film_left_on_this_tv_not_on_another_tv(
     monkeypatch.setattr(transcode, "end_screens", record)
     auth = app.state.cs.auth
     admin_phone, member_phone, tv = family_tv(app)  # the TV is on the member
-    other_tv = lan(app, "192.168.1.23")
+    other_tv = lan(app, "192.168.1.29")
     link(member_phone, other_tv)  # the member's second TV: its own device sign-in
     people(other_tv)  # the TV lists after a link, which files the sign-in in its jar
     other_digest = auth.signin_digest(_jar(other_tv)[0])
@@ -97,7 +97,7 @@ def test_a_profile_switch_really_stops_the_left_session(app, monkeypatch: pytest
     member on another TV runs on."""
     auth = app.state.cs.auth
     _, member_phone, tv = family_tv(app)
-    other_tv = lan(app, "192.168.1.23")
+    other_tv = lan(app, "192.168.1.29")
     link(member_phone, other_tv)
     people(other_tv)
     stopped: list[str] = []

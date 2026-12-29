@@ -181,6 +181,7 @@ REFUSED = """
     /api/caretaker/again/{action_id} POST
     /api/caretaker/library GET POST
     /api/caretaker/undo/{action_id} POST
+    /api/caretaker/unused/{media_id} DELETE POST
     /api/catalogs GET PUT
     /api/catalogs/test POST
     /api/catalogs/{catalog_id} DELETE
@@ -196,6 +197,8 @@ REFUSED = """
     /api/free/{imdb}/fetch POST
     /api/library/series/{identity}/plan GET
     /api/media/{media_id}/copy-refused DELETE
+    /api/playback/{media_id}/copies GET
+    /api/playback/{media_id}/copy-kept PUT
     /api/providers GET
     /api/ready-ahead GET PUT
     /api/ready-ahead/binge PUT

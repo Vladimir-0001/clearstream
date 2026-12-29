@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator, model_validat
 
 from app import family
 from app.providers.base import Provider, ProviderError, RightsProvenance, SearchPage, SearchResult
+from app.releases import _clean_name, normalize, parse_quality
 from app.torrentfile import InvalidTorrentError, validate_magnet
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,9 @@ SEARCH_SECONDS = 20.0
 # results, instead of waiting for the slowest one (1337x took 9-20 s of every 14-20 s search). An indexer still
 # answering then runs on, up to SEARCH_SECONDS, and its answer is kept LATE_SECONDS for the same search again.
 SEARCH_GRACE = 2.0
+# Only extend the typed-search grace while no usable match has arrived.
+# The limit runs from the start of the request (docs/notes/search/typed-grace.md).
+WAIT_FOR = {"1337x": 6.0}
 LATE_SECONDS = 300.0
 LATE_KEPT = 64  # the server's own typed searches' member answers
 LATE_MEMBER = 16  # each member's own (PT-88b)
@@ -262,6 +266,18 @@ class CatalogProvider(Provider):
             if resolved.get(token) is entry and entry[1].done():
                 del resolved[token]  # a failure is retried by the next request
             raise
+
+    def link_state(self, token: str) -> str | None:
+        """#336: "ready" when the result's link is resolved and reusable (an add needs no indexer wait), "pending"
+        while a resolution runs, None when neither (never fetched, failed, expired). Starts nothing."""
+        ref = self._whose(token)
+        entry = self._resolved.get(None if ref is None else ref[0], {}).get(token)
+        if entry is None or time.monotonic() - entry[0] > RESOLVED_TTL:
+            return None
+        task = entry[1]
+        if not task.done():
+            return "pending"
+        return None if task.cancelled() or task.exception() is not None else "ready"
 
     async def warm_torrent(self, token: str, limit: int) -> None:
         """Resolve a result ahead of the request to add it. Fetches only the link, never content."""
@@ -591,7 +607,9 @@ class CatalogProvider(Provider):
         with results (or when all have answered), never later than SEARCH_SECONDS. An indexer still answering then
         runs on in the background (at most LATE_PER_INDEXER per indexer) and the same search again within
         LATE_SECONDS takes its answer at once, so nothing it finds is lost and nothing changes under the person's
-        finger. One typed search per person (the lead): a new one stops that person's previous one's queries."""
+        finger. One typed search per person (the lead): a new one stops that person's previous one's queries.
+        December 25: while no answer so far holds a copy Static would pick, an indexer in WAIT_FOR keeps the search
+        open up to its seconds from the start (1337x)."""
         loop = asyncio.get_running_loop()
         started = loop.time()
         deadline = started + SEARCH_SECONDS
@@ -618,15 +636,28 @@ class CatalogProvider(Provider):
             self._typed.move_to_end(key)
             jobs[entry[1]] = i
         pending = set(jobs)
-        until = deadline
+        first: float | None = None  # when the first indexer with results answered
+        words = set(normalize(params.get("q", "")).split())
+        good = False  # an answer so far holds a copy Static would pick
+
+        def until() -> float:
+            if first is None:
+                return deadline
+            end = first + SEARCH_GRACE
+            if not good:
+                end = max([end, *(started + WAIT_FOR.get(jobs[j].id, 0.0) for j in pending)])
+            return min(deadline, end)
+
         try:
             while pending:
-                wait = until - loop.time()
+                wait = until() - loop.time()
                 if wait <= 0:
                     break
                 done_now, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
-                if until == deadline and any(_answered(j) and j.result()[0] for j in done_now):
-                    until = min(deadline, loop.time() + SEARCH_GRACE)
+                answered = [j.result()[0] for j in done_now if _answered(j)]
+                if first is None and any(answered):
+                    first = loop.time()
+                good = good or any(_pickable(result, url, words) for found in answered for result, url in found)
         except asyncio.CancelledError:
             for job in pending:
                 key = keys[jobs[job].id]
@@ -1008,6 +1039,15 @@ class LocalIndexProvider(CatalogProvider):
                 del self._answers[key]  # the next lookup asks again
             raise
         return list(results), total
+
+
+def _pickable(result: SearchResult, url: str | None, words: set[str]) -> bool:
+    """A linked, seeded non-camera result matching every word of the typed query."""
+    if not (url or result.magnet_url or result.torrent_url) or not result.seeders:
+        return False
+    cleaned, container = _clean_name(result.title)
+    tokens = normalize(cleaned).split()
+    return words <= set(tokens) and parse_quality(tokens, container, result.title).tier != "cam"
 
 
 def _answered(job: asyncio.Future[Any]) -> bool:

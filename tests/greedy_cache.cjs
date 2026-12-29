@@ -303,3 +303,102 @@ test('without CacheStorage (private browsing, plain http) the feed still opens a
   assert.equal(data.byteLength, 1000);
   feed.destroy();
 });
+
+// Use the wire sizes without allocating hundreds of MB. The pump runs to its next
+// wait in microtasks. Bound a broken pump so it cannot starve the test runner.
+function fullFilm(size, { store = fakeCaches(), memoryCap } = {}) {
+  const h = harness({ app: true }), name = 'clearstream-frag:4k', p = playlist(80), asked = [];
+  h.storage.set(h.greedyKeys.index, JSON.stringify({ [name]: { bytes: 4 * 1024 ** 3 } }));
+  const fetcher = async (url) => {
+    const [, kind, number] = /(init|seg)(\d+)/.exec(url);
+    if (kind === 'seg' && asked.push(+number) >= 48) return new Promise(() => {});
+    const byteLength = kind === 'init' ? 1024 : size(+number);
+    return { ok: true, arrayBuffer: async () => ({ byteLength, slice: () => ({ byteLength }) }) };
+  };
+  const feed = h.greedyFeed({ playlist: p.url, text: p.text, name, store, fetcher, memoryCap });
+  feed.start();
+  return { feed, asked };
+}
+
+const drained = () => new Promise((resolve) => setImmediate(resolve));
+
+test('#228: full film at 18 and 35 Mbit/s keeps the play position and stops fetching until it moves', async (t) => {
+  for (const [bytes, count] of [[13500000, 5], [26250000, 3]]) {
+    const { feed, asked } = fullFilm(() => bytes);
+    t.after(() => feed.destroy());
+    await drained();
+    assert.deepEqual(asked, Array.from({ length: count }, (_, i) => i));
+    assert.equal((await feed.get(0, 'media')).byteLength, bytes);
+    await drained();
+    assert.equal(asked.length, count);
+    feed.position(6);
+    await drained();
+    assert.deepEqual(asked, Array.from({ length: count + 1 }, (_, i) => i));
+    assert.ok(feed.memory.hot <= 96 * 1024 ** 2);
+    assert.equal((await feed.get(1, 'media')).byteLength, bytes);
+  }
+});
+
+test('#228: a large next GOP cannot evict the playing run or be fetched in a loop', async (t) => {
+  const { feed, asked } = fullFilm(i => i === 2 ? 51000000 : 27000000);
+  t.after(() => feed.destroy());
+  await drained();
+  assert.deepEqual(asked, [0, 1, 2]);
+  assert.ok(feed.memory.hot <= 96 * 1024 ** 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(feed.ranges())), [[0, 12]]);
+  assert.equal((await feed.get(0, 'init')).byteLength, 1024);
+  await drained();
+  assert.deepEqual(asked, [0, 1, 2]);
+  feed.position(6);
+  await drained();
+  assert.equal((await feed.get(2, 'media')).byteLength, 51000000);
+  assert.deepEqual(asked.slice(0, 4), [0, 1, 2, 2]);
+});
+
+test('#228: memory-only playback counts init bytes and excludes pieces behind a seek', async (t) => {
+  const { feed, asked } = fullFilm(() => 99000, { store: null, memoryCap: 500000 });
+  t.after(() => feed.destroy());
+  await drained();
+  assert.deepEqual(asked, [0, 1, 2]);
+  feed.position(60);
+  await drained();
+  assert.deepEqual(asked, [0, 1, 2, 10, 11, 12]);
+  assert.ok(feed.memory.hot <= 500000);
+  feed.position(0);
+  await drained();
+  // Four pieces fit. The last piece of the old run survived the first seek.
+  assert.deepEqual(asked.slice(6), [0, 1]);
+  assert.deepEqual(Array.from(feed.ranges()[0]), [0, 18]);
+});
+
+test('#228: after a stored read times out, keep the network piece for the media request', async (t) => {
+  const keys = Array.from({ length: 77 }, (_, i) =>
+    ['init', 'media'].map(k => ({ url: `https://nas.test/__clearstream-cache/${i}.${k}` }))).flat();
+  const store = { open: async () => ({ keys: async () => keys, match: async url => /\/[012]\./.test(url) ? new Promise(() => {}) : undefined }) };
+  const { feed, asked } = fullFilm(() => 26250000, { store });
+  feed.position(77 * 6);
+  t.after(() => feed.destroy());
+  await drained();
+  assert.equal(feed.stored, 77);
+  assert.deepEqual(asked, [77, 78, 79]);
+  for (const i of [0, 1, 2]) {
+    feed.position(i * 6);
+    await feed.get(i, 'init');
+    await drained();
+    assert.equal((await feed.get(i, 'media')).byteLength, 26250000);
+    assert.equal(asked.filter(n => n === i).length, 1, 'the init and media share one download');
+  }
+  assert.ok(feed.memory.hot <= 96 * 1024 ** 2);
+});
+
+test('#228: small pieces stay within the previous prefetch limits', async (t) => {
+  for (const [store, count] of [[fakeCaches(), 10], [null, 32]]) {
+    const { feed, asked } = fullFilm(() => 1500000, { store });
+    t.after(() => feed.destroy());
+    await drained();
+    assert.equal(asked.length, count);
+    feed.position(6);
+    await drained();
+    assert.equal(asked.length, count + 1);
+  }
+});

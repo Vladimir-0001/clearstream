@@ -45,7 +45,7 @@ test("an address as typed, pasted or scanned becomes the server's origin; anythi
     ["  https://clearstream.example:8451/  ", A],
     ["clearstream.example:8451", A], // no scheme: https for a domain
     ["https://clearstream.example:443", "https://clearstream.example"],
-    ["192.168.1.17:8080", "http://192.168.1.17:8080"], // a LAN address: http
+    ["192.168.1.22:8080", "http://192.168.1.22:8080"], // a LAN address: http
     ["http://nas.local:8080/", "http://nas.local:8080"],
     ["nas:8080", "http://nas:8080"],
     ["localhost:8000", "http://localhost:8000"],

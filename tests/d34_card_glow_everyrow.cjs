@@ -122,6 +122,8 @@ for (const [page, route, viewport, phone] of [
     const b = await launch({ answers: ANSWERS, viewport, mobile: phone, args: phone ? [] : MOUSE });
     try {
       await b.open(route);
+      // Capture the page after the cold-launch canvas and boot screen have left.
+      await b.waitFor(() => !document.querySelector('#boot, body > canvas[aria-hidden="true"]'), { what: 'launch overlay gone' });
       await b.waitFor(() => document.querySelectorAll('#home-shelves .card.has-tint, #browse-grid .card.has-tint').length >= 12, { what: 'the cards' });
       await settled(b);
       const n = await rowCount(b);

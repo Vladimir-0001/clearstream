@@ -197,6 +197,36 @@ def test_the_dense_sampler_decodes_more_than_keyframes():
     assert dense[dense.index("-skip_frame") + 1] == "noref" and "fps=fps=1/1" in dense[dense.index("-vf") + 1]
 
 
+def test_the_cpu_quota_reads_cgroup_cpu_max(tmp_path: Path):
+    cpu_max = tmp_path / "cpu.max"
+    for text, want in (("300000 100000\n", 3.0), ("max 100000\n", float("inf")), ("garbled\n", float("inf"))):
+        cpu_max.write_text(text)
+        assert credits._cpu_quota(cpu_max) == want
+    assert credits._cpu_quota(tmp_path / "missing") == float("inf")
+
+
+def test_decode_threads_follow_the_idle_cores(monkeypatch):
+    """#122: a 4K ending decodes on the idle cores, from THREADS on a busy host up to MAX_THREADS."""
+    monkeypatch.setattr(credits.os, "sched_getaffinity", lambda _pid: set(range(12)))
+    monkeypatch.setattr(credits, "_cpu_quota", lambda: float("inf"))
+    for load, want in ((0.4, credits.MAX_THREADS), (8.2, 3), (11.9, credits.THREADS), (40.0, credits.THREADS)):
+        monkeypatch.setattr(credits.os, "getloadavg", lambda load=load: (load, 0.0, 0.0))
+        assert credits._threads() == want
+    # A compose ``cpus: 3`` quota: an idle host gives the container 3 threads, not 6.
+    monkeypatch.setattr(credits, "_cpu_quota", lambda: 3.0)
+    monkeypatch.setattr(credits.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    assert credits._threads() == 3
+
+    def unknown():
+        raise OSError
+
+    monkeypatch.setattr(credits.os, "getloadavg", unknown)
+    assert credits._threads() == credits.THREADS
+    args = credits._args(Path("a.mkv"), 10.0, credits.DENSE_STEP, True, 5)
+    assert args[args.index("-threads") + 1] == "5"
+    assert credits._args(Path("a.mkv"), 10.0)[credits._args(Path("a.mkv"), 10.0).index("-threads") + 1] == "2"
+
+
 def _x265() -> bool:
     if not transcode.available():
         return False
@@ -280,7 +310,7 @@ def test_a_scene_after_the_credits_gets_no_card_there(authed, monkeypatch):
     mid = _episode(authed)
     _probe(monkeypatch)
     credits._memory.clear()
-    monkeypatch.setattr(credits, "detect_ending", lambda *_a: (1600.0, False))
+    monkeypatch.setattr(credits, "detect_ending", lambda *_a, **_kw: (1600.0, False))
     assert authed.get(f"/api/media/{mid}/credits").json() == {
         "start": None, "credits": 1600.0, "duration": 1800.0, "guess": 1600.0}
     credits._memory.clear()  # a restart: SQLite keeps "not final"
@@ -302,7 +332,7 @@ def test_an_older_start_that_cannot_be_read_again_gets_no_countdown(authed, monk
     assert authed.get(f"/api/media/{mid}/credits").json() == {
         "start": None, "credits": 1725.0, "duration": 1800.0, "guess": 1725.0}
     assert credits.cached(state.db, path, stamp) == (True, 1725.0), "watched at the credits, as before"
-    monkeypatch.setattr(credits, "detect_ending", lambda *_a: (1725.0, True))
+    monkeypatch.setattr(credits, "detect_ending", lambda *_a, **_kw: (1725.0, True))
     assert authed.get(f"/api/media/{mid}/credits").json() == {"start": 1725.0, "duration": 1800.0}, \
         "a failed read is not remembered: the next play reads again"
 

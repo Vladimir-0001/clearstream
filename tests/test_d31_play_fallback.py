@@ -287,3 +287,27 @@ def test_sf2_an_encoder_that_stopped_on_an_io_error_is_try_again_not_couldnt_be_
     assert transcode._io_failure(b"[matroska] read error: Input/output error\n")
     assert transcode._io_failure(b"av_interleaved_write_frame(): Connection reset by peer\n")
     assert not transcode._io_failure(b"Invalid data found when processing input\n")
+
+
+
+def test_156_a_dolby_vision_only_copy_says_why_so_the_player_offers_another(unreadable, monkeypatch) -> None:
+    """#156 1b-ii: a finished profile 5 copy answers ``why: "wrong_colours"`` (from the probe, or from Library health's
+    scan) so the player offers Switch copy or Get another copy instead of a dead end."""
+    from tests.test_d45_dolby_vision_only import _raw
+
+    authed, mid = unreadable
+    transcode._probe_cache.clear()
+    monkeypatch.setattr(transcode, "_run_ffprobe", lambda _p: _raw())
+    body = authed.get(f"/api/media/{mid}/playback-info?play=1").json()
+    assert body["mode"] == "unreadable" and body["still_downloading"] is False
+    assert body.get("why") == "wrong_colours", "before: no reason, so the player could only auto-fetch"
+    # Library health's scan said so: answered before the probe (``scanned``), with the same why.
+    verdict = {"issues": [{"code": "wrong_colours", "severity": "bad", "message": "x"}]}
+    assert health.scan_why("bad", json.dumps(verdict)) == "wrong_colours"
+    assert health.scan_why("unreadable", None) is None and health.scan_why("bad", "{") is None
+
+
+def test_156_a_copy_that_cant_be_read_carries_no_why(unreadable) -> None:
+    authed, mid = unreadable
+    body = authed.get(f"/api/media/{mid}/playback-info?play=1").json()
+    assert body["mode"] == "unreadable" and "why" not in body, "random bytes are not a colours verdict"

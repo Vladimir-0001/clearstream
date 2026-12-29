@@ -339,6 +339,9 @@ def change_account(
             except sqlite3.Error as exc:  # round 4 review: a busy database saved nothing; a 4xx's words are shown
                 log.warning("ratings level not saved (busy database)")
                 raise HTTPException(409, "Couldn’t save that just now. Try again.") from exc
+            from app.routers.media import end_forbidden  # late: the media router is a hub
+
+            end_forbidden(state, username)  # PR A (F2): what the new level forbids stops now, link and all
             record(state.db, session.username, "set-ratings", username, body.ratings)  # the level, not a title
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc

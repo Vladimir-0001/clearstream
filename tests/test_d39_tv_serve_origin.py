@@ -46,12 +46,12 @@ def test_a_local_browser_on_a_loopback_address_speaks_as_the_upstream():
 
 
 @pytest.mark.parametrize("client, host, origin", [
-    ("192.168.1.24", "192.168.1.12:20068", "http://192.168.1.12:20068"),          # a TV on the LAN (--host 0.0.0.0)
-    ("192.168.1.24", "127.0.0.1:20068", "http://127.0.0.1:20068"),        # non-loopback client, spoofed Host
+    ("192.168.1.30", "192.168.1.11:20068", "http://192.168.1.11:20068"),          # a TV on the LAN (--host 0.0.0.0)
+    ("192.168.1.30", "127.0.0.1:20068", "http://127.0.0.1:20068"),        # non-loopback client, spoofed Host
     ("127.0.0.1", "127.0.0.1:20068", "http://127.0.0.1:9999"),          # another local port's page
     ("127.0.0.1", "127.0.0.1:20068", "http://evil.example"),            # another site
     ("127.0.0.1", "rebind.example:20068", "http://rebind.example:20068"),  # DNS rebinding to 127.0.0.1
-    ("127.0.0.1", "192.168.1.12:20068", "http://192.168.1.12:20068"),           # this machine via its LAN address
+    ("127.0.0.1", "192.168.1.11:20068", "http://192.168.1.11:20068"),           # this machine via its LAN address
     ("127.0.0.1", "127.0.0.1:20068", "https://127.0.0.1:20068"),        # scheme differs
     ("127.0.0.1", "127.0.0.1:20068", "null"),
     ("127.0.0.1", "127.0.0.1:20068", None),

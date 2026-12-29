@@ -6,7 +6,7 @@
    many files have a check, which the counts no longer give.
 2. U5-4: two screens of one name stopped within the same minute both read "started under a minute ago": seconds.
 3. VOD: Apple's player asks for its start fragment, then the two before it; a session's first encoder starts there
-   (``vod.START_BACK``), so an Apple start costs one encoder, not two or three.
+   (``vod.START_BACK``, three since 12-28: Safari asks for three back), so an Apple start costs one encoder.
 4. The administrator's ``playback-info`` says when a live ``copy_refused`` mark was made (``copy_refused``), for the
    title page's "Copy again for Apple"; nobody gets the plan's raw mark field.
 """
@@ -112,7 +112,7 @@ async def test_u5_4_the_longest_name_still_fits(anyio_backend) -> None:
     assert len(note) <= transcode.TEXT_MAX and "started 59 s ago" in note
 
 
-# ----- 3. VOD: the first encoder starts two fragments back
+# ----- 3. VOD: the first encoder starts START_BACK (3) fragments back
 
 
 async def _film(tmp_path, seconds: int = 60):
@@ -142,7 +142,7 @@ async def test_apples_start_then_two_back_costs_one_encoder(tmp_path, monkeypatc
     src = await _film(tmp_path)
     info = await transcode.probe(src, "video/x-matroska") | {"copy_video": copy}
     starts = _count_runs(monkeypatch)
-    s = await vod.start(src, info, 31, 0, tmp_path / "hls")  # a resume point
+    s = await vod.start(src, info, 31, 0, tmp_path / "hls", apple=True)  # a resume point, Apple's media engine
     assert s.info["copy_video"] is copy
     first = bisect.bisect_right(s.boundaries, s.start) - 1
     assert first >= 2
@@ -150,8 +150,8 @@ async def test_apples_start_then_two_back_costs_one_encoder(tmp_path, monkeypatc
     for index in (first, first - 2, first - 1, first, first + 1):  # what Apple's player asked for (day-5 log)
         init = await vod.file(s, f"init{index:05d}.mp4")
         spans[index] = _track_spans(init, await vod.file(s, f"seg{index:05d}.m4s"))
-    assert starts == [first - 2], f"one encoder, from two fragments back: {starts}"
-    assert s.run.start == first - 2 and not s.run.keep, "the kept fragments were served"
+    assert starts == [first - vod.START_BACK], f"one encoder, from START_BACK fragments back: {starts}"
+    assert s.run.start == first - 3 and s.run.keep == {first - 3}, "the asked ones were served; the third stays kept"
     for a, b in itertools.pairwise(range(first - 2, first + 2)):  # one encoder: exactly contiguous
         for track, (scale, _first, end) in spans[a].items():
             assert spans[b][track][1] == end, f"{a}->{b} track {track}: {(spans[b][track][1] - end) / scale:+.4f}s"
@@ -159,6 +159,46 @@ async def test_apples_start_then_two_back_costs_one_encoder(tmp_path, monkeypatc
     for index, tracks in spans.items():
         for scale, begin, _end in tracks.values():
             assert abs(begin / scale - s.boundaries[index]) < 0.1, index
+    await vod.stop(s.id)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not transcode.available(), reason="real FFmpeg/ffprobe not installed")
+async def test_safaris_start_then_three_back_costs_one_encoder(tmp_path, monkeypatch) -> None:
+    """12-28 production (12:32): Safari asked for the resume fragment's init, then went three back (34, then 31, 32,
+    33, 34). With two back, 31 was before the run (32): a second encoder from 31, ~19 s to the picture on a CPU AV1
+    resume instead of ~8 (docs/STREAMING.md "12-28: Safari goes three back")."""
+    src = await _film(tmp_path)
+    info = await transcode.probe(src, "video/x-matroska") | {"copy_video": False}
+    starts = _count_runs(monkeypatch)
+    s = await vod.start(src, info, 31, 0, tmp_path / "hls", apple=True)
+    first = bisect.bisect_right(s.boundaries, s.start) - 1
+    assert first >= 3
+    await vod.file(s, f"init{first:05d}.mp4")
+    for index in range(first - 3, first + 2):
+        await vod.file(s, f"init{index:05d}.mp4")
+        await vod.file(s, f"seg{index:05d}.m4s")
+    assert starts == [first - 3], f"one encoder, from three back: {starts}"
+    assert s.run.start == first - 3 and not s.run.keep, "every kept fragment was served"
+    await vod.stop(s.id)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not transcode.available(), reason="real FFmpeg/ffprobe not installed")
+@pytest.mark.parametrize("apple", [False, True])
+async def test_a_forward_players_resume_waits_two_back_only_apples_three(tmp_path, monkeypatch, apple: bool) -> None:
+    """#1211 review: the TVs (tv-web's hls.js), Android and Roku ask native VOD without exact_start and only go
+    forward (5, 6, 7). Three back would make each of their resumes wait one more fragment; they keep OTHER_BACK (2),
+    as before 12-28. Only Apple's media engine (``transcode.apple_client``) goes START_BACK (3)."""
+    src = await _film(tmp_path)
+    info = await transcode.probe(src, "video/x-matroska") | {"copy_video": False}
+    starts = _count_runs(monkeypatch)
+    s = await vod.start(src, info, 31, 0, tmp_path / "hls", apple=apple)
+    first = bisect.bisect_right(s.boundaries, s.start) - 1
+    for index in (first, first + 1, first + 2):  # tv-web's order
+        await vod.file(s, f"init{index:05d}.mp4")
+        await vod.file(s, f"seg{index:05d}.m4s")
+    assert starts == [first - (vod.START_BACK if apple else vod.OTHER_BACK)] == [first - (3 if apple else 2)]
     await vod.stop(s.id)
 
 

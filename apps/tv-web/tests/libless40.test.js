@@ -14,7 +14,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
-const { launch, chrome, text } = require('../../../tests/sheet_browser.js');
+const { launch, chrome, text, reply } = require('../../../tests/sheet_browser.js');
 
 const WWW = path.resolve(process.env.TV_WWW || path.join(__dirname, '..', 'www'));
 const SHOTS = process.env.TV_SHOTS || '';
@@ -93,8 +93,8 @@ function chips() {
     current: c.classList.contains('current'), opacity: Number(getComputedStyle(c).opacity) }));
 }
 // Home, Search, the show's name typed on the remote's keys, right from the keyboard to its card, OK.
-async function start() {
-  const b = await launch({ answers, viewport: { width: 1920, height: 1080 }, staticDir: WWW,
+async function start(more = {}) {
+  const b = await launch({ answers: { ...answers, ...more }, viewport: { width: 1920, height: 1080 }, staticDir: WWW,
     storage: { 'cs-tv:who': JSON.stringify({ user: USER, at: Date.now() }) } });
   await b.send('Page.navigate', { url: 'http://clearstream.test/static/index.html' });
   await b.waitFor(() => document.querySelector('.screen.active .is-focus'), { what: 'Home with the focus' });
@@ -164,7 +164,7 @@ test('L1. A show not in the library lists its seasons and episodes: each its sti
     const e3 = find(list, '3. Bell 3');
     assert.ok(e3.placeholder, 'S1 E3, no still in the catalog: the placeholder');
     assert.ok(e3.text.includes(OVERVIEW(1, 3)), `S1 E3: its synopsis (${JSON.stringify(e3.text)})`);
-    assert.deepEqual(list.filter((c) => c.text.includes('Not downloaded')).map((c) => c.title), [],
+    assert.deepEqual(list.filter((c) => /Not downloaded|Get & play/.test(c.text)).map((c) => c.title), [],
       'no "Not downloaded" on every card of a show with nothing here (the web\'s day 37 rule)');
     assert.ok(list.every((c) => c.opacity === 1), `no card dimmed (${JSON.stringify(list.map((c) => c.opacity))})`);
     await press(b, 'ArrowDown', 2);
@@ -195,9 +195,50 @@ test('L2. Another season: one not aired says when; OK on an aired episode is its
     assert.match(await b.evaluate(() => document.querySelector('.screen.active .ep.is-focus .body b')?.textContent || ''), /^1\. Fog 1/);
     await press(b, 'Enter');
     await b.waitFor(() => /Before your first new title/.test(document.body.textContent), { what: 'the rights note' });
+    await press(b, 'ArrowLeft'); // #325: it opens on Cancel; the accept is to its left
     await press(b, 'Enter');
     const asked = async () => b.requests.some((r) => r.path === `/api/entertainment/releases/series/${ID}` && /season=2&episode=1&/.test(r.query));
     for (let i = 0; i < 40 && !(await asked()); i++) await wait(100);
     assert.ok(await asked(), `S2 E1's Get & play asks for that episode (${JSON.stringify(b.requests.filter((r) => /releases/.test(r.path)))})`);
+  } finally { await b.close(); }
+});
+
+// L3. Bugfinder #325 (docs/notes/tv/325-box-keeps-the-focus.md; the real-life tester on a TV, Dec 28): the
+// rights question opened with the remote's focus still on Get & play behind it, so OK pressed Get & play again and the
+// question went round twice. A late answer redraws the page behind the box (here My List's add, refused after a slow
+// server) and the redraw put the focus back on the page's first button. Now the box keeps the focus, Cancel (the safe
+// choice) first, and the focus returns to the page's Get & play when the box closes.
+test('L3. The rights question keeps the focus, Cancel first, while a late answer redraws the page behind it', { skip }, async () => {
+  let answer;
+  const held = new Promise((r) => { answer = r; });
+  const b = await start({ [`/api/entertainment/watchlist/series/${ID}`]: async () => { await held; return reply(409, { detail: 'Not now.' }); } });
+  const focused = () => [...document.querySelectorAll('.is-focus')].map((el) => ({ text: el.textContent.trim(), inBox: !!el.closest('.modal') }));
+  const box = () => document.querySelector('.modal')?.textContent || '';
+  try {
+    const first = await b.evaluate(focused);
+    assert.equal(first.length, 1);
+    assert.match(first[0].text, /^Get & play/);
+    await press(b, 'ArrowRight');
+    assert.deepEqual(await b.evaluate(focused), [{ text: 'My List', inBox: false }]);
+    await press(b, 'Enter'); // the add waits on the server
+    await press(b, 'ArrowLeft');
+    await press(b, 'Enter');
+    await b.waitFor((re) => new RegExp(re).test(document.querySelector('.modal')?.textContent || ''), { what: 'the rights question' }, '^Before your first new title');
+    assert.deepEqual(await b.evaluate(focused), [{ text: 'Cancel', inBox: true }], 'the focus is in the box, on the safe choice');
+    answer(); // My List's refusal comes back: the page behind the box is drawn again ("On My List" back to "My List")
+    await b.waitFor(() => !/On My List/.test(document.querySelector('.screen.active .t-actions')?.textContent || ''), { what: 'the redraw behind the box' });
+    await wait(300);
+    assert.deepEqual(await b.evaluate(focused), [{ text: 'Cancel', inBox: true }], 'was [Get & play, not in the box]: the redraw took the focus');
+    await press(b, 'Enter'); // Cancel
+    assert.equal(await b.evaluate(box), '', 'Cancel closed it');
+    const back = await b.evaluate(focused);
+    assert.equal(back.length, 1);
+    assert.match(back[0].text, /^Get & play/, "the focus is back on the redrawn page's Get & play");
+    assert.ok(!b.requests.some((r) => /from-result|\/releases\/series\/.*order=true/.test(r.path + '?' + r.query)), 'Cancel got nothing');
+    await press(b, 'Enter'); // asked again (Cancel isn't an answer); the accept is one Left away
+    await b.waitFor(() => /Before your first new title/.test(document.querySelector('.modal')?.textContent || ''), { what: 'the rights question again' });
+    await press(b, 'ArrowLeft');
+    assert.deepEqual(await b.evaluate(focused), [{ text: 'I have the right: Get & play', inBox: true }]);
+    await noErrors(b);
   } finally { await b.close(); }
 });

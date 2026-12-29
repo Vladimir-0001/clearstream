@@ -57,13 +57,35 @@ test('search → stalled copy → exact episode → Next → fresh Continue → 
       window.playAt = performance.now();
     }, { once: true }), play);
     await click(b, play);
+    // #309: the wait shows its status at once, and offers "Choose a different version" only after
+    // PLAY_EMPTY_AFTER (8 s) with nothing arrived, so the way out is checked on both sides of that.
+    const shown = await b.waitFor(async () => {
+      await new Promise(requestAnimationFrame);
+      const caption = document.querySelector('#player-dialog[open] .prep-body [role=status]');
+      return caption?.getClientRects().length && { caption: caption.innerText, ms: Math.round(performance.now() - window.playAt) };
+    }, { timeout: 1000, what: 'the wait status within 1 s of Play' });
+    assert.ok(shown.ms <= 1000, 'wait status at ' + shown.ms + ' ms');
+    // Every change to the page until 7 s after Play is looked at (no polling): a visible enabled button is a fail.
+    const early = await b.evaluate(() => new Promise(resolve => {
+      const seen = () => {
+        const action = document.querySelector('#player-dialog[open] .prep-body button:enabled');
+        if (action?.getClientRects().length) done({ action: action.innerText, ms: Math.round(performance.now() - window.playAt) });
+      };
+      const watch = new MutationObserver(seen);
+      const until = setTimeout(() => done(null), Math.max(0, 7000 - (performance.now() - window.playAt)));
+      function done(value) { watch.disconnect(); clearTimeout(until); resolve(value); }
+      watch.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+      seen();
+    }));
+    assert.equal(early, null, 'no way out in the first 7 s');
     const first = await b.waitFor(async () => {
       await new Promise(requestAnimationFrame);
       const body = document.querySelector('#player-dialog[open] .prep-body');
       const caption = body?.querySelector('[role=status]'), action = body?.querySelector('button:enabled');
       return caption?.getClientRects().length && action?.getClientRects().length &&
         { caption: caption.innerText, action: action.innerText, ms: Math.round(performance.now() - window.playAt) };
-    }, { what: 'visible wait feedback with a way out' });
+    }, { timeout: 4000, what: 'visible wait feedback with a way out by 10 s' });
+    assert.ok(first.ms <= 10000, 'way out at ' + first.ms + ' ms');
     console.log('first feedback', first);
     assert.ok(first.caption && first.ms >= 0);
     assert.match(first.action, /different version/i);

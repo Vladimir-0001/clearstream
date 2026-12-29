@@ -10,7 +10,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import socket
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -451,8 +453,18 @@ def serving(path: Path) -> None:
     until(listening, timeout=10.0, what="the helper listening")
 
 
-def test_the_socket_answers_one_json_line_and_its_file_is_private(tmp_path: Path, host: Any) -> None:
-    path = tmp_path / "run" / "helper.sock"
+@pytest.fixture
+def sock_path() -> Any:
+    """The helper's socket in a short folder of its own: a socket path holds at most 107 characters, and tmp_path
+    under xdist with static-dev's TMPDIR (pytest-NNN/popen-gwN/...) passes that ("AF_UNIX path too long", as in
+    tests/test_opening_engine.py). Removed again afterwards, that exact folder only."""
+    folder = tempfile.mkdtemp(prefix="cs-hh-", dir="/tmp")
+    yield Path(folder) / "run" / "helper.sock"
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_the_socket_answers_one_json_line_and_its_file_is_private(sock_path: Path, host: Any) -> None:
+    path = sock_path
     threading.Thread(target=helper.serve, args=(helper.Helper(host, TOKEN), path), daemon=True).start()
     serving(path)
     assert oct(path.stat().st_mode & 0o777) == "0o600" and oct(path.parent.stat().st_mode & 0o777) == "0o700"
@@ -569,7 +581,25 @@ def test_a_full_disk_with_no_build_cache_to_clear_does_nothing(host: Any, runner
     assert runner.changes() == []
 
 
-def test_a_failed_beta_nightly_alerts_once_a_day_and_runs_nothing(host: Any, runner: FakeRunner, clock: Clock) -> None:
+class _SameTextStore(helper.Store):
+    """The real Store on disk, minus rewrites of a file with the same text. The watchdog saves after every rule, so a
+    21 h replay made ~39,000 atomic rewrites, nearly all unchanged (20-26 s on a loaded CI worker, over the 25 s
+    ceiling). Every change still lands in the real file and is read back from it."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self._last: dict[str, str] = {}
+
+    def _replace(self, name: str, text: str) -> None:
+        if self._last.get(name) == text and (self.root / name).is_file():
+            return
+        super()._replace(name, text)
+        self._last[name] = text
+
+
+def test_a_failed_beta_nightly_alerts_once_a_day_and_runs_nothing(tmp_path: Path, runner: FakeRunner,
+                                                                  clock: Clock) -> None:
+    host = helper.Host(runner, _SameTextStore(tmp_path / "state"), clock=clock.wall, monotonic=clock.monotonic)
     runner.units["clearstream-beta-nightly.service"] = "failed"
     seen = run_checks(host, clock, 60 * 21, rule="beta-nightly")  # 21 hours
     assert [i for i, s in enumerate(seen) if s == "acted"] == [0, 1200]  # at once, then after the 20 h cool-down
@@ -727,10 +757,10 @@ def test_nit_an_unreadable_peer_is_refused(host: Any, runner: FakeRunner) -> Non
     assert h.handle(json.dumps({"token": TOKEN, "action": "status"}).encode(), None)["error"] == "refused"
 
 
-def test_nit_a_client_that_never_finishes_its_request_is_dropped(tmp_path: Path, host: Any,
+def test_nit_a_client_that_never_finishes_its_request_is_dropped(sock_path: Path, host: Any,
                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helper, "REQUEST_DEADLINE", 2.5)
-    path = tmp_path / "run" / "helper.sock"
+    path = sock_path
     threading.Thread(target=helper.serve, args=(helper.Helper(host, TOKEN), path), daemon=True).start()
     serving(path)
     with socket.socket(socket.AF_UNIX) as conn:

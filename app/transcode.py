@@ -2207,6 +2207,11 @@ def _video_args(info: dict[str, Any], encoder: str, keyframes: int, mobile: bool
     width, height = step_box(info)
     fit = (video.get("width") or 0) > width or (video.get("height") or 1080) > height
     box = f"w={width}:h={height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    # 4:2:0 needs even dimensions even when the source already fits. Use the filter input dimensions so
+    # auto-rotation still works. Scale adjusts the sample aspect ratio and preserves every edge pixel.
+    if not fit and ((video.get("width") or 0) % 2 or (video.get("height") or 0) % 2):
+        box = "w=ceil(iw/2)*2:h=ceil(ih/2)*2"
+        fit = True
     # Keyframes every few seconds keep fragments small so playback starts quickly, at the same times
     # whichever encoder runs.
     keys = ["-force_key_frames", keyframe_expr(keyframes, init_seconds)]
@@ -3708,6 +3713,9 @@ def account_room(pool: str, account: str, signin: str, held: list[Held], cap: in
     paired = bool(spares) or bool(account and _paired_start(held, signin, starting))
     if not account or len(held) + busy - (paired and not keeping) < cap:
         return None
+    if channels.ahead():
+        # Batch 8 (docs/CHANNELS.md): a channel's next title uses only free room; it never stops even its own screen's
+        raise AccountLimit(_limit_text(pool, len({h[1] for h in held} | set(starting))))
     own = [h for h in held if signin and h[1] == signin]
     if own:
         return min(own, key=lambda h: h[2])[0]
@@ -3737,7 +3745,8 @@ def choose_victim(held: list[Held], playing: float) -> str:
     """Of these sessions (as in :func:`account_room`), the one to stop: the least recently used idle one (nothing asked
     for ``playing`` seconds), else the one that started first (user team day 3, U3)."""
     now = time.monotonic()
-    held = [h for h in held if channels.is_channel(h[0])] or held  # #257: a channel's stream goes before any film
+    # #257: a channel's next title waiting to play goes first (batch 8), then a channel's stream, before any film
+    held = [h for h in held if channels.is_ahead(h[0])] or [h for h in held if channels.is_channel(h[0])] or held
     idle = [h for h in held if now - h[2] >= playing]
     if idle:
         return min(idle, key=lambda h: h[2])[0]

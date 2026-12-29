@@ -109,7 +109,7 @@ class VpnRunner(FakeRunner):
         if argv[:3] == ["docker", "inspect", "--format"] and argv[-1] == "clearstream-gluetun" \
                 and argv[3].startswith("STATE="):
             self.calls.append(list(argv))
-            return 0, ("STATE=running|0\nCREATED=2026-12-02T11:41:45Z\nVPN_SERVICE_PROVIDER=your-provider\n"
+            return 0, ("STATE=running|0\nCREATED=2026-12-02T11:41:45Z\nVPN_SERVICE_PROVIDER=surfshark\n"
                        "VPN_TYPE=wireguard\n")
         if argv[:2] == ["docker", "exec"]:
             self.calls.append(list(argv))
@@ -126,7 +126,7 @@ def test_m3_access_status_never_execs_into_gluetun_without_a_compose_file(monkey
     spec.loader.exec_module(connectors)
     vpn = VpnRunner()
     snap = connectors.read("access-status", vpn, compose_file="")
-    assert snap["live_vpn"] == {"provider": "your-provider", "type": "wireguard", "forwarding": False}  # still described
+    assert snap["live_vpn"] == {"provider": "surfshark", "type": "wireguard", "forwarding": False}  # still described
     assert snap["live_key_hash"] == ""
     assert [c for c in vpn.calls if c[:3] == ["docker", "exec", "clearstream-gluetun"]] == []
     connectors._key_cache.clear()

@@ -20,6 +20,8 @@ before you spend a weekend on it.
   guard. Fakes in tests take the real function's full signature.
 - **Say what changes for the person using it,** in plain words: the problem, the change, the checks you ran and any
   limits that remain.
+- **Findings go in the pull request.** Measurements, causes and decisions belong in its text. Change a guide in
+  `docs/` only when an instruction or a fact in it becomes wrong.
 - **Dependencies.** A new one needs an exact version, a hash in the lock file, its licence notice and a reason.
 - **Optional services stay optional.** Metadata, subtitle providers, indexers and the torrent stack are opt-in. A
   disabled service must never be contacted.

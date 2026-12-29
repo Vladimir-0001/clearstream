@@ -1,5 +1,7 @@
 # Clearstream for iPhone
 
+Just want to watch? [Static at Home](https://apps.apple.com/app/id6852568434) is on the App Store. This page is about building your own.
+
 A dark native shell around your Clearstream server's website, with no server address written into the code. Five
 native tabs provide Home, Browse (Movies / TV Shows), Library, My List and Downloads. One persistent WebView keeps the
 website's own session. Search, account settings, sign-in, download confirmations and playback use the website as it

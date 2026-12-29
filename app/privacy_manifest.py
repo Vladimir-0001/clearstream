@@ -280,6 +280,13 @@ STORES: dict[str, dict[str, object]] = {
     "app/providers/catalog.py:LocalIndexProvider._answers": {
         "scope": "member", "test": [D26 + "test_b_typed_search_asks_the_local_index_whether_or_not_a_searched_the_same"],
         "reason": "the local index's recent answers, per member through the ASKING context (PT-88b); None: the server's"},
+    "app/indexfiles.py:_kept": {
+        "scope": "member", "test": ["tests/test_d378_real_copy.py::test_b_lookup_of_a_list_a_read_asks_the_index_itself"],
+        "reason": "#378 part 2: the local index's file lists by (ASKING, hash), each member in its own KEEP_MEMBER; "
+                  "None: the server's"},
+    "app/indexfiles.py:_quiet": {
+        "scope": "server",
+        "reason": "#378 part 2: when the local index's GraphQL last failed or was slow, by its address; no member data"},
     "app/providers/declarative.py:TTLCache._data": {
         "scope": "member", "test": D27 + "test_b_public_source_search_costs_the_same_with_or_without_a_s",
         "reason": "each source's pages by (ASKING, query), each member in its own MEMBER_PAGES (day 27); None: the "
@@ -386,16 +393,48 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "member", "test": ["tests/test_d27_race.py::test_b_never_sees_drives_or_loses_to_a_s_race",
                                     PRESENCE + "test_b_s_presses_never_end_a_s_race_or_push_out_its_pending_add"],
         "reason": "day 27: each press's race of copies, under its account; only that account's asks read or drive it; "
-                  "RACES_KEPT per account, ended races dropped first (presence channels: never another's presses)"},
+                  "RACES_KEPT per account, ended races dropped first, but one its own account's repeat press may still "
+                  "take up stays REJOIN_SECONDS (#380) (presence channels: never another's presses)"},
     "state._race_pending": {
         "scope": "member", "test": ["tests/test_d27_race.py::test_b_never_sees_drives_or_loses_to_a_s_race",
                                     PRESENCE + "test_b_s_presses_never_end_a_s_race_or_push_out_its_pending_add"],
         "reason": "day 27: Play adds by hash, raced only when the same account's Play wait asks about them; "
                   "PENDING_KEPT per account"},
+    "state._race_let_go": {
+        "scope": "member", "test": "tests/test_380_repeat_press.py::test_b_s_press_never_takes_up_a_s_let_go_add",
+        "reason": "#1285 r1: Play adds by hash whose page let go before its first ask, with the press's row; only the "
+                  "same account's repeat press of that row takes one up, dropped after REJOIN_SECONDS"},
+    "state._race_early": {
+        "scope": "member", "test": "tests/test_336_link_warm.py::test_b_s_press_never_adopts_or_drops_a_s_early_copy",
+        "reason": "#336: Play presses still fetching their own link, each with its early partner copy (one at most) "
+                  "until the account's own race adopts it; PENDING_KEPT per account, dropped after PENDING_SECONDS"},
+    "state._link_warm_pages": {
+        "scope": "member", "test": "tests/test_336_link_warm.py::test_b_s_page_never_counts_against_a_s_warm_links",
+        "reason": "#336: the account's lookup key -> when and which links its opened page warmed (LOOKUP_COPIES "
+                  "per PAGE_SECONDS); PAGES_KEPT, oldest first out; never in an answer"},
+    "state._link_warm_closes": {
+        "scope": "member", "test": "tests/test_336_link_warm.py::test_b_closing_a_page_never_stops_a_s_warm",
+        "reason": "#336: account -> how many title pages it closed (a count only), so a page closed within "
+                  "LOOKUP_DELAY warms nothing"},
+    "state._on_disk_refused": {
+        "scope": "member", "test": ["tests/test_380_repeat_press.py::test_b_s_press_never_takes_a_s_on_disk_refusal"],
+        "reason": "#380: an account's Play refusals over names already on disk (hash prefix, rank, tier, size class), "
+                  "kept ON_DISK_WAIT for the copy that account's press takes next; one log line, never an answer"},
+    "state._race_dropping": {
+        "scope": "member", "test": "tests/test_race_hide_dropping.py::test_alice_s_drop_never_hides_the_copy_from_bob",
+        "reason": "F1: (account, hash) -> how many removals of that account's race copy (or the sweep's of its "
+                  "leftover) are running; only that account's answer leaves the copy out, until they end or fail"},
+    "state._race_sent": {
+        "scope": "server", "test": "tests/test_race_hide_dropping.py::test_a_sent_delete_hides_the_copy_from_everyone",
+        "reason": "F1 r2: hashes whose removal passed its ownership check and is deleting now, out of every answer "
+                  "until it ended or failed; no account, no title"},
     "state._race_removals": {"scope": "server", "reason": "day 28 round 3: hash -> a race copy's removal in flight "
                                                           "(None) or when it was done, kept 60 s (one owner: the race "
                                                           "or the sweep; round 4: the copy's, by when it was noted); "
                                                           "no account, never in an answer"},
+    "app/fakes.py:_SIGNED": {"scope": "server", "reason": "#997: copy hashes whose softer fake signs were already "
+                                                          "logged once, bounded (_JUDGED_MAX); no title, no account, "
+                                                          "never in an answer"},
     "app/race.py:_loops": {"scope": "server", "reason": "day 28: the races' running looks, cancelled at shutdown "
                                                         "(_tasks, every race task, is filled by watch._background now). "
                                                         "On disk, not here: the copies' journal DATA_DIR/race-copies, "
@@ -505,6 +544,10 @@ STORES: dict[str, dict[str, object]] = {
         "scope": "server",
         "reason": "hash -> the top names a copy was just placed under, until a list shows it (PLACED_HOLD at most): the "
                   "taken-name check's stand-in for qBittorrent's list, read as that list is; no account, never an answer"},
+    "app/routers/torrents.py:_Placement.added": {
+        "scope": "server",
+        "reason": "#1285 r1: hash -> when a copy's add here answered (PLACED_HOLD at most): a press that read the list "
+                  "before that joins it instead of adding it again; no account, never an answer"},
     "state._placement": {"scope": "server", "reason": "the placement lock (one per event loop) and its record above"},
     "app/watch.py:_fetchings": {
         "scope": "server", "reason": "the latest downloads lists' indexes (PT-71), the same lists for every caller"},
@@ -606,6 +649,8 @@ STORES: dict[str, dict[str, object]] = {
         "test": "tests/test_257_channels.py::test_a_channel_look_then_a_refused_start_leaves_no_mark"},
     "app/channels.py:_sessions": {
         "scope": "server", "reason": "#257: stream session ids a channel started (unguessable ids, no account or title)"},
+    "app/channels.py:_aheads": {
+        "scope": "server", "reason": "#257 batch 8: ahead session ids no player has asked yet (unguessable ids, no account or title)"},
     "app/vod.py:_sessions": {
         "scope": "member", "reason": "native VOD sessions by unguessable id, checked against the account; the caller's random client id as in _hls (#185)",
         "test": "tests/test_d10_server.py::test_another_account_cannot_end_park_or_read_a_session"},
@@ -618,12 +663,14 @@ STORES: dict[str, dict[str, object]] = {
     "app/vod.py:_runs": {"scope": "server", "reason": "running encoders' bytes on /hls, for the disk budget"},
     "app/vod.py:_starting": {"scope": "server", "reason": "how many native VOD starts are under way"},
     "app/vod.py:_reaper": {"scope": "server", "reason": "the native VOD reaper task"},
+    "app/vod.py:_loop": {"scope": "server", "reason": "PR A: the server's event loop, so a worker thread ends a film on it"},
     "app/vod.py:_retiring": {
         "scope": "server",
         "reason": "in-flight _end() teardown tasks from synchronous vod.revive() and shielded vod._start() cleanup",
     },
     "app/vod.py:_db": {"scope": "server", "reason": "the database handle, set at startup"},
     "app/vod.py:_indexes": {"scope": "household", "reason": "[library file] keyframe indexes by file and version"},
+    "app/vod.py:_opening_cached()": {"scope": "household", "reason": "[library file] a black opening's length by file and version"},
     "app/vod.py:_cache": {"scope": "household", "reason": "[library file] native fragments by file and number"},
     "app/vod.py:_cache_size": {"scope": "server", "reason": "bytes held by vod._cache"},
     "app/vod_diagnostics.py:_Limiter._keys": {
@@ -789,6 +836,8 @@ STORES: dict[str, dict[str, object]] = {
     "app/subsync.py:_parent_death()": {"scope": "server", "reason": "bug #3: the setpriv prefix that kills a fit's ffmpeg with the app"},
     "app/health.py:_direct_streams": {"scope": "server", "reason": "active /stream direct-play reader counts by media id so health.busy() yields to direct play; no account"},
     "app/health.py:_play_waiters": {"scope": "server", "reason": "per-loop wakeup events notified when playback starts so background renders cancel immediately; no account"},
+    "app/credits.py:_gpu_rest_until": {
+        "scope": "server", "reason": "#122: until when credits scans keep off the GPU after a GPU pass failed; a time"},
     "app/credits.py:_memory": {
         "scope": "household", "reason": "[library file] where a film's credits start and whether they run to its end"},
     "app/display.py:_cache": {
@@ -974,7 +1023,9 @@ STORES: dict[str, dict[str, object]] = {
                                                       "that account only",
                           "test": "tests/test_d30_avatar.py::test_nobody_sets_or_reads_another_accounts_picture"},
     "table:user_tracks": {"scope": "member", "reason": "day 28 round 2: the soundtrack and subtitles each account "
-                                                      "picked in a file, read only by that account",
+                                                      "picked in a file, and (bugfinder #156 1b) when it chose to "
+                                                      "keep that copy or switched away from it, read only by that "
+                                                      "account",
                           "test": "tests/test_d28_subtitles.py::test_b_never_sees_or_changes_a_s_tracks"},
     "app/subtitle_ads.py:_cache": {"scope": "household", "reason": "[library file] cleaned subtitle answers, by "
                                                                    "their own digest"},
@@ -1018,6 +1069,12 @@ STORES: dict[str, dict[str, object]] = {
     "table:media_finished": {"scope": "household", "reason": "[library file] finished sightings of library files"},
     "table:kept_copies": {"scope": "household", "reason": "the library: titles someone asked to keep two copies of, "
                                                          "by the caretaker's copy key; no account (docs/ANOTHER-COPY.md)"},
+    "table:unused_copies": {"scope": "household", "reason": "the library: copies an administrator marked not to use, "
+                                                           "for the household; no account (docs/LIBRARY-HEALTH.md)"},
+    "table:fake_copies": {"scope": "household", "reason": "hashes of copies found to be fakes, with why and when; "
+                                                         "no title, no account (app/fakes.py, P0 #167)"},
+    "table:fake_overrides": {"scope": "household", "reason": "hashes of fakes someone added by hand anyway, and when; "
+                                                             "never listed again; no title, no account (#997)"},
     "table:media_health": {"scope": "household", "reason": "[library file] each file's last check"},
     "table:media_print": {"scope": "household", "reason": "[library file] each file's fingerprint, to know it again "
                                                           "after a rename; no account in it"},

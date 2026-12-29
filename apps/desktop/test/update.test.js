@@ -19,7 +19,7 @@ test('versions compare as numbers, and anything else is not a version', () => {
 
 test('only the server\'s own address is ever opened', () => {
   assert.equal(update.downloadUrl('/apps/Clearstream-Setup-0.3.0.exe', ORIGIN), `${ORIGIN}/apps/Clearstream-Setup-0.3.0.exe`);
-  assert.equal(update.downloadUrl('http://192.168.1.12:8000/x.exe', 'http://192.168.1.12:8000'), 'http://192.168.1.12:8000/x.exe');
+  assert.equal(update.downloadUrl('http://192.168.1.11:8000/x.exe', 'http://192.168.1.11:8000'), 'http://192.168.1.11:8000/x.exe');
   assert.equal(update.downloadUrl('http://evil.example/x.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('javascript:alert(1)', ORIGIN), null);
   assert.equal(update.downloadUrl('file:///C:/x.exe', ORIGIN), null);
@@ -29,12 +29,12 @@ test('only the server\'s own address is ever opened', () => {
 test('day-21 review: a download is opened only from the server\'s own address, never another https site', () => {
   // A desktop on the NAS's plain-http home address reads the manifest in clear: whoever changes it on its way could
   // point Download at their own https site. Before, any https link was opened.
-  const LAN = 'http://192.168.1.12:8000';
+  const LAN = 'http://192.168.1.11:8000';
   assert.equal(update.downloadUrl('https://evil.example/Clearstream-Setup-0.3.0.exe', LAN), null);
   assert.equal(update.downloadUrl('https://evil.example/Clearstream-Setup-0.3.0.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('https://nas.example.ts.net.evil.example/x.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('https://nas.example.ts.net:8443/x.exe', ORIGIN), null); // another port, another server
-  assert.equal(update.downloadUrl('https://192.168.1.12:8000/x.exe', LAN), null); // another scheme is another origin
+  assert.equal(update.downloadUrl('https://192.168.1.11:8000/x.exe', LAN), null); // another scheme is another origin
   assert.equal(update.downloadUrl('//evil.example/x.exe', ORIGIN), null);
   assert.equal(update.downloadUrl('/static/apps/x.exe', LAN), `${LAN}/static/apps/x.exe`);
   assert.equal(update.downloadUrl('https://NAS.example.ts.net:443/x.exe', ORIGIN), `${ORIGIN}/x.exe`);

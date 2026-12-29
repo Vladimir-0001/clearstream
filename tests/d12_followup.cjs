@@ -204,6 +204,7 @@ function hover(local) {
   vm.runInContext(`${between('const responses =', '\nasync function api(')}
     ${between('const titleUrl =', 'const GENRES =')}
     ${between('function localFor(', '// "Resume" / "Stopped at"')}
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('function isResumable(', '// An episode row\'s watch state')}
     ${between('function primaryTarget(', '// The aired episode after')}`, ctx);
   const handlers = {};

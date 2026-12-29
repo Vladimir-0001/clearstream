@@ -13,6 +13,13 @@
 .ch-tag.on { opacity: 1; }
 .ch-tag b { display: block; color: var(--aqua); font-size: 28px; font-weight: 600; letter-spacing: .04em; }
 .ch-tag span { font-size: 40px; font-weight: 600; }
+/* "Still watching?" (batch 8) is read from across a room: big and white, over the last title's picture dimmed far
+   down so the words stay the brightest thing on screen. The other notes keep the small quiet line above. */
+.ch-back { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; object-fit: cover; opacity: 0; transition: opacity .6s; }
+.ch-back.on { opacity: .32; }
+.ch-note.ask { top: 410px; color: #fff; text-shadow: 0 2px 24px rgba(0, 0, 0, .7); }
+.ch-note.ask b { display: block; font-size: 88px; font-weight: 700; letter-spacing: -.01em; }
+.ch-note.ask span { display: block; margin-top: 22px; font-size: 40px; font-weight: 500; color: rgba(255, 255, 255, .86); }
 /* Up/Down flips: two small marks at the tag's right edge, no words. Drawn with borders, so no glyph leaves Inter. */
 .ch-flip {
   position: absolute; right: 30px; top: 50%; transform: translateY(-50%);
@@ -22,7 +29,3 @@
 .ch-flip i:first-child { border-bottom: 11px solid var(--dim); }
 .ch-flip i:last-child { border-top: 11px solid var(--dim); }
 .ch-note { position: absolute; left: 0; right: 0; top: 500px; text-align: center; color: var(--dim); }
-/* The Channels tab is the top row's seventh: at tv.css's spacing "My List" wrapped and the clock ran off the right
-   edge. Tighter pills keep every label on one line and the clock on screen (checked on the 1920x1080 sandbox shot). */
-.topbar .tab { padding: 0 22px; margin-right: 6px; white-space: nowrap; flex: none; }
-.topbar .clock { flex: none; padding-left: 16px; }

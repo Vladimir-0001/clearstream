@@ -8,6 +8,9 @@
 // 3  Tab order inside the open sheet stays in the sheet (or the browser's own UI), never the page behind it.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { launch, chrome, reply } = require('./sheet_browser.js');
 
 const skip = !chrome() && 'no Chrome or Chromium';
@@ -163,4 +166,26 @@ test('a healthy film can be replaced by choice, with a warning before any downlo
     assert.equal(b.requests.some((req) => req.path.includes('/from-result') || req.path.includes('/cancel')), false);
     assert.deepEqual(await b.errors(), []);
   } finally { await b.close(); }
+});
+
+// Bugfinder #119: a gate's Chrome died at start and the error said only "pipe error ECONNRESET". Now a Chrome that goes
+// away while starting says how it ended (its exit code, or the signal that killed it) and its last stderr lines.
+test('a Chrome that dies while starting says how it ended and its last words', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fake-chrome-'));
+  const was = process.env.CHROME;
+  const fake = (name, body) => { const f = path.join(dir, name); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return f; };
+  try {
+    process.env.CHROME = fake('exits', 'echo "starting up" >&2\necho "FATAL: out of shared memory" >&2\nexit 7');
+    await assert.rejects(launch(), (e) => /Chrome ended: 7; it said: starting up \/ FATAL: out of shared memory/.test(e.message)
+      || assert.fail(e.message));
+    process.env.CHROME = fake('killed', 'kill -KILL $$');
+    await assert.rejects(launch(), (e) => /Chrome ended: SIGKILL; it said nothing/.test(e.message) || assert.fail(e.message));
+    // Alive after its pipes went: close() kills it, and the error says the harness did, not an outside kill.
+    process.env.CHROME = fake('hangs', 'exec 3>&- 4>&-\necho "closed my pipes" >&2\nexec sleep 20');
+    await assert.rejects(launch(), (e) => /Chrome ended: still running after 3 s, killed by the harness; it said: closed my pipes/
+      .test(e.message) || assert.fail(e.message));
+  } finally {
+    if (was === undefined) delete process.env.CHROME; else process.env.CHROME = was;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

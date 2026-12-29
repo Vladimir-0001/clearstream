@@ -1,3 +1,4 @@
+# ruff: noqa: E501  # the long lines are JS selectors sent to the page as one string each
 """Clearstream TV end to end in real Chrome at 1920x1080, driven only by remote keys.
 
     python3 tests/e2e/tv_flow.py --base http://127.0.0.1:PORT --password-file FILE --out DIR [--user admin] [--ua webos]
@@ -385,7 +386,9 @@ def run(args: argparse.Namespace) -> int:
 
         # 10. Settings and the exit dialog
         flow.key("ArrowUp", 8)
-        flow.walk_to("el => el.getAttribute('data-tab') === 'settings'")
+        flow.walk_to("el => el.getAttribute('data-tab') === 'me'")
+        flow.key("Enter")  # #338: the picture's panel, Settings first and focused
+        flow.wait("() => document.querySelector('.me-menu .menu-item.is-focus')", 5, "panel")
         flow.key("Enter")
         flow.wait("() => document.querySelector('.screen.settings.active .setting')", 10, "settings")
         time.sleep(1)

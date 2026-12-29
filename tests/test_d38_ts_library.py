@@ -239,11 +239,14 @@ async def test_the_tv_s_native_vod_path_plays_a_ts_film_with_sound(tmp_path: Pat
     from app import vod
 
     film = tmp_path / "Probe.Film.ts"
-    await asyncio.to_thread(_ts_film, film, 12)
+    # 20 s: three pieces (0, 6, 12-20). At 12 s, fragment 2 was the 0.02 s sliver past 12 s, which a conversion now
+    # joins to the piece before it (2a4798a42, docs/STREAMING.md "December 27: the empty last piece"): no fragment 2.
+    await asyncio.to_thread(_ts_film, film, 20)
     info = await transcode.probe(film, "video/mp2t")
     assert info["mode"] == "remux" and info["copy_video"] and info["audio"][0]["codec"] == "aac"
     s = await vod.start(film, info, 0, 0, tmp_path / "hls")
     try:
+        assert len(s.boundaries) - 1 == 3, s.boundaries
         for index in (0, 2):
             init, segment = await asyncio.gather(vod.file(s, f"init{index:05d}.mp4"),
                                                  vod.file(s, f"seg{index:05d}.m4s"))

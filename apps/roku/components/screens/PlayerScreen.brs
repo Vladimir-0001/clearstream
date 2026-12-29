@@ -951,7 +951,9 @@ sub saveProgress(force as boolean)
     m.lastOffered = m.position
     ' Day 18 (item 3): the end once the Up next card is due (csWatchPoint); m.nextEpisode is set when it shows.
     position = csWatchPoint(m.position, m.duration, m.nextEpisode <> invalid, csUpNextLeft(m.duration, m.creditsAt, m.NEXT_BEFORE_END)) ' day 19: the credits
-    point = csSavePoint(position, m.duration, nowSec())
+    at = csPlaceAt(m.lastPoint, m.mediaId, position, m.duration, nowSec()) ' Solid case 2: an unchanged place keeps its time
+    m.lastPoint = { id: m.mediaId, position: position, duration: m.duration, at: at }
+    point = csSavePoint(position, m.duration, at)
     if m.closing then
         ' Back: the closing point goes at once, as before, even past a save still on its way: this screen may not
         ' hear that one's answer once it is gone. Its observed_at keeps the older one from winning if it lands later.

@@ -239,4 +239,9 @@ GUARDED = {
     # media_access, as every per-id route.
     ("POST", "/api/media/{media_id}/subtitles/find"),
     ("PUT", "/api/playback/{media_id}/tracks"),
+    # Bugfinder #156 1b: Switch copy's list of other copies and "Use again" (the listed copies pass _hidden_from too).
+    ("GET", "/api/playback/{media_id}/copies"),
+    ("PUT", "/api/playback/{media_id}/copy-kept"),
+    ("POST", "/api/caretaker/unused/{media_id}"),
+    ("DELETE", "/api/caretaker/unused/{media_id}"),
 }

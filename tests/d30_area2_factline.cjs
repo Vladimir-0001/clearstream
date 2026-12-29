@@ -35,7 +35,7 @@ for (const [name, avail, probe, subs, wantCaps, wantLine, never] of [
   ['an owned film with empty probe data', OWNED, {}, [],
     /^$/, /^$/, /CC/],
   ['a film that isn\'t here', NOT_OWNED, null, null,
-    /^$/, /^Plays while it downloads\.$/, /CC|subtitles/],
+    /^$/, /^$/, /CC|subtitles/], // #309 (fewer words): "Plays while it downloads." is Get & play's tooltip, not a line
 ]) {
   test(`area 2 fact line & C3 capability strip: ${name}`, { skip }, async () => {
     const asked = [];
@@ -132,8 +132,8 @@ test('area 2 / round 12 / Batch B2: compact running time from "112 min", "1h 50m
     } });
     try {
       await b.open(`#/title/movie/${FILM.id}`);
-      await b.waitFor(() => /Plays while it downloads/.test(document.querySelector('#title-dialog[open] .play-hint')?.textContent ?? ''), { what: 'the line' });
-      assert.equal(await b.evaluate(line), 'Plays while it downloads.', `${runtime}: before, "${want.slice(4, -5)} · " first`);
+      await b.waitFor(() => /^Get & play/.test(document.querySelector('#title-dialog[open] .hero-actions .btn-primary')?.textContent.trim() ?? ''), { what: 'Get & play' });
+      assert.equal(await b.evaluate(line), '', `${runtime}: before, "${want.slice(4, -5)} · " first in the line; #309: no line at all`);
       assert.equal(await b.evaluate(meta), want, `${runtime}: before, the meta row said it as it came ("PT1H50M", "about two hours")`);
     } finally {
       await b.close();

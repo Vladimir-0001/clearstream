@@ -152,12 +152,14 @@ const LIBRARY = { items: [item(1, 'Arrival'), item(2, 'Kilnfire')], total: 2, pa
 
 function nas(library) {
   const asked = [];
+  let first;
   return {
     asked,
+    firstAsk: new Promise((r) => { first = r; }), // Home paints picks before it reads saved titles and asks
     answers: {
       '/api/entertainment/recommendations': PICKS,
       '/api/library?page_size=48': { items: [], total: 0, page: 1, page_size: 48 }, // the hero's fallback (no hero)
-      [PATH]: (req) => { asked.push(req.path); return library(asked.length); },
+      [PATH]: (req) => { asked.push(req.path); first(); return library(asked.length); },
     },
   };
 }
@@ -204,6 +206,7 @@ test('browser: a library answer that lands after leaving Home draws nothing ther
   try {
     await b.open('#/home');
     await b.waitFor(() => document.querySelector('#view-home .picks-refresh'), { what: 'the picks' });
+    await server.firstAsk;
     assert.equal(server.asked.length, 1, 'the library read is out');
     await b.evaluate(() => { location.hash = '#/watchlist'; }); // in-page, as a tap on My List (open() would reload)
     await b.waitFor(() => !document.querySelector('#view-home:not([hidden])'), { what: 'off Home' });

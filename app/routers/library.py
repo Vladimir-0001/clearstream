@@ -642,14 +642,16 @@ LIBRARY_NEXT_WAIT_SECONDS = 1.0
 # #507 review m4 (docs/UI.md "Batch C", C1): Quick Play asks ``?q=`` on every typed pause, and each read was the whole
 # library build (a qBittorrent read, the grouping, the naming): production answered /api/library at p50 290 ms. Its
 # ``?typing=1&q=`` read reuses this account's own build for LIBRARY_Q_SECONDS, keyed by account, level and admin (never
-# shared: a member's titles, played marks and level filter are in it). Every other read builds afresh and refreshes it.
+# shared: a member's titles, played marks and level filter are in it). TV open speed (docs/notes/tv/open-one-build.md):
+# a later page (``page > 1``) reuses it too. Every other read (an untyped page 1) builds afresh and refreshes it.
 # Day 41 round 3 (desk P1): keyed by the account's generation and its playback changes too (``playback._forget``'s
 # count: a save, Hide, Undo, or the account removed or made). Was: a name removed and made again within the window got
 # the old account's build, its hidden 815 s point included, back from a typed search; and a Hide stayed unshown there.
 # #248 (docs/UI.md "#248: one build for a typed name"): the search box's as-you-type list asks ``typing=1`` too, and
 # its key holds the library's stock (``library_stock``), so a film added within the window shows on the next letter.
 LIBRARY_Q_SECONDS = 20.0
-# state attribute: account -> (when, key, build), key = (level, admin, generation, changes, stock) (privacy_manifest.py)
+# state attribute: account -> (when, key, build), key = (level, admin, generation, changes, stock); `changes` holds the
+# title corrections' count too (``playback.watching_changes``) (privacy_manifest.py)
 LIBRARY_BUILDS = "_library_builds"
 # #248: state attribute: account -> (key, future) of the build running now. A typed read with the same key waits for
 # it instead of starting its own: production built the whole library once a letter, and letters typed while one was
@@ -840,7 +842,8 @@ async def collection(
     page: int = Query(1, ge=1, le=10000),
     page_size: int = Query(24, ge=1, le=100),
     typing: bool = Query(False, description="A typed search (Quick Play, the search box's list): may reuse a build "
-                                            "LIBRARY_Q_SECONDS old, or wait for this account's build running now"),
+                                            "LIBRARY_Q_SECONDS old, or wait for this account's build running now "
+                                            "(as any later page does)"),
     catalog: bool = Query(False, description="The search page's library group, shown above catalog rows: no "
                                              "sound-alike when a known title has exactly the name typed (#130)"),
 ) -> dict[str, Any]:
@@ -858,6 +861,8 @@ async def collection(
     # Day 41 round 3: read before the build's rows, so a change made while it is built makes it stale at once
     changes = watching_changes(state, session.username)
     stock = await asyncio.to_thread(library_stock, state)
+    # #1268 review: `changes` counts title corrections too (``watching_changes`` adds ``titlepick.generation``), so a
+    # file corrected to another title (another rating) between two reads never answers from the build before it.
     key = (ratings.level_of(state, session.username), state.auth.is_admin(session.username), session.generation,
            changes, stock)
     # #130 review: only the search page lists catalog rows below this answer, so only its request holds a sound-alike
@@ -870,7 +875,10 @@ async def collection(
         said = functools.partial(index.names, keep=keep)
     shown = {"q": q, "kind": kind, "status": status, "added_by": added_by, "sort": sort, "page": page,
              "page_size": page_size, "said": said}
-    if typing and q:
+    # TV open speed (docs/notes/tv/open-one-build.md): a later page of one list (the TV's whole-library load asks
+    # page after page) reuses its page 1's build under the same key, as a typed read does. Was: each page built the
+    # whole library again, 4 pages 1.7 s of server time at the median. Page 1 always builds afresh.
+    if (typing and q) or page > 1:
         prior = builds.get(session.username)
         if prior and time.monotonic() - prior[0] < LIBRARY_Q_SECONDS and prior[1] == key:
             return _answer(*prior[2], **shown)
@@ -918,7 +926,8 @@ async def _collection_build(state: Any, session: Any, reuse: tuple[Any, ...],
             # Day 41 round 3: a request let in for an account since removed (and maybe made again) gets nothing
             if not account_is(conn, state, session.username, session.generation):
                 raise StaleAccount()
-            bad.update(bad_copies(conn, [r["id"] for r in got]))  # healthy copies first (bugfinder #156)
+            # healthy copies first (bugfinder #156), and the copies this account switched away from
+            bad.update(bad_copies(conn, [r["id"] for r in got], session.username))
             # Day 47 PR B (docs/PLAY-NOW.md "Day 47: an unfinished copy isn't yours yet"): a copy that never finished
             # downloading and that no download still holds leaves the Library, its counts and the search box's list
             gone.update(health.unfinished(conn))

@@ -1725,6 +1725,9 @@ def prefer(choice: str, language: str | None) -> None:
 # Day 27 lead decision: a Recommended copy with fewer sharing it than this is weak. Day 29 P0: exactly 10 is not weak
 # (films whose first copy had 10-19 seeders were ready in a median 30.2 s, as with 20+; 5-9 took 50.1 s).
 WEAK_SEEDERS = 10
+# #1262 r1: a copy of the Recommended one's tier goes ahead of the lower tiers under "Prefer best quality" only with
+# this many sharing: the race's own line for a partner worth starting first (race.RACE_MIN_SEEDERS)
+LEAD_TIER_SEEDERS = 5
 HEALTHY_TIMES, HEALTHY_SEEDERS = 5, 20  # a weak lead gives way to one with 5 times as many and at least 20 ...
 LIGHTER_TIMES, LIGHTER_SHARE = 3, 0.6  # day 29: or 3 times as many (and 20) on a file at most 60 % of its size ...
 SAME_SIZE = 1.1  # ... day 29 P0: or of its own tier at most 10 % bigger (smallest-first led by a few MB)
@@ -2041,10 +2044,22 @@ def group(releases: list[dict[str, Any]], max_alternates: int = 25, country: str
     # (``playCandidates``) and the TV (``entertainment.play_order``) sort by it, so the rule lives here once.
     lead = next((c["release"] for c in choices if c.get("recommended")), None)
     listed = [r for c in choices for r in (c["release"], *c["alternates"])]
+    # Getplay lead 1 (docs/notes/get-and-play/quality-partners.md): under "Prefer best quality" the copies of the
+    # Recommended one's tier come next, ahead of the start cost that ranked every 1080p copy above them. The race's
+    # partners (``race.partners``) and Get & play's next tries both read this order. A lower tier still comes after,
+    # by the paths and timing it has today. #1262 r1 (the desk's blocker): only a lead-tier copy shared by
+    # LEAD_TIER_SEEDERS or more; one with fewer or no count goes by 27b's rule, as a lower tier does, or a stalled
+    # lead spent the web's next two tries on dead or unlisted 4K copies ahead of well shared 1080p ones.
+    def other_tier(r: dict[str, Any]) -> bool:
+        if prefer != "quality" or lead is None:
+            return False
+        return r.get("tier") != lead.get("tier") or (r.get("seeders") or 0) < LEAD_TIER_SEEDERS
+
     def play(r: dict[str, Any]) -> tuple[Any, ...]:
         key = _play_key(r, original, prefer, ours)
-        # watchable, not a cam, the film as made (day 32: ``altered``), well shared; then the language
-        return (r is not lead, *key[:2], altered(r, prefer, runtime), key[2], mine(r), *key[3:])
+        # watchable, not a cam, the film as made (day 32: ``altered``), the lead's tier (best quality), well shared;
+        # then the language
+        return (r is not lead, *key[:2], altered(r, prefer, runtime), other_tier(r), key[2], mine(r), *key[3:])
 
     for rank, r in enumerate(sorted(listed, key=play)):
         r["play_rank"] = rank

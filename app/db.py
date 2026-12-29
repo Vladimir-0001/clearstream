@@ -243,10 +243,19 @@ CREATE TABLE IF NOT EXISTS caretaker_actions (
     label TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', stamp TEXT, at REAL NOT NULL, done_at REAL
 );
 CREATE INDEX IF NOT EXISTS caretaker_actions_at ON caretaker_actions(at);
+-- app/fakes.py (P0 #167): hashes of copies whose file list showed a fake; the add path refuses them (409).
+CREATE TABLE IF NOT EXISTS fake_copies (hash TEXT PRIMARY KEY, why TEXT NOT NULL, at REAL NOT NULL);
+-- #997: hashes someone added by hand after they were listed (or judged) fakes: never listed or swept again. No account.
+CREATE TABLE IF NOT EXISTS fake_overrides (hash TEXT PRIMARY KEY, at REAL NOT NULL);
 -- Bugfinder #87 (docs/ANOTHER-COPY.md): a title someone asked for another copy of, so both copies stay. ``key`` is the
 -- caretaker's copy key (JSON); written when the download is added, before it finishes. No account is kept.
 CREATE TABLE IF NOT EXISTS kept_copies (
     key TEXT PRIMARY KEY, media_id INTEGER NOT NULL, at REAL NOT NULL
+);
+-- docs/LIBRARY-HEALTH.md "Switch copy" (owner: "can't remove a bad copy"): a file an administrator marked not to use,
+-- for the whole household. Holds while the file is the same (path, size, mtime). No account is kept.
+CREATE TABLE IF NOT EXISTS unused_copies (
+    media_id INTEGER PRIMARY KEY, rel_path TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS caretaker_pending_prune ON caretaker_actions(state, at)
     WHERE kind='prune' AND state IN ('moving','failed');
@@ -294,6 +303,10 @@ _COLUMNS = {
                  "device": "TEXT", "settled_at": "REAL", "capped": "INTEGER NOT NULL DEFAULT 0"},
     # day 30: the account's subtitle look (app/language.py LOOK); NULL is the player's own
     "user_language": {"subtitle_look": "TEXT"},
+    # copy_kept: bugfinder #156 1b (docs/LIBRARY-HEALTH.md "Switch copy"), nullable: when this account chose this copy
+    # over another of the title ("Use again"); the player then offers a switch only on fresh evidence. copy_passed
+    # (docs/LIBRARY-HEALTH.md "Switch copy"): when this account switched away from this copy; Play then passes it over
+    "user_tracks": {"copy_kept": "REAL", "copy_passed": "REAL"},
     # A database made by the day-4 build before its review (media_damage is new in day 4; production never had it).
     # sound: day 7, on every database before it (production's included).
     # start (day 31, the merge desk's review of the Play P0): 1 for a "couldn't start" report (the press's own, or the

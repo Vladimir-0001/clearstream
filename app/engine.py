@@ -312,6 +312,13 @@ class EngineRouter:
     async def version(self) -> str:
         return await self.qbittorrent.version()
 
+    async def preferences(self) -> dict[str, Any]:
+        """qBittorrent's settings (the drive's folders, ``drives.save_on_the_drive``): the engine has none."""
+        return await self.qbittorrent.preferences()
+
+    async def set_preferences(self, changes: dict[str, Any]) -> None:
+        await self.qbittorrent.set_preferences(changes)
+
     async def aclose(self) -> None:
         tasks = [t for t in self._tasks if not t.done()]
         if tasks:  # a rescue or a drop in flight gets ADD_WAIT, as watch.drain_background gives its own
@@ -812,6 +819,21 @@ class EngineRouter:
 
     async def resume(self, hashes: list[str]) -> None:
         await self._each(hashes, lambda engine, group: engine.resume(group))
+
+    async def set_download_limit(self, hashes: list[str], limit: int) -> None:
+        """Binge-ahead's YIELD_RATE and its lift (readyahead ``_yield``, ``_lift``): qBittorrent's limit for what it
+        holds. Before, the router had no such call: the AttributeError ended a ready-ahead run half way (its row
+        already "yielded") and a player's resume of that episode (``resume_watched``, ``unthrottle``).
+
+        The opening engine has no per-torrent limit (its API answers 404 to ``setDownloadLimit``), so a copy only it
+        holds is skipped: it goes on at full speed, and the caller's own record (the row, ``_trickled``) stays as it
+        set it, so the lift later is the same skip. The engine hands a copy to qBittorrent once it is finished."""
+        held = [h for h in hashes if self.engine_for(h) is self.opening]
+        if held:
+            log.info("download limit not set: the opening engine has none", extra={"hashes": len(held), "limit": limit})
+        ours = [h for h in hashes if self.engine_for(h) is self.qbittorrent]
+        if ours or not hashes:
+            await self.qbittorrent.set_download_limit(ours, limit)
 
     async def delete(self, hashes: list[str], *, delete_files: bool) -> None:
         """An engine-held torrent is deleted in the engine first (that cancels a hand-over in flight), then in

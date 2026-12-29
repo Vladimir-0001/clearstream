@@ -399,3 +399,244 @@ for (const [width, height] of [[375, 667], [667, 375], [320, 568]]) {
     } finally { await b.close(); }
   });
 }
+
+// Bugfinder #156 1b (docs/LIBRARY-HEALTH.md "Switch copy"): a copy the server found silent offers the ready other copy
+// in one low line; pressing it opens that copy with this one's sound choice, says so, and offers the way back.
+test('#156 a silent copy offers Switch copy, which opens the other copy and offers Use again', { skip }, async () => {
+  const sent = [], passed = [];
+  const other = { ...MEDIA, id: 43, rel_path: 'Films/Sandbox.Film.720p.mkv' };
+  const b = await phone({ width: 390, height: 844 }, { answers: {
+    '/api/playback/42/copies': { copies: [{ id: 43, at: 0, duration: 2, size: 1e9, name_only: false, media: other }], reasons: ['no_sound'], kept: false },
+    '/api/media/43': other, '/api/media/43/playback-info': INFO,
+    '/api/playback/43': () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }),
+    '/api/playback/43/copies': { copies: [], reasons: [], kept: false },
+    '/api/playback/43/tracks': (req) => { sent.push(req.method); return reply(204, ''); },
+    '/api/playback/42/copy-kept': (req) => { passed.push(req.body); return reply(204, ''); },
+  } });
+  try {
+    const note = () => document.querySelector('#player-note')?.textContent || '';
+    await b.waitFor(() => /This copy has no sound\./.test(document.querySelector('#player-note')?.textContent || '')
+      && !!document.querySelector('#player-note .player-note-action'), { what: 'the no-sound line with Switch copy' });
+    assert.equal(await b.evaluate(() => document.querySelector('#player-note .player-note-action').textContent), 'Switch copy');
+    assert.equal(await b.evaluate(() => document.activeElement?.matches?.('#player-note button') || false), false, 'no focus steal');
+    await b.evaluate(() => { document.querySelector('dialog[open] .player-stage video').dataset.old = '1';
+      document.querySelector('#player-note .player-note-action').click(); });
+    await b.waitFor(() => { const v = document.querySelector('dialog[open] .player-stage video'); return !!v && !v.dataset.old && v.readyState >= 1; },
+      { what: 'the other copy\'s player' });
+    await b.evaluate(() => { const v = document.querySelector('dialog[open] .player-stage video'); v.muted = true; v.play().catch(() => {}); });
+    await b.waitFor(() => /Switched to another copy · same spot/.test(document.querySelector('#player-note')?.textContent || ''),
+      { what: 'the switched line' });
+    assert.match(await b.evaluate(note), /Use again/);
+    assert.deepEqual(sent, ['PUT'], 'the sound choice went to the other copy');
+    // a copy that plays wrong must not come back: this account's Play passes the old copy over from now on
+    assert.deepEqual(passed, [{ kept: false, passed: true }], 'the switch remembers the copy left');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// #156 1b desk round 1: a copy switched to that never starts goes back to the first copy at the same second and says so
+// (a). The player it goes back on has no copy to go back to, so its own start failure is the normal card (b), and so is
+// one opened by "Use again" (c). Before, both called openPlayer(undefined): a TypeError, no card, a stuck player.
+const NOT_READY = { mode: 'unreadable', reason: 'Not there yet.' };
+const KEPT = []; // the first copy's copy-kept PUTs
+const switchTo = (first, other43, firstAgain) => {
+  let asked = 0; // the first copy's playback-info: the start, then the player opened again
+  const other = { ...MEDIA, id: 43, rel_path: 'Films/Sandbox.Film.720p.mkv' };
+  return { '/api/media/42/playback-info': () => (++asked === 1 ? first : firstAgain),
+    '/api/playback/42/copies': { copies: [{ id: 43, at: 0, duration: 2, size: 1e9, name_only: false, media: other }], reasons: ['no_sound'], kept: false },
+    '/api/playback/42/copy-kept': (req) => { KEPT.push(req.body); return reply(204, ''); },
+    '/api/media/43': other, '/api/media/43/playback-info': other43,
+    '/api/playback/43': () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }),
+    '/api/playback/43/copies': { copies: [], reasons: [], kept: false },
+    '/api/playback/43/tracks': () => reply(204, '') };
+};
+const pressSwitch = async (b) => {
+  await b.waitFor(() => !!document.querySelector('#player-note .player-note-action'), { what: 'Switch copy' });
+  await b.evaluate(() => { document.querySelector('dialog[open] .player-stage video').dataset.old = '1';
+    document.querySelector('#player-note .player-note-action').click(); });
+};
+const errorCard = () => { const c = document.querySelector('dialog[open] .player-error');
+  return c ? { title: c.querySelector('h3')?.textContent, buttons: [...c.querySelectorAll('button')].map((x) => x.textContent.trim()) } : null; };
+
+for (const [name, firstAgain, expect] of [
+  ['(a) back on the first copy, same second, said', INFO, 'line'],
+  ['(b) and the first copy then failing to start shows the normal card', NOT_READY, 'card'],
+]) {
+  test(`#156 a switched-to copy that never starts: ${name}`, { skip }, async () => {
+    const b = await phone({ width: 390, height: 844 }, { answers: switchTo(INFO, NOT_READY, firstAgain) });
+    try {
+      await pressSwitch(b);
+      if (expect === 'line') {
+        await b.waitFor(() => { const v = document.querySelector('dialog[open] .player-stage video'); return !!v && !v.dataset.old && v.readyState >= 1; },
+          { what: 'the first copy\'s player again' });
+        await b.evaluate(() => { const v = document.querySelector('dialog[open] .player-stage video'); v.muted = true; v.play().catch(() => {}); });
+        await b.waitFor(() => /That copy didn’t play · back on this one, same spot/.test(document.querySelector('#player-note')?.textContent || ''),
+          { what: 'the didn\'t-play line' });
+        assert.equal(await b.evaluate(errorCard), null);
+        // copy audit #9: passed over only once the copy switched to plays; this one never did
+        assert.deepEqual(KEPT.filter((k) => k?.passed), [], 'the first copy stays unpassed');
+      } else {
+        await b.waitFor(() => !!document.querySelector('dialog[open] .player-error'), { what: 'the error card' });
+        const card = await b.evaluate(errorCard);
+        assert.equal(card.title, 'Not ready to play yet');
+        assert.ok(card.buttons.includes('Try again') && card.buttons.includes('Close'), JSON.stringify(card));
+      }
+      assert.deepEqual(await b.errors(), []);
+    } finally { await b.close(); }
+  });
+}
+
+test('#156 (c) "Use again" onto a copy that then fails to start shows the normal card', { skip }, async () => {
+  const b = await phone({ width: 390, height: 844 }, { answers: switchTo(INFO, INFO, NOT_READY) });
+  try {
+    await pressSwitch(b);
+    await b.waitFor(() => { const v = document.querySelector('dialog[open] .player-stage video'); return !!v && !v.dataset.old && v.readyState >= 1; },
+      { what: 'the other copy\'s player' });
+    await b.evaluate(() => { const v = document.querySelector('dialog[open] .player-stage video'); v.muted = true; v.play().catch(() => {}); });
+    await b.waitFor(() => /Use again/.test(document.querySelector('#player-note')?.textContent || ''), { what: 'Use again' });
+    await b.evaluate(() => document.querySelector('#player-note .player-note-action').click());
+    await b.waitFor(() => !!document.querySelector('dialog[open] .player-error'), { what: 'the error card' });
+    const card = await b.evaluate(errorCard);
+    assert.equal(card.title, 'Not ready to play yet');
+    assert.ok(card.buttons.includes('Try again') && card.buttons.includes('Close'), JSON.stringify(card));
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// Bugfinder #156 1b-ii (docs/LIBRARY-HEALTH.md "Get another copy"): a Dolby Vision only copy is no dead end and no
+// fetch by itself: the refusal offers Switch copy when another copy is ready, else Get another copy. In the player,
+// evidence with no ready copy offers Get another copy; the menu always has it when the title is known.
+const DV_ONLY = { mode: 'unreadable', still_downloading: false, why: 'wrong_colours', reason: 'This copy can’t be played.', duration: null, audio: [], video: null, convertible: false };
+async function refusal(answers) {
+  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: {
+    '/api/media/42': MEDIA, '/api/media/42/playback-info': DV_ONLY,
+    '/api/playback/42': () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }), ...answers } });
+  try {
+    await b.send('Page.addScriptToEvaluateOnNewDocument', { source: streamScript(WEBM) });
+    await b.open('#/watch/42');
+    await b.waitFor(() => !!document.querySelector('dialog[open] .player-error .btn-primary'), { what: 'the refusal card with its button' });
+    return b;
+  } catch (e) { await b.close(); throw e; }
+}
+const card = () => ({ text: document.querySelector('dialog[open] .player-error')?.textContent || '',
+  button: document.querySelector('dialog[open] .player-error .btn-primary')?.textContent || '' });
+
+test('#156 1b-ii a Dolby Vision only copy with no other copy offers Get another copy, and fetches nothing by itself', { skip }, async () => {
+  const adds = [];
+  const b = await refusal({ '/api/playback/42/copies': { copies: [], reasons: [], kept: false },
+    '/api/torrents/from-result': (req) => { adds.push(req.method); return reply(409, {}); } });
+  try {
+    const seen = await b.evaluate(card);
+    assert.match(seen.text, /This copy is Dolby Vision only, so its colors would look wrong here\./);
+    assert.equal(seen.button, 'Get another copy');
+    await wait(1500);
+    assert.deepEqual(adds, [], 'never fetches by itself');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+test('#156 1b-ii a Dolby Vision only copy with a ready copy offers Switch copy, which opens that copy', { skip }, async () => {
+  const other = { ...MEDIA, id: 43, rel_path: 'Films/Sandbox.Film.720p.mkv' };
+  const b = await refusal({
+    '/api/playback/42/copies': { copies: [{ id: 43, at: 0, duration: 2, size: 1e9, name_only: false, media: other }], reasons: [], kept: false },
+    '/api/media/43': other, '/api/media/43/playback-info': INFO,
+    '/api/playback/43': () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }),
+    '/api/playback/43/copies': { copies: [], reasons: [], kept: false } });
+  try {
+    assert.equal((await b.evaluate(card)).button, 'Switch copy');
+    await b.evaluate(() => document.querySelector('dialog[open] .player-error .btn-primary').click());
+    await b.waitFor(() => document.querySelector('dialog[open] .player-stage video')?.readyState >= 1, { what: 'the other copy\'s player' });
+    assert.equal(await b.evaluate(() => !!document.querySelector('dialog[open] .player-error')), false);
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+test('#156 1b-ii a silent copy with no other copy offers Get another copy, in the line and in the menu', { skip }, async () => {
+  const b = await phone({ width: 390, height: 844 }, { answers: {
+    '/api/media/42/display': { kind: 'movie', title_id: 'tt0000042', title: 'Sandbox Film' },
+    '/api/playback/42/copies': { copies: [], reasons: ['no_sound'], kept: false } } });
+  try {
+    await b.waitFor(() => /This copy has no sound\./.test(document.querySelector('#player-note')?.textContent || '')
+      && !!document.querySelector('#player-note .player-note-action'), { what: 'the no-sound line with its button' });
+    assert.equal(await b.evaluate(() => document.querySelector('#player-note .player-note-action').textContent), 'Get another copy');
+    assert.equal(await b.evaluate(() => [...document.querySelectorAll('dialog[open] button')]
+      .some((x) => /Get another copy/.test(x.textContent) && !x.closest('#player-note') && !x.hidden)), true, 'the menu item');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// The add route answers 409 "That copy was a fake." for a listed or judged fake: the next candidate, said in one line,
+// and with none left the line says only fakes are out there.
+test('#156 1b-ii Get another copy skips copies the server calls fakes, and says when only fakes are out there', { skip }, async () => {
+  const adds = [];
+  const rel = (n) => ({ title: `Sandbox.Film.${n}`, provider: 'sbx', torrent_url: `http://sbx/${n}.torrent`, play_rank: n,
+    availability: { level: 'fast' }, quality: { resolution: 1080 } });
+  const b = await phone({ width: 390, height: 844 }, { answers: {
+    '/api/media/42/display': { kind: 'movie', title_id: 'tt0000042', title: 'Sandbox Film' },
+    '/api/playback/42/copies': { copies: [], reasons: ['no_sound'], kept: false },
+    '/api/entertainment/title/movie/tt0000042': { kind: 'movie', id: 'tt0000042', title: 'Sandbox Film' },
+    '/api/entertainment/releases/movie/tt0000042': { complete: true, choices: [{ release: rel(1), alternates: [rel(2)] }] },
+    '/api/torrents/from-result': (req) => { adds.push(req.method); return reply(409, { detail: 'That copy was a fake.' }); } } });
+  try {
+    await b.waitFor(() => !!document.querySelector('#player-note .player-note-action'), { what: 'the no-sound line with its button' });
+    await b.evaluate(() => {
+      localStorage.setItem('clearstream.rights.sbx-member', '1');
+      window.__lines = [];
+      const note = document.querySelector('#player-note');
+      new MutationObserver(() => window.__lines.push(note.textContent)).observe(note, { childList: true, subtree: true, characterData: true });
+      note.querySelector('.player-note-action').click();
+    });
+    await b.waitFor(() => /The only copies out there are fakes\./.test(document.querySelector('#player-note')?.textContent || ''),
+      { what: 'the only-fakes line' });
+    assert.equal(await b.evaluate(() => window.__lines.some((t) => /That copy was a fake\. Trying the next one\./.test(t))), true);
+    assert.deepEqual(adds, ['POST', 'POST'], 'each candidate tried once');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// Copy audit #2 (docs/notes/library-health/copy-audit.md): "Get another copy" leaves this copy's own release out
+// (`skip`), and a release the download client already holds (`joined`: the copy here, still seeding) is no new copy:
+// the next one is tried. Before, the join counted as a success that fetched nothing and waited.
+test('copy audit #2 Get another copy skips this copy\'s release and takes a joined add as no copy', { skip }, async () => {
+  const adds = [], asked = [];
+  const rel = (n) => ({ title: `Sandbox.Film.${n}`, provider: 'sbx', torrent_url: `http://sbx/${n}.torrent`, play_rank: n,
+    availability: { level: 'fast' }, quality: { resolution: 1080 } });
+  const b = await phone({ width: 390, height: 844 }, { answers: {
+    '/api/media/42/display': { kind: 'movie', title_id: 'tt0000042', title: 'Sandbox Film' },
+    '/api/playback/42/copies': { copies: [], reasons: ['no_sound'], kept: false },
+    '/api/entertainment/title/movie/tt0000042': { kind: 'movie', id: 'tt0000042', title: 'Sandbox Film' },
+    '/api/entertainment/releases/movie/tt0000042': (req) => { asked.push(req.query); return { complete: true, choices: [{ release: rel(1), alternates: [rel(2)] }] }; },
+    '/api/torrents/from-result': (req) => { adds.push(req.body.title); return { info_hash: 'a'.repeat(40), joined: adds.length === 1 }; } } });
+  try {
+    await b.waitFor(() => !!document.querySelector('#player-note .player-note-action'), { what: 'the no-sound line with its button' });
+    await b.evaluate(() => { localStorage.setItem('clearstream.rights.sbx-member', '1'); document.querySelector('#player-note .player-note-action').click(); });
+    for (let i = 0; i < 100 && adds.length < 2; i += 1) await wait(100);
+    assert.deepEqual(adds, ['Sandbox.Film.1', 'Sandbox.Film.2'], 'a joined add is no copy: the next one');
+    assert.ok(asked.length && asked.every((u) => u.includes(`skip=${encodeURIComponent(MEDIA.rel_path)}`)), asked.join(' '));
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+
+// Copy audit #2: without a VPN (and in the store app, player only) nothing is fetched, so a Dolby Vision only copy
+// with no other copy shows the card alone: no "Get another copy", which before added nothing and waited forever.
+test('copy audit #2 without a VPN a Dolby Vision only copy offers no Get another copy', { skip }, async () => {
+  let status = 0;
+  const b = await launch({ viewport: { width: 390, height: 844 }, mobile: true, answers: {
+    '/api/system/status': () => { status += 1; return { version: 'test', qbittorrent: 'ok', storage: [], min_free_bytes: 0, index: { running: false, items: 0 },
+      sources: { checked: 0, failing: [] }, legal_notice: '', no_vpn: true }; },
+    '/api/media/42': MEDIA, '/api/media/42/playback-info': DV_ONLY,
+    '/api/media/42/display': { kind: 'movie', title_id: 'tt0000042', title: 'Sandbox Film' },
+    '/api/playback/42': () => ({ position: 0, duration: 0, server_time: Date.now() / 1000 }),
+    '/api/playback/42/copies': { copies: [], reasons: [], kept: false } } });
+  try {
+    await b.open('#/');
+    for (let i = 0; i < 100 && !status; i += 1) await wait(100);
+    await wait(300);
+    await b.evaluate(() => { location.hash = '#/watch/42'; });
+    await b.waitFor(() => /Dolby Vision only/.test(document.querySelector('dialog[open] .player-error')?.textContent || ''), { what: 'the refusal card' });
+    assert.equal(await b.evaluate(() => [...document.querySelectorAll('dialog[open] button')].some((x) => /Get another copy/.test(x.textContent) && !x.hidden)),
+      false, 'nothing to fetch without a VPN');
+    assert.deepEqual(await b.errors(), []);
+  } finally { await b.close(); }
+});
+

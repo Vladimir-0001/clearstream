@@ -118,7 +118,9 @@ test("Sign out takes the person's kept picture off this TV with them, and nobody
   assert.equal(t.storage.get("cs-tv:pic:viewer"), "2:215");
   t.H.show("settings");
   await t.flush();
-  t.H.nav.current = t.H.screens.settings.el.querySelectorAll(".setting").find((el) => /Sign out/.test(el.textContent));
+  t.H.nav.current = t.H.screens.settings.el.querySelector(".me");
+  await t.key("ok"); // #338: the picture's panel carries Sign out
+  t.H.nav.current = t.document.body.querySelector(".me-menu").querySelectorAll(".menu-item").find((el) => /Sign out/.test(el.textContent));
   await t.key("ok");
   assert.equal(t.storage.get("cs-tv:pic:viewer"), undefined);
   assert.equal(t.storage.get("cs-tv:pic:ana"), "0:0");

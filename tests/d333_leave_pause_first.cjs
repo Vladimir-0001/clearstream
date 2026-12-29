@@ -121,3 +121,10 @@ test('#333 paused in the PiP window, then Home at once: it stays paused (a pause
   const v = await leave(t, { before: iosPause, pip: true });
   assert.equal(v.paused, true);
 });
+
+test('#333 r2 (desk): the film ends, Home within 300 ms: it stays ended, never replays from 0', async () => {
+  const t = apple();
+  const v = await leave(t, { gap: 20, before: (tt) => tt.toEnd(5657.12) }); // the session's own timeline (start 0): the film's real end
+  assert.equal(v.paused, true, 'an end is no leave\'s pause: nothing replays unasked');
+  assert.doesNotMatch(reason(t), /^wake reattach$/, 'not rebuilt playing');
+});

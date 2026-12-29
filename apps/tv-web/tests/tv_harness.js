@@ -29,7 +29,7 @@ const WWW = path.join(__dirname, '..', 'www', 'js');
 const BOOT_MARKER = '  // ---------- boot ----------';
 const HOOK = '  window.__tvHarness = { player: player, screens: screens, nav: nav, show: show, back: back, lib: lib, ' +
   'cache: cache, currentScreen: currentScreen, stack: stack, setUser: function (u) { if (u !== username) newSession(); username = u; }, ' +
-  'who: who, askWho: askWho, user: function () { return username; } };\n';
+  'who: who, askWho: askWho, user: function () { return username; }, openModal: openModal, focus: focus };\n';
 let sources = null;
 function source() {
   if (sources) return sources;

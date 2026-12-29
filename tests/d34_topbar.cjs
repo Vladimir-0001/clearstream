@@ -71,6 +71,8 @@ test.after(() => { if (iosDir) fs.rmSync(iosDir, { recursive: true, force: true 
 async function home(art = YELLOW, viewport = PHONE, mobile = true, onIos = false) {
   const b = await launch({ answers: answers(art), viewport, mobile, staticDir: onIos ? ios() : undefined });
   await b.open('#/home');
+  // Capture the page after the cold-launch canvas and boot screen have left.
+  await b.waitFor(() => !document.querySelector('#boot, body > canvas[aria-hidden="true"]'), { what: 'launch overlay gone' });
   await b.waitFor(() => document.querySelector('.hero-art.is-loaded') && document.querySelectorAll('#home-shelves .rail .card').length >= 6, { what: 'Home with its art' });
   await settled(b);
   return b;

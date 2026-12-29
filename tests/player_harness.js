@@ -606,6 +606,12 @@ function player(options = {}) {
       clock = Math.max(clock, end);
       if (answer) await t.answer();
     },
+    // #352: the page slept `ms` (iOS stops a hidden page's JS): the clock jumps with nothing run on the way, then every
+    // timer that fell due meanwhile runs once, late, in order (an interval once, then on its beat from the wake).
+    sleep: async (ms) => {
+      clock += ms;
+      await t.advance(0, { answer: false });
+    },
     // The day-2 step (d2_playweb, d3_playback): answer every session asked for, then run every timer now waiting at
     // once, moving the clock by the longest of their waits (at least a second: a playlist ask takes time too).
     // Returns how many timers ran.

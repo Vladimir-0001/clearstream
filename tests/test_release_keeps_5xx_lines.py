@@ -54,7 +54,7 @@ def _line(**kw) -> str:
 
 def _req(path: str, status: int, refusal: str | None = None, retry_after: object = 5) -> str:
     extra = {"refusal": refusal, "retry_after": retry_after} if refusal else {}
-    return _line(msg="request", method="GET", path=path, status=status, duration_ms=3, client="192.168.1.15", **extra)
+    return _line(msg="request", method="GET", path=path, status=status, duration_ms=3, client="192.168.1.19", **extra)
 
 
 def _pending(session: str, n: int = 1, retry_after: object = "1", first: int = 0) -> list[str]:

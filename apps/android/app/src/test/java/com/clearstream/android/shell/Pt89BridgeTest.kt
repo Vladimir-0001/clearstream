@@ -13,7 +13,7 @@ import java.io.File
  * TV page, SERVER/tv/, whose CSP frames nothing.
  */
 class Pt89BridgeTest {
-    private val server = "http://192.168.1.12:8002"
+    private val server = "http://192.168.1.11:8002"
 
     @Test
     fun theTvPageMayCallTheBridge() {
@@ -28,7 +28,7 @@ class Pt89BridgeTest {
     fun theMainSiteAndItsTrailerPagesMayNot() {
         for (url in listOf(server, "$server/", "$server/?title=tt0133093", "$server/#/title/1", "$server/api/media",
             "$server/tvx", "$server/tv.html", "$server/other/tv/", "$server/tv/../", "$server/tv/%2e%2e/",
-            "$server/tv/..\\", "https://www.youtube-nocookie.com/tv/", "http://192.168.1.12:80020/tv/", null)) {
+            "$server/tv/..\\", "https://www.youtube-nocookie.com/tv/", "http://192.168.1.11:80020/tv/", null)) {
             assertFalse(url.toString(), ShellAddress.onTvPage(url, server))
         }
         assertFalse("no server chosen yet", ShellAddress.onTvPage("$server/tv/", ""))

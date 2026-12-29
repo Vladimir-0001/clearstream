@@ -27,6 +27,7 @@ from app import (
     grab,
     greedy,
     idle,
+    linkwarm,
     playeronly,
     race,
     ratings,
@@ -575,6 +576,8 @@ async def releases(
                 state.releases.inflight(session.username, kind, identity, season, episode),
             )
     ratings.grant(state, session.username, found)  # day 36: the copies a person with a level may then add
+    if not prefetch:  # #336: the links of the copies Play would take, in the background (app/linkwarm.py)
+        linkwarm.after_lookup(state, session.username, key, found)
     if not order:
         return found
     copies = play_order(found)[:PLAY_COPIES]
@@ -583,8 +586,9 @@ async def releases(
     anyway = play_order(found, anyway=True)[:PLAY_COPIES] if not copies and found.get("cinema") else []
     # Review m-B: a provisional answer (judged without the catalog's title) is never taken before every source has
     # answered: the TV would take the copy the stripped title picked at once.
+    quick = play_quick(found) if copies else None
     return {**found, "play_order": copies, "play_now": _play_now(found, copies),
-            **({"play_anyway": anyway} if anyway else {})}
+            **({"play_anyway": anyway} if anyway else {}), **({"play_quick": quick} if quick else {})}
 
 
 SKIP_COPIES = 4  # #280: paths one ask may leave out (a press names the copy that failed; a page, a few at most)
@@ -638,6 +642,7 @@ PLAY_COPIES = 3  # copies one Get & play press starts at most (app.js PLAY_MAX_C
 @router.delete("/warm", status_code=204, response_class=Response)
 async def cancel_warm(state: StateDep, session: SessionDep, _: CsrfDep) -> Response:
     """Cancel this account's in-flight title-sheet warm when they close the sheet (app/greedy.py)."""
+    linkwarm.closed(state, session.username)  # #336: a link warm still waiting for this page is dropped
     if (layer := greedy.of(state)) is not None:
         layer.cancel(session.username)
     return Response(status_code=204)
@@ -663,6 +668,15 @@ def play_order(found: dict[str, Any], anyway: bool = False) -> list[dict[str, An
             out.append(r)
         seen.add(r.get("title"))
     return out
+
+
+def play_quick(found: dict[str, Any]) -> dict[str, Any] | None:
+    """#297 on the TV (docs/GET-AND-PLAY.md "December 28: the TV offers the quicker copy"): the copy the TV's slow
+    wait offers in one press ("Taking a while — try 1080p"), the Recommended choice's ``quick_other`` (the web's
+    quick lower copy), when Get & play may take it (``play_order``'s rules, past its first ``PLAY_COPIES``). The TV
+    starts it only on that press, never by itself. None when there is no such copy."""
+    name = next((c.get("quick_other") for c in found.get("choices") or [] if c.get("recommended")), None)
+    return next((r for r in play_order(found) if r.get("title") == name), None) if name else None
 
 
 def listed(title: Title, season: int | None, episode: int | None) -> bool:

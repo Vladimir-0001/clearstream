@@ -47,6 +47,29 @@ test("the Channels tab sits in the TV's own menu", async () => {
   assert.ok(tabs.indexOf("Channels") > tabs.indexOf("Series") && tabs.indexOf("Channels") < tabs.indexOf("My List"));
 });
 
+test("batch 8: Channels is off by default; its line in Settings shows the tab in every row at once, and hides it again", async () => {
+  const t = await tv({ library: LIBRARY() });
+  const tab = (name) => t.H.screens[name].el.querySelectorAll(".tab").find((el) => el.getAttribute("data-tab") === "channels");
+  const row = () => t.H.screens.settings.el.querySelectorAll(".setting").find((el) => /^Channels/.test(el.textContent));
+  assert.ok(tab("home").classList.contains("hidden"), "off on a new TV: not in the row");
+  t.H.show("settings", {});
+  await t.advance(10);
+  assert.ok(tab("settings").classList.contains("hidden"));
+  assert.equal(row().textContent, "ChannelsOff");
+  t.H.nav.current = row();
+  await t.key("ok");
+  await t.advance(10);
+  assert.equal(row().textContent, "ChannelsOn");
+  assert.equal(t.storage.get("cs-tv:channels-tab"), "on", "kept on this TV");
+  assert.ok(!tab("settings").classList.contains("hidden"), "this row at once");
+  assert.ok(!tab("home").classList.contains("hidden"), "and Home's row, drawn before");
+  t.H.nav.current = row();
+  await t.key("ok");
+  await t.advance(10);
+  assert.ok(tab("home").classList.contains("hidden") && tab("settings").classList.contains("hidden"));
+  assert.equal(t.storage.has("cs-tv:channels-tab"), false);
+});
+
 test("the tab's icon is an outline like its six neighbours (a screen with up/down marks), not a filled Play", () => {
   const fs = require("node:fs"), path = require("node:path"), www = path.join(__dirname, "..", "www");
   const app = fs.readFileSync(path.join(www, "js", "app.js"), "utf8"), html = fs.readFileSync(path.join(www, "index.html"), "utf8");
@@ -376,7 +399,9 @@ test("round 1 (N1): Sign out takes the channels' evening off this TV; a 401 mid-
   assert.ok(t.storage.get("cs-tv:channels:viewer"));
   t.H.show("settings");
   await t.flush();
-  t.H.nav.current = t.H.screens.settings.el.querySelectorAll(".setting").find((el) => /Sign out/.test(el.textContent));
+  t.H.nav.current = t.H.screens.settings.el.querySelector(".me");
+  await t.key("ok"); // #338: the picture's panel carries Sign out
+  t.H.nav.current = t.document.body.querySelector(".me-menu").querySelectorAll(".menu-item").find((el) => /Sign out/.test(el.textContent));
   await t.key("ok");
   await t.advance(5000);
   assert.equal(t.storage.get("cs-tv:channels:viewer"), undefined);
@@ -526,4 +551,175 @@ test("round 2 (note 2): a channel writes nothing once the sign-in has changed, n
   assert.equal(video(t).getAttribute("src"), null, "stopped");
   assert.equal(t.storage.get("cs-tv:channels:viewer"), undefined, "the last person's evening is not written back");
   assert.equal(t.storage.get("cs-tv:channels:other"), undefined, "nor put under the new name");
+});
+
+// Batch 8 (docs/CHANNELS.md "The next title, ready"): AHEAD_S before the end the server starts the one next title
+// (channel=1&ahead=1) and makes its first fragment with a one-byte ask; at the end it plays with no new asks.
+const VOD = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8?playback_token=k`, start: 0, timeline: "vod" });
+const FRAGS = () => ({ status: 200, body: '#EXTM3U\n#EXT-X-MAP:URI="init00000.mp4?playback_token=k"\n#EXTINF:6,\nseg00000.m4s?playback_token=k\n' });
+const lasts = (t, s) => Object.defineProperty(video(t), "duration", { configurable: true, get: () => s });
+const aheads = (t) => hlsAsks(t).filter((r) => /&ahead=1$/.test(r.query));
+const NEW = { opening: 0 }; // a channel's playback-info since batch 8 always says where the title opens
+async function nearEnd(t, at = 85) {
+  lasts(t, 100);
+  await runs(t, at);
+  await t.advance(2100);
+  await t.answer();
+  await t.advance(10);
+}
+
+test("batch 8: 20 s before the end the next title is started on the server and its first fragment made", async () => {
+  const t = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS, info: NEW });
+  await channels(t);
+  lasts(t, 100);
+  await runs(t, 50);
+  await t.advance(4100);
+  assert.equal(aheads(t).length, 0, "50 s left: nothing yet");
+  await nearEnd(t);
+  const [pre] = aheads(t);
+  assert.ok(pre, "started ahead");
+  assert.match(pre.query, /^start=0\.00&audio=0&native_vod=true&channel=1&ahead=1$/);
+  assert.notEqual(midOf(pre), midOf(hlsAsks(t)[0]), "the next title, not this one");
+  const probe = t.requests.find((r) => r.headers && r.headers.Range === "bytes=0-0");
+  assert.ok(probe, "a one-byte ask makes its first fragment");
+  assert.equal(probe.path, "/api/media/hls/s1/seg00000.m4s");
+  assert.equal(probe.query, "playback_token=k", "the playlist's own token");
+  await t.advance(6000);
+  assert.equal(aheads(t).length, 1, "only one, once");
+  noPlace(t);
+});
+
+test("batch 8: an older server (no opening in its answer) is never asked for a title ahead, the next one still plays", async () => {
+  // A server from before batch 8 doesn't know ahead=1: it takes the ask for a second stream of this screen and, at its
+  // account's two streams, stops the one playing about 20 s before its end.
+  const t = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS });
+  await channels(t);
+  await nearEnd(t);
+  assert.equal(aheads(t).length, 0, "nothing started ahead");
+  assert.equal(t.requests.filter((r) => r.headers && r.headers.Range === "bytes=0-0").length, 0, "nor warmed");
+  assert.equal(deletes(t).length, 0, "the playing stream kept");
+  video(t).emit("ended");
+  await t.advance(10);
+  assert.equal(hlsAsks(t).length, 2, "at the end the next title starts as before");
+  assert.doesNotMatch(hlsAsks(t)[1].query, /ahead/);
+});
+
+test("batch 8: at the end the title made ahead plays, with no new ask and its stream kept", async () => {
+  const t = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS, info: NEW });
+  await channels(t);
+  await nearEnd(t);
+  const asked = hlsAsks(t).length, info = t.asked(/playback-info\?channel=1$/).length;
+  video(t).emit("ended");
+  await t.advance(10);
+  assert.equal(hlsAsks(t).length, asked, "no new stream asked");
+  assert.equal(t.asked(/playback-info\?channel=1$/).length, info, "nor its info again");
+  assert.deepEqual(deletes(t).map((r) => r.path), ["/api/media/hls/s0"], "the ended one let go, the next one kept");
+  assert.equal(t.client().source, "/api/media/hls/s1/index.m3u8?playback_token=k", "the picture loads the ready stream");
+});
+
+test("batch 8: a flip, a leave or a minute paused near the end lets the next title go", async () => {
+  const flip = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS, info: NEW });
+  await channels(flip);
+  await nearEnd(flip);
+  await flip.key("up");
+  await flip.advance(10);
+  assert.ok(deletes(flip).some((r) => r.path === "/api/media/hls/s1"), "flipped: let go");
+
+  const leave = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS, info: NEW });
+  await channels(leave);
+  await nearEnd(leave);
+  leave.H.show("home", {});
+  await leave.advance(10);
+  assert.ok(deletes(leave).some((r) => r.path === "/api/media/hls/s1"), "left: let go");
+
+  const paused = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS, info: NEW });
+  await channels(paused);
+  await nearEnd(paused);
+  video(paused).paused = true;
+  await paused.advance(30000);
+  assert.ok(!deletes(paused).some((r) => r.path === "/api/media/hls/s1"), "30 s paused: still ready");
+  await paused.advance(32000);
+  assert.ok(deletes(paused).some((r) => r.path === "/api/media/hls/s1"), "a minute unused: let go");
+});
+
+test("batch 8: none before \"Still watching?\", and none off a whole-file stream", async () => {
+  const t = await tv({ library: LIBRARY(), session: VOD, playlist: FRAGS, info: NEW });
+  await channels(t);
+  await rolls(t, 2); // the next end asks
+  await nearEnd(t);
+  assert.equal(aheads(t).length, 0, "the question comes next: nothing started for it");
+
+  // the next title answered as an event (growing) stream, not a whole-film one: no use ahead
+  const EVENT = (r, i) => ({ session: `s${i}`, playlist: `/api/media/hls/s${i}/index.m3u8`, start: 0, timeline: "event" });
+  const ev = await tv({ library: LIBRARY(), session: (r, i) => (i ? EVENT(r, i) : VOD(r, i)), playlist: FRAGS, info: NEW });
+  await channels(ev);
+  await nearEnd(ev);
+  assert.equal(aheads(ev).length, 1);
+  assert.ok(deletes(ev).some((r) => r.path === "/api/media/hls/s1"), "not a ready vod stream: let go at once");
+  video(ev).emit("ended");
+  await ev.advance(10);
+  assert.equal(hlsAsks(ev).length, 3, "it starts as any flip does");
+
+  // round-1 review: the title playing is itself an event stream from 0: its playlist grows, so "20 s left" can be the
+  // middle of the film. Nothing is started ahead for it.
+  const grow = await tv({ library: LIBRARY(), info: NEW });
+  await channels(grow);
+  await nearEnd(grow);
+  assert.equal(aheads(grow).length, 0, "a growing playlist: never ahead");
+});
+
+test("batch 8: \"Still watching?\" is big words over the picture of what just played, dimmed; OK clears it", async () => {
+  const lib = LIBRARY();
+  lib[2].title.backdrop = "https://art.example/backdrop/c.jpg"; // Film C (120) has a catalog backdrop
+  const t = await tv({ library: lib });
+  await channels(t);
+  await rolls(t, 2);
+  const last = midOf(hlsAsks(t)[2]);
+  video(t).emit("ended");
+  await t.advance(10);
+  const note = page(t).querySelector(".ch-note"), pic = page(t).querySelector(".ch-back");
+  assert.ok(note.classList.contains("ask"));
+  assert.equal(note.querySelector("b").textContent, "Still watching?");
+  assert.equal(note.querySelector("span").textContent, "Press OK to carry on.");
+  assert.ok(pic.classList.contains("on"));
+  const want = last === 120 ? "/api/entertainment/art?u=" + encodeURIComponent("https://art.example/backdrop/c.jpg") + "&w=1920"
+    : "/api/media/" + last + "/thumbnail?v=";
+  assert.ok(String(pic.src).startsWith(want), pic.src + " for " + last);
+  await t.key("ok");
+  await t.advance(10);
+  assert.ok(!note.classList.contains("ask") && !pic.classList.contains("on"), "the question and its picture go");
+  const fs = require("node:fs"), path = require("node:path");
+  const css = fs.readFileSync(path.join(__dirname, "..", "www", "css", "channels.css"), "utf8");
+  assert.match(css, /\.ch-note\.ask b \{[^}]*font-size: (\d{2,})px/);
+  assert.ok(+/\.ch-note\.ask b \{[^}]*font-size: (\d+)px/.exec(css)[1] >= 72, "readable from a couch");
+  assert.match(css, /\.ch-back\.on \{ opacity: \.[1-4]\d?; \}/, "dimmed well below the words");
+});
+
+test("batch 8: a title that opens on black begins at its first real picture, the one made ahead too", async () => {
+  const two = () => ({ status: 200, body: '#EXTM3U\n#EXT-X-MAP:URI="init00000.mp4?playback_token=k"\n#EXTINF:6,\nseg00000.m4s?playback_token=k\n#EXTINF:6,\nseg00001.m4s?playback_token=k\n' });
+  const t = await tv({ library: LIBRARY(), session: VOD, playlist: two, info: { opening: 7.25 } });
+  await channels(t);
+  assert.match(hlsAsks(t)[0].query, /^start=7\.25&audio=0&native_vod=true&channel=1$/, "the stream starts there");
+  assert.equal(t.clients[0].config.startPosition, 7.25, "and so does the picture");
+  await nearEnd(t);
+  const [pre] = aheads(t);
+  assert.match(pre.query, /^start=7\.25&.*&ahead=1$/);
+  const probe = t.requests.find((r) => r.headers && r.headers.Range === "bytes=0-0");
+  assert.equal(probe.path, "/api/media/hls/s1/seg00001.m4s", "its warm-up makes the fragment it opens on");
+  video(t).emit("ended");
+  await t.advance(10);
+  assert.equal(t.client().config.startPosition, 7.25, "the ready title plays from its first picture");
+
+  const kept = await tv({ library: LIBRARY(), session: VOD, playlist: two, info: { opening: 7.25 } });
+  await channels(kept);
+  await runs(kept, 40);
+  await kept.key("up");
+  await kept.advance(10);
+  await kept.answer();
+  await kept.advance(10);
+  await kept.key("down");
+  await kept.advance(10);
+  await kept.answer();
+  await kept.advance(10);
+  assert.match(hlsAsks(kept).slice(-1)[0].query, /^start=40\.\d\d/, "a channel left mid-way goes back there, not to the opening");
 });

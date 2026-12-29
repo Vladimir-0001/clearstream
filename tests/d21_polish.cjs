@@ -148,6 +148,7 @@ function sheetPage({ title, copies = [], downloads = [], releases = () => null }
     ${between('function fmtClock(', 'function sheetFor(')}
     ${between('const DAY_FORMAT = ', '\n}\n')}\n}
     ${between('function localFor(', '\nfunction renderTitle(')}
+    ${between('const RESUME_FROM = ', '\n')} // #309: isResumable counts from the player's own RESUME_FROM
     ${between('const GET_WAIT = ', '// An episode row\'s offer')}
     ${between('function fileQuality(', 'function releaseMeta(')}
     ${between('const warmStarts = new Map();', '// Day 6 (docs/IOS-PLAYBACK.md "Day 6: Copy again for Apple")')}
@@ -240,11 +241,11 @@ test('T. day 26: a part-downloaded copy nobody shares is not "on its way": Play 
   assert.equal(play.hint(), 'No one is sharing this copy right now · 30%. You can watch up to 3:35.', 'what is here still plays');
 });
 
-test('T. favourite path: a film not on the NAS is still Get & play, with its wait', async () => {
+test('T. favourite path: a film not on the NAS is still Get & play; #309: its usual wait is no line under it', async () => {
   const p = primary({ title: GODFATHER });
   await p.render();
   assert.equal(p.button(), 'Get & play');
-  assert.match(p.hint(), /Plays while it downloads/);
+  assert.equal(p.hint(), '', '#309 (fewer words): "Plays while it downloads." is the tooltip only');
 });
 
 // ---------- P: Pick up here's late arrival (tests/d20_pickup.cjs's harness: the real pickUp and renderPickup)

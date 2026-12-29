@@ -2,7 +2,8 @@
 // Day 32 (user team P2-6, P2-7) in a real browser (headless Chrome at a phone size with touch; tests/sheet_browser.js).
 // G1  A show with two seasons and some episodes here: the episode section keeps the sheet's 20 px gutter on both sides at
 //     390 px (the two pickers pushed it 4-14 px past the right one).
-// G2  A series' sheet says what Auto-get does in a line a phone can read (a tooltip needs a mouse).
+// G2  A series' sheet says what Auto-get does in words a phone can read (a tooltip needs a mouse). Day 32 put a standing
+//     line under the buttons; #309 (fewer words) took it away: the tap says it, before anything happens.
 // G3  The collapsed Search icon keeps no grey circle after a finger's tap (sticky :hover on a touch screen).
 // Run: LANG=en_US.UTF-8 TZ=UTC node --test tests/d32_ui_sheet_browser.cjs. Skipped without Chrome or Chromium.
 const { test } = require('node:test');
@@ -46,14 +47,20 @@ test('G1. the episode section keeps the same gutter on both sides at 390 px', { 
   }
 });
 
-test('G2. a series sheet says in words what Auto-get does', { skip }, async () => {
+test('G2. a series sheet has no standing Auto-get line; a tap on Auto-get says what it does first (#309)', { skip }, async () => {
   const b = await sheet();
   try {
-    const said = await b.evaluate(() => {
-      const x = [...document.querySelectorAll('#title-dialog .play-hint')].find((n) => /^Auto-get/.test(n.textContent));
-      return x && !x.hidden ? x.textContent : null;
-    });
-    assert.equal(said, 'Auto-get downloads new episodes by themselves when they air.');
+    const lines = await b.evaluate(() => [...document.querySelectorAll('#title-dialog .play-hint')].filter((n) => !n.hidden).map((n) => n.textContent));
+    assert.deepEqual(lines.filter((t) => /Auto-get|new episodes/i.test(t)), [], 'before #309: "Auto-get downloads new episodes by themselves when they air." under the buttons');
+    await b.evaluate(() => document.querySelector('#title-dialog [data-follow]').click());
+    // The sheet itself is a dialog too: find the Auto-get one by its question.
+    const asking = () => [...document.querySelectorAll('dialog[open]')].find((d) => d.querySelector('h2')?.textContent.startsWith('Auto-get'));
+    await b.waitFor(`!!(${asking})()`, { what: 'the Auto-get dialog' });
+    const said = await b.evaluate(`(${asking})().querySelector('p').textContent`);
+    assert.match(said, /^New episodes download to your library by themselves when they air/);
+    await b.evaluate(`[...(${asking})().querySelectorAll('button')].find((x) => x.textContent === 'Cancel').click()`);
+    await b.waitFor(`!(${asking})()`, { what: 'Cancel closes it' });
+    assert.deepEqual(await b.errors(), []);
   } finally {
     await b.close();
   }

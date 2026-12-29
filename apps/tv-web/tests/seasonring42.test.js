@@ -86,9 +86,14 @@ async function start(viewport) {
   await wait(600);
   return b;
 }
+// Each press ends when the page has come to rest: the rail, the page and the focus ring all move by CSS transitions
+// (.16-.3 s), and on a loaded box a fixed wait can end mid-glide, which read as a rail that jumped (#114: tops
+// 355,338,338,338 at 720p; the page's translateY was still on its way). Endless animations (spinners) don't count.
 async function press(b, k, n = 1) {
   for (let i = 0; i < n; i++) await b.key(k);
   await wait(450);
+  await b.waitFor(() => !document.getAnimations().some((a) => a.playState === 'running' && a.effect.getTiming().iterations !== Infinity),
+    { what: 'the transitions after a key press to finish' });
 }
 async function openShow(b) {
   await press(b, 'ArrowUp', 7);

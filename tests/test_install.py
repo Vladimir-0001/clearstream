@@ -137,7 +137,7 @@ class Computer:
         self.put("compose", "2.40.0\n")
         self.put("health", "healthy\n")
         self.put("token", TOKEN)
-        self.put("ip", "192.168.1.17")
+        self.put("ip", "192.168.1.21")
         self.put("sys_vendor", "ASUS\n")
         self.put("docker-compose.yml", "name: clearstream\n")
 
@@ -349,7 +349,7 @@ def test_a_failure_shows_the_log_without_the_token(computer: Computer, trouble: 
 def test_a_person_answers_two_questions_and_gets_one_ready_link(computer: Computer) -> None:
     code, said = computer.at_terminal(answers={"Home network? [y/N]": "", "Go ahead? [Y/n]": ""})
     assert code == 0, said
-    assert f"http://localhost:8000/#/setup?token={TOKEN}" in said and "192.168.1.17" not in said
+    assert f"http://localhost:8000/#/setup?token={TOKEN}" in said and "192.168.1.21" not in said
     assert "works once and for one hour" in said and computer.settings.read_text().splitlines()[1:] == QUIET
 
 
@@ -369,7 +369,7 @@ def test_a_drive_name_with_nothing_in_it_is_refused(computer: Computer) -> None:
 def test_yes_to_the_home_network(computer: Computer) -> None:
     code, said = computer.at_terminal(answers={"Home network? [y/N]": "y", "Go ahead? [Y/n]": "y"})
     assert code == 0, said
-    assert "isn't encrypted" in said and f"http://192.168.1.17:8000/#/setup?token={TOKEN}" in said
+    assert "isn't encrypted" in said and f"http://192.168.1.21:8000/#/setup?token={TOKEN}" in said
     assert "CLEARSTREAM_BIND=0.0.0.0\n" in computer.settings.read_text()
     assert computer.settings.stat().st_mode & 0o077 == 0
 
@@ -380,7 +380,7 @@ def test_no_means_nothing_changes(computer: Computer) -> None:
     assert not (computer.home / "clearstream").exists() and "up -d" not in computer.calls
 
 
-@pytest.mark.parametrize(("address", "vendor"), [("203.0.113.9", "ASUS"), ("192.168.1.13", "Amazon EC2"), ("192.168.1.13", "Hetzner")])
+@pytest.mark.parametrize(("address", "vendor"), [("203.0.113.9", "ASUS"), ("192.168.1.18", "Amazon EC2"), ("192.168.1.18", "Hetzner")])
 def test_a_rented_server_is_never_opened(computer: Computer, address: str, vendor: str) -> None:
     computer.put("ip", address)
     computer.put("sys_vendor", vendor)

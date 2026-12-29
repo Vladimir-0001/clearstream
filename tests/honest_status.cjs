@@ -47,7 +47,7 @@ function setup({ releases = choices(1, 2, 3), server, admin = false, dl = null }
     const detail = made.find(n => n.props?.class === 'prep-detail');
     const way = made.find(n => n.tag === 'button' && /version/.test(n.textContent));
     const fold = made.find(n => n.props?.class === 'prep-more');
-    return { at: clock, step: caption?.textContent ?? '', detail: detail && !detail.hidden ? detail.textContent : '', action: way?.textContent ?? '',
+    return { at: clock, step: caption?.textContent ?? '', detail: detail && !detail.hidden ? detail.textContent : '', action: way && !way.hidden ? way.textContent : '', // #309: '' while not offered
       fold: fold ? { hidden: fold.hidden, summary: fold.children[0]?.children?.[0], holdsDetail: fold.children.includes(detail) } : null };
   };
   const context = vm.createContext({
@@ -143,8 +143,9 @@ test('day 32: the numbers sit behind "Details"; after about 45 s the one clear a
   await t.play(70000, () => {});
   const early = t.timeline.find(x => x.at >= 10000 && x.detail);
   assert.deepEqual(early.fold, { hidden: false, summary: 'Details', holdsDetail: true }, 'the line is inside a closed "Details" disclosure');
-  assert.equal(early.action, 'Choose a different version', 'quiet and plain while the wait is young');
-  assert.equal(t.timeline.filter(x => x.at < 44000).map(x => x.action).filter(a => a && a !== 'Choose a different version').length, 0);
+  // #309 (a real iPhone press): no way out under the spinner while the wait is young; it invited a tap at the worst moment.
+  assert.equal(early.action, '', 'not offered while the wait is young');
+  assert.deepEqual([...new Set(t.timeline.filter(x => x.at < 44000).map(x => x.action))], ['']);
   assert.equal(t.timeline.filter(x => x.at > 50000).at(-1).action, 'Taking a while — try another version');
 });
 
@@ -179,7 +180,7 @@ test('#297: under best quality the slow big 4K copy stays first; "Taking a while
   assert.equal(chose, 1);
 });
 
-test('day 32 round 2: past 45 s the way out stays quiet while the copy is coming along (moving, fast enough, its opening seconds away)', async () => {
+test('day 32 round 2 (#309): past 45 s the way out stays unoffered while the copy is coming along (moving, fast enough, its opening seconds away)', async () => {
   const MB = 1024 * 1024;
   const along = (d, age) => row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 0.5 * MB, stream: opening(Math.min(age * 0.5 * MB, 20 * MB)),
     wait: { stage: 'downloading', metadata: true, connected: true, peers: 6, seeds: 2, age } });
@@ -188,7 +189,31 @@ test('day 32 round 2: past 45 s the way out stays quiet while the copy is coming
   const late = t.timeline.filter(x => x.at > 50000 && x.detail);
   assert.ok(late.length > 3, 'the wait was still on');
   assert.match(late.at(-1).detail, /the rest in about \d+ s$/, 'the line says it is nearly there');
-  assert.ok(late.every(x => x.action === 'Choose a different version'), late.map(x => x.action).join(' | '));
+  assert.ok(late.every(x => x.action === ''), 'not offered while the copy is coming along (#309): ' + late.map(x => x.action).join(' | '));
+});
+
+test('#309 batch 8: nothing of the copy arrives: from about 8 s the choice shows, quiet, and stays; the words say it still waits', async () => {
+  // Nobody found, then connected with not one byte ("downloading" with no speed): no copy has anything to show.
+  const empty = (d, age) => age < 12 ? row(d, { wait: { age } })
+    : row(d, { phase: 'downloading', label: 'Downloading', wait: { stage: 'downloading', metadata: true, connected: true, peers: 2, seeds: 1, age } });
+  const t = setup({ releases: choices(1), server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => empty(d, age(d))) }) });
+  await t.play(30000, () => {});
+  assert.deepEqual([...new Set(t.timeline.filter(x => x.at < 7500).map(x => x.action))], [''], 'not in the first seconds');
+  const from = t.timeline.find(x => x.action);
+  assert.ok(from && from.at >= 8000 && from.at <= 11000, 'offered about 8 s in, at ' + from?.at);
+  assert.equal(from.action, 'Choose a different version', 'quiet: the chooser, not the slow wait\u2019s words');
+  assert.ok(t.timeline.filter(x => x.at >= from.at).every(x => x.action === 'Choose a different version'), 'it stays');
+  assert.ok(steps(t.timeline).includes('Still waiting for the copy…'), 'no "Downloading" before a byte: ' + steps(t.timeline).join(' | '));
+  assert.ok(!steps(t.timeline).includes('Downloading the start…'));
+});
+test('#309 batch 8: bytes from the first seconds keep the choice hidden past 8 s', async () => {
+  const MB = 1024 * 1024;
+  const moving = (d, age) => row(d, { phase: 'downloading', label: 'Downloading', dlspeed: 0.3 * MB, stream: opening(Math.min(age * 0.3 * MB, 20 * MB)),
+    wait: { stage: 'downloading', metadata: true, connected: true, peers: 4, seeds: 1, age } });
+  const t = setup({ releases: choices(1), server: ({ added, age }) => ({ downloads: [...added.keys()].map(d => moving(d, age(d))) }) });
+  await t.play(30000, () => {});
+  assert.ok(t.timeline.filter(x => x.at > 9000).length > 5, 'the wait was still on');
+  assert.deepEqual([...new Set(t.timeline.map(x => x.action))], [''], 'bytes flowing: hidden until slow (45 s)');
 });
 
 test('day 32 round 3: the way out turns quiet again when the copy comes along, and a speed hovering at the threshold does not flicker it', async () => {

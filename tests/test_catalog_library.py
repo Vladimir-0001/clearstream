@@ -3,10 +3,7 @@
 import time
 
 from app.routers.playback import CONTINUE_AFTER
-try:
-    from tests.test_library import seed_show
-except ImportError:  # public export: private test tooling, see private_only.txt
-    seed_show = None
+from tests.test_library import seed_show
 
 
 def test_library_continue_watching_picks_the_newest_episode_like_home(authed, media_root):

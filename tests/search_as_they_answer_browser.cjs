@@ -79,6 +79,10 @@ test('rows show as each source answers; a late better copy tops an untouched lis
     assert.equal(await titles(b), 'Copy A|Copy B|Copy C');
     assert.equal(await marked(b), '', 'nothing is marked new before a touch');
     // The person presses on the list (not a button): what they see stays put from now on.
+    // Compare the same viewport position after the page entrance has stopped moving the whole list.
+    await b.waitFor(() => !document.getAnimations().some((a) => a.animationName === 'view-in' && a.playState === 'running'),
+      { what: 'the search view to finish entering' });
+    await b.evaluate(async () => { await document.fonts.ready; return true; });
     await b.click('#source-results .release h4'); // (the click scrolls it into view first)
     const before = await b.evaluate(() => { window.__top = document.querySelector('#source-results .release'); return Math.round(window.__top.getBoundingClientRect().top); });
     await send(b, { type: 'rows', provider: 'jackett', results: [copy('Copy Z', 500, 'jackett')] });

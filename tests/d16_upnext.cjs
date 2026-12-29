@@ -78,6 +78,7 @@ const ctx = vm.createContext({
 });
 vm.runInContext(slice('function episodeText(', '// The watch point'), ctx);
 vm.runInContext(slice('function libraryCard(', '// The player streams files directly'), ctx);
+vm.runInContext(slice('function waitOn(', '// A press that may wait'), ctx); // #335 part 2 PR B: the cards' presses show their wait with it
 
 const media = (id, name) => ({ id, title: name, kind: 'video', mime: 'video/x-matroska', size: 1, mtime: 1, rel_path: name, has_poster: false, browser_playable: false });
 // The owner's case as GET /api/playback answers it after S2 E3 was watched to the end (tests/test_d16_upnext.py).

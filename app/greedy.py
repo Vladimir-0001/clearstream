@@ -661,6 +661,12 @@ class Greedy:
             if resolved is None:
                 return
             info_hash, link = resolved
+            from app import fakes  # P0 #167: a listed fake, or a .torrent whose file list shows one, is never warmed
+
+            files = fakes.torrent_files(link) if isinstance(link, bytes) else None
+            if await asyncio.to_thread(fakes.refuse, self.state.db, info_hash, files, (release.get("title"),)):
+                log.info("greedy warm skipped a fake copy", extra={"kind": kind})
+                return
             async with self._lock():
                 if not mine():
                     return

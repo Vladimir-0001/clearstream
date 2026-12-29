@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from app import diskguard, engine, legalhold, saves
+from app.providers.catalog import ASKING
 from app.qbit import QbitError
 from app.releases import GIANT_PIECE_BYTES, TIER_ORDER, estimated_piece_bytes, learned_piece_bytes, picture_rank
 
@@ -76,6 +77,9 @@ FALLBACK_RATE = 500_000  # bytes/s a file of unknown bitrate must beat (about a 
 TICK = 5.0  # s between the race's own looks (after the win, and for a press left without a winner)
 IDLE_SECONDS = 30.0  # no ask about the press for this long before a winner: the press was left
 ORPHAN_SECONDS = 5.0  # the page let its copy go: this long for it to take one of the partners as its own
+# #380: the same person's repeat press on the copy its page let go this long ago takes up that race again, its clock
+# the first press's (``rejoin``); an old TV restarted the press on every OK of an episode card
+REJOIN_SECONDS = 60.0
 SWITCH_KEPT = 30 * 60.0  # s a race that handed over to its reserve keeps standing for the press
 RACE_MAX = 3 * 3600.0  # no race lives longer
 PENDING_SECONDS = 120.0  # a Play add is raced only if its page asks within this long
@@ -84,6 +88,19 @@ PENDING_SECONDS = 120.0  # a Play add is raced only if its page asks within this
 PENDING_KEPT = 16  # Play adds waiting for their page's first ask, per account
 RACES_KEPT = 8  # races per account
 SWITCHED = "Another copy took over · Play picks up where you were"  # the row's label after a hand-over
+# #336 (GET-AND-PLAY.md "#336: links in hand before the press"): the early copy. A press whose own copy's link is not
+# in hand yet (its add still fetching it from the page source) starts one partner whose link is, EARLY_AFTER after the
+# click (rechecked every EARLY_RECHECK while the add runs). The same tier races as any partner; a lower one may win
+# only if the pressed copy has no first MiB (LAZY_BYTES) EARLY_GATE after the click ("Prefer best quality" comes first).
+# EARLY_AFTER: ~1.5 s was asked; 1.2 s so the real slow press (a 0.6 s partner link, its opening 10.5 s after its
+# add) lands at 11.8 s, inside the 12 s target, where 1.5 s gave 12.1 s (GET-AND-PLAY.md "#336")
+EARLY_AFTER, EARLY_RECHECK, EARLY_GATE = 1.2, 0.5, 8.0
+# #336 r1 (the desk): and at least EARLY_GATE_ADD after the pressed copy's add answered (``Race.pressed_at``): a link
+# that took 6.6 s left it 1.4 s for its first MiB, and a 1080p copy delivering from 8.5-9.6 s lost to the 720p one
+EARLY_GATE_ADD = 4.0
+EARLY_SIZE_X = 2.0  # (c) a same-tier copy within this factor of the pressed copy's size ("the same size class") ...
+EARLY_SEEDS_X = 0.5  # ... and with at least this share of its seeders ("sharing not clearly worse")
+EARLY_ENV = "CLEARSTREAM_RACE_EARLY"  # "0": off (the race from the add's answer, as before #336)
 # Day 28 round 3, the lazy race (the lead: the race costs a healthy press nothing). The partners are chosen at the
 # press but added only once the press's own copy looks slow (``_slow``); until then that copy plays the moment its
 # opening is in. Thresholds from the real re-measure (getplay-d28-riptide, 37 presses; GET-AND-PLAY.md "Round 3"):
@@ -93,6 +110,16 @@ LAZY_BYTES_AT, LAZY_BYTES = 8.0, 1 << 20  # s after the press, bytes: no first M
 # 8 s "no bytes" rule above stays as the backstop (it still catches a dead copy that has peers)
 PEERLESS_AT = 4.0
 PEERLESS_ENV = "CLEARSTREAM_PEERLESS_WAKE"  # "0": off, the 8 s rule alone (the wake before (a))
+# The stall wake (GET-AND-PLAY.md "The stall wake"): a copy that got some bytes and then nothing more. A real press's
+# one sharer sent ~2.6 MB, then nothing, still connected; the race noticed only at LAZY_RATE_AT. A received-bytes
+# counter that hasn't grown for STALL_FOR wakes it: qBittorrent's "downloaded", the opening engine's "payload" (its
+# "progress" is whole verified pieces, flat for 16 s on a healthy 4 MiB-piece crawl at 256 KiB/s). Never the rate:
+# libtorrent's smoothed rate read 50-320 KB/s for 10 s after a stall on the private swarm. A row with neither counter,
+# or an engine-away stand-in (its last row repeated), is no evidence. Never on a copy whose opening is in (``_slow``) or
+# whose opening's bytes are (``need_bytes``). The count starts at the copy's first counter, so never before STALL_FOR
+# after the press.
+STALL_FOR = 4.0
+STALL_ENV = "CLEARSTREAM_STALL_WAKE"  # "0": off (the 8 s and 12 s rules alone)
 LOOK_MARKS = (3.0, 4.0, 5.0)  # s after the press: the own copy's peers and bytes, one "race first looks" line a press
 GIANT_WAKE_PIECE_BYTES = 32 * 1024 * 1024  # 32 MiB outlier (e.g. mis-estimated giant packs); never standard 16 MiB 4K
 QUICK_WAKE_PIECE_BYTES = 4 * 1024 * 1024  # #297: a 16 MiB 4K copy wakes a same-tier partner this quick
@@ -135,6 +162,10 @@ class Copy:
     # one per 0.2 s, so its last entry can be older than the listing being judged)
     seen_at: float | None = None
     got_now: float = 0.0
+    # The stall wake: the received-bytes counter (None: the row has none, or is an engine-away stand-in) and when the
+    # 4 s count last started (the counter grew, dropped, or came back)
+    received: float | None = None
+    grew: float | None = None
 
 
 @dataclass
@@ -153,6 +184,13 @@ class Race:
     reserve: str | None = None
     decided: float | None = None
     orphaned: float | None = None  # when the page let its copy go before a winner
+    left: Copy | None = None  # #380: that copy as it was let go, its samples kept for a repeat press (``rejoin``)
+    dropped: bool = False  # its end removed partners: nothing left to take up again
+    entry: dict[str, Any] = field(default_factory=dict)  # #1285 r1: the press's row keys (``_same_row``)
+    rejoined: float | None = None  # #1285 r1: the last repeat press while it was live (``rejoin``, ``let_go``)
+    # #1285 r2: a rejoin while its partners were still being added (``filled`` False): ``_start``'s end wakes it again
+    # if its let-go cost it every partner meanwhile
+    rewake: bool = False
     switched: float | None = None
     carried: bool = False
     ended: bool = False
@@ -168,6 +206,48 @@ class Race:
     held_back: list[dict[str, Any]] = field(default_factory=list)  # #1174 r1: a "giant piece" wake's other partners
     looks: dict[float, tuple[int, int]] = field(default_factory=dict)  # LOOK_MARKS -> the own copy's (peers, bytes)
     looked: bool = False  # its "race first looks" line is out
+    # #336: the click (the add's start, before the page source's link), the early copies of a lower tier, and their
+    # gate: None until EARLY_GATE after the click, then "open" (the pressed copy had no first MiB) or "shut"
+    clicked: float | None = None
+    low: set[str] = field(default_factory=set)
+    gate: str | None = None
+    # The audit's section 8: a lower early copy's lookup row, so one the gate dropped is a partner again for a wake
+    low_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
+class Early:
+    """#336: a Play press whose add is still fetching its own copy's link. ``copies`` are the early copies it added
+    (one at most) until its race adopts them (``pressed``), or they are dropped."""
+    account: str
+    kind: str
+    identity: str
+    tier: str  # the pressed copy's
+    fits: list[dict[str, Any]]  # the partners that may start early (``_early_fits``), best first
+    picture: int = 0  # the pressed copy's HDR / Dolby Vision (``picture_rank``), for a race whose lookup is gone
+    clicked: float = field(default_factory=time.monotonic)
+    picked: dict[str, Any] | None = None  # the one it started (or is adding)
+    copies: dict[str, Copy] = field(default_factory=dict)
+    rows: dict[str, dict[str, Any]] = field(default_factory=dict)  # digest -> its lookup row
+    back: float | None = None  # when the press's own add answered
+    race: Race | None = None  # adopted
+    dropped: bool = False
+    task: asyncio.Task[None] | None = None
+
+    def returned(self) -> None:
+        """The press's own add answered (added, joined, or failed): no early copy starts after this."""
+        self.back = self.back if self.back is not None else time.monotonic()
+
+    def live(self, now: float) -> bool:
+        """Its copies are held for its race: until adopted or dropped, and PENDING_SECONDS after the add answered
+        (or after the click, for an add that never answers: ``pressed`` takes no later ask); then ``sweep_left``
+        removes what was never adopted."""
+        since = self.back if self.back is not None else self.clicked
+        return self.race is None and not self.dropped and now - since <= PENDING_SECONDS
+
+    def adding(self) -> bool:
+        """Its early copy is being added right now (the add answers into ``copies``, or the adopted race)."""
+        return self.picked is not None and not self.copies and self.task is not None and not self.task.done()
 
 
 def _races(state: Any) -> OrderedDict[str, Race]:
@@ -182,6 +262,27 @@ def _pending(state: Any) -> OrderedDict[str, dict[str, Any]]:
     if pending is None:
         pending = state._race_pending = OrderedDict()
     return pending
+
+
+def _let_go_adds(state: Any) -> OrderedDict[str, dict[str, Any]]:
+    """#1285 r1: Play adds their page let go before its first ask (``let_go``), kept REJOIN_SECONDS for a repeat
+    press (``rejoin``); no longer pending, so no race starts for them unless pressed again."""
+    adds: OrderedDict[str, dict[str, Any]] | None = getattr(state, "_race_let_go", None)
+    if adds is None:
+        adds = state._race_let_go = OrderedDict()
+    now = time.monotonic()
+    for key in [k for k, e in adds.items() if now - float(e.get("left") or 0) > REJOIN_SECONDS]:
+        adds.pop(key)
+    return adds
+
+
+def _earlies(state: Any) -> list[Early]:
+    earlies: list[Early] | None = getattr(state, "_race_early", None)
+    if earlies is None:
+        earlies = state._race_early = []
+    now = time.monotonic()
+    earlies[:] = [e for e in earlies if e.live(now)]
+    return earlies
 
 
 def _spawn(coro: Any, *, look: bool = False) -> asyncio.Task[None] | None:
@@ -306,9 +407,12 @@ def _leftover(state: Any, entry: dict[str, Any], raw: dict[str, Any]) -> bool:
 
 
 def _held(state: Any) -> set[str]:
-    """The copies live races hold: a live race's copies, and every race's press and winner."""
-    races = _races(state).values()
-    return {d for r in races if not r.ended for d in r.copies} | {d for r in races for d in (r.handle, r.winner) if d}
+    """The copies live races hold: a live race's copies, and every race's press and winner; and #336's early copies
+    still waiting for their race."""
+    races, now = _races(state).values(), time.monotonic()
+    early = {d for e in getattr(state, "_race_early", None) or [] if e.live(now) for d in e.copies}
+    return ({d for r in races if not r.ended for d in r.copies} | {d for r in races for d in (r.handle, r.winner) if d}
+            | early)
 
 
 async def sweep_left(state: Any) -> list[str]:
@@ -336,7 +440,7 @@ async def sweep_left(state: Any) -> list[str]:
             continue  # not listed (yet: the engine router may make a kept add again): looked for next round
         if digest in _held(state) or not _claim(state, digest, float(entry.get("at") or 0)):
             continue  # a race took it up again, or its own cleanup is removing it (or just did): theirs
-        released = False
+        released, hidden = False, ""
         try:
             if not (folder := _journal(state)) or not await asyncio.to_thread((folder / f"{digest}.json").exists):
                 continue  # settled since this round read the folder
@@ -345,7 +449,9 @@ async def sweep_left(state: Any) -> list[str]:
                 continue
             if digest in _held(state):
                 continue  # a live race took it while this round awaited (its ``_note`` lands before ``race.copies``)
-            account = str(entry["account"])
+            account = hidden = str(entry["account"])
+            _hide(state, account, digest, 1)  # F1: out of this account's answer while it goes (``dropping``)
+            _sent(state, digest, True)  # F1 r2: and out of everyone's, the delete decided
             files = not await t.cleanup_keeps_files(state, raw, listed)
             async with t.deleting_files(state, raw, files=files) as gone:
                 try:
@@ -365,8 +471,11 @@ async def sweep_left(state: Any) -> list[str]:
                                     str(raw.get("name") or digest), digest)
             removed.append(digest)
         finally:
+            _sent(state, digest, False)
             if not released:
                 _release(state, digest, None)
+            if hidden:
+                _hide(state, hidden, digest, -1)
     if removed:
         log.warning("race copies left behind removed", extra={"copies": len(removed)})
     return removed
@@ -386,19 +495,34 @@ def mine(state: Any, username: str, kind: str, identity: str) -> list[Race]:
 
 
 def partner_hashes(state: Any, username: str, kind: str, identity: str) -> set[str]:
-    """The copies this account's races hold for the title: its availability answer computes their rows too."""
-    return {d for r in mine(state, username, kind, identity) for d in r.copies}
+    """The copies this account's races hold for the title: its availability answer computes their rows too (and
+    ``observe`` leaves them out). #336: with the early copies still waiting for their race."""
+    return {d for r in mine(state, username, kind, identity) for d in r.copies} | _waiting(state, username, kind,
+                                                                                            identity)
+
+
+def _waiting(state: Any, username: str, kind: str, identity: str) -> set[str]:
+    earlies: list[Early] = getattr(state, "_race_early", None) or []  # (read only: never adds the list)
+    now = time.monotonic()
+    return {d for e in earlies if e.live(now) and (e.account, e.kind, e.identity) == (username, kind, identity)
+            for d in e.copies}
 
 
 # ------------------------------------------------------------------ the press: its add, its first ask
 
 
-def note_add(state: Any, username: str, digest: str, body: dict[str, Any]) -> None:
+def note_add(state: Any, username: str, digest: str, body: dict[str, Any], early: Early | None = None) -> None:
     """``/from-result`` added a new copy (not a join): raced if this account's Play wait asks about it soon
-    (``pressed``). A chooser Download is added the same way but no Play ask names it, so it is never raced."""
-    pending = _pending(state)
+    (``pressed``). A chooser Download is added the same way but no Play ask names it, so it is never raced.
+    #336: ``early``, the press's early copy (``early_arm``), is adopted by that race."""
+    pending, now = _pending(state), time.monotonic()
     pending.pop(digest, None)
-    entry = pending[digest] = {**body, "account": username, "at": time.monotonic()}
+    old = _let_go_adds(state).pop(digest, None)
+    entry = pending[digest] = {**body, "account": username, "at": now}
+    if old is not None and _taken_back(old, username, body, now):
+        entry["at"] = old["at"]  # #1285 r1: cancelled before its first ask, then added again: the first press's clock
+    if early is not None:
+        entry["early"] = early
     for key in [k for k, e in pending.items() if entry["at"] - e["at"] > PENDING_SECONDS]:
         pending.pop(key)  # too late to be raced (``pressed``)
     own = [k for k, e in pending.items() if e["account"] == username]
@@ -427,6 +551,17 @@ async def hand_over(state: Any, username: str, digest: str) -> bool:
             race.copies.pop(digest)
         _settled(state, digest)  # the page's own add now
         return True
+    for early in _earlies(state):  # #336: an early copy no race adopted yet, as a partner above
+        c = early.copies.get(digest)
+        if early.account != username or c is None:
+            continue
+        if not await _mine(state, _bare(early, digest, c), digest):
+            return False
+        if early.copies.pop(digest, None) is not c:
+            return False  # adopted or dropped meanwhile
+        early.rows.pop(digest, None)
+        _settled(state, digest)
+        return True
     return False
 
 
@@ -449,19 +584,33 @@ def pressed(state: Any, username: str, kind: str, identity: str, asked: set[str]
         if entry is None or entry["account"] != username:
             continue
         pending.pop(digest)
+        early = entry.get("early")
+        early = early if isinstance(early, Early) and early.live(now) else None  # (#336)
         if now - entry["at"] > PENDING_SECONDS:
             continue
-        race = Race(username, kind, identity, digest, pressed_at=float(entry["at"]))
+        if rejoin(state, username, digest, fresh=True, entry=entry):  # #380: cancelled, then added again
+            early_drop(state, early)  # that race has its partners
+            continue
+        # #1285 r2 (the desk's blocker 2): a repeat press answered before this first ask (``rejoin``'s mark on the
+        # pending add) is the race's too, or a ``/keep`` older than it orphaned the newer press here (``let_go``)
+        race = Race(username, kind, identity, digest, pressed_at=float(entry["at"]), entry=_keys(entry),
+                    rejoined=entry.get("rejoined"))
         found = _lookup(state, race, entry)
         chosen = partners(*found) if found else []
-        if not chosen:
+        if early is not None and early.picked is not None:
+            chosen = [r for r in chosen if not _same_row(r, early.picked)]  # started already
+        if not chosen and (early is None or not (early.copies or early.adding())):
             continue  # nothing to race it against: no race, and the press is exactly as without one
-        race.tier = str(found[1].get("tier")) if found else race.tier
-        race.picture = picture_rank(found[1]) if found else 0
+        race.tier = str(found[1].get("tier")) if found else early.tier if early is not None else race.tier
+        race.picture = picture_rank(found[1]) if found else early.picture if early is not None else 0
         race.chosen = chosen
         race.copies[digest] = Copy(digest, partner=False)
+        if early is not None:  # #336: its early copy is this race's partner, started at the click
+            race.clicked, early.race = early.clicked, race
+            for d, c in list(early.copies.items()):
+                _join(state, race, d, c, early.rows.get(d) or {})
         races = _races(state)
-        for key in [k for k, r in races.items() if r.ended]:
+        for key in [k for k, r in races.items() if r.ended and not _takeable(r, now)]:
             races.pop(key)
         races.pop(digest, None)
         races[digest] = race
@@ -470,8 +619,114 @@ def pressed(state: Any, username: str, kind: str, identity: str, asked: set[str]
             old = races.pop(key)  # this account's oldest, never another account's
             _end(state, old, drop=old.winner is None)
         # Round 3: armed, not started. Its look ends it if the press is left; ``observe`` starts the partners.
-        log.info("race armed", extra={"hash": race.handle, "partners": len(chosen)})
+        log.info("race armed", extra={"hash": race.handle, "partners": len(chosen),
+                                      "early": len(race.copies) - 1 + (early is not None and early.adding())})
         race.task = _spawn(_watch(state, race), look=True)
+
+
+ROW_KEYS = ("title", "provider", "torrent_url", "magnet_url")
+
+
+def _keys(entry: dict[str, Any]) -> dict[str, Any]:
+    return {k: entry.get(k) for k in ROW_KEYS}
+
+
+def _same_press(race: Race, entry: dict[str, Any] | None) -> bool:
+    """#1285 r1 (the desk's blocker 1): the same row as the race's press. A season pack is one digest for every
+    episode; only its magnet's episode marker says which one, and another episode has its own backups."""
+    return entry is None or not race.entry or _same_row(race.entry, entry)
+
+
+def _taken_back(entry: dict[str, Any], username: str, body: dict[str, Any], now: float) -> bool:
+    """#1285 r1 (the desk's blocker 2b): a Play add its page let go before its first ask (``let_go``'s ``left``),
+    pressed again by the same person on the same row within REJOIN_SECONDS."""
+    left = entry.get("left")
+    return (entry.get("account") == username and left is not None and now - left <= REJOIN_SECONDS
+            and _same_row(entry, body))
+
+
+def _rejoinable(state: Any, username: str, digest: str, now: float,
+                entry: dict[str, Any] | None = None) -> Race | None:
+    """#380: this account's race whose page let ``digest``, its own copy, go before a winner, at most REJOIN_SECONDS
+    ago. One ended since (ORPHAN_SECONDS) counts while its end removed nothing (``dropped``): a lazy race not woken.
+    #1285 r1: only for the same row (``_same_press``)."""
+    for race in _races(state).values():
+        if race.account == username and race.handle == digest and _takeable(race, now) and _same_press(race, entry):
+            return race
+    return None
+
+
+def _live(state: Any, username: str, digest: str, entry: dict[str, Any] | None) -> Race | None:
+    """#1285 r1: this account's race still waiting on ``digest`` (not let go, no winner, not ended)."""
+    for race in _races(state).values():
+        if (race.account == username and race.handle == digest and race.winner is None and race.orphaned is None
+                and not race.ended and _same_press(race, entry)):
+            return race
+    return None
+
+
+def _takeable(race: Race, now: float) -> bool:
+    """A repeat press may still take this race up (``_rejoinable``), so an ended one stays listed until then."""
+    return (race.winner is None and race.orphaned is not None and now - race.orphaned <= REJOIN_SECONDS
+            and not (race.ended and (race.dropped or now - race.started > RACE_MAX)))
+
+
+def rejoin(state: Any, username: str, digest: str, *, fresh: bool = False, entry: dict[str, Any] | None = None
+           ) -> bool:
+    """#380: a repeat press by the same person on the copy their page just let go (``/keep`` then a join of it, or
+    ``/cancel`` then its add again: ``fresh``, its bytes gone) takes up the same race, so its partners still come
+    by the FIRST press's clock (``pressed_at``). Before, the keep orphaned the race 2.6 s into the press, the joins
+    after it were never raced, and the press waited 22 s on one copy with no backup. True: taken up.
+
+    #1285 r1 (the desk's review): only for the same row (``entry``: another episode of the same pack is a new press);
+    a race still live is the same press (two overlapping presses, or a join answered before the page's slower
+    ``/keep``, which ``let_go`` then passes by: ``rejoined``); a press let go before its first ask is raced from its
+    pending add again (``_taken_back``); and a race whose partners were all removed while it was let go wakes
+    again, by the first press's clock."""
+    if not enabled(state):
+        return False
+    now = time.monotonic()
+    live = _live(state, username, digest, entry)
+    if live is not None:
+        live.rejoined, live.asked = now, now
+        return True
+    race = _rejoinable(state, username, digest, now, entry)
+    if race is None:
+        left = _pending(state).get(digest)
+        if left is not None and left.get("account") == username and (
+                entry is None or _same_row(left, entry)):
+            left["rejoined"] = now  # its page's slower let-go passes it by (``let_go``)
+            return True
+        back = _let_go_adds(state).get(digest)
+        if left is None and back is not None and entry is not None and _taken_back(back, username, entry, now):
+            left = _let_go_adds(state).pop(digest)
+            left.pop("left")  # pending again: its page's next ask races it, by the first press's clock (``pressed``)
+            _pending(state)[digest] = left
+            log.info("race rejoined", extra={"hash": digest, "after_s": round(now - float(left["at"]), 1),
+                                             "ended": False, "fresh": fresh, "pending": True})
+            return True
+        return False
+    race.copies[digest] = race.left if race.left is not None and not fresh else Copy(digest, partner=False)
+    race.left, race.orphaned, race.asked = None, None, now
+    if race.filled:
+        _rewake(race)
+    elif race.woke is not None:  # #1285 r2 (the desk's blocker 3): woken, its adds (or their removal) still out:
+        race.rewake = True  # ``_start``'s end wakes it again if they left it no partner
+    ended, race.ended = race.ended, False
+    if ended:
+        race.task = _spawn(_watch(state, race), look=True)
+    log.info("race rejoined", extra={"hash": race.handle, "after_s": round(now - race.pressed_at, 1),
+                                     "ended": ended, "fresh": fresh})
+    return True
+
+
+def _rewake(race: Race) -> None:
+    """A rejoined race whose partners all went while it was let go (a keep during their add or its removal): woken
+    again by the first press's clock. Before (#1285 r2, the desk's blocker 3), one rejoined while that removal was
+    still out stayed woken and filled with no partner, and never added another."""
+    if race.filled and not any(c.partner for c in race.copies.values()):
+        race.woke = race.woke_why = None
+        race.filled, race.held_back = False, []
 
 
 def _understood(r: dict[str, Any], lead: dict[str, Any]) -> bool:
@@ -515,29 +770,222 @@ def _probed_tier(state: Any, c: Copy) -> str | None:
 
 def _lookup(state: Any, race: Race, entry: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
     """The account's own lookup that offered the press's copy (PT-88b: never another member's), as play order."""
+    found = _find(state, race.account, entry, (race.kind, race.identity))
+    return None if found is None else (found[0], found[1])
+
+
+def _find(state: Any, account: str, entry: dict[str, Any], title: tuple[str, str] | None = None
+          ) -> tuple[list[dict[str, Any]], dict[str, Any], tuple[Any, ...]] | None:
+    """``_lookup`` for any of the account's titles (``title`` None: #336's press, whose body names no title): the
+    play order, the press's row and the lookup's key (account, kind, identity, ...), the newest lookup first."""
     from app.routers.entertainment import play_order
 
     finder = state.releases
     searches = [*getattr(finder, "_inflight", {}).items(), *getattr(finder, "_cache", {}).items()]
     for key, search in reversed(searches):
-        if key[:3] != (race.account, race.kind, race.identity):
+        if key[:1] != (account,) or (title is not None and tuple(key[1:3]) != title):
             continue
         order = play_order(search.snapshot())
         # By its link too: a season pack is the same release in every episode's lookup, and its magnet's episode
         # marker (watch.mark_episode) says which episode this press asked for.
-        lead = next((r for r in order if r.get("title") == entry.get("title")
-                     and r.get("provider") == entry.get("provider")
-                     and (r.get("torrent_url") or None) == (entry.get("torrent_url") or None)
-                     and (entry.get("torrent_url") or r.get("magnet_url") == entry.get("magnet_url"))), None)
+        lead = next((r for r in order if _same_row(r, entry)), None)
         if lead is not None:
-            return order, lead
+            return order, lead, key
     return None
+
+
+def _same_row(r: dict[str, Any], entry: dict[str, Any]) -> bool:
+    return (r.get("title") == entry.get("title") and r.get("provider") == entry.get("provider")
+            and (r.get("torrent_url") or None) == (entry.get("torrent_url") or None)
+            and bool(entry.get("torrent_url") or r.get("magnet_url") == entry.get("magnet_url")))
+
+
+# ------------------------------------------------------------------ #336: the early copy, from the click
+
+
+def early_on() -> bool:
+    """#336's early copy (EARLY_ENV, on unless "0"; the race flag still decides first)."""
+    return os.environ.get(EARLY_ENV, "1").strip() != "0"
+
+
+def _bare(early: Early | Race, digest: str, c: Copy) -> Race:
+    """A throwaway race holding one copy, for ``_mine`` and ``_remove`` (they read its account and copies)."""
+    return Race(early.account, early.kind, early.identity, handle="", copies={digest: c})
+
+
+def _join(state: Any, race: Race, digest: str, c: Copy, r: dict[str, Any]) -> None:
+    """The early copy (row ``r``) becomes the race's partner; one of a lower tier than the press's waits for the gate
+    (``_gate``). One that joins a race decided, left or shut already lost: it goes."""
+    c.partner = True
+    race.copies[digest] = c
+    if _tier_rank(r.get("tier")) > _tier_rank(race.tier) or (
+            r.get("tier") == race.tier and picture_rank(r) < race.picture):
+        race.low.add(digest)  # (#1174's HDR / Dolby Vision is part of the quality level)
+        if r:
+            race.low_rows[digest] = r
+    if race.ended or race.winner is not None or race.orphaned is not None:
+        race.low.discard(digest)
+        _drop(state, race, digest)
+    elif digest in race.low and race.gate == "shut":
+        _drop_low(state, race, digest, time.monotonic())
+
+
+def _early_fits(r: dict[str, Any], lead: dict[str, Any]) -> bool:
+    """May this partner (``partners``: language understood, one tier apart at most) start before the pressed copy's
+    link is in? One tier lower (the gate decides whether it may be shown); or the same tier, the same size class
+    (within EARLY_SIZE_X when both sizes are known) and sharing not clearly worse (EARLY_SEEDS_X of the seeders).
+    Never a better tier or one of unknown quality: those wait for the race's wake, as before. HDR / Dolby Vision is
+    part of the level (``picture_rank``, as #1174's wake): the same tier with less of it counts as lower (gated), with
+    more as better."""
+    tier, mine = r.get("tier"), _tier_rank(lead.get("tier"))
+    if tier not in RACE_TIERS or _tier_rank(tier) < mine:
+        return False
+    if _tier_rank(tier) > mine:
+        return _tier_rank(tier) - mine <= TIER_GAP
+    if picture_rank(r) != picture_rank(lead):
+        return picture_rank(r) < picture_rank(lead)
+    size, lead_size = float(r.get("size_bytes") or 0), float(lead.get("size_bytes") or 0)
+    if size > 0 and lead_size > 0 and not lead_size / EARLY_SIZE_X <= size <= lead_size * EARLY_SIZE_X:
+        return False
+    return (r.get("seeders") or 0) >= EARLY_SEEDS_X * (lead.get("seeders") or 0)
+
+
+def early_arm(state: Any, username: str, body: dict[str, Any]) -> Early | None:
+    """A Play press's add is starting (``/from-result``, before its own link is fetched): (b) its race partners'
+    links are warmed now, and when its own link isn't in hand, an Early waits EARLY_AFTER for a fitting partner's
+    link to be in hand and adds that copy (``_early_task``). Returns at once; None when nothing is armed."""
+    from app import linkwarm
+
+    found = _find(state, username, body)
+    if found is None:
+        return None
+    order, lead, key = found
+    chosen = partners(order, lead)
+    if not chosen:
+        return None
+    linkwarm.at_press(state, chosen)
+    if not early_on() or linkwarm.in_hand(state, lead):
+        return None  # its add starts at once: the race as before
+    mine = _tier_rank(lead.get("tier"))
+    fits = sorted((r for r in chosen if _early_fits(r, lead)), key=lambda r: _tier_rank(r.get("tier")) > mine)
+    if not fits:
+        return None
+    early = Early(username, str(key[1]), str(key[2]), str(lead.get("tier")), fits, picture_rank(lead))
+    earlies = _earlies(state)
+    earlies.append(early)
+    own = [e for e in earlies if e.account == username]
+    for old in own[:max(0, len(own) - PENDING_KEPT)]:
+        earlies.remove(old)  # this account's oldest, never another account's
+        early_drop(state, old)
+    early.task = _spawn(_early_task(state, early))
+    log.info("race early armed", extra={"fits": len(fits), "lower": sum(_tier_rank(r.get("tier")) > mine
+                                                                         for r in fits)})
+    return early
+
+
+async def _early_task(state: Any, early: Early) -> None:
+    from app import linkwarm
+    from app.routers import torrents as t
+
+    await asyncio.sleep(max(0.0, early.clicked + EARLY_AFTER - time.monotonic()))
+    while True:
+        if early.back is not None or early.dropped or time.monotonic() - early.clicked > PENDING_SECONDS:
+            return  # the press's own add answered first: the race as before
+        r = next((r for r in early.fits if linkwarm.in_hand(state, r)), None)
+        if r is not None:
+            break
+        await asyncio.sleep(EARLY_RECHECK)
+    early.picked = r
+    ASKING.set(early.account)  # #378 part 2: its add reads the presser's index list (this task's context only)
+    member = None if t.is_admin(state, early.account) else early.account
+    partner = engine.PARTNER.set(True)  # as ``_start``'s partners: the opening engine takes it, with deadlines
+    try:
+        added = await t.add_result(state, r["provider"], r.get("torrent_url"),
+                                   None if r.get("torrent_url") else r.get("magnet_url"), r.get("title") or "",
+                                   top=False, member=member)
+    except Exception as exc:  # noqa: BLE001 - as a partner that can't be added: the press goes on as before
+        log.info("race early copy not added", extra={"reason": type(exc).__name__,
+                                                     "status": getattr(exc, "status_code", None)})
+        early.picked = None  # (the audit's section 8: still a partner for the race's wake, as before #336)
+        if early.race is not None and not early.race.filled and r not in early.race.chosen:
+            early.race.chosen.append(r)
+        return
+    finally:
+        engine.PARTNER.reset(partner)
+    if added.joined:
+        return  # someone's already: never raced, never touched
+    digest = added.info_hash.lower()
+    await asyncio.to_thread(t.record_submission, state, early.account, added.kind, added.source, digest,
+                            added.name, added.provider)
+    await _note(state, early.account, digest)  # on disk before anything holds it, as ``_start``'s
+    c = Copy(digest, partner=True)
+    now = time.monotonic()
+    log.info("race early copy", extra={"hash": digest, "after_s": round(now - early.clicked, 1),
+                                       "lower": _tier_rank(r.get("tier")) > _tier_rank(early.tier),
+                                       "adopted": early.race is not None})
+    if early.race is not None:
+        _join(state, early.race, digest, c, r)
+    elif early.dropped or not early.live(now):
+        await _removing(state, _bare(early, digest, c), digest)
+    else:
+        early.copies[digest], early.rows[digest] = c, r
+
+
+def early_drop(state: Any, early: Early | None) -> None:
+    """The press's own add failed (or the account's oldest Early made way): its early copies go, as a left race's
+    partners do."""
+    if early is None:
+        return
+    early.returned()
+    early.dropped = True
+    for digest, c in list(early.copies.items()):
+        early.copies.pop(digest)
+        early.rows.pop(digest, None)
+        _drop(state, _bare(early, digest, c), digest)
+
+
+def _gate(state: Any, race: Race, own: Copy | None, now: float) -> None:
+    """(d) May a lower-tier early copy be shown? EARLY_GATE after the click (the 8 s "no bytes" wake's mark,
+    measured from the click) and EARLY_GATE_ADD after the pressed copy's add answered, whichever is later: "open" when
+    the pressed copy has no first MiB (or errored, was let go, or was listed and then vanished) and "shut" when it is
+    delivering: then the lower copies go and the better one plays. #336 r1 (the desk): a pressed copy not listed yet
+    is no evidence (the engine lists a Play add late, as ``_slow``'s round 5): the gate waits for its first listing."""
+    listed = own is not None and bool(own.samples)
+    gone = own is None or own.error or (listed and own.unlisted_since is not None)
+    due = max((race.clicked or now) + EARLY_GATE, race.pressed_at + EARLY_GATE_ADD)
+    if not gone and (not listed or now < due):
+        return
+    fine = not gone
+    got = own.samples[-1][1] if own is not None and own.samples else 0.0
+    race.gate = "shut" if fine and got >= LAZY_BYTES else "open"
+    log.info("race early gate", extra={"hash": race.handle, "gate": race.gate, "own_bytes": int(got),
+                                       "after_s": round(now - (race.clicked or now), 1)})
+    if race.gate == "shut":
+        for digest in list(race.low):
+            _drop_low(state, race, digest, now)
+
+
+def _drop_low(state: Any, race: Race, digest: str, now: float) -> None:
+    """A lower-tier early copy the gate shut out: it goes, with the bytes it cost logged. The audit's section 8: its
+    row is a partner again, as without #336, so a pressed copy that stalls after its first MiB wakes the race with
+    it (``pressed`` had taken it out of ``chosen``: it was started already)."""
+    race.low.discard(digest)
+    row = race.low_rows.pop(digest, None)
+    if row is not None and race.woke is None and not any(_same_row(row, p) for p in race.chosen):
+        race.chosen.append(row)
+    c = race.copies.pop(digest, None)  # out of the race at once: never judged while its removal runs
+    log.info("race early copy dropped", extra={"hash": race.handle,
+                                               "bytes": int(c.samples[-1][1]) if c is not None and c.samples else 0,
+                                               "after_s": round(now - (race.clicked or now), 1)})
+    if c is not None:
+        _drop(state, _bare(race, digest, c), digest)
 
 
 async def _start(state: Any, race: Race, chosen: list[dict[str, Any]]) -> None:
     from app.routers import torrents as t
 
     member = None if t.is_admin(state, race.account) else race.account
+    ASKING.set(race.account)  # #378 part 2: the partners' adds read the presser's index list (this task's context)
     for r in chosen:
         if race.ended or race.winner or race.orphaned is not None:
             break
@@ -562,8 +1010,12 @@ async def _start(state: Any, race: Race, chosen: list[dict[str, Any]]) -> None:
         await _note(state, race.account, digest)  # day 28: on disk before the race holds it
         race.copies[digest] = Copy(digest, partner=True, unknown=r.get("tier") == "unknown")
         if race.ended or race.winner or race.orphaned is not None:
-            await _remove(state, race, digest)  # decided (or left) while it was being added: it lost already
+            await _removing(state, race, digest)  # decided (or left) while it was being added: it lost already
     race.filled = True
+    if race.rewake:
+        race.rewake = False
+        if not race.ended and race.winner is None and race.orphaned is None:
+            _rewake(race)
     log.info("race started", extra={"hash": race.handle, "copies": len(race.copies)})  # (its look runs since the press)
 
 
@@ -582,7 +1034,11 @@ def _sample(c: Copy, raw: dict[str, Any], now: float) -> None:
     got = float(got) if got is not None else float(raw.get("progress", 0) or 0) * float(raw.get("size", 0) or 0)
     if not c.samples or now - c.samples[-1][0] >= 0.2:
         c.samples.append((now, got))
-    c.seen_at, c.got_now = now, got
+    received = None if raw.get("engine_away") else raw.get("payload", raw.get("downloaded"))
+    received = float(received) if received is not None else None
+    if received is not None and received != c.received:
+        c.grew = now  # grew, or a first reading, one after a stand-in, or a drop (an engine restart, a hand-over)
+    c.seen_at, c.got_now, c.received = now, got, received
     c.peers = int(raw.get("num_seeds") or 0) + int(raw.get("num_leechs") or 0)
     ps = int(raw.get("piece_size") or 0)
     if ps > 0:
@@ -674,10 +1130,29 @@ def _slow(race: Race, own: Copy, now: float, *, giant: bool = True) -> str | Non
     if (age >= PEERLESS_AT and own.seen_at == now and own.peers == 0 and own.got_now <= 0
             and peerless_on()):
         return "no peers"  # (a): nobody sharing it and nothing in, 4 s on
+    if _stalled(own, now):
+        return "no new bytes"
     rate = _rate(own, now)
     if age >= LAZY_RATE_AT and rate is not None and rate < max(LAZY_RATE_FLOOR, LAZY_MARGIN * (own.bitrate or 0)):
         return "slow"
     return None
+
+
+def _stalled(own: Copy, now: float) -> bool:
+    """The stall wake: judged on the listing being judged, a copy whose received-bytes counter has bytes and none new
+    for STALL_FOR (counted from its first reading: an adopted copy's earlier bytes are not growth), and not yet its
+    opening's bytes (``need_bytes``: the rest is verifying, not fetching)."""
+    if not stall_on() or own.seen_at != now or not own.received or own.grew is None:
+        return False
+    need = float(((own.row or {}).get("stream") or {}).get("need_bytes") or 0)
+    if need and own.got_now >= need:
+        return False
+    return now - own.grew >= STALL_FOR
+
+
+def stall_on() -> bool:
+    """The stall wake's own switch (STALL_ENV, on unless "0")."""
+    return os.environ.get(STALL_ENV, "1").strip() != "0"
 
 
 def peerless_on() -> bool:
@@ -761,16 +1236,18 @@ def judge(race: Race, now: float, *, current: set[str] | None = None) -> str | N
     own = race.copies.get(race.handle)
     if own is not None and own.unlisted_since is not None:
         own = None  # the desk's review: listed nowhere now (removed by someone else?): never a winner on old rows
-    if race.woke is None and not any(c.partner for c in race.copies.values()):
+    shut = race.low if race.gate != "open" else set()  # #336 (d): a lower early copy only once its gate opens
+    if race.woke is None and not any(c.partner for d, c in race.copies.items() if d not in shut):
         return race.handle if own is not None and not own.error and own.ready_at is not None else None
     if (own is not None and not own.error and own.ready_at is not None
             and (own.peers >= SUSTAIN_PEERS or own.ready_at - race.started <= READY_AT_PRESS)
-            and not any(c.ready_at is not None for d, c in race.copies.items() if d != race.handle)):
+            and not any(c.ready_at is not None for d, c in race.copies.items() if d != race.handle
+                        and d not in shut)):
         # Day 28: or its opening was on disk at the press (the greedy layer's adopted warm): nothing of the opening
         # can burst and drop any more, and the post-win watch still guards the rest (kit: both flags held a warm
         # that was ready at 0.2 s for 7-10 s, its one seeder never "sustainable"; GET-AND-PLAY.md "Day 28").
         return race.handle
-    live = [c for c in race.copies.values() if not c.error and _good_enough(race, c)]
+    live = [c for d, c in race.copies.items() if not c.error and _good_enough(race, c) and d not in shut]
     ready = sorted((c for c in live if c.ready_at is not None), key=lambda c: c.ready_at or 0)
     if not ready:
         return None
@@ -791,12 +1268,20 @@ def judge(race: Race, now: float, *, current: set[str] | None = None) -> str | N
 def _decide(state: Any, race: Race, winner: str, now: float) -> None:
     race.winner, race.decided = winner, now
     _settled(state, winner)  # the press's copy now, whoever added it: never a leftover
-    rest = sorted((c for d, c in race.copies.items() if d != winner and not c.error and c.unlisted_since is None),
+    shut = race.low - {winner} if race.gate != "open" else set()
+    for digest in list(shut):
+        _drop_low(state, race, digest, now)  # #336 (d): the better copy plays, the lower early one goes
+    rest = sorted((c for d, c in race.copies.items() if d != winner and not c.error and c.unlisted_since is None
+                   and d not in shut),
                   key=lambda c: (c.ready_at is None, -float(((c.row or {}).get("stream") or {}).get("fraction") or 0),
                                  -(_rate(c, now) or 0)))
-    race.reserve = rest[0].digest if rest else None
-    for c in [*rest[1:], *(c for c in race.copies.values() if c.error and c.digest != winner)]:
-        _spawn(_remove(state, race, c.digest))
+    # #336 r1 (the desk): a race that never woke keeps no partner as its reserve (an early copy): a press that didn't
+    # need its partners pays no more for them than before #336
+    spare = [c for c in rest if race.woke is not None or not c.partner]
+    race.reserve = spare[0].digest if spare else None
+    for c in [*(c for c in rest if c.digest != race.reserve),
+              *(c for c in race.copies.values() if c.error and c.digest != winner)]:
+        _drop(state, race, c.digest)
     if race.reserve and race.copies[race.reserve].ready_at is not None:
         _spawn(_shelve(state, race, race.reserve))
     log.info("race decided", extra={"hash": race.handle, "winner_is_own": winner == race.handle,
@@ -819,8 +1304,13 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
     judged, and the answer is rewritten so the page sees ONE copy for the press (``rewrite``). ``play``: True for
     ``plan=true`` Play availability asks, keeping a live non-orphaned race's ``asked`` fresh on reopen when ``asked``
     has no tracked hashes yet and the press copy is still listed."""
+    waiting = _waiting(state, username, kind, identity) - asked
+    if waiting:  # #336: an early copy no race adopted yet is never offered on its own
+        downloads[:] = [d for d in downloads if d["hash"] not in waiting]
     races = mine(state, username, kind, identity)
     if not races:
+        if gone := dropping(state, username):  # F1: (an early copy ``early_drop`` let go before a race adopted it)
+            downloads[:] = [d for d in downloads if d["hash"] not in gone]
         return
     now = time.monotonic()
     raws = {str(t.get("hash", "")).lower(): t for t in torrents}
@@ -859,7 +1349,7 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
                     c.probed = _probed_tier(state, c)
                     if c.probed is not None and not _good_enough(race, c) and race.winner is None:
                         log.info("race copy below the press's quality", extra={"hash": race.handle})
-                        _spawn(_remove(state, race, digest))  # lower than asked for: it never races (ROADMAP)
+                        _drop(state, race, digest)  # lower than asked for: it never races (ROADMAP)
         own = race.copies.get(race.handle)
         # The desk's review: judged only when listed in this answer. A press copy removed by someone else (no
         # ``let_go``: the administrator's removal, qBittorrent losing it) keeps its last samples, and those woke the
@@ -882,23 +1372,27 @@ def observe(state: Any, username: str, kind: str, identity: str, asked: set[str]
             log.info("race woken for the rest", extra={"hash": race.handle, "why": why, "partners": len(rest),
                                                         "after_s": round(now - race.pressed_at, 1)})
             _spawn(_start(state, race, rest))
+        if race.low and race.gate is None and race.winner is None and race.clicked is not None:
+            _gate(state, race, own, now)
         if race.winner is None and race.orphaned is None and race.copies:
             winner = judge(race, now, current=raws.keys() & rows.keys())
             if winner is not None:
                 _decide(state, race, winner, now)
         if not race.looked and (len(race.looks) == len(LOOK_MARKS) or race.winner is not None):
             _looked(race, now)
-        rewrite(race, asked, downloads)
+        rewrite(race, asked, downloads, dropping(state, username))
 
 
-def rewrite(race: Race, asked: set[str], downloads: list[dict[str, Any]]) -> None:
+def rewrite(race: Race, asked: set[str], downloads: list[dict[str, Any]], gone: set[str] = frozenset()) -> None:
     """The account's answer shows the press as one copy: the partners' rows are left out (unless the page asks about
     one itself), and the row of the page's own copy stands for the winner. Before a winner, its ready opening is not
-    offered (``stream`` None: the page says "Downloading…") while the race checks that it keeps up."""
-    hidden = ({d for d in race.copies if d != race.handle} | race.dead) - asked
+    offered (``stream`` None: the page says "Downloading…") while the race checks that it keeps up. ``gone``: the
+    copies being removed (``dropping``), left out even when asked about (F1)."""
+    hidden = (({d for d in race.copies if d != race.handle} | race.dead) - asked) | gone
     winner = race.copies.get(race.winner or "")
-    keep = [d for d in downloads if d["hash"] not in hidden]
-    if winner is not None and race.winner != race.handle and winner.row is not None:
+    stands = winner is not None and race.winner != race.handle and winner.row is not None
+    keep = [d for d in downloads if d["hash"] not in hidden or (stands and d["hash"] == race.handle)]
+    if stands and winner is not None and winner.row is not None:
         here = next((d for d in downloads if d["hash"] == race.winner), None) or winner.row
         stand = {**here, "hash": race.handle, "tracked": True}
         if race.switched is not None:
@@ -943,6 +1437,64 @@ async def _mine(state: Any, race: Race, digest: str, *, history: bool = False) -
     return await asyncio.to_thread(_ours, state, race, digest, await _row(state, digest), history=history)
 
 
+def _dropping(state: Any) -> dict[tuple[str, str], int]:
+    held: dict[tuple[str, str], int] | None = getattr(state, "_race_dropping", None)
+    if held is None:
+        held = state._race_dropping = {}
+    return held
+
+
+def _hide(state: Any, account: str, digest: str, step: int) -> None:
+    held, key = _dropping(state), (account, digest)
+    if (n := held.get(key, 0) + step) > 0:
+        held[key] = n
+    else:
+        held.pop(key, None)
+
+
+def dropping(state: Any, account: str) -> set[str]:
+    """F1 (the race audit): the copies this account's races (or the sweep, for this account) are removing, never in its
+    answer until the removal ended or failed. The gate, the decision and ``early_drop`` take a copy out of the race at
+    once and remove it in the background: its ready row was still in the answer, so the page played (and let go of
+    the better copy for) a copy being deleted. F1 r1 (the desk): never another account's: a removal claims a copy
+    (``_claim``) before it asks whether the copy is this press's alone, and a member's own copy left their answer.
+    F1 r2 (the lead): once ``_ours`` / ``_leftover`` passed and the delete is on its way (``_sent``), every account's:
+    another member's press was told the copy was ready while it was deleted (``deleting_files`` marks only the
+    files, only after ``own_files``, and never for a removal that keeps them)."""
+    held: dict[tuple[str, str], int] = getattr(state, "_race_dropping", None) or {}
+    sent: set[str] = getattr(state, "_race_sent", None) or set()
+    return {d for (a, d) in held if a == account} | sent
+
+
+def _sent(state: Any, digest: str, on: bool) -> None:
+    sent: set[str] | None = getattr(state, "_race_sent", None)
+    if sent is None:
+        sent = state._race_sent = set()
+    if on:
+        sent.add(digest)
+    else:
+        sent.discard(digest)
+
+
+def _drop(state: Any, race: Race, digest: str) -> None:
+    """``_remove`` in the background, the copy hidden from the answer from now until that task ends (``dropping``)."""
+    _hide(state, race.account, digest, 1)
+    task = _spawn(_remove(state, race, digest))
+    if task is None:
+        _hide(state, race.account, digest, -1)
+    else:
+        task.add_done_callback(lambda _: _hide(state, race.account, digest, -1))
+
+
+async def _removing(state: Any, race: Race, digest: str) -> None:
+    """``_remove`` awaited, the copy hidden from the answer while it runs (``dropping``)."""
+    _hide(state, race.account, digest, 1)
+    try:
+        await _remove(state, race, digest)
+    finally:
+        _hide(state, race.account, digest, -1)
+
+
 async def _remove(state: Any, race: Race, digest: str) -> None:
     """A losing copy goes with its data, as Play's cancel does (``torrents.cancel``), if it is still this press's.
     Day 28: one not listed yet, or whose removal failed, stays on disk (``JOURNAL``) for ``sweep_left``."""
@@ -964,6 +1516,7 @@ async def _remove(state: Any, race: Race, digest: str) -> None:
         if t._finished(raw) or not await asyncio.to_thread(_ours, state, race, digest, raw, history=True):
             _settled(state, digest)  # a library file now, or someone else's too: left as it is
             return
+        _sent(state, digest, True)  # F1 r2: decided: out of every account's answer until it ended or failed
         watch.play_released(state, digest)  # as cancel does
         files = not await t.cleanup_keeps_files(state, raw, listed)
         async with t.deleting_files(state, raw, files=files) as gone:
@@ -980,6 +1533,7 @@ async def _remove(state: Any, race: Race, digest: str) -> None:
     except QbitError as exc:
         log.warning("could not remove a losing copy", extra={"hash": digest, "reason": str(exc)[:200]})
     finally:
+        _sent(state, digest, False)
         if not released:
             _release(state, digest, None)
 
@@ -1093,9 +1647,10 @@ def _end(state: Any, race: Race, drop: bool) -> None:
     if drop:
         for digest, c in list(race.copies.items()):
             if c.partner and digest != race.winner:
-                _spawn(_remove(state, race, digest))
+                race.dropped = True
+                _drop(state, race, digest)
     if race.reserve and race.reserve in race.copies:
-        _spawn(_remove(state, race, race.reserve))
+        _drop(state, race, race.reserve)
 
 
 async def _look(state: Any, race: Race) -> None:
@@ -1222,13 +1777,26 @@ async def _switch(state: Any, race: Race, winner: Copy, reserve: Copy) -> None:
     log.info("race handed over", extra={"hash": race.handle, "carried": race.carried})
 
 
-def let_go(state: Any, username: str, digest: str, *, back: bool = False) -> None:
+def let_go(state: Any, username: str, digest: str, *, back: bool = False, since: float | None = None) -> None:
     """The account cancelled, kept or removed one of its race's copies. The page's own copy before a winner: the page
     may take a partner next (``hand_over``), else the race ends at the next look. Any other: no longer raced.
 
     Day 28, ``back`` (Play's Back: ``/keep``, cancel) on the press after a win: it reaches the winner (``_back``), and
     the race ends. Before, a partner that won went on downloading, and a winner that was the page's own copy, paused
-    by the keep, read as dead to the watch, which then handed the press over to the reserve and force-started it."""
+    by the keep, read as dead to the watch, which then handed the press over to the reserve and force-started it.
+
+    #1285 r1, ``since`` (``clock()`` when ``/keep`` started): a repeat press of the same copy answered since then
+    (``rejoin``'s ``rejoined``) is the person's newer wait, so this older let-go passes the press's copy by."""
+    pending = _pending(state)
+    entry = pending.get(digest)
+    if entry is not None and entry.get("account") == username and not _newer(entry.get("rejoined"), since):
+        # The audit's section 7: let go before its page's first Play ask (``pressed``), so no race holds its early
+        # copy yet: it goes now, as a left race's partners do, not PENDING_SECONDS and a sweep round later. #1285 r1:
+        # the add is kept as let go (``_let_go_adds``), so the same person's repeat press is still raced (``rejoin``).
+        pending.pop(digest)
+        entry["left"] = time.monotonic()
+        early_drop(state, entry.pop("early", None) if isinstance(entry.get("early"), Early) else None)
+        _let_go_adds(state)[digest] = entry
     if not enabled(state):
         return
     for race in list(_races(state).values()):
@@ -1240,14 +1808,25 @@ def let_go(state: Any, username: str, digest: str, *, back: bool = False) -> Non
         elif digest not in race.copies:
             continue
         elif digest == race.handle and race.winner is None:
+            if _newer(race.rejoined, since):
+                continue  # (#1285 r1: the person pressed it again since this let-go started)
             race.orphaned = time.monotonic()
-            race.copies.pop(digest)
+            race.left = race.copies.pop(digest)
             _settled(state, digest)
         elif digest != race.handle:
             race.copies.pop(digest)
             _settled(state, digest)  # the page's cancel, keep or removal decides it now
             if race.reserve == digest:
                 race.reserve = None
+
+
+def clock() -> float:
+    """The race's clock, for ``let_go``'s ``since``."""
+    return time.monotonic()
+
+
+def _newer(rejoined: float | None, since: float | None) -> bool:
+    return rejoined is not None and since is not None and rejoined >= since
 
 
 async def _back(state: Any, race: Race, digest: str) -> None:
@@ -1268,7 +1847,7 @@ async def _back(state: Any, race: Race, digest: str) -> None:
             watch.play_released(state, winner)
             await asyncio.to_thread(record, state.db, race.account, t.KEPT, str(raw.get("name") or winner), winner)
     if race.reserve and race.reserve != digest:
-        await _remove(state, race, race.reserve)
+        await _removing(state, race, race.reserve)
     elif race.reserve:
         race.copies.pop(digest, None)
         race.reserve = None

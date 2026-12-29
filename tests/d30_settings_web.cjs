@@ -26,7 +26,7 @@ class El {
   getAttribute(k) { return this.attrs[k] ?? null; }
   set className(v) { this.attrs.class = v; }
   get className() { return this.attrs.class ?? ''; }
-  get classList() { return { add: (c) => { this.attrs.class = `${this.className} ${c}`.trim(); }, contains: (c) => this.className.split(' ').includes(c) }; }
+  get classList() { return { add: (c) => { this.attrs.class = `${this.className} ${c}`.trim(); }, remove: (c) => { this.attrs.class = this.className.split(' ').filter((x) => x !== c).join(' '); }, contains: (c) => this.className.split(' ').includes(c) }; }
   get textContent() { return this.nodes.map((n) => (typeof n === 'string' ? n : n.textContent)).join(''); }
   set textContent(v) { this.nodes = [String(v)]; }
   append(...cs) { for (const c of cs) if (c != null) { if (typeof c !== 'string') c.parent = this; this.nodes.push(c); } }

@@ -265,7 +265,7 @@ test("item 1 guard: a TV that sends no key releases plays on the press, as befor
   assert.equal(t.screen(), "player");
 });
 
-test("item 1: a next-up card hides the episode watched to the end; the tile folds after 6 s", async () => {
+test("item 1: a next-up card hides the episode watched to the end; the tile folds at the press that leaves it (#300 r2)", async () => {
   const t = await homeWith();
   t.H.nav.current = cards(t)[1]; // the next-up card (the harness lays rows and the top bar out on one line)
   await t.key("info");
@@ -273,7 +273,8 @@ test("item 1: a next-up card hides the episode watched to the end; the tile fold
   await t.key("right");
   await t.key("ok");
   assert.deepEqual(deletes(t), ["DELETE /api/playback/23"], "after_media_id, as the web hides it");
-  await t.advance(6100);
+  await t.key("right"); // #300 r2: no timer; the press that leaves the tile folds it
+  await t.advance(300);
   assert.deepEqual(labels(t), ["Continue Larkspur", "Continue Film 7"]);
   assert.equal(t.H.nav.current.getAttribute("aria-label"), "Continue Film 7", "the focus moves on to the next card");
 });

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app import caretaker
 from app.attribution import record_done
 from app.deps import AdminCsrfDep, AdminDep, StateDep
+from app.routers.media import MemberMedia
 
 router = APIRouter(prefix="/api/caretaker", tags=["caretaker"])
 
@@ -112,3 +113,30 @@ async def set_aside(body: ReviewedFile, state: StateDep, session: AdminCsrfDep) 
     await asyncio.to_thread(record_done, state.db, session.username, "library-set-aside", str(answer["action"]),
                             "prune")
     return answer
+
+
+# docs/LIBRARY-HEALTH.md "Switch copy" (a copy that plays wrong kept coming back): an administrator stops the household
+# using one copy of a title (wrong colours, a broken track) that can't be set aside, without deleting anything. Switch
+# copy already passes it over for whoever switched; this is the same for everyone. "Use again" undoes it.
+@router.post("/unused/{media_id}", dependencies=[MemberMedia])
+async def stop_using(state: StateDep, session: AdminCsrfDep, media_id: int = Path(ge=1)) -> dict[str, Any]:
+    """Every screen passes this copy over while another copy of the title is here (``watch.bad_copies``)."""
+    from app.watch import mark_unused
+
+    marked = await asyncio.to_thread(mark_unused, state.db, media_id)
+    if marked is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That copy isn’t in the library.")
+    if not marked:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Only a video copy can be set aside.")
+    await asyncio.to_thread(record_done, state.db, session.username, "copy-not-used", f"media {media_id}")
+    return {"media_id": media_id, "unused": True}
+
+
+@router.delete("/unused/{media_id}", dependencies=[MemberMedia])
+async def use_again(state: StateDep, session: AdminCsrfDep, media_id: int = Path(ge=1)) -> dict[str, Any]:
+    """"Use again" for the household: the copy is one of the title's copies as before."""
+    from app.watch import unmark_unused
+
+    if await asyncio.to_thread(unmark_unused, state.db, media_id):
+        await asyncio.to_thread(record_done, state.db, session.username, "copy-used-again", f"media {media_id}")
+    return {"media_id": media_id, "unused": False}

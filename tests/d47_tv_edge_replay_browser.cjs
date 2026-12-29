@@ -143,7 +143,9 @@ async function atListingEnd({ playable, lost = false }) {
     stage('launched');
     await b.send('Page.addScriptToEvaluateOnNewDocument', { source: CAPTURE });
     await b.send('Page.navigate', { url: 'http://clearstream.test/?launcher=android' });
-    await b.waitFor(() => !!(window.__tvHarness && window.__tvHarness.player), { what: 'the TV app' });
+    // The hook exists before the session does. Wait until the viewer's Home is ready to open a film.
+    await b.waitFor(() => window.__tvHarness?.player && !!document.querySelector('.screen.home.active .card'),
+      { what: 'the TV app to load its library and Home' });
     stage('app up');
     await b.evaluate((media, display) => { window.__tvHarness.player.open({ media, group: null, display, startAt: 0 }); return true; }, MEDIA, DISPLAY);
     await b.waitFor((sel) => document.querySelector(sel), { what: 'the player' }, VIDEO);

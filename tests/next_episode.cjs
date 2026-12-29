@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('app/static/app.js', 'utf8');
 const ctx = vm.createContext({});
+vm.runInContext(source.slice(source.indexOf('const RESUME_FROM = '), source.indexOf('\n', source.indexOf('const RESUME_FROM = '))), ctx); // #309
 vm.runInContext(source.slice(source.indexOf('function isResumable('), source.indexOf('function playButton(')), ctx);
 vm.runInContext(source.slice(source.indexOf('function primaryTarget('), source.indexOf('function tag(')), ctx);
 const show = { kind: 'series', episodes: [1, 2, 3].map(e => ({ season: 1, episode: e, released: '2018-03-25' }))

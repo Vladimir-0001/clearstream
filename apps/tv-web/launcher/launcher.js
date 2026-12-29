@@ -91,7 +91,7 @@
     keys.appendChild(last);
     $("connect")._run = () => {
       const server = normalize(value);
-      if (!server) { $("error").textContent = "Enter an address like 192.168.1.17:8000."; return; }
+      if (!server) { $("error").textContent = "Enter an address like 192.168.1.22:8000."; return; }
       open(server);
     };
     $("retry")._run = () => $("connect")._run();

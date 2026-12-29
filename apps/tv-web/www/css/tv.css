@@ -41,10 +41,31 @@ img { display: block; }
   background: linear-gradient(180deg, rgba(11, 11, 15, .95) 85%, rgba(11, 11, 15, 0)); }
 .wordmark { width: 228px; height: 30px; margin-right: 64px; flex: none; }
 .tab { height: 64px; padding: 0 30px; margin-right: 12px; border-radius: 32px; display: flex; align-items: center; color: var(--dim);
-  font-size: 30px; font-weight: 600; }
+  font-size: 30px; font-weight: 600; white-space: nowrap; flex: none; }
 .tab.current { color: var(--text); }
 .tab .ico { width: 34px; height: 34px; margin-right: 12px; }
-.clock { margin-left: auto; color: var(--dim); font-size: 30px; font-variant-numeric: tabular-nums; }
+/* issue 338: words everywhere, the icon only on the page you are on. Focus never adds one, so a tab keeps its width
+   while Left/Right pass over it and nothing in the row moves sideways. */
+.tab:not(.current) .ico { display: none; }
+.clock { margin-left: auto; padding-left: 16px; flex: none; color: var(--dim); opacity: .6; font-size: 30px; font-variant-numeric: tabular-nums; } /* issue 338: status, not a tab */
+/* issue 338 (apps/tv-web/README.md, its "Settings behind the picture" section): the person's round picture closes the row, by the
+   clock. Its name shows under it while it has the focus, laid over the page so nothing in the row moves. */
+.me { position: relative; width: 64px; height: 64px; margin-left: 24px; border-radius: 50%; flex: none; display: flex;
+  align-items: center; justify-content: center; }
+.me .avatar.pic { width: 56px; height: 56px; border-radius: 50%; }
+.me .pic .ico { width: 74%; height: 74%; }
+.me .pic.none { background: var(--panel-2); color: var(--dim); box-shadow: none; }
+.me .pic.none .ico { width: 56%; height: 56%; }
+.me.current:not(.is-focus) { box-shadow: 0 0 0 4px rgba(255, 255, 255, .28); }
+.screen.home .me.f.is-focus { box-shadow: 0 0 0 4px #100e0c, 0 0 0 9px white; }
+.me-name { position: absolute; right: 0; top: 78px; padding: 6px 16px; border-radius: 14px; background: rgba(11, 11, 15, .92);
+  color: var(--text); font-size: 24px; font-weight: 600; white-space: nowrap; opacity: 0; pointer-events: none; }
+.me.f.is-focus .me-name { opacity: 1; }
+/* Its panel: under the picture, right-aligned with it; the page stays visible behind a light shade. */
+.modal.me-panel { align-items: flex-start; justify-content: flex-end; background: rgba(0, 0, 0, .4); }
+.me-menu { width: 420px; margin: 128px 96px 0 0; padding: 14px; border-radius: 22px; background: var(--panel);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
+.me-menu .menu-item .ico { width: 34px; height: 34px; margin-right: 18px; }
 
 /* ---------- hero (home) ---------- */
 .display-ready { --display: "Inter", sans-serif; }
@@ -208,6 +229,14 @@ img { display: block; }
 .ph-bg { position: absolute; left: 0; top: 0; opacity: .3; }
 .ph-mark { position: relative; width: 56px; height: 56px; color: rgba(255, 255, 255, .35); }
 .ep.missing .thumb > img, .ep.missing .ph { opacity: .7; }
+/* #380: the episode being fetched. The wait sign comes first on its one line (long words are cut, never the sign) and
+   at once: it answers a press, where a load that may answer quickly waits 1 s. A press that found nothing says why. */
+.ep.getting .where { color: var(--dim); }
+.ep.getting .wait { margin: 0 12px 0 0; animation-delay: 0s; }
+.ep.getting .wait i { animation-delay: 0s; }
+.ep.getting .wait i:nth-child(2) { animation-delay: .2s; }
+.ep.getting .wait i:nth-child(3) { animation-delay: .4s; }
+.ep .where.missed { color: var(--text); }
 .ep.missing.is-focus .thumb > * { opacity: 1; }
 .ep.f.is-focus { transform: scale(1.05); }
 .ep-rail .rail { padding-bottom: 40px; }
@@ -494,8 +523,38 @@ html.native-plane, html.native-plane body, html.native-plane #app, html.native-p
 .boot .wordmark { width: 380px; height: 50px; margin: 0 0 50px; }
 .boot .msg { color: var(--dim); font-size: 32px; margin-top: 40px; max-width: 1300px; text-align: center; }
 .boot .spinner { position: static; }
+/* issue 335 (docs/notes/tv/335-waits-you-can-see.md): the wait sign (app.js waitSign) and the places of cards on their way
+   (placeholders). Both wait 1 s before they show, so a quick answer never flashes them; they move by opacity and
+   transform only, which a cheap TV stick draws without laying the page out again. */
+.wait { display: inline-block; vertical-align: middle; height: 14px; margin-left: 14px; line-height: 0; opacity: 0;
+  animation: wait-in .2s 1s forwards; }
+.wait i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; border-radius: 6px; background: currentColor;
+  opacity: .35; animation: wait-dot 1.2s 1s infinite; }
+.wait i:nth-child(2) { animation-delay: 1.2s; }
+.wait i:nth-child(3) { animation-delay: 1.4s; }
+@keyframes wait-in { to { opacity: 1; } }
+@keyframes wait-dot { 0%, 70%, 100% { opacity: .35; transform: scale(.75); } 35% { opacity: 1; transform: scale(1); } }
+.skel { flex: none; width: 236px; height: 354px; margin-right: 28px; border-radius: 14px; background: var(--panel);
+  animation: skel 1.6s 1s infinite; } /* a .card's place and size, without being one (no .card selector finds it) */
+.cards-grid .skel { margin-bottom: 34px; }
+/* Under the picture pressed on Who's watching?: out of the flow, so no tile grows and nothing in the row moves. */
+.person { position: relative; }
+.person .wait { position: absolute; left: 50%; bottom: -22px; margin-left: -27px; }
+.form-error .wait, .section-label.waiting .wait { margin-left: 0; }
+/* The title page's description, kept while the title is asked for: four grey lines (42 px each, as .desc), a usual
+   description's length (most run 3 to 5 lines at this width; .t-head .desc stops at 5). */
+.desc-wait i { display: block; width: 92%; height: 26px; margin: 8px 0; border-radius: 8px; background: var(--panel);
+  animation: skel 1.6s 1s infinite; }
+.desc-wait i:nth-child(2) { width: 96%; }
+.desc-wait i:nth-child(3) { width: 88%; }
+.desc-wait i:nth-child(4) { width: 58%; }
+@keyframes skel { 50% { opacity: .45; } }
 
 @media (prefers-reduced-motion: reduce) {
   .screen.home .card.f.is-focus, .person.f.is-focus { transform: none; }
   .screen.home .f, .screen.home .rail, .screen.home .rows, .hero-bg, .screen.whos .f { transition: none; }
+  /* issue 335: a wait still visibly changes, in steps and without moving (no scale) */
+  .wait i { animation-name: wait-step; animation-timing-function: steps(1, end); }
+  .skel, .desc-wait i { animation-timing-function: steps(1, end); }
 }
+@keyframes wait-step { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }

@@ -5,7 +5,7 @@
 // - S4-U1: hls.js greedy Native VOD starts (desktop & iOS ManagedMediaSource) send native_vod=true&exact_start=1
 //   and never send fast_start=1.
 // - S4-U2: Apple native Safari AVPlayer (<video src="...m3u8"> — greedy off, greedy unsupported without MediaSource,
-//   or downloading) and non-greedy Event-HLS clients NEVER send exact_start=1 (preserving START_BACK=2 for Safari).
+//   or downloading) and non-greedy Event-HLS clients NEVER send exact_start=1 (preserving START_BACK for Safari).
 // - S4-U3: When an iOS greedy hls.js start fails before first frame and falls back to native Safari AVPlayer, the
 //   native reload drops exact_start=1.
 // - S4-U4: Mid-film quality switches (askLower & warmSwitch) pass exact_start=1 ONLY on greedy hls.js Native VOD,
@@ -45,7 +45,7 @@ test('S4-U1. hls.js greedy Native VOD (desktop & iOS ManagedMediaSource) sends n
 });
 
 test('S4-U2. Apple native Safari AVPlayer and non-greedy Event-HLS NEVER send exact_start=1', async () => {
-  // Apple native Safari with greedy OFF (standard <video src="...m3u8">): MUST keep START_BACK=2.
+  // Apple native Safari with greedy OFF (standard <video src="...m3u8">): MUST keep START_BACK (3 since 12-28).
   const safari = harness.player({
     apple: true,
     position: 120,

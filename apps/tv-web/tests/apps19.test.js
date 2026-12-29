@@ -63,7 +63,7 @@ test("item 2: a Home refresh after a Hide keeps the Hidden tile in its place, wi
   assert.equal(t.H.nav.current.getAttribute("aria-label"), "Continue Larkspur", "the restored card has the focus");
 });
 
-test("item 2: the redrawn tile still folds when its 6 s are up, the focus to its neighbour", async () => {
+test("item 2: the redrawn tile stays until a press leaves it, then folds, the focus on its neighbour (#300 r2: no 6 s timer)", async () => {
   const t = await homeWith();
   await hideLarkspur(t);
   await t.advance(3000);
@@ -71,7 +71,11 @@ test("item 2: the redrawn tile still folds when its 6 s are up, the focus to its
   const s = t.H.screens.home;
   s.render(s.resumeRows, s.watchlist, { for_you: [], explore: [] }); // recommendations arriving: a second redraw
   assert.deepEqual(labels(t), [HIDDEN_LARKSPUR, FILM7, "Continue Film 8"]);
-  await t.advance(3100); // 6.1 s after the Hide, whatever the redraws
+  await t.advance(3100); // 6.1 s after the Hide, whatever the redraws: still there (#300 r2)
+  assert.deepEqual(labels(t), [HIDDEN_LARKSPUR, FILM7, "Continue Film 8"]);
+  assert.equal(t.H.nav.current.getAttribute("aria-label"), HIDDEN_LARKSPUR);
+  await t.key("right");
+  await t.advance(300);
   assert.deepEqual(labels(t), [FILM7, "Continue Film 8"]);
   assert.equal(t.H.nav.current.getAttribute("aria-label"), FILM7);
   await t.advance(10000);

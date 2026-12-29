@@ -403,11 +403,11 @@ test('T. a download Play gives up on (dead) is still Get & play: that press star
   assert.equal(p.button(), 'Get & play');
 });
 
-test('T. favourite path: a film not on the NAS is still Get & play, with its wait', async () => {
+test('T. favourite path: a film not on the NAS is still Get & play; #309: its usual wait is no line under it', async () => {
   const p = primary({ title: GODFATHER });
   await p.render();
   assert.equal(p.button(), 'Get & play');
-  assert.match(p.hint(), /Plays while it downloads/);
+  assert.equal(p.hint(), '', '#309 (fewer words): "Plays while it downloads." is the tooltip only');
 });
 
 test('T. U20-9: the availability row: quality in words, "Added by you" on its own line, no bytes for a member', () => {

@@ -54,7 +54,8 @@ test('R4. a first answer with download_unknown refreshes until one knows: a down
   w.answer = () => ({ ...w.t.info, download_unknown: undefined, downloading: { fraction: 134 / 270, playable_seconds: 134, speed: 400000, arriving: true } });
   await w.run(10000);
   assert.equal(w.asks, 2);
-  assert.match(w.t.note(), /Still downloading · you can watch up to 2:14/);
+  // #309: far short of the limit, so no line under the picture (it read as a preview); the seek bar shows it.
+  assert.doesNotMatch(w.t.note() || '', /you can watch up to/);
   assert.equal(w.fills.at(-1), `${(100 * 134 / 270).toFixed(2)}%`, 'the downloaded part on the seek bar');
   await w.run(10000);
   assert.equal(w.asks, 3, 'and it goes on refreshing as a download does');

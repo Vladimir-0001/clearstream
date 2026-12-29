@@ -210,7 +210,7 @@ test('R. U17-1: the lookup answers after askNext redrew the button: the newer bu
   await flush();
   // Round 11 area 11: drawn again, as the same button (its words and action change in place; it was a new one).
   assert.equal(p.main(), first, 'one button for the sheet');
-  assert.equal(p.hint(), 'S2 E5 isn’t in your library yet. Plays while it downloads.'); // day 28 words (docs/UI.md)
+  assert.equal(p.hint(), 'S2 E5 isn’t in your library yet.'); // day 28 words (docs/UI.md); #309: no "Plays while it downloads." (tooltip only)
   looked.resolve(nothing); // the first button's lookup: nothing to fetch
   await flush();
   console.log(`U17-1 order display→lookup: "${p.button()}" disabled=${p.main().disabled} / "${p.hint()}"`);
@@ -268,7 +268,7 @@ test('R. guard (favourite path): a copy on offer keeps Get & play, its wait unde
     if (order === 'lookup first') steps.reverse();
     for (const step of steps) { step(); await flush(); }
     assert.equal(p.button(), 'Get & play S2 E5', order);
-    assert.equal(p.hint(), 'S2 E5 isn’t in your library yet. Plays while it downloads.', order); // day 28 words
+    assert.equal(p.hint(), 'S2 E5 isn’t in your library yet.', order); // day 28 words; #309: the wait is the tooltip only
     agree(p);
   }
 });
@@ -407,6 +407,7 @@ function continueRow() {
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
   });
   vm.runInContext(between('const CONTINUE_UNDO_MS', '// Day 16: a show\'s next episode that isn\'t on the NAS'), ctx);
+  vm.runInContext(between('function waitOn(', '// A press that may wait'), ctx); // #335 part 2 PR B: Hide shows its wait with it
   const rail = new Node('div', { class: 'rail' });
   const wrap = ctx.continueCard({ id: 7, title: 'Mr Sandbox' }, { display: { title: 'Mr Sandbox' } }, () => refreshed.push(clock));
   rail.append(wrap, new Node('div', { class: 'card-wrap' }));

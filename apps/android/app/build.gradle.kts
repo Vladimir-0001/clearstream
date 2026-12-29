@@ -17,7 +17,7 @@ val signing = Properties().apply { if (signingFile.isFile) signingFile.inputStre
 
 // Explicit Play TV opt-in. Never bake the household server into the public binary.
 val publicTv = providers.gradleProperty("publicTv").map { it.toBooleanStrict() }.orElse(false).get()
-val tvSuggestion = if (publicTv) "" else "http://192.168.1.12:8002"
+val tvSuggestion = if (publicTv) "" else "http://192.168.1.11:8002"
 
 android {
     namespace = "com.clearstream.android"

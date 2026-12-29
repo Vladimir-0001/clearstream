@@ -114,16 +114,21 @@ export function pickAvatar(app, open = document.querySelector("#avatar-pick").hi
   const curHue = HUES.reduce((a, b) => near(b[1]) < near(a[1]) ? b : a)[1];
   let wantFace = curFace, wantHue = curHue;
   const menuOpen = () => { try { return menu?.matches(":popover-open") ?? true; } catch { return true; } };
-  const save = async (face, hue, group) => {
+  const save = async (face, hue, group, pressed) => {
     wantFace = face; wantHue = hue;
     const seq = ++avatarSaveSeq, who = state.username;
+    // #335 part 2 PR B (docs/UI.md): the pressed face or colour pulses until the picture is saved (a redraw replaces it).
+    for (const b of box.querySelectorAll(".is-waiting")) b.classList.remove("is-waiting");
+    pressed?.classList.add("is-waiting");
     try {
       const res = await api("/api/auth/avatar", { method: "PUT", json: { avatar: `${face}:${hue}` } });
       if (seq !== avatarSaveSeq || state.username !== who) return;
       setIdentity(res);
+      pressed?.classList.remove("is-waiting");
       if (!box.hidden && menuOpen()) pickAvatar(app, true, "Picture saved", group);
     } catch (ex) {
       if (seq !== avatarSaveSeq || state.username !== who) return;
+      pressed?.classList.remove("is-waiting");
       wantFace = curFace; wantHue = curHue;
       toast(ex.message, "error");
     }
@@ -132,14 +137,14 @@ export function pickAvatar(app, open = document.querySelector("#avatar-pick").hi
     FACES.map((look, face) => h("button", {
       type: "button", role: "radio", tabindex: face === curFace ? 0 : -1,
       "aria-label": look, "aria-checked": String(face === curFace),
-      onclick: () => save(face, wantHue, "face"),
+      onclick: (e) => save(face, wantHue, "face", e.currentTarget),
     }, avatar("", `${face}:${curHue}`))));
   const colorsEl = h("div", { class: "avatar-colors", role: "radiogroup", "aria-label": "Color" },
     HUES.map(([word, hue]) => {
       const btn = h("button", {
         type: "button", role: "radio", class: "avatar-swatch", tabindex: hue === curHue ? 0 : -1,
         "aria-label": word, "aria-checked": String(hue === curHue),
-        onclick: () => save(wantFace, hue, "color"),
+        onclick: (e) => save(wantFace, hue, "color", e.currentTarget),
       });
       btn.style.setProperty("--hue", hue);
       return btn;
@@ -212,11 +217,13 @@ export function look({ h, api, toast, state, setIdentity }, busy = [], tag = "su
     // arrow key per open; the focus goes back where it was.
     const had = document.activeElement;
     for (const el of inputs()) el.disabled = true;
+    box.classList.add("is-waiting"); // #335 part 2 PR B (docs/UI.md): a line moves under the choices until it is saved
     const mine = ours(state); // the answer is the full session of the cookie that sent it: never another account's
     try { const s = await api("/api/auth/language", { method: "PUT", json }); if (mine()) setIdentity(s); }
     catch (ex) { if (mine()) { undo(); toast(ex.message, "error"); } }
     finally {
       for (const el of inputs()) el.disabled = false;
+      box.classList.remove("is-waiting");
       if (had && box.contains(had) && had.isConnected) had.focus();
     }
   };
@@ -279,6 +286,7 @@ export function ratings({ h, api, panel, toast, state, formDialog }) {
     note();
     pick.addEventListener("change", async () => {
       pick.disabled = true;
+      pick.classList.add("is-waiting"); // #335 part 2 PR B: shows only while disabled (styles.css)
       const mine = ours(state); // a member's level is the administrator's to see, never the next account's
       try {
         await api(`/api/admin/accounts/${encodeURIComponent(a.username)}`, { method: "PATCH", json: { ratings: pick.value } });
@@ -350,6 +358,7 @@ function forget({ h, api, panel }, s) {
   const b = h("button", { class: "btn btn-quiet btn-sm", type: "button", onclick: async () => {
     if (!confirm(`Forget ${n} missing file${n > 1 ? "s" : ""}? ${places(n, s.index.forget_places)} This can't be undone.`)) return;
     b.disabled = true;
+    b.classList.add("is-waiting"); // #335 part 2 PR B
     try {
       await api("/api/library/forget", { method: "POST", json: { token: s.index.forget_token, count: n } });
       return b.replaceWith(`${n} forgotten`);
@@ -477,6 +486,7 @@ function devicesPanel() {
         // ones); throws the first error when none went.
         const end = async (ends, button) => {
           button.disabled = true;
+          button.classList.add("is-waiting"); // #335 part 2 PR B
           const mine = ours(state);
           const done = await Promise.all(ends.map((r) => api(`/api/auth/devices/${r.id}`, { method: "DELETE" }).then(() => null, (ex) => ex)));
           if (!mine()) return; // the next account's Settings is another page: this row and its list are gone
@@ -559,6 +569,7 @@ function followRow({ h, toast, icon, posterEl, openTitle, saveFollow, unfollow, 
   const stop = h("button", { class: "icon-btn", type: "button", "aria-label": `Stop auto-get for ${f.title}`, title: "Stop auto-get" }, icon("x"));
   stop.addEventListener("click", async () => {
     stop.disabled = true;
+    stop.classList.add("is-waiting"); // #335 part 2 PR B
     try { await unfollow(title, refresh); refresh(); } catch (ex) { stop.disabled = false; toast(ex.message, "error"); }
   });
   return h("div", { class: "follow-row" },

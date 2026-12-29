@@ -47,6 +47,7 @@ async function openBrowser(t, answers, hash) {
     try { opening = launch({ ...options, answers }); }
     finally { children.unsubscribe(remember); }
     browser = await Promise.race([opening, deadline]);
+    answers[PAGE] = browser; // The copies answer below checks the page it was asked from.
     t.signal.throwIfAborted();
     await Promise.race([browser.open(hash), deadline]);
     return { ...browser, close };
@@ -67,6 +68,33 @@ const availability = '/api/entertainment/availability/series/' + show.id;
 const releases = '/api/entertainment/releases/series/' + show.id;
 const stream = id => '/api/media/' + id + '/stream';
 
+// Every play asks once, after it started, which other copies exist (Switch copy, #1215: app.js afterStart(askCopies)).
+// The fixture answers none, and fails the test through b.unanswered if a play asks before loadeddata/its first frame, or twice
+// for one element and src. The app also asks again on decode/sound evidence, Switch copy and Get another copy; no step here
+// triggers those, so this check flags every second ask: a future step that triggers one must allow it here.
+const PAGE = Symbol('page');
+function copiesAnswer(answers) {
+  return async req => {
+    const page = answers[PAGE];
+    let seen;
+    try { seen = await page.evaluate(sel => {
+      const v = document.querySelector(sel);
+      // afterStart fires on loadeddata/playing (or a 15 s fallback): readyState >= 2 is loadeddata, frames may still read 0 then.
+      const frames = (v?.getVideoPlaybackQuality?.().totalVideoFrames ?? 0) || (v?.readyState >= 2 ? 1 : 0);
+      const again = !!v && v.copiesAsked === v.currentSrc;
+      if (v) v.copiesAsked = v.currentSrc;
+      return { frames, again };
+    }, video); } catch (e) {
+      // The harness swallows an answer that throws, so the ask would hang unanswered and the test could still pass.
+      page.unanswered.push(`${req.method} ${req.path}${req.query} (copies check failed: ${e.message})`);
+      return { copies: [], reasons: [], kept: false };
+    }
+    if (req.method !== 'GET' || !seen.frames || seen.again) {
+      page.unanswered.push(`${req.method} ${req.path}${req.query} (${!seen.frames ? 'before loadeddata or the first frame' : seen.again ? 'a second time for one play' : 'not a GET'})`);
+    }
+    return { copies: [], reasons: [], kept: false };
+  };
+}
 const clips = new Map(); // Only immutable video bytes are reused between profiles and tests.
 function clip(width) {
   if (clips.has(width)) return clips.get(width);
@@ -143,6 +171,7 @@ function viewingFixture({ partial = false, brokenNext = false, holdLibrary = fal
         { name: 'Content-Length', value: String(end - start + 1) },
       ] };
     };
+    answers['/api/playback/' + id + '/copies'] = copiesAnswer(answers);
     answers['/api/playback/' + id] = req => {
       if (req.method === 'PUT') saves.set(id, req.body);
       return { duration, position: id === 509 ? duration : 0, ...saves.get(id), server_time: Date.now() / 1000 };

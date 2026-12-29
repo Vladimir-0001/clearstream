@@ -3,14 +3,15 @@
 Verifies:
 1. ``vod._start_back``:
    - Default (``exact_start=False``, Apple native Safari / AVPlayer): first encoder at a resume point starts
-     ``START_BACK`` (2) fragments early so AVPlayer's ``first, first-2, first-1, first, first+1`` pre-roll
-     costs one encoder start (Day 6 invariant untouched).
+     ``START_BACK`` (3 since 12-28; 2 before) fragments early so AVPlayer's ``first, first-2, first-1, first,
+     first+1`` pre-roll, and Safari's three-back one, cost one encoder start (Day 6 invariant untouched). A native
+     VOD player that isn't Apple's (TV, Android, Roku) goes ``OTHER_BACK`` (2) back, as before 12-28.
    - Opt-in (``exact_start=True``, forward-only ``hls.js`` greedy feed): first encoder starts directly at
      ``index`` (0 back-fragments, eliminating 12 s of wasted pre-encode on resume), while ``start=0``,
      non-first fragments, and seeks also start at ``index``.
 2. ``vod._run_bytes`` and ``vod.RUN_FRAGMENTS``:
-   - ``RUN_FRAGMENTS`` remains ``1 + RUN_AHEAD + 1 + START_BACK == 12`` and default sessions reserve unchanged bytes.
-   - ``exact_start=True`` sessions (which never populate ``_Run.keep``) reserve ``RUN_FRAGMENTS - START_BACK`` (10)
+   - ``RUN_FRAGMENTS`` remains ``1 + RUN_AHEAD + 1 + RUN_KEPT == 12`` and default sessions reserve unchanged bytes.
+   - ``exact_start=True`` sessions (which never populate ``_Run.keep``) reserve ``RUN_FRAGMENTS - RUN_KEPT`` (10)
      fragments plus overshoot.
 3. Park & revive persistence:
    - ``vod.park`` -> ``vod.revive`` preserves ``exact_start`` on both greedy (``True``) and Safari (``False``)
@@ -115,8 +116,11 @@ def test_start_back_skips_pre_encode_for_exact_start_and_preserves_safari_defaul
     first = bisect.bisect_right(safari.boundaries, safari.start) - 1
     assert first == 5
 
-    # Safari AVPlayer default MUST keep START_BACK=2 on first resume fragment.
-    assert vod._start_back(safari, first) == first - vod.START_BACK == 3
+    # Safari AVPlayer (Apple's media engine) MUST keep START_BACK (3 since 12-28: Safari asks three back) on first
+    # resume fragment; a TV/Android/Roku native VOD player (not Apple's) keeps OTHER_BACK (2), as before 12-28.
+    assert vod._start_back(safari, first) == first - vod.OTHER_BACK == 3
+    safari.apple = True
+    assert vod._start_back(safari, first) == first - vod.START_BACK == 2
     # hls.js greedy opt-in starts directly at the requested fragment (0 back-fragments).
     assert vod._start_back(greedy, first) == first == 5
 
@@ -136,7 +140,7 @@ def test_start_back_skips_pre_encode_for_exact_start_and_preserves_safari_defaul
 
 
 def test_run_bytes_reflects_zero_kept_back_fragments_without_changing_default_contract(tmp_path: Path) -> None:
-    assert vod.RUN_FRAGMENTS == 1 + vod.RUN_AHEAD + 1 + vod.START_BACK == 12
+    assert vod.RUN_FRAGMENTS == 1 + vod.RUN_AHEAD + 1 + vod.RUN_KEPT == 12
 
     for copy, size in ((False, 0), (True, 0), (True, 450_000_000)):
         safari = _session(tmp_path, copy=copy, exact_start=False, size=size)
@@ -144,10 +148,10 @@ def test_run_bytes_reflects_zero_kept_back_fragments_without_changing_default_co
         default_bytes = vod._run_bytes(safari)
         exact_bytes = vod._run_bytes(greedy)
         assert exact_bytes < default_bytes, (copy, size, exact_bytes, default_bytes)
-        # Difference is exactly START_BACK fragments' bytes (rounding within 1 byte).
+        # Difference is exactly RUN_KEPT fragments' bytes (rounding within 1 byte).
         overshoot = (vod.FILM_READ_RATE * vod.PACE_LOOK_SECONDS if copy
                      else vod.CONVERTED_RATE / 8 * vod.SEGMENT_SECONDS)
-        expected_ratio = (vod.RUN_FRAGMENTS - vod.START_BACK) / vod.RUN_FRAGMENTS
+        expected_ratio = (vod.RUN_FRAGMENTS - vod.RUN_KEPT) / vod.RUN_FRAGMENTS
         assert abs((exact_bytes - overshoot) - (default_bytes - overshoot) * expected_ratio) <= 2
 
 
@@ -160,7 +164,7 @@ async def test_park_and_revive_preserves_exact_start_flag(tmp_path: Path) -> Non
     greedy = await vod.start(tmp_path / "g.mkv", CONVERT_INFO, 31.0, 0, root,
                              owner="phone-g", media_id=10, account="ellis", exact_start=True)
     safari = await vod.start(tmp_path / "s.mkv", CONVERT_INFO, 31.0, 0, root,
-                             owner="phone-s", media_id=11, account="ellis", exact_start=False)
+                             owner="phone-s", media_id=11, account="ellis", exact_start=False, apple=True)
     assert greedy.exact_start is True and safari.exact_start is False
 
     assert await vod.park(greedy.id) is True
@@ -172,7 +176,7 @@ async def test_park_and_revive_preserves_exact_start_flag(tmp_path: Path) -> Non
     assert revived_safari is not None and revived_safari.exact_start is False
     # Parked before any fragment ran (began=False): revived sessions still follow their exact_start flag.
     assert vod._start_back(revived_greedy, 5) == 5
-    assert vod._start_back(revived_safari, 5) == 3
+    assert revived_safari.apple and vod._start_back(revived_safari, 5) == 5 - vod.START_BACK == 2
 
     await vod.stop(revived_greedy.id)
     await vod.stop(revived_safari.id)
@@ -201,7 +205,8 @@ def test_hls_route_wires_exact_start_only_when_opted_in_and_preserves_on_low_fal
         sid_safari = r_safari.json()["session"]
         sess_safari = vod.get(sid_safari)
         assert sess_safari is not None and sess_safari.exact_start is False
-        assert vod._start_back(sess_safari, 10) == 8
+        # The test client is no Apple media engine: OTHER_BACK (12-28), as a TV's native VOD.
+        assert not sess_safari.apple and vod._start_back(sess_safari, 10) == 10 - vod.OTHER_BACK == 8
 
         # Opt-in hls.js greedy Native VOD: exact_start=1 -> True.
         r_greedy = client.get(f"/api/media/{mid}/hls",
@@ -324,7 +329,7 @@ async def test_real_ffmpeg_safari_default_still_starts_two_fragments_back(
     info = await transcode.probe(src, "video/x-matroska") | {"copy_video": copy}
     starts = _count_runs(monkeypatch)
 
-    s = await vod.start(src, info, 31.0, 0, tmp_path / "hls")  # default exact_start=False (Safari AVPlayer)
+    s = await vod.start(src, info, 31.0, 0, tmp_path / "hls", apple=True)  # exact_start=False (Safari AVPlayer)
     assert s.exact_start is False
     first = bisect.bisect_right(s.boundaries, s.start) - 1
     assert first >= 2
@@ -334,9 +339,10 @@ async def test_real_ffmpeg_safari_default_still_starts_two_fragments_back(
         init = await vod.file(s, f"init{index:05d}.mp4")
         spans[index] = _track_spans(init, await vod.file(s, f"seg{index:05d}.m4s"))
 
-    assert starts == [first - vod.START_BACK], f"Safari AVPlayer must keep START_BACK=2: {starts}"
-    assert s.run is not None and s.run.start == first - vod.START_BACK and not s.run.keep
-    for a, b in itertools.pairwise(range(first - vod.START_BACK, first + 2)):
+    assert starts == [first - vod.START_BACK], f"Safari AVPlayer must keep START_BACK: {starts}"
+    # 12-28: three back; the day-5 Apple order never asks for the third, which stays kept (counted in its estimate).
+    assert s.run is not None and s.run.start == first - vod.START_BACK and s.run.keep == {first - 3}
+    for a, b in itertools.pairwise(range(first - 2, first + 2)):
         for track, (scale, _begin, end) in spans[a].items():
             assert spans[b][track][1] == end, f"{a}->{b} track {track}: {(spans[b][track][1] - end) / scale:+.4f}s"
     await vod.stop(s.id)

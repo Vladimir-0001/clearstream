@@ -38,6 +38,11 @@ then press **Play** on its card. Static fetches the whole film first, so a slow 
 **Add your own.** Films already on the drive you chose show up in the library by themselves. You can also
 [copy films in or connect a folder](docs/SETUP.md#play-a-film-you-already-have).
 
+**Let Static fetch a title (optional).** Static can also download films and shows over BitTorrent, through a VPN you
+add. It downloads nothing until you [set that up](docs/SETUP.md#downloads-optional-needs-a-vpn). A new server has one
+source, the Internet Archive’s public-domain films, and you connect any others yourself. Only download what you have the
+right to.
+
 <details>
 <summary>Running on a rented server?</summary>
 
@@ -69,7 +74,7 @@ recommendations. Resume on another screen with your audio and subtitle choices, 
 Open the server in a [web browser](docs/SETUP.md#3-open-it) or use a [device app](apps/README.md).
 Some apps require a local build or sideload.
 
-- **Phone and tablet** · [iPhone and iPad](mobile/README.md#build-it-yourself) · [Android](apps/android/README.md#install-on-a-real-device-free)
+- **Phone and tablet** · [iPhone, on the App Store](https://apps.apple.com/app/id6852568434) · [iPhone and iPad, your own build](mobile/README.md#build-it-yourself) · [Android](apps/android/README.md#install-on-a-real-device-free)
 - **Computer** · [macOS, Windows and Linux](apps/desktop/README.md#install)
 - **TV** · [Android TV and Fire TV](apps/android/README.md#install-on-a-real-device-free) · [LG](apps/tv-web/README.md#install-on-an-lg-tv-webos) · [Samsung](apps/tv-web/README.md#install-on-a-samsung-tv-tizen) · [Roku](apps/roku/README.md#build-test-sideload) · [Sign in with a code](docs/DEVICE-SIGNIN.md)
 

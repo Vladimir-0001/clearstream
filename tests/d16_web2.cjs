@@ -206,6 +206,7 @@ const commonScript = () => `const responses = new Map(); const HEALTH_URL = "/ap
     ${between('function fmtClock(', 'function sheetFor(')}
     ${between('function localFor(', '// "Resume" / "Stopped at"')}
     ${between('function episodeView(', 'const rightsKey = ')}
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('function isResumable(', '// An episode row\'s watch state')}
     ${between('function resumeLeft(', '// Hiding keeps the resume point')}
     ${between('function episodeSeen(', 'function playButton(')}
@@ -360,8 +361,9 @@ test('D. guards: a healthy copy, a member or a server without the health answer,
   assert.deepEqual(unknown.look(1), { state: 'Ready', cls: 'is-ready', buttons: ['Play S1 E1 One'] });
   const other = episodeRows({ local: [copy(31, 1, 1)], health: [{ ...TRUNCATED, id: 99 }] }); // another file's problem
   assert.equal(other.look(1).state, 'Ready', 'its own copy is fine (round 10 area 5: a row here says so)');
-  // Day 37 (every row had the same ▶): a row not here in a show partly here says so, in quiet grey.
-  assert.equal(other.look(3).state, 'Not downloaded');
+  // Day 37 (every row had the same ▶): a row not here in a show partly here says so, in quiet grey; #309: in the
+  // words of what its ▶ does (before: "Not downloaded", no hint that a tap starts it).
+  assert.equal(other.look(3).state, 'Get & play');
   assert.equal(other.look(3).cls, 'is-absent', 'no warning colour');
   assert.ok(other.look(3).buttons.some((b) => /^Get and play S1 E3/.test(b)), other.look(3).buttons.join());
   assert.equal(other.replace(3), null);
@@ -440,11 +442,11 @@ test('day 47: a copy that never finished says so on the main button and its epis
   const p = primary({ title: SHOW, local: [], health: [], unfinished: half });
   assert.equal(p.hint(), 'S1 E1 didn’t finish downloading. Play gets it again.', 'before: no word, as if it were never here');
   // Day 47 R2 (the lead): the one line stands in for "Plays while it downloads." (a contradiction next to it); a
-  // different wait is still said, and a plain Get & play keeps the usual words.
+  // different wait is still said. #309 (fewer words): a plain Get & play has no line either.
   const waits = (wait, unfinished) => primary({ title: SHOW, local: [], health: [], unfinished, wait }).hint();
   assert.equal(waits('Plays while it downloads.', half), 'S1 E1 didn’t finish downloading. Play gets it again.');
   assert.equal(waits('Usually starts in seconds.', half), 'S1 E1 didn’t finish downloading. Play gets it again. Usually starts in seconds.');
-  assert.equal(waits('Plays while it downloads.', []), 'Plays while it downloads.');
+  assert.equal(waits('Plays while it downloads.', []), '', '#309: the usual wait is only the tooltip');
   assert.ok(/^Get/.test(p.buttons()[0]), p.buttons().join());
   const rows = episodeRows({ local: [], health: [], unfinished: half });
   assert.equal(rows.look(1).state, 'Didn’t finish. Get it again.', 'before: "Not downloaded"');
@@ -476,7 +478,7 @@ test('day 47: the lookup\'s redraw keeps the one line (no "Plays while it downlo
   assert.equal(other.hint(), 'S1 E1 didn’t finish downloading. Play gets it again. Usually starts in seconds.', 'other waits stay');
   const plain = primary({ title: SHOW, local: [], health: [], unfinished: [], wait: 'Plays while it downloads.' });
   await turn();
-  assert.equal(plain.hint(), 'Plays while it downloads.', 'a plain Get & play keeps the usual words');
+  assert.equal(plain.hint(), '', '#309: a plain Get & play has no line (the wait is its tooltip)');
 });
 
 test('D. guards: a healthy copy, no health answer, and an unreadable copy\'s plain words', () => {

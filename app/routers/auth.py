@@ -1117,7 +1117,7 @@ def device_start(body: DeviceStartRequest, request: Request, state: StateDep) ->
         raise _device_error(exc) from exc
     base = str(request.base_url).rstrip("/")
     if request.url.scheme != "https":
-        # Day 20, PT-66: the TV's own address (http://192.168.1.12:8002) would have the phone type its password over plain
+        # Day 20, PT-66: the TV's own address (http://192.168.1.11:8002) would have the phone type its password over plain
         # HTTP. The phone opens the app's HTTPS address instead (the first https one of CLEARSTREAM_PUBLIC_ORIGINS).
         base = next((o for o in state.settings.public_origins if o.startswith("https://")), base)
     log.info("device sign-in code issued")

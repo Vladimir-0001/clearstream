@@ -173,6 +173,31 @@ test('1. unsure answers keep Get & play: a lookup still running, or a source tha
   assert.deepEqual(out.e3, ['Get and play S1 E3 Episode 3']);
 });
 
+test('#309: with some of the show here, a missing row whose ▶ is Get & play says so; one that needs a choice keeps its own', { skip }, () => {
+  const out = runRows(`
+    sheet.avail.summary = { ...sheet.avail.summary, ready: 1, missing: 2 };
+    renderEpisodes();
+    out.e1 = look(1); out.e2 = look(2); out.e3 = look(3);`);
+  assert.deepEqual(out.e1, { buttons: ['Get and play S1 E1 Episode 1'], state: 'Get & play' });
+  assert.equal(out.e2.state, 'Not available right now');
+  assert.equal(out.e3.state, 'Only in a bigger pack', 'a pack-only row\u2019s button chooses a version: its own word, not Get & play');
+});
+
+test('day 47: a copy that never finished says so on its row, and its ▶ still gets it again in one tap', { skip }, () => {
+  const out = runRows(`
+    responses.delete('/releases/1/2');
+    sheet.avail.unfinished = [{ season: 1, episodes: [2] }];
+    renderEpisodes();
+    out.e1 = look(1); out.e2 = look(2);
+    rights = true;
+    row(2).querySelector('[data-row=get]').click();
+    await tick(200);
+    out.plays = log.plays;`);
+  assert.deepEqual(out.e2, { buttons: ['Get and play S1 E2 Episode 2'], state: 'Didn’t finish. Get it again.' });
+  assert.deepEqual(out.e1, { buttons: ['Get and play S1 E1 Episode 1'], state: null }, 'only the unfinished episode says it');
+  assert.deepEqual(out.plays, [2]);
+});
+
 test('2. a first press looks before the rights question: nothing found, the row changes, focus and news follow', { skip }, () => {
   const out = runRows(`
     nextAnswer = none;
@@ -256,6 +281,7 @@ test('the sheet’s own lookup, the main Check again and the chooser redraw the 
 test('day 26: an episode row’s Play and Resume name their episode, as Get & play does', { skip }, () => {
   const out = runRows(`
     out.e1 = look(1).buttons; out.e2 = look(2).buttons;`, `
+    ${between('const RESUME_FROM = ', '\n')}
     ${between('function isResumable(', '// An episode row')}
     ${between('function playButton(', '// A slow action says so')}
     const localFor = (avail, t) => ({ media: { id: t.episode, title: \`Sandbox.Show.S01E0\${t.episode}.mkv\` }, season: 1,

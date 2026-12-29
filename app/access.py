@@ -185,7 +185,7 @@ def _plain(value: str, limit: int = 256) -> str:
 
 
 def _addresses(value: str) -> str:
-    """WireGuard addresses, IPv4 only (Clearstream's gluetun runs with IPv6 off): "10.99.0.12/32"."""
+    """WireGuard addresses, IPv4 only (Clearstream's gluetun runs with IPv6 off): "10.99.0.13/32"."""
     kept = []
     for part in _plain(value).replace(" ", "").split(","):
         if not part:
@@ -193,11 +193,11 @@ def _addresses(value: str) -> str:
         try:
             net = ipaddress.ip_interface(part if "/" in part else f"{part}/32")
         except ValueError:
-            raise Invalid("The WireGuard address should look like 10.99.0.12/32.") from None
+            raise Invalid("The WireGuard address should look like 10.99.0.13/32.") from None
         if net.version == 4:
             kept.append(str(net))
     if not kept:
-        raise Invalid("The WireGuard address needs an IPv4 address, like 10.99.0.12/32.")
+        raise Invalid("The WireGuard address needs an IPv4 address, like 10.99.0.13/32.")
     return ",".join(kept)
 
 

@@ -882,6 +882,18 @@ def recheck_hidden(state: Any) -> int:
     return len(whole)
 
 
+def scan_why(status: str | None, result: str | None) -> str | None:
+    """#156 1b-ii: "wrong_colours" when a current scan verdict says the picture is Dolby Vision only (the player then
+    offers Switch copy or Get another copy without such copies); None for any other verdict."""
+    if status != "bad":
+        return None
+    try:
+        issues = json.loads(result or "{}").get("issues") or []
+    except (ValueError, AttributeError):
+        return None
+    bad = {i.get("code") for i in issues if isinstance(i, dict) and i.get("severity") == "bad"}
+    return "wrong_colours" if "wrong_colours" in bad else None
+
 def wont_start(conn: Any, media_ids: Collection[int], viewer: str | None = None) -> set[int]:
     """Which of these files can't start, as far as the server knows: Library health's current verdict is unreadable,
     an empty file or no picture, or a bad issue within START_SECONDS of the start, or a player couldn't play through
@@ -1360,15 +1372,22 @@ class EpisodeCaptions(NamedTuple):
     status: Callable[..., Awaitable[dict[int, Any]]]
     availability: Callable[[str, dict[int, dict[str, Any]], str, set[str]], Awaitable[dict[int, Any]]]
     find_ahead: Callable[[int, str, int, str], Awaitable[list[str]]]
+    find_ready: Callable[[int, str, str | None, tuple[int, int]], None] | None = None
 
 
 FitOutcome = Literal["fitted", "failed", "skipped", "deferred"]
+
+
+def subtitle_search_slot(state: Any) -> asyncio.Lock:
+    """One background lookup per app, shared even by a separately scheduled health sweep."""
+    return service(state).search_lock
 
 
 class HealthMonitor:
     def __init__(self, state: Any) -> None:
         self.state = state
         self._lock = asyncio.Lock()  # one check at a time, background or requested
+        self.search_lock = asyncio.Lock()  # one background provider lookup, including ready-ahead
         self.fit_lock = asyncio.Lock()  # one background soundtrack read, including a warm next episode
         self._poke = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1797,8 +1816,16 @@ class HealthMonitor:
                 break
             if await asyncio.to_thread(subfinder.searched_lately, db, media_id):
                 continue
+            # Share the ahead jobs' provider slot through download and publication.
+            # A busy sweep leaves no negative cache entry for an unsearched file.
+            slot = subtitle_search_slot(self.state)
+            if slot.locked():
+                break
             titles = titlepick.generation()
+            await slot.acquire()
             try:
+                if await asyncio.to_thread(subfinder.paused_for, db):
+                    break
                 kept += len(await find_for(self.state, media_id, provider, reserve=subfinder.PRESS_RESERVE))
             except subfinder.OutOfDownloads:
                 break
@@ -1813,6 +1840,8 @@ class HealthMonitor:
                     continue  # round 2 (desk): the provider refused, not this file: asked first once the pause ends
             except Exception as exc:  # noqa: BLE001 - a provider's failure never stops the sweep
                 log.info("subtitle search failed", extra={"media_id": media_id, "error": type(exc).__name__})
+            finally:
+                slot.release()
             if titlepick.generation() != titles:
                 continue  # it may have been searched under a title just corrected
             await asyncio.to_thread(subfinder.mark_searched, db, media_id)

@@ -217,3 +217,31 @@ sub lostPlaceTests()
     lostAnswer({ ok: true, status: 200, data: { position: 2400, duration: 3000 } })
     eq("lost closed: no ask, no film", [lostCount("saved"), lostCount("session")], [0, 0])
 end sub
+
+' Solid case 2 (12-28): Back on a paused film sent its unchanged place stamped with the closing time, over a place
+' saved on another screen during the pause. A place that didn't change keeps the time it was really watched.
+function solidCloseStamp(moved as boolean) as dynamic
+    lostStage()
+    m.mediaId = 7
+    m.started = true
+    m.clockOffset = 0
+    m.position = 1000
+    m.closing = false
+    pausedAt = nowSec() - 600
+    ' The pause, ten minutes ago: its point (as saveProgress kept it then).
+    m.lastPoint = { id: 7, position: csWatchPoint(1000, m.duration, false, csUpNextLeft(m.duration, invalid, m.NEXT_BEFORE_END)), duration: m.duration, at: pausedAt }
+    if moved then m.position = 1200
+    m.closing = true
+    saveProgress(true)
+    for each a in m.asked
+        if a.id = "saveclose" then return a.body.observed_at - pausedAt
+    end for
+    return invalid
+end function
+
+sub solidPlaceTests()
+    eq("solid close: an unchanged paused place keeps the time it was watched (was the closing time, +600)", solidCloseStamp(false), 0)
+    moved = solidCloseStamp(true)
+    eq("solid close guard: a place that moved is stamped now", moved <> invalid and moved >= 599, true)
+    eq("solid csPlaceAt", [csPlaceAt(invalid, 7, 10, 100, 50), csPlaceAt({ id: 7, position: 10, duration: 100, at: 5 }, 7, 10, 100, 50), csPlaceAt({ id: 8, position: 10, duration: 100, at: 5 }, 7, 10, 100, 50), csPlaceAt({ id: 7, position: 11, duration: 100, at: 5 }, 7, 10, 100, 50)], [50, 5, 50, 50])
+end sub

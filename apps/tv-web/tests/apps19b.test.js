@@ -85,16 +85,16 @@ async function hidden() {
   return t;
 }
 
-test("U19-10: at the Undo's end the tile narrows away with the focus on its neighbour, then leaves (before: gone in one frame)", async () => {
+test("U19-10: the tile narrows away with the focus on its neighbour, then leaves (before: gone in one frame)", async () => {
   const t = await hidden();
   const tile = cards(t)[0], transform = rail(t).style.transform;
-  await t.advance(5800);
-  assert.deepEqual(labels(t), [HIDDEN_LARKSPUR, "Continue Film 7", "Continue Film 8"], "before: the tile was still a card until 6 s, then gone at once");
+  await t.key("right"); // #300 r2: the press that leaves the tile, not a 6 s timer
+  assert.deepEqual(labels(t), [HIDDEN_LARKSPUR, "Continue Film 7", "Continue Film 8"], "before: the tile was still a card until it went, then gone at once");
   assert.ok(tile.classList.contains("folding"), "it narrows (tv.css .folding)");
   assert.ok(!tile.classList.contains("f") && !tile.classList.contains("is-focus"), "no longer a card the remote or the rail counts");
   assert.equal(t.H.nav.current.getAttribute("aria-label"), "Continue Film 7", "the focus is on its neighbour already");
   assert.equal(rail(t).style.transform, transform, "the row doesn't move: Film 7 takes the tile's place as it narrows");
-  await t.advance(200); // 6.0 s after the Hide, as before
+  await t.advance(300); // CONTINUE_FOLD_MS on
   assert.deepEqual(labels(t), ["Continue Film 7", "Continue Film 8"]);
   assert.equal(t.H.nav.current.getAttribute("aria-label"), "Continue Film 7");
   assert.equal(rail(t).style.transform, transform);
@@ -102,9 +102,9 @@ test("U19-10: at the Undo's end the tile narrows away with the focus on its neig
   assert.equal(t.screen(), "player", "OK plays the neighbour (the favourite path from Continue watching)");
 });
 
-test("U19-10 guard: Undo still works until the fold starts", async () => {
+test("U19-10 guard: Undo still works until the fold starts (#300 r2: a minute on, with no press)", async () => {
   const t = await hidden();
-  await t.advance(5700);
+  await t.advance(60000);
   await t.key("ok"); // Undo
   assert.ok(t.requests.some((r) => r.method === "POST" && r.path === "/api/playback/31/restore"));
 });

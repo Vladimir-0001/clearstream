@@ -157,8 +157,9 @@ test("U9-4: Sign out forgets this account's soundtrack picks, and nothing else",
   t.storage.set("cs-tv:engine", "native");
   t.H.show("settings");
   await t.flush();
-  const out = t.H.screens.settings.el.querySelectorAll(".setting").find((el) => /Sign out/.test(el.textContent));
-  t.H.nav.current = out;
+  t.H.nav.current = t.H.screens.settings.el.querySelector(".me");
+  await t.key("ok"); // #338: the picture's panel carries Sign out
+  t.H.nav.current = t.document.body.querySelector(".me-menu").querySelectorAll(".menu-item").find((el) => /Sign out/.test(el.textContent));
   await t.key("ok");
   assert.deepEqual([...t.storage.keys()].sort(), ["cs-tv:audio:viewer2:sandbox show", "cs-tv:engine", "cs-tv:resume:viewer:1"]);
   assert.equal(t.requests.filter((r) => r.path === "/api/auth/logout").length, 1);

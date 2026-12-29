@@ -476,6 +476,10 @@ class AuthService:
         # Day 32 follow-up: told the digests of sessions just parked (a parked session is no session, but it lives on):
         # media registers what a stream trusts for HLS_AUTH_TTL.
         self.park_listeners: list[Callable[[set[str]], None]] = []
+        # PR A (docs/notes/security/link-ends.md, F1): told the name of an account deleted, disabled, given a new
+        # password or signed out everywhere: media ends every film of it by name, not only by the sign-ins that ended
+        # (one that expired and was purged has no row left to name it).
+        self.account_listeners: list[Callable[[str], None]] = []
         self._valid: OrderedDict[str, float] = OrderedDict()
         # Session token digest -> when its person last typed the password (in memory: a restart asks again).
         self._checked: OrderedDict[str, float] = OrderedDict()
@@ -927,6 +931,7 @@ class AuthService:
         try:
             ended = self._remove(username)
             self._ended(ended)
+            self._account_ended(username)  # PR A (F1)
             from app import language  # day 28: its remembered choice goes with its row
 
             # Day 41 round 8: under the hold, after the removal committed (``_remove`` raised if this removal found no
@@ -1071,6 +1076,7 @@ class AuthService:
         session = Session(username, secrets.token_urlsafe(32), self.expiry(kind, now, now), kind, lan_http=lan_http,
                           cap=cap, capped=kind == "app")
         ended: set[str] = set()
+        purged: set[str] = set()
         with self.db.connect() as conn:
             # Signing in must not fail with "database is locked" (seen live while the disk stalled): wait out
             # another writer, and take the write lock once for all the writes, not once each. Day 6: the old
@@ -1100,7 +1106,9 @@ class AuthService:
                                     (_token_digest(old),)).fetchall()
                 ended |= {row[0] for row in rows}
             if not legalhold.active():  # legal hold: expired rows stay; every read checks expires_at
-                conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+                # PR A (F1): what an expired sign-in handed out ends with its row (was purged without telling anyone)
+                purged = {row[0] for row in conn.execute(
+                    "DELETE FROM sessions WHERE expires_at < ? RETURNING token_hash", (now,)).fetchall()}
             parked = self._park(conn, park)
             device = planned.device if planned is not None else None
             if device:
@@ -1125,6 +1133,8 @@ class AuthService:
             conn.execute("COMMIT")
         self._host_cookie_since_recorded = True
         self._parked(parked)
+        if purged - ended:
+            self._expired(purged - ended)  # PR A (F1): an expired one's playback tokens end too
         if replaced:
             self._ended(ended)  # as destroy_session: its playback tokens end with it
             # PT-24: whatever cookie this browser can't be rid of comes back beside the new one as a dead leftover of
@@ -1570,6 +1580,21 @@ class AuthService:
             except Exception:  # a listener must never stop a sign-out
                 log.exception("session revoke listener failed")
 
+    def _expired(self, digests: set[str]) -> None:
+        """PR A round 2 (desk should-fix 2): sign-ins purged because they expired. Only their own memories and what
+        they handed out end. No ``endings`` bump and no ``_forget_valid``: every sign-in purges the expired rows, and
+        those would drop every viewer's cached HLS sign-in each time. An expired sign-in is refused on its next read
+        anyway (``expires_at``), so no fill race can bring one back."""
+        with self._valid_lock:
+            for digest in digests:
+                self._valid.pop(digest, None)
+                self._checked.pop(digest, None)
+        for listener in list(getattr(self, "revoke_listeners", ())):
+            try:
+                listener(set(digests))
+            except Exception:  # a listener must never stop a sign-in
+                log.exception("session revoke listener failed")
+
     def _delete_sessions(self, where: str, args: tuple[object, ...]) -> set[str]:
         with self.db.connect() as conn:
             rows = conn.execute(f"DELETE FROM sessions WHERE {where} RETURNING token_hash", args).fetchall()  # noqa: S608
@@ -1614,7 +1639,18 @@ class AuthService:
                                MOVE_RESEND_DAYS * 86400.0))
 
     def destroy_user_sessions(self, username: str) -> int:
-        return len(self._delete_sessions("username = ?", (username,)))
+        """Sign an account out everywhere (the administrator's sign-out; a password reset and a disable through it):
+        PR A (F1): and every film of it ends, by name."""
+        ended = len(self._delete_sessions("username = ?", (username,)))
+        self._account_ended(username)
+        return ended
+
+    def _account_ended(self, username: str) -> None:
+        for listener in list(getattr(self, "account_listeners", ())):
+            try:
+                listener(username)
+            except Exception:  # a listener must never stop a sign-out
+                log.exception("account ended listener failed")
 
     def destroy_all_sessions(self) -> None:
         with self.db.connect() as conn:

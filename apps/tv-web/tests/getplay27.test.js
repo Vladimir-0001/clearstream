@@ -65,8 +65,11 @@ test("Get & play from the TV: the rights question, the Recommended copy, the ser
   assert.equal(note(t), "Not in your library yet. Get & play plays it while it downloads, as soon as its opening is in.");
   focusShown(t, "Get & play");
   await t.key("ok");
-  // The phone's rights question, its accept focused: one OK is the attestation.
+  // The phone's rights question. Bugfinder #325: the focus is in it, on Cancel (the safe choice); the accept is one
+  // Left away, and OK on it is the attestation.
   assert.match(modal(t).textContent, /^Before your first new title.*Only play what you have the right to download\./);
+  focusShown(t, "Cancel");
+  await t.key("left");
   focusShown(t, "I have the right: Get & play");
   assert.equal(searched(t).length, 0, "nothing is looked up before the answer (the local index warm is not a search)");
   await t.key("ok");
@@ -75,7 +78,7 @@ test("Get & play from the TV: the rights question, the Recommended copy, the ser
   const look = looked(t)[0];
   assert.match(look.query, /play=true&order=true&wait=1\.5/);
   const add = asked(t, /from-result$/)[0];
-  assert.deepEqual(add.body, { provider: "local", torrent_url: null, magnet_url: "magnet:?xt=urn:btih:" + HASH_A, title: "Matrix.1999.1080p.A", attest_rights: true },
+  assert.deepEqual(add.body, { provider: "local", torrent_url: null, magnet_url: "magnet:?xt=urn:btih:" + HASH_A, title: "Matrix.1999.1080p.A", attest_rights: true, play: true },
     "the first of the server's Play order, the Recommended copy");
   assert.deepEqual(buttons(t), ["Cancel", "My List"]);
   focusShown(t, "Cancel");
@@ -129,6 +132,7 @@ test("the rights question: Back says no (nothing looked up or added); it is aske
   assert.equal(searched(t).length + asked(t, /from-result/).length, 0);
   focusShown(t, "Get & play");
   await t.key("ok");
+  await t.key("left");
   await t.key("ok");
   assert.equal(asked(t, /from-result$/).length, 1);
   await t.key("back"); // cancel this wait
@@ -138,6 +142,29 @@ test("the rights question: Back says no (nothing looked up or added); it is aske
   t.H.setUser("sbx-member");
   await t.key("ok");
   assert.match(modal(t).textContent, /^Before your first new title/, "another person answers for themselves");
+});
+
+// Bugfinder #325 (docs/notes/tv/325-box-keeps-the-focus.md; the real-life tester, Dec 28): the rights
+// question opened with the focus still on Get & play behind it, so OK went round twice. A page drawn again behind the
+// box (a late answer: here a quiet refresh, as Back to the page or the VPN check does) put the focus on its first
+// button. The box keeps it now, and the page's Get & play has it back when the box closes.
+test("#325: the rights question keeps the remote's focus while the page is drawn again behind it; Cancel gives it back", async () => {
+  const t = await matrixPage();
+  await t.key("ok");
+  focusShown(t, "Cancel");
+  const was = t.H.screens.title.el.querySelector(".t-actions").firstChild;
+  t.H.screens.title.render(); // a late answer redraws the page behind the box
+  for (let i = 0; i < 3; i++) await t.flush();
+  assert.notEqual(page(t).querySelector(".t-actions").firstChild, was, "the page was drawn again");
+  focusShown(t, "Cancel"); // was "Get & play", on the page behind the box
+  assert.equal(page(t).querySelectorAll(".is-focus").length, 0, "nothing on the page looks focused");
+  await t.key("ok"); // Cancel
+  assert.equal(modal(t), null);
+  assert.equal(searched(t).length + asked(t, /from-result/).length, 0, "Cancel got nothing");
+  focusShown(t, "Get & play"); // the redrawn page's, not the old detached one
+  assert.equal(t.H.nav.current, page(t).querySelector(".t-actions").firstChild);
+  await t.key("ok");
+  assert.match(modal(t).textContent, /^Before your first new title/, "Cancel isn't an answer: asked again");
 });
 
 test("a copy the server calls an error is let go and the next one in Play's order is tried", async () => {

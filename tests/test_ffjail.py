@@ -128,8 +128,10 @@ needs_jail = pytest.mark.skipif(not (sys.platform == "linux" and FFMPEG and ffja
 
 @pytest.fixture
 def box() -> SimpleNamespace:
-    # Not under /tmp: the jail lets ffmpeg write the container's /tmp, so a secret there would be in reach.
-    base = Path(tempfile.mkdtemp(prefix=".ffjail-test-", dir=ROOT / "tests"))
+    # Not under /tmp: the jail lets ffmpeg write the container's /tmp, so a secret there would be in reach. In the
+    # release image the checkout is read-only: pytest-ffmpeg51.sh gives a writable folder outside the jail's reach
+    # (FFJAIL_TEST_BASE, docs/notes/tests/honest-skips.md).
+    base = Path(tempfile.mkdtemp(prefix=".ffjail-test-", dir=os.environ.get("FFJAIL_TEST_BASE") or ROOT / "tests"))
     try:
         (base / "bin").mkdir()
         for tool in ("ffmpeg", "ffprobe"):
@@ -143,8 +145,12 @@ def box() -> SimpleNamespace:
 
 
 def _jailed(box: SimpleNamespace, *args: str, **env: str) -> subprocess.CompletedProcess[bytes]:
+    # The app's GPU environment as production's compose gives it (deployment/gpu/docker-compose.gpu.yml): the driver
+    # libraries' folder, and the CUDA cache inside the writable cache. The jail keeps both (ffjail.KEEP_ENV).
+    gpu = {"LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"],
+           "CUDA_CACHE_PATH": str(box.base / "cache" / "cuda")} if os.environ.get("LD_LIBRARY_PATH") else {}
     full = {"PATH": "/usr/bin:/bin", ffjail.READ_ENV: str(box.base / "media"), ffjail.WRITE_ENV: str(box.base / "cache"),
-            **env}
+            **gpu, **env}
     return subprocess.run([sys.executable, "-IS", box.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", *args],  # noqa: S603
                           capture_output=True, env=full, timeout=60, check=False)
 

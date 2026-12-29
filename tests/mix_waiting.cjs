@@ -46,7 +46,9 @@ for (const [width, height, opening] of [[320, 568, null], [390, 844, 65], [667, 
           size: parseFloat(caption.fontSize),
           spinner: q('.prep-body .player-spinner').clientWidth,
           overflow: body.scrollWidth - body.clientWidth,
-          actions: ['.prep-more summary', '.prep-body button', '.player-back'].map(selector => {
+          // #309: no "Choose a different version" under the spinner while the wait is young (it comes once slow).
+          offered: [...document.querySelectorAll('.prep-body button')].filter(n => n.offsetParent).map(n => n.textContent),
+          actions: ['.prep-more summary', '.player-back'].map(selector => {
             const node = q(selector);
             node.scrollIntoView({ block: 'nearest' });
             const r = node.getBoundingClientRect();
@@ -61,6 +63,7 @@ for (const [width, height, opening] of [[320, 568, null], [390, 844, 65], [667, 
       assert.equal(view.pct, opening);
       assert.equal(view.words.includes('65% of the opening'), opening === 65);
       assert.ok(view.size >= 24 && view.spinner > 0 && view.spinner <= 44 && !view.overflow, JSON.stringify(view));
+      assert.deepEqual(view.offered, [], 'no other version offered while young');
       for (const [selector, size, hit] of view.actions) assert.ok(size >= 44 && hit, selector + ' ' + JSON.stringify(view));
       await b.click('.player-back');
       await b.waitFor(() => !document.querySelector('#player-dialog[open]'));
@@ -232,7 +235,11 @@ for (const [width, height] of [[320, 568], [390, 844], [844, 390], [768, 1024], 
           assert.ok(delta > 10, scene + ' painted RGB difference ' + delta);
         } else assert.equal(await b.evaluate(() => !!document.querySelector('.prep-art')), false);
         if (scene !== 'free') {
+          // #309: not offered while the wait is young; the quiet style it returns to after a loud spell still clears 3:1.
+          assert.equal(await b.evaluate(() => document.querySelector('.prep-body > button').hidden), true, scene + ' chooser offered early');
+          await b.evaluate(() => { document.querySelector('.prep-body > button').hidden = false; });
           const ratios = await edgeContrast(b);
+          await b.evaluate(() => { document.querySelector('.prep-body > button').hidden = true; });
           assert.ok(ratios.every(n => n >= 3), scene + ' edge ratios ' + JSON.stringify(ratios));
         }
         if (['relay', 'busy', 'fallback'].includes(scene)) {

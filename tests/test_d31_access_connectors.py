@@ -283,11 +283,11 @@ def test_without_a_helper_a_visit_through_cloudflare_says_set_up_outside(authed:
 
 
 def test_the_door_record_holds_no_account_or_path() -> None:
-    for odd in ("a@evil.example", "evil.example/path", "x y.example", "-bad.example", "192.168.1.13"):
+    for odd in ("a@evil.example", "evil.example/path", "x y.example", "-bad.example", "192.168.1.12"):
         access.saw("cloudflare", odd)  # only a plain host name is ever kept (the desk's nit)
     assert access._seen == {}
     access.saw("cloudflare", "Films.Example.org")
-    access.saw("lan", "192.168.1.13:8001")  # not a way in from outside: never recorded
+    access.saw("lan", "192.168.1.12:8001")  # not a way in from outside: never recorded
     access.saw("local", "localhost")
     assert set(access._seen) == {"cloudflare"}
     when, host = access._seen["cloudflare"]
@@ -370,14 +370,14 @@ def test_production_s_own_tailscale_serve_shows_as_set_up_outside(authed: TestCl
 # --------------------------------------------------------------------------------------------- gluetun's env
 def test_gluetun_env_for_three_providers_and_a_custom_conf_names_no_secret() -> None:
     mullvad = access.vpn_config({"provider": "mullvad", "fields": {"private_key": WG_A,
-                                                                   "addresses": "10.99.0.12/32, fc00:bbbb::2/128"},
+                                                                   "addresses": "10.99.0.13/32, fc00:bbbb::2/128"},
                                  "countries": "Sweden, Netherlands"})
     env, secrets = access.gluetun_env(mullvad)
     assert env == {"VPN_SERVICE_PROVIDER": "mullvad", "VPN_TYPE": "wireguard",
                    "WIREGUARD_PRIVATE_KEY_SECRETFILE": "/run/secrets/clearstream-vpn/wireguard_private_key",
                    "WIREGUARD_ADDRESSES_SECRETFILE": "/run/secrets/clearstream-vpn/wireguard_addresses",
                    "SERVER_COUNTRIES": "Sweden, Netherlands", "VPN_PORT_FORWARDING": "off"}
-    assert secrets == {"wireguard_private_key": WG_A, "wireguard_addresses": "10.99.0.12/32"}  # IPv6 is off
+    assert secrets == {"wireguard_private_key": WG_A, "wireguard_addresses": "10.99.0.13/32"}  # IPv6 is off
 
     proton = access.vpn_config({"provider": "protonvpn", "type": "openvpn", "forward": True,
                                 "fields": {"user": "someone+pmp", "password": OVPN_PASSWORD}})

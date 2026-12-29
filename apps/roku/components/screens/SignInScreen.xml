@@ -21,6 +21,6 @@
     <Rectangle translation="[1100,200]" width="724" height="640" color="0x15151cFF" />
     <Label translation="[1150,240]" width="624" text="Which address?" color="0xFFFFFFFF" font="font:MediumBoldSystemFont" />
     <Label id="help" translation="[1150,310]" width="624" color="0xB8B8C2FF" font="font:SmallSystemFont" wrap="true"
-           text="A Roku can't join a tailnet itself. On the same Wi-Fi as the server, use the server's home-network address, for example http://192.168.1.17:8000. An https address works when your router can reach it.&#10;&#10;Tip: the free Roku mobile app has a keyboard that types into these boxes." />
+           text="A Roku can't join a tailnet itself. On the same Wi-Fi as the server, use the server's home-network address, for example http://192.168.1.22:8000. An https address works when your router can reach it.&#10;&#10;Tip: the free Roku mobile app has a keyboard that types into these boxes." />
   </children>
 </component>

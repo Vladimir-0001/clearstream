@@ -434,6 +434,21 @@
     if (group.resume) out.resume = fix(group.resume);
     return out;
   }
+  // Bugfinder #326 (docs/TV-LAB.md "#326: a file that's gone isn't the next one you have"): a show's files without
+  // the ones the server said are gone (its 404 "File is missing" on the page's warm or the player's start; `gone(id)`
+  // true). The library list can name a file that has left the disk, and the title page offered it: "S1 E29, the next
+  // one you have", then "isn't on the server". The same group when none of its files is gone.
+  function withoutGone(group, gone) {
+    if (!group || !gone) return group;
+    const keep = (f) => !(f && f.media && gone(f.media.id));
+    const files = group.files || [], downloading = group.downloading || [];
+    const res = group.resume && group.resume.media && gone(group.resume.media.id);
+    if (files.every(keep) && downloading.every(keep) && !res) return group;
+    const out = Object.assign({}, group, { files: files.filter(keep) });
+    if (group.downloading) out.downloading = downloading.filter(keep);
+    if (res) out.resume = null;
+    return out;
+  }
   // Continue watching's rows (/api/playback) with the just-left point: its own row updated, or a new one (newest, so
   // CS.continueRows keeps it over the show's older episode). Finished (95 %) or barely started (under 5 s): its row goes.
   // Day 41 round 2: a left the viewer hid from Continue watching (left.hidden, set by Home's Hide) never comes back,
@@ -458,14 +473,16 @@
   // Day 10 (U10-4, clearstream-nas/docs/EPISODES.md "Day 10: resuming a show"): which episode a show's Play offers,
   // by the web title sheet's rule (app.js primaryTarget). The episode played last (`played_at` from /api/library):
   // part-watched, resume it; watched to the end, the aired episode after it (the whole show watched: S1 E1). A peek
-  // (under 2 minutes, or 10 % of a file under 20 minutes), a part-watched episode hidden from Continue watching and a
-  // special don't count. The title page offered "Play S1 · E1" (the library's `resume`, else the first file) after
+  // (under RESUME_FROM, 10 s, the web's isResumable; the players pick up from 5 s; #309 took 2 minutes / 10 % away, as a
+  // minute into E10 Play still offered E1), a part-watched episode hidden from Continue watching and a special don't
+  // count. The title page offered "Play S1 · E1" (the library's `resume`, else the first file) after
   // the viewer had watched S2 E1 to 0:43. `catalog`: the show's listed episodes ({season, episode, released}), or
   // none for a show the catalog doesn't know (the files on disk then stand in). Returns {season, episode, file,
   // resume}: `file` the library file of that episode (null: not on this NAS), `resume` true for a part-watched one.
+  const RESUME_FROM = 10; // the web's isResumable (app.js); resumePoint picks up from 5 s
   function showTarget(files, catalog, nowMs) {
     const done = (f) => f.duration > 0 && f.position >= f.duration * 0.95;
-    const started = (f) => f.duration > 0 && f.position >= Math.min(120, f.duration * 0.1) && f.position < f.duration * 0.95;
+    const started = (f) => f.duration > 0 && f.position >= RESUME_FROM && f.position < f.duration * 0.95;
     const local = sortedEpisodes(files);
     const listed = (catalog || []).filter((e) => e.season > 0).map((e) => ({ season: e.season, episode: e.episode, released: e.released }));
     const order = (listed.length ? listed : local.map((e) => ({ season: e.season, episode: e.episode })))
@@ -545,13 +562,15 @@
   //   S1 E4 and played nothing (the server's `next` was S2 E1 and Android started S1 E1 over);
   // - "upcoming": not aired yet.
   // Day 17 apps 2: `resume`, the show's library resume; its `up_next` speaks when /display hasn't (upNextStatus).
-  function waitingTarget(target, catalog, files, display, resume) {
+  // Bugfinder #326: `gone(id)`, a file the server said is gone (withoutGone): never the episode's file nor `instead`.
+  function waitingTarget(target, catalog, files, display, resume, gone) {
     if (!target || target.file || target.resume) return null;
     const same = (e) => e && e.season === target.season && e.episode === target.episode;
     const said = display && same(display.next_status) ? display.next_status : upNextStatus(target, resume);
     const listed = (catalog || []).filter(same)[0] || null;
     const state = (said && said.state) || (listed && listed.status) || "missing";
     const local = sortedEpisodes(files);
+    const there_ = (id) => !(gone && gone(id)); // #326
     const byId = (id) => {
       for (let i = 0; i < local.length; i++) if (local[i].file.media.id === id) return local[i].file;
       return resume && resume.media && resume.media.id === id ? resume : null; // day 17 apps 2: a download, with its point
@@ -560,20 +579,20 @@
       progress: said && typeof said.progress === "number" ? said.progress : null,
       released: (said && said.released) || (listed && listed.released) || "", noVpn: (said && said.no_vpn) || "" };
     if (state === "ready") {
-      const id = (said && said.media_id) || (listed && (listed.media_ids || [])[0]);
+      const id = [said && said.media_id].concat((listed && listed.media_ids) || []).filter((x) => x && there_(x))[0];
       out.file = id ? byId(id) || { media: { id, title: (said && said.title) || "", kind: "video" }, season: target.season, episodes: [target.episode] } : null;
       if (!out.file) out.state = "missing";
     }
     // Day 16 (D15-7, clearstream-nas/docs/PLAY-NOW.md "Day 16: apps"): on its way, with a file this account may play now
     // (the server's `media_id`; the show's list never has one for a download): Play opens it and plays what has arrived,
     // as the web's Up next does (the player's own limit, "You can watch up to …"). It named S1 E4 and played nothing.
-    if (state === "downloading" && said && said.media_id) {
+    if (state === "downloading" && said && said.media_id && there_(said.media_id)) {
       out.file = byId(said.media_id) || { media: { id: said.media_id, title: said.title || "", kind: "video" }, season: target.season, episodes: [target.episode] };
     }
     if (out.state === "missing" || out.state === "unknown") {
       const later = (e) => e.season > target.season || (e.season === target.season && e.episode > target.episode);
-      const there = local.filter(later)[0];
-      const next = display && display.next && display.next.media_id && later(display.next) ? display.next : null;
+      const there = local.filter((e) => later(e) && there_(e.file.media.id))[0];
+      const next = display && display.next && display.next.media_id && there_(display.next.media_id) && later(display.next) ? display.next : null;
       if (there) out.instead = { season: there.season, episode: there.episode, file: there.file };
       else if (next) out.instead = { season: next.season, episode: next.episode,
         file: byId(next.media_id) || { media: { id: next.media_id, title: next.title || "", kind: "video" }, season: next.season, episodes: [next.episode] } };
@@ -737,6 +756,7 @@
   // since day 28: null until the file's probe settles the opening, so no number then). Before qBittorrent lists the add,
   // the web's "Starting the download…".
   function getPlayWords(d) {
+    if (d && d.phase === "ready") return "Checking your library…"; // the web's words for a finished copy (getPlayRun)
     const pct = d && d.stream && d.stream.opening;
     return d ? (d.label || "Downloading") + (pct != null ? " · " + pct + "% of the opening" : "") + "." : "Starting the download…";
   }
@@ -759,6 +779,12 @@
   // plays and the others are let go. A fake (#997: the add's 409 "That copy was a fake.", or the wait's `fakes`) is let
   // go and the next copy is tried.
   const PLAY_SWAP_AFTER = 45000, PLAY_MIN_RATE = 400 * 1024, FAKE = "That copy was a fake.";
+  // #297 on the TV (docs/GET-AND-PLAY.md "December 28: the TV offers the quicker copy"): the web's words for the
+  // quick lower copy's button (app.js QUICK_TIER_WORDS), naming the quality it plays.
+  const QUICK_TIER_WORDS = { 1080: "1080p", 720: "720p", sd: "SD" };
+  // Seconds until a copy's opening is in at its speed (the web's openingLeft); 0 when unknown.
+  const openingLeft = (d) => (d.dlspeed > 0 && d.stream && d.stream.need_bytes && d.stream.media
+    ? Math.max(0, d.stream.need_bytes - (d.stream.fraction || 0) * d.stream.media.size) / d.dlspeed : 0);
   // One Get & play press (the web's pressPlay, without its version chooser: TV slice 1). `o`: api,
   // title ({kind, id}), target ({season, episode} for an episode, else null), alive() (false once the viewer went
   // back), say(words). The release lookup's `order=true` answer lists the copies in the web's Play order (`play_order`:
@@ -771,6 +797,10 @@
   // (`plan=true`), so the server races a slow copy (app/race.py) as the phone's: a winner stands in under this hash.
   // Resolves to the file to play (its download still going) or null, after `say` said why (nothing to play) or went back.
   // Day 41 (README "Day 41"): a dropped connection (no status: Wi-Fi's ERR_NETWORK_CHANGED) is asked again quietly
+  // #297 on the TV: the server's `play_quick` (the web's quick lower copy) is offered once the wait is slow (the web's
+  // rule: 45 s in and no copy fast with its opening under 30 s away): `o.offer` = {words, title} and `o.onOffer()`
+  // (the page shows a second button beside Cancel). It starts only on `o.take()` (that button): the copies waited on
+  // are let go, kept with their data. Ignored, the wait goes on; no automatic pick ever takes it.
   // after 1 s, the wait's own words kept; only a second drop in a row says api's words ("Can’t reach the Clearstream
   // server.") and asks again every 2 s. The release lookup gives up on drops at its 25 s end; a release lookup that
   // fails with a status rejects with the server's words.
@@ -781,6 +811,7 @@
     const secs = e && e.status === 429 ? parseFloat(e.retryAfter) : NaN;
     return 1000 * (isFinite(secs) ? Math.min(300, Math.max(1, secs)) : 2);
   }
+  const READY_WAIT_MS = 60000; // getPlayRun: a finished copy's file not in the library by then ends the press
   function getPlayRun(o) {
     const api = o.api, t = o.title, ep = o.target, alive = o.alive, say = o.say, tried = {};
     const q = "/" + t.kind + "/" + t.id + "?" + (ep ? "season=" + ep.season + "&episode=" + ep.episode + "&" : "");
@@ -806,21 +837,32 @@
       while (alive() && !found.complete && !found.play_now && Date.now() < end) found = yield* again(() => ask(4), end);
       // top (day 28): the highest share of the opening the wait said; it never goes back. fakes: adds and waits that
       // were fakes. quiet: the wait's own words stay up until then (a copy alongside, a fake).
-      let top = 0, missed = 0, fakes = 0, quiet = 0;
+      let top = 0, missed = 0, fakes = 0, quiet = 0, jump = false, wake = null, waitFrom = 0;
       o.copies = [];
+      const quick = !o.anyway && found.play_quick && found.play_quick.title ? found.play_quick : null;
+      const offer = (on) => { o.offer = on || null; if (o.onOffer) o.onOffer(); };
+      o.take = () => { if (o.offer && alive()) { jump = true; if (wake) wake(); } };
       const tell = (words) => { say(words); quiet = Date.now() + 3300; };
       const none = () => (fakes && fakes === Object.keys(tried).length ? "The only copies out there are fakes." : said || noCopyWords(found));
       // Adds the next copy of Play's order this press hasn't tried: its wait, or null when none is left.
-      function* startNext() {
+      // `pick`: the quick copy the viewer took (#297); else Play's order. `alongside`: the copy started beside a slow
+      // one, which skips the offered quick copy (that one is the viewer's to take); a replacement (an error, a fake,
+      // nothing arriving) and the first start take Play's order as it is, so a press never ends "no copy" with the
+      // quick copy untried (#1195 r1).
+      function* startNext(pick, alongside) {
         while (alive()) {
-          const r = ((o.anyway ? found.play_anyway : found.play_order) || []).filter((x) => !tried[x.title])[0];
+          const r = pick && !tried[pick.title] ? pick : pick ? null
+            : ((o.anyway ? found.play_anyway : found.play_order) || []).filter((x) => !tried[x.title] && !(alongside && quick && x.title === quick.title))[0];
           if (!r || !left) return null;
           tried[r.title] = 1;
           left--;
           let res;
           try {
+            // `play: true`, as the web's Play add (app.js addRelease(r, true)): Get & play's own add, force-started in the
+            // add and, when its link isn't in hand, given #336's early backup copy. The TV's add left it out (#380), so
+            // a TV press started later than the same press on the website (apps/tv-web/tests/addbody380.test.js).
             res = yield* again(() => api("/api/torrents/from-result", { method: "POST",
-              json: { provider: r.provider, torrent_url: r.torrent_url, magnet_url: r.torrent_url ? null : r.magnet_url, title: r.title, attest_rights: true } }));
+              json: { provider: r.provider, torrent_url: r.torrent_url, magnet_url: r.torrent_url ? null : r.magnet_url, title: r.title, attest_rights: true, play: true } }));
           } catch (e) {
             // Gone back while unanswered: tried again on the next lap's alive(). Else (a name already in use, PT-60's
             // 409; a fake, #997's 409; the magnet cap's 429; a full NAS's 507) the server's words, and the next copy.
@@ -845,7 +887,18 @@
         return null;
       }
       if (!(yield* startNext()) && alive()) { say(none()); return null; }
+      waitFrom = Date.now();
       while (alive() && o.copies.length) {
+        if (jump) { // #297: the viewer took the quick copy: it starts now and the copies waited on are let go
+          jump = false;
+          const before = o.copies.slice();
+          offer(null);
+          if (yield* startNext(quick)) {
+            for (const x of before) letGo(o, x);
+            tell("Trying a quicker copy…");
+          } else if (alive()) tell("The quicker copy didn't start" + (said ? ": " + said : ".")); // #1195 r1: never silent
+          if (!alive()) break;
+        }
         let got;
         try {
           got = yield* again(() => api("/api/entertainment/availability" + q + "plan=true&hashes=" + o.copies.map((c) => c.hash).join(",")));
@@ -875,6 +928,26 @@
             letGo(o); // the other copies
             return d.stream.media;
           }
+          // A copy already complete when a poll first sees it (a small file, a fast source, a finished download this
+          // press joined) has no stream row: its file is in the library (`media_ids`, listed in `local` once indexed).
+          // That file plays, the asked episode's when a pack names several. Before, the wait said "Downloaded." and
+          // never played. Until listed it is never taken for a stalled copy; not listed after READY_WAIT_MS, the press
+          // ends with words, the finished copy kept.
+          if (d && d.phase === "ready") {
+            const ids = d.media_ids || [], here = (got.local || []).filter((l) => l.media && ids.indexOf(l.media.id) >= 0
+              && (!ep || (l.season === ep.season && (l.episodes || []).indexOf(ep.episode) >= 0)))[0];
+            c.mine = null; // finished: never cancelled from here on
+            c.slow = false; // nor the slow copy a copy alongside takes the place of (#1240 r1)
+            if (here) { letGo(o); return here.media; }
+            c.readyAt = c.readyAt || Date.now();
+            if (Date.now() - c.readyAt >= READY_WAIT_MS) {
+              o.copies = o.copies.filter((x) => x !== c);
+              said = "It’s downloaded, but your library doesn’t list it yet. Try again in a minute.";
+              continue;
+            }
+            shown = d; // nothing more arrives on purpose: never swapped or let go as a stalled copy
+            continue;
+          }
           if ((got.fakes || []).includes(c.hash)) {
             fakes++;
             said = FAKE;
@@ -894,7 +967,7 @@
                 ? (od.dlspeed < d.dlspeed ? other : c) : null;
               if (!c.slow && (!other || swap)) {
                 c.slow = true;
-                if (yield* startNext()) {
+                if (yield* startNext(null, true)) {
                   tell("This copy is " + (held ? "stuck" : "slow") + ", so another is starting " + (swap ? "in its place…" : "alongside it…"));
                   if (swap) letGo(o, swap);
                 }
@@ -909,9 +982,19 @@
         }
         if (!alive()) break;
         if (!o.copies.length) { say(none()); return null; }
+        // #297: offered once, when slow (the web's rule), while the quick copy may still start; gone when it may not.
+        const lead = o.copies.map((c) => row(c.hash)).filter(Boolean).sort((a, b) => (b.dlspeed || 0) - (a.dlspeed || 0))[0];
+        // #1240 r1: never while a finished copy waits for the library; taking it would let that copy go
+        const may = !!quick && !tried[quick.title] && left > 0 && !o.copies.some((c) => c.readyAt);
+        if (!may && o.offer) offer(null);
+        else if (may && !o.offer && Date.now() - waitFrom >= PLAY_SWAP_AFTER
+          && !(lead && lead.dlspeed >= PLAY_MIN_RATE && openingLeft(lead) <= 30)) {
+          offer({ title: quick.title, words: "Taking a while — try " + (QUICK_TIER_WORDS[quick.tier] || "a quicker copy") });
+        }
         if (shown && shown.stream && (shown.stream.opening != null || top)) shown.stream.opening = top = Math.max(top, shown.stream.opening || 0);
         if (Date.now() >= quiet) say(getPlayWords(shown));
-        yield delay(1100);
+        yield new Promise((done) => { wake = done; delay(1100).then(done); }); // a take (#297) wakes it at once
+        wake = null;
       }
       letGo(o); // went back while a copy was being added or waited on
       return null;
@@ -2521,6 +2604,7 @@
     creditsUsable, CREDITS_ASK_LEFT, // day 19
     episodeOf, episodeShort, episodeText, resumeLabel, episodeCount, libraryEpisodes, sortedEpisodes, nextEpisodeFile, nextFromDisplay,
     nextInOrder, nextOrGap, gapWords, leftFresh, withLeft, rowsWithLeft, LEFT_MS, // day 41
+    withoutGone, // bugfinder #326
     showTarget, waitingTarget, waitingWords, // day 15 (D14-9)
     upNextStatus, // day 17 apps 2
     openingSeason, // day 16 (D15-6)

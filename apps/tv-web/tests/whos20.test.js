@@ -261,19 +261,22 @@ test("signed out of this TV from the phone: the others are still offered, not th
   assert.equal(t.H.user(), "", "nobody is signed in now");
 });
 
-test("Settings: Switch person opens the list; Sign out takes this person off and asks for the others", async () => {
+test("#338: the picture's panel: Switch person opens the list; Sign out takes this person off and asks for the others", async () => {
   const t = await tv({ answers: { "/api/auth/tv/people": PEOPLE } });
+  const item = (re) => {
+    t.H.currentScreen().el.querySelector(".me")._activate();
+    return t.document.body.querySelector(".me-menu").querySelectorAll(".menu-item").find((el) => re.test(el.textContent));
+  };
   t.H.show("settings", {});
   await t.flush();
-  const settings = t.H.screens.settings.el;
-  const row = (re) => settings.querySelectorAll(".setting").find((el) => re.test(el.textContent));
-  assert.match(row(/Sign out/).textContent, /Takes Viewer off this TV/, "day 21: the display form");
-  row(/Switch person/)._activate();
+  assert.equal(t.H.screens.settings.el.querySelectorAll(".setting").filter((el) => /Sign out|Switch person/.test(el.textContent)).length, 0,
+    "not in Settings twice");
+  item(/Switch person/)._activate();
   await t.flush();
   assert.equal(t.screen(), "whos");
   t.H.show("settings", {});
   await t.flush();
-  t.H.screens.settings.el.querySelectorAll(".setting").find((el) => /Sign out/.test(el.textContent))._activate();
+  item(/Sign out/)._activate();
   await t.flush();
   assert.equal(t.asked(/auth\/logout/).length, 1);
   assert.equal(t.screen(), "whos");

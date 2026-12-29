@@ -215,7 +215,8 @@ async def credits_library(state: Any) -> int:
                 continue  # probe_library has not reached it yet; the next pass will
             if await asyncio.to_thread(health.busy, state):
                 return done
-            await credits.credits_start(state.db, path, duration, stamp, health._low_priority())
+            await credits.credits_start(state.db, path, duration, stamp, health._low_priority(),
+                                        video=(plan or {}).get("video"))
             done += 1
             await asyncio.sleep(PROBE_PAUSE)
     return done

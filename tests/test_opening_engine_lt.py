@@ -213,7 +213,14 @@ def test_two_members_on_two_episodes_of_one_pack_both_keep_deadlines_and_neither
     whatever was downloaded. Now the mask is part of ``_settings``, so a rebind keeps it. ``rebind=True`` applies
     the kill switch's rebind after the mask, as the race did. (The "unreachable" lines in that log are the engine's
     ``::1`` listen socket, which can't reach a v4 tracker: one per announce, in every run.) The engine also dials
-    the seeder itself once it joins: finding peers isn't what this test is about."""
+    the seeder itself once it joins: finding peers isn't what this test is about.
+
+    Day 28 (#1262's CI 6857, parallel run, passed alone in 11 s): "an opening never came: 22 pieces in" after 60 s.
+    Both files' missing pieces held their deadlines every second, so neither member was starved. The copy's only
+    peer stopped sending after 22 pieces; the same run's other swarm tests took 10-21 s. The test doesn't dial again:
+    the engine gets a lone seed back by itself after a drop (data again 17 s after a 1 s cut, probed in the CI
+    image), and a seed that stays connected but sends nothing is never dropped, so a dial would change nothing. Now
+    a timeout says each opening's pieces and ``copy_facts`` (its peers and rates), so a next red tells the two apart."""
     import libtorrent as lt
 
     ep = 3 * MiB
@@ -272,7 +279,9 @@ def test_two_members_on_two_episodes_of_one_pack_both_keep_deadlines_and_neither
                 missing = {p for p in range(a, b) if have and not have[p]}
                 assert missing <= dead, f"E{f + 1}'s opening lost its deadlines: {sorted(missing - dead)[:5]}"
             time.sleep(1)  # Play's wait asks every second or two (the timing ratchet: no sub-second sleeps)
-        assert opened(), f"an opening never came: {len(finished)} pieces in"
+        got = set(finished)
+        each = {f"E{f + 1}": len(set(range(a, b)) & got) for f, (a, b) in span.items()}
+        assert opened(), f"an opening never came: {len(finished)} pieces in, openings {each}; {copy_facts(e, key)}"
         e1 = set(range(ep // piece))
         for f, (a, b) in span.items():
             whole_at = max(finished.index(p) for p in range(a, b))

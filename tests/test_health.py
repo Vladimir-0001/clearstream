@@ -491,11 +491,11 @@ def _files(client, media_root, sizes):
     return {i["rel_path"]: i["id"] for i in client.get("/api/media").json()["items"]}
 
 
-def _check(client, media_id, status, duration=None):
+def _check(client, media_id, status, duration=None, issues=()):
     db = client.app.state.cs.db
     with db.connect() as conn:
         row = conn.execute("SELECT rel_path, size, mtime FROM media WHERE id=?", (media_id,)).fetchone()
-    health.store(db, media_id, row[0], row[1], row[2], {"status": status, "issues": [], "checked_at": time.time(),
+    health.store(db, media_id, row[0], row[1], row[2], {"status": status, "issues": list(issues), "checked_at": time.time(),
                                                          "version": health.VERSION,
                                                          **({"duration": duration} if duration else {})})
 
@@ -698,7 +698,9 @@ def test_healthier_copies_reads_only_the_title(tmp_path):
                        "CREATE TABLE media_health (media_id INT, rel_path TEXT, size INT, mtime REAL, status TEXT, "
                        "result TEXT);"
                        "CREATE TABLE user_playback (username TEXT, media_id INT, position REAL, duration REAL, "
-                       "updated_at REAL, hidden INT DEFAULT 0);")
+                       "updated_at REAL, hidden INT DEFAULT 0);"
+                       "CREATE TABLE unused_copies (media_id INT, rel_path TEXT, size INT, mtime REAL, at REAL);"
+                       "CREATE TABLE user_tracks (username TEXT, media_id INT, copy_kept REAL, copy_passed REAL);")
     rows = [(i, 0, f"Title {i:04d} {1950 + i % 70}/Title.{i:04d}.{1950 + i % 70}.S01E01.1080p.mkv", "video", 1000, 1.0)
             for i in range(1, 2001)]
     rows.append((2001, 0, "Title 0007 1957/Title.0007.1957.S01E01.2160p.mkv", "video", 9000, 1.0))
@@ -720,3 +722,207 @@ def test_healthier_copies_reads_only_the_title(tmp_path):
     print(f"healthier_copies with 2,000 titles: {took * 1000:.1f} ms, {len(parsed)} names parsed")
 
 
+
+
+def test_switch_copy_offers_the_healthy_copies_at_the_same_second(authed, media_root):
+    """Bugfinder #156 1b: the player asks which copies it may switch to. Healthy, same sound, biggest first, each at
+    the carried second; never this copy, a bad one, another language or another cut."""
+    from app.watch import CARRY_EARLY
+
+    german = "Show/Show.2019.S01E01.GERMAN.1080p.mkv"
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000), (SD, 1000), (german, 2000)))
+    _check(authed, ids[FOUR_K], "bad", duration=2700)
+    _check(authed, ids[HD], "ok", duration=2710)
+    got = authed.get(f"/api/playback/{ids[FOUR_K]}/copies?at=600").json()
+    assert [c["id"] for c in got["copies"]] == [ids[HD], ids[SD]]
+    assert [c["at"] for c in got["copies"]] == [600 - CARRY_EARLY] * 2
+    assert got["copies"][0]["media"]["id"] == ids[HD] and got["copies"][0]["name_only"] is False  # the player opens it
+    assert got["reasons"] == [] and got["kept"] is False
+    # The other way round: a bad copy is never offered; another cut (over 10% longer) isn't either
+    assert ids[FOUR_K] not in [c["id"] for c in authed.get(f"/api/playback/{ids[SD]}/copies?at=60").json()["copies"]]
+    _check(authed, ids[SD], "ok", duration=3300)
+    assert [c["id"] for c in authed.get(f"/api/playback/{ids[HD]}/copies?at=60").json()["copies"]] == []
+    # A file nobody can play here, or a nonsense second: an empty answer, never an error
+    assert authed.get("/api/playback/999999/copies").json() == {"copies": [], "reasons": [], "kept": False}
+    assert [(c["id"], c["at"], c["duration"]) for c in authed.get(f"/api/playback/{ids[FOUR_K]}/copies?at=-5"
+                                                                   ).json()["copies"]] == [(ids[HD], 0.0, 2710)]
+
+
+def test_switch_copy_lists_only_copies_the_member_may_open(authed, media_root, monkeypatch):
+    """Review: a member's list leaves out a copy media_access would shut for them (another account's download, or a
+    stall's rule), and an id they can't open is a 404, as every per-id route."""
+    from app.routers import media
+    from tests.test_accounts import create, member
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000), (SD, 1000)))
+    _check(authed, ids[FOUR_K], "bad", duration=2700)
+    _check(authed, ids[HD], "ok", duration=2710)
+    create(authed, "sister")
+    sister = member(authed, "sister")
+    real = media._hidden_from
+
+    async def hide_hd(state, username, media_id, row, **kw):
+        return media_id == ids[HD] or await real(state, username, media_id, row, **kw)
+
+    monkeypatch.setattr(media, "_hidden_from", hide_hd)
+    assert [c["id"] for c in sister.get(f"/api/playback/{ids[FOUR_K]}/copies?at=600").json()["copies"]] == [ids[SD]]
+    assert sister.get(f"/api/playback/{ids[HD]}/copies").status_code == 404
+    assert [c["id"] for c in authed.get(f"/api/playback/{ids[FOUR_K]}/copies?at=600").json()["copies"]] == [
+        ids[HD], ids[SD]]  # the administrator sees every copy
+
+
+def test_switch_copy_evidence_no_sound_and_cut_short(authed, media_root, monkeypatch):
+    """The server's own evidence: the check found no sound track, or a film >10% shorter than both its catalog runtime
+    and its other copy. Theatrical next to extended, or an unknown runtime: never short."""
+    from app.routers import playback
+
+    film, other = "Film.2010.1080p.mkv", "Film.2010.720p.mkv"
+    ids = _files(authed, media_root, ((film, 3000), (other, 1000)))
+    _check(authed, ids[film], "ok", duration=5000, issues=[{"code": "no_audio", "severity": "warning"}])
+    _check(authed, ids[other], "ok", duration=6600)
+    runtime = {"value": None}
+
+    async def known(state, row):
+        return runtime["value"]
+
+    monkeypatch.setattr(playback, "_catalog_runtime", known)
+    assert authed.get(f"/api/playback/{ids[film]}/copies").json()["reasons"] == ["no_sound"], "runtime unknown"
+    runtime["value"] = 5300.0  # the catalog says this length: another cut beside a longer one, not cut short
+    assert "short" not in authed.get(f"/api/playback/{ids[film]}/copies").json()["reasons"]
+    runtime["value"] = 6600.0
+    assert authed.get(f"/api/playback/{ids[film]}/copies").json()["reasons"] == ["no_sound", "short"]
+    assert authed.get(f"/api/playback/{ids[other]}/copies").json()["reasons"] == []
+
+
+def test_switch_copy_by_show_name_alone_is_offered_not_switched(authed, media_root):
+    """An episode named without a year (#177): the same show, season and episode by name is offered, while no second
+    show of that name is here; it never takes the bad copy's place by itself (Continue watching keeps the bad one)."""
+    bad, good = "Plain/Plain.S01E02.1080p.mkv", "Plain/Plain.S01E02.720p.mkv"
+    ids = _files(authed, media_root, ((bad, 3000), (good, 1000)))
+    _check(authed, ids[bad], "bad", duration=2700)
+    _check(authed, ids[good], "ok", duration=2700)
+    got = authed.get(f"/api/playback/{ids[bad]}/copies?at=600").json()["copies"]
+    assert [(c["id"], c["name_only"]) for c in got] == [(ids[good], True)]
+    assert authed.put(f"/api/playback/{ids[bad]}", json={"position": 600, "duration": 2700}).status_code == 204
+    assert [c["media"]["id"] for c in authed.get("/api/playback").json()] == [ids[bad]]
+    # Two shows of that name (2003 and 2019): which one is unknown, so nothing is offered
+    _files(authed, media_root, (("Plain 2003/Plain.2003.S02E01.mkv", 500), ("Plain 2019/Plain.2019.S03E01.mkv", 500)))
+    assert authed.get(f"/api/playback/{ids[bad]}/copies?at=600").json()["copies"] == []
+
+
+def test_switch_copy_passes_the_old_copy_over_for_that_account_alone(authed, media_root):
+    """A copy that plays wrong kept coming back: the check came out ok, yet the 4K plays with wrong colours. Whoever
+    presses Switch copy gets the other copy from then on (title page, TV list, Continue watching, at their place);
+    another account keeps the usual order; Use again brings the copy back."""
+    from app.routers.playback import CONTINUE_AFTER
+    from app.watch import CARRY_EARLY
+    from tests.test_accounts import create, member
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000), (SD, 1000)))
+    _check(authed, ids[FOUR_K], "ok")
+    place = CONTINUE_AFTER + 1200
+    assert authed.put(f"/api/playback/{ids[FOUR_K]}", json={"position": place, "duration": 2700}).status_code == 204
+    assert _tv_files(authed)[-1] == FOUR_K and _copies(authed)[0]["media"]["rel_path"] == FOUR_K
+    # Before this fix the press only opened the other copy: the next Play opened the 4K again
+    assert authed.put(f"/api/playback/{ids[FOUR_K]}/copy-kept", json={"kept": False, "passed": True}).status_code == 204
+    assert FOUR_K not in _tv_files(authed) and _tv_files(authed)[-1] == HD
+    found = _copies(authed)
+    assert [m["media"]["rel_path"] for m in found] == [HD, SD, FOUR_K]
+    assert found[-1]["health_behind"] is True and found[0]["position"] == place - CARRY_EARLY
+    [card] = authed.get("/api/playback").json()
+    assert (card["media"]["id"], card["position"]) == (ids[HD], place - CARRY_EARLY)
+    create(authed, "member-a")
+    member(authed, "member-a")
+    assert [m["media"]["rel_path"] for m in _copies(authed, "member-a")] == [FOUR_K, HD, SD], "theirs alone"
+    # Use again: the usual order is back, and the player offers a switch only on fresh evidence
+    assert authed.put(f"/api/playback/{ids[FOUR_K]}/copy-kept", json={}).status_code == 204
+    assert [m["media"]["rel_path"] for m in _copies(authed)] == [FOUR_K, HD, SD]
+    assert _tv_files(authed)[-1] == FOUR_K
+
+
+def test_a_member_s_pass_shows_use_again_on_the_title_page_and_ends_with_the_file(authed, media_root):
+    """Round 2 of #1215: a member who switched away and closed the player still undoes it. The title page reads
+    ``passed`` on that copy (the row's Use again, which sends kept), for that account alone; the next episode passes it
+    over too; a new file at that path (newer mtime) is not the copy passed over; long id lists read in chunks."""
+    import asyncio
+
+    from app import watch
+    from app.routers import media
+    from tests.test_accounts import create, member
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000)))
+    create(authed, "member-a")
+    other = member(authed, "member-a")
+    assert other.put(f"/api/playback/{ids[FOUR_K]}/copy-kept", json={"kept": False, "passed": True}).status_code == 204
+    found = _copies(authed, "member-a")
+    assert [(m["media"]["rel_path"], bool(m.get("passed"))) for m in found] == [(HD, False), (FOUR_K, True)]
+    assert not any(m.get("passed") for m in _copies(authed)), "theirs alone"
+    # Next episode (media._healthy_first) takes the other copy for them alone
+    cs = authed.app.state.cs
+    with cs.db.connect() as conn:
+        rows = [dict(conn.execute("SELECT * FROM media WHERE id=?", (ids[r],)).fetchone()) for r in (FOUR_K, HD)]
+    after = [(r, 1, [1]) for r in rows]
+    picked = asyncio.run(media._healthy_first(cs, after, "member-a"))
+    assert [r["rel_path"] for r, _s, _e in picked] == [HD, FOUR_K]
+    assert [r["rel_path"] for r, _s, _e in asyncio.run(media._healthy_first(cs, after, "admin"))] == [FOUR_K, HD]
+    # Long id lists: every chunk is read (BAD_CHUNK ids at a time, three binds each)
+    with cs.db.connect() as conn:
+        many = [*range(10**6, 10**6 + 2 * watch.BAD_CHUNK + 5), ids[FOUR_K]]
+        assert watch.bad_copies(conn, many, "member-a") == {ids[FOUR_K]}
+    # Use again from the title page row
+    assert other.put(f"/api/playback/{ids[FOUR_K]}/copy-kept", json={"kept": True}).status_code == 204
+    assert [(m["media"]["rel_path"], bool(m.get("passed"))) for m in _copies(authed, "member-a")] == [
+        (FOUR_K, False), (HD, False)]
+    # A new file landing at the same path (the indexer keeps the row) is another copy: the pass no longer holds
+    assert other.put(f"/api/playback/{ids[FOUR_K]}/copy-kept", json={"kept": False, "passed": True}).status_code == 204
+    with cs.db.connect() as conn:
+        conn.execute("UPDATE media SET mtime = ? WHERE id=?", (10**10, ids[FOUR_K]))
+    assert [(m["media"]["rel_path"], bool(m.get("passed"))) for m in _copies(authed, "member-a")] == [
+        (FOUR_K, False), (HD, False)]
+
+
+def test_an_administrators_mark_holds_for_everyone_until_use_again(authed, media_root):
+    """"Stop using this copy" on the title page: every account's Play takes another copy while the file is unchanged;
+    the copy reads ``unused`` (the row's Use again); a member can't set it; a lone copy still plays."""
+    from tests.test_accounts import create, member
+
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000)))
+    create(authed, "member-a")
+    other = member(authed, "member-a")
+    assert other.post(f"/api/caretaker/unused/{ids[FOUR_K]}").status_code == 403
+    assert authed.post("/api/caretaker/unused/999999").status_code == 404
+    assert authed.post(f"/api/caretaker/unused/{ids[FOUR_K]}").json() == {"media_id": ids[FOUR_K], "unused": True}
+    for who in ("admin", "member-a"):
+        found = _copies(authed, who)
+        assert [(m["media"]["rel_path"], bool(m.get("unused"))) for m in found] == [(HD, False), (FOUR_K, True)]
+    assert _tv_files(authed) == [HD]
+    # A new file at that path (another size) is another copy: the mark no longer holds
+    with authed.app.state.cs.db.connect() as conn:
+        conn.execute("UPDATE media SET size = size + 1 WHERE id=?", (ids[FOUR_K],))
+    assert [m["media"]["rel_path"] for m in _copies(authed)] == [FOUR_K, HD]
+    with authed.app.state.cs.db.connect() as conn:
+        conn.execute("UPDATE media SET size = size - 1 WHERE id=?", (ids[FOUR_K],))
+    assert authed.delete(f"/api/caretaker/unused/{ids[FOUR_K]}").json()["unused"] is False
+    assert [m["media"]["rel_path"] for m in _copies(authed)] == [FOUR_K, HD] and _tv_files(authed)[-1] == FOUR_K
+    # A lone copy set aside still plays
+    with authed.app.state.cs.db.connect() as conn:
+        conn.execute("DELETE FROM media WHERE id=?", (ids[HD],))
+    assert authed.post(f"/api/caretaker/unused/{ids[FOUR_K]}").status_code == 200
+    assert _tv_files(authed) == [FOUR_K] and _copies(authed)[0]["unused"] is True
+
+
+def test_use_again_is_this_account_s_alone(authed, media_root):
+    """"Use again" keeps this copy for this account: ``kept`` reads back, an old row's tracks are untouched, the resume
+    read lists no tracks for a row that only keeps the copy, and ``kept: false`` forgets it."""
+    ids = _files(authed, media_root, ((FOUR_K, 9000), (HD, 3000)))
+    assert authed.put(f"/api/playback/{ids[HD]}/copy-kept", json={}).status_code == 204
+    assert authed.get(f"/api/playback/{ids[FOUR_K]}/copies").json()["kept"] is False
+    assert authed.get(f"/api/playback/{ids[HD]}/copies").json()["kept"] is True
+    assert "tracks" not in authed.get(f"/api/playback/{ids[HD]}").json()
+    jp = {"language": "jpn", "title": "Japanese", "commentary": False}
+    assert authed.put(f"/api/playback/{ids[HD]}/tracks", json={"audio": jp}).status_code == 204
+    assert authed.put(f"/api/playback/{ids[HD]}/copy-kept", json={"kept": False}).status_code == 204
+    assert authed.get(f"/api/playback/{ids[HD]}/copies").json()["kept"] is False
+    assert authed.get(f"/api/playback/{ids[HD]}").json()["tracks"]["audio"] == jp
+    with authed.app.state.cs.db.connect() as conn:
+        assert {r[0] for r in conn.execute("SELECT username FROM user_tracks")} == {"admin"}

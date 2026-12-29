@@ -104,6 +104,11 @@ class Cdp {
     this.proc = proc; this.id = 0; this.waiting = new Map(); this.handlers = new Map(); this.buffer = '';
     // Chrome gone (it failed to start, or crashed): every pending call fails with that, instead of an uncaught
     // pipe error that would skip the test's cleanup.
+    // Chrome's last words (the tail of its stderr) ride along, so a browser that dies says why: 12-25 a gate's Chrome
+    // went away at start with nothing but "pipe error ECONNRESET" (bugfinder #119).
+    this.said = '';
+    proc.stderr?.setEncoding('utf8'); // a character split across two chunks stays whole
+    proc.stderr?.on('data', (text) => { this.said = (this.said + text).slice(-4000); });
     const gone = (why) => {
       this.dead = why;
       for (const { reject, method } of [...this.waiting.values()]) reject(new Error(`${method}: Chrome ${why}`));
@@ -127,6 +132,10 @@ class Cdp {
         }
       }
     });
+  }
+  lastWords() {
+    const last = this.said.trim().split('\n').slice(-3).join(' / ').slice(-600);
+    return last && `it said: ${last}`;
   }
   send(method, params = {}, sessionId = undefined) {
     const id = ++this.id;
@@ -206,6 +215,7 @@ if (process.env.NODE_TEST_CONTEXT && testFile()) {
       process.stderr.write(`sheet_browser: ${live.size} browser(s) still open after the file's tests (a test timed out `
         + `or never called close(); waiting for: ${pending()}); they go when the file exits\n`);
       for (const b of live) {
+        b.proc?.stderr?.unref?.(); // Like the DevTools pipes, stderr must not keep a timed-out file alive.
         try { b.proc?.unref(); b.proc?.stdio[3]?.unref?.(); b.proc?.stdio[4]?.unref?.(); } catch {}
         for (const w of b.cdp?.waiting.values() ?? []) w.timer?.unref?.();
       }
@@ -231,7 +241,7 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
   arm();
   const proc = spawn(binary, ['--headless=new', '--password-store=basic', '--remote-debugging-pipe', '--no-sandbox', '--disable-gpu', '--no-first-run',
     '--no-default-browser-check', '--disable-extensions', '--mute-audio', `--user-data-dir=${profile}`, ...args, 'about:blank'],
-  { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, TMPDIR: tmp } });
+  { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: { ...process.env, TMPDIR: tmp } });
   entry.proc = proc;
   const cdp = new Cdp(proc);
   entry.cdp = cdp;
@@ -286,12 +296,14 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
   };
   cdp.on('Fetch.requestPaused', (p) => { answer(p).catch((e) => { if (process.env.SB_DEBUG) console.error('ANSWER FAILED', p.request.url, String(e).slice(0, 200)); }); });
   const exited = new Promise((resolve) => proc.once('exit', resolve));
+  let killedHere = false; // close() itself SIGKILLed a Chrome that outlived Browser.close by 3 s
   const close = async () => {
     // Unref'd: the race's losing timer used to hold every test file up 3 s after its last close (Chrome's own exit
     // keeps node up while that matters, and the exit reap above finishes a profile that's still there).
     const wait = (ms) => new Promise((r) => setTimeout(r, ms).unref());
     cdp.send('Browser.close').catch(() => {}); // it exits without always answering
     if (await Promise.race([exited.then(() => true), wait(3000).then(() => false)]) === false) {
+      killedHere = proc.exitCode === null && proc.signalCode === null;
       proc.kill('SIGKILL');
       await Promise.race([exited, wait(2000)]);
     }
@@ -300,6 +312,8 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
       try { fs.rmSync(profile, { recursive: true, force: true }); } catch { await wait(100); }
       if (fs.existsSync(profile)) await wait(100);
     }
+    // A helper process that outlives the browser may still hold its stderr open; that pipe mustn't keep node up.
+    proc.stderr?.destroy();
     live.delete(entry);
   };
   try {
@@ -313,6 +327,12 @@ async function launch({ answers = {}, viewport = { width: 1280, height: 800 }, m
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `${INIT}\ntry { ${seed} } catch {}` });
   } catch (e) {
     await close();
+    // close() has reaped it, so how Chrome ended (a signal names a kill or a crash, a number its own exit) and its last
+    // stderr lines join the error. A Chrome still running 3 s after its pipe failed was killed by close() itself, and
+    // says so, so the SIGKILL doesn't read as an outside or OOM kill.
+    const ended = killedHere ? 'still running after 3 s, killed by the harness'
+      : proc.signalCode ?? proc.exitCode ?? 'no exit code or signal seen';
+    if (cdp.dead) e.message += ` (Chrome ended: ${ended}; ${cdp.lastWords() || 'it said nothing'})`;
     throw e;
   }
 

@@ -220,7 +220,7 @@ def test_parse_match_label_and_country() -> None:
     assert charts.parse({"feed": {"entry": entry("Solo")}}) == [("Solo", 2026)], "a one-entry feed is an object"
     assert charts.parse({"feed": {"entry": [3, {"im:name": 5}, entry("Fine")]}}) == [("", None), ("", None), ("Fine", 2026)]
     assert charts.parse("no") == [] and charts.parse({"feed": 7}) == []
-    assert charts.matches({"title": "Skyline: First Day", "year": "2026"}, "Spider Man Brand New Day", 2026)
+    assert charts.matches({"title": "Sky-Line: First Day", "year": "2026"}, "Sky Line First Day", 2026)
     assert charts.matches({"title": "Up", "year": "2026"}, "Up", 2025) and not charts.matches({"title": "Up", "year": "2009"}, "Up", 2026)
     assert charts.matches({"title": "Up", "year": ""}, "Up", 2026), "an unknown year is not a mismatch"
     assert charts.label(1, "us") == "#1 movie on Apple TV in the US"

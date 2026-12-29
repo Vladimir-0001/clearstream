@@ -16,7 +16,7 @@ object ShellAddress {
 
     private val VALID = Regex("^https?://[^/\\s?#]+(/[^\\s?#]*)?$", RegexOption.IGNORE_CASE)
 
-    /** The launcher's rule (apps/tv-web/launcher/launcher.js `normalize`): `192.168.1.12:8002/tv/` → `http://192.168.1.12:8002`. */
+    /** The launcher's rule (apps/tv-web/launcher/launcher.js `normalize`): `192.168.1.11:8002/tv/` → `http://192.168.1.11:8002`. */
     fun normalize(text: String): String? {
         var s = text.trim()
         if (s.isEmpty()) return null

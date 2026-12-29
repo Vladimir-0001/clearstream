@@ -98,7 +98,9 @@ time.sleep(60)
 
 
 def test_the_estimate_counts_what_a_run_keeps(tmp_path: Path) -> None:
-    assert vod.RUN_FRAGMENTS == 1 + vod.RUN_AHEAD + 1 + vod.START_BACK == 12, "186e090: RUN_AHEAD + 1 = 9"
+    assert vod.RUN_FRAGMENTS == 1 + vod.RUN_AHEAD + 1 + vod.RUN_KEPT == 12, "186e090: RUN_AHEAD + 1 = 9"
+    s = _session(tmp_path, "ellis", "tv")  # 12-28: every run counts RUN_KEPT; one that keeps three (START_BACK) its third
+    assert vod._run_bytes(s) == vod._run_bytes(s, vod.RUN_KEPT) < vod._run_bytes(s, vod.START_BACK)
     copy = _session(tmp_path, "dad", "tv", copy=True)
     assert vod._run_bytes(copy) == COPY_4K == 590_000_000, "186e090: 405 MB"
     assert 3 * vod._run_bytes(copy) > PRODUCTION_BUDGET, "three 60 Mbit/s copies keep ~1.75 GB: they don't fit"
@@ -116,7 +118,7 @@ async def test_measured_a_paused_run_keeps_at_most_its_estimate(anyio_backend, t
     monkeypatch.setattr(transcode, "hls_args", fake_args)
     monkeypatch.setattr(vod, "RUN_BUDGET_BYTES", PRODUCTION_BUDGET, raising=False)
     s = _session(tmp_path, "ellis", "tv")
-    s.wanted = vod.START_BACK  # Apple's player asked for the resume fragment first; the two before it are kept
+    s.wanted = vod.START_BACK  # Apple's player asked for the resume fragment first; the START_BACK before it are kept
     peak, began = 0, time.monotonic()
     run = await vod._start_run(s, 0, vod.START_BACK)
     try:
@@ -125,7 +127,9 @@ async def test_measured_a_paused_run_keeps_at_most_its_estimate(anyio_backend, t
             await asyncio.sleep(0.02)
         assert run.paused, "the pacer paused it"
         overshoot = 1  # what an encoder writes in one 0.25 s look at these speeds (``_run_bytes``' allowance)
-        assert vod.RUN_FRAGMENTS <= peak <= vod.RUN_FRAGMENTS + overshoot, \
+        own = vod.RUN_FRAGMENTS + vod.START_BACK - vod.RUN_KEPT  # 12-28: this run keeps START_BACK; its estimate too
+        assert vod._run_bytes(s, vod.START_BACK) > vod._run_bytes(s)
+        assert own <= peak <= own + overshoot, \
             f"peak {peak} fragments on disk (186e090 counted {vod.RUN_AHEAD + 1})"
     finally:
         await vod.stop(s.id)

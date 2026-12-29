@@ -80,6 +80,9 @@ for (const size of ['320x568', '568x320', '360x640', '640x360', '390x844', '844x
           const was = await b.evaluate((w, c) => {
             const stage = document.querySelector('#player-dialog .player-stage');
             const before = stage.className;
+            // The fixture holds HLS open. During a stall the wait message hides both cards.
+            // Exercise the visible cards here. d49 checks the stall itself.
+            stage.classList.remove('is-loading');
             document.querySelector(`#player-dialog .player-${w}`).hidden = false;
             // #203: keyboard focus left on the Subtitles button by the pick keeps the controls up (and now the words
             // above them): hidden means no focus there too.

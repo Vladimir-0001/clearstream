@@ -134,12 +134,12 @@ SIZE = 70 * 2**20  # the kit's seeded film: 70 MB of 4:30
 
 @pytest.fixture
 def film(authed, upstream, fake_qbit, monkeypatch: pytest.MonkeyPatch):
-    """Inception (142 min in the catalog) downloading as a 70 MB file of 4:30: Play's stream for it is found, and the
+    """Inception (20 min in the catalog here) downloading as a 70 MB file of 4:30: Play's stream for it is found, and the
     gate's warm-up probe has (``probed``) or hasn't read the file."""
     from tests.test_releases import _meta
 
     meta = _meta("tt1375666", "Inception", "movie", "2010")
-    meta["meta"]["runtime"] = "142 min"
+    meta["meta"]["runtime"] = "20 min"  # #378 part 2: 4:30 of 142 min would be a "too short" copy
     upstream.routes["v3-cinemeta.strem.io/meta/movie/tt1375666.json"] = lambda r: httpx.Response(200, json=meta)
     fake_qbit.torrents[HASH] = {"hash": HASH, "name": "Inception.2010.1080p.BluRay.x264-GRP", "state": "downloading",
                                 "progress": 0.2, "added_on": int(time.time()), "dlspeed": 0}
@@ -174,7 +174,7 @@ def film(authed, upstream, fake_qbit, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_slower_than_the_film_is_judged_by_the_files_probed_rate(film) -> None:
-    """Fails before: at 100 kB/s the 70 MB, 4:30 file (259 kB/s of film) was "smooth" by the catalog's 142 min
+    """Fails before: at 100 kB/s the 70 MB, 4:30 file (259 kB/s of film) was "smooth" by the catalog's runtime
     (8.4 kB/s); it is slower than the film, and the title page now says so."""
     smooth, found = film
     rate = SIZE / 270
@@ -186,7 +186,7 @@ def test_slower_than_the_film_is_judged_by_the_files_probed_rate(film) -> None:
 
 def test_before_the_probe_the_catalog_runtime_still_judges(film) -> None:
     smooth, _found = film
-    assert smooth(100_000, probed=False) is True, "not probed yet: the catalog's 142 min, as before"
+    assert smooth(100_000, probed=False) is True, "not probed yet: the catalog's runtime, as before"
     assert smooth(5_000, probed=False) is False
 
 
@@ -200,7 +200,7 @@ def test_the_files_rate_never_holds_plays_poll_up(film, monkeypatch) -> None:
 
     monkeypatch.setattr(partial, "find", slow_find)
     began = time.monotonic()
-    assert smooth(100_000) is True, "the catalog's 142 min, as before the probe"
+    assert smooth(100_000) is True, "the catalog's runtime, as before the probe"
     assert time.monotonic() - began < watch.FILM_RATE_WAIT + 1.5
 
 

@@ -29,15 +29,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from app import jobs
+from app import gpu, jobs
 
 log = logging.getLogger(__name__)
 
@@ -67,8 +69,14 @@ POST_CREDITS_FLOOR = 0.85  # ...never before 85% of runtime (app.js UP_NEXT_FLOO
 FINAL_BREAK = 16.0  # s of non-credits after a final ending's credits start (99 files: logos 0-12 s, scenes 22 s+)
 GUESS = 78.0  # no credits found: the card is offered this long before the end, the median of 62 found (IQR 72-90 s)
 TIMEOUT = 600.0
+YIELD_POLL = 0.25  # s between looks for a viewer on the GPU while a scan decodes there (#122: it stops within ~1 s)
+GPU_TIMEOUT = 90.0  # one GPU pass's limit; the slowest whole scan measured took 18.8 s (#122). The CPU gets the rest
+GPU_REST = gpu.RECHECK_SECONDS  # after a GPU pass fails or hangs, scans stay on the CPU this long (an iGPU hang recurs)
+THREADS = 2  # decode threads on a busy host...
+MAX_THREADS = 6  # ...and on an idle one. A 4K HEVC dense pass: 23 s with 2, 17 s with 6 on a loaded 8-core PC (#122)
 
 _slots = asyncio.Semaphore(1)
+_gpu_rest_until = 0.0  # time.monotonic() before which scans do not use the GPU (GPU_REST)
 _memory: dict[str, tuple[float | None, bool | None]] = {}  # by _key: (start, final); final None = an old row
 
 
@@ -170,23 +178,122 @@ def find_start(flags: list[bool], first: float, duration: float, step: float = S
     return start
 
 
-def _args(path: Path, start: float, step: int = STEP, dense: bool = False) -> list[str]:
+def _threads() -> int:
+    """Decode threads: the idle cores, from THREADS to MAX_THREADS. ffmpeg's decoders give the same frames at any
+    thread count (bit-exact), so this changes how fast a verdict comes, never which. nice 19 keeps the extra
+    threads behind a viewer's stream."""
+    try:
+        idle = min(len(os.sched_getaffinity(0)), _cpu_quota()) - os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return THREADS
+    return max(THREADS, min(MAX_THREADS, int(idle)))
+
+
+def _cpu_quota(path: Path = Path("/sys/fs/cgroup/cpu.max")) -> float:
+    """The container's CPU quota (compose ``cpus:``, cgroup v2 ``cpu.max``); inf when there is none or it cannot be
+    read."""
+    try:
+        quota, period = path.read_text().split()[:2]
+        return int(quota) / int(period) if quota != "max" else float("inf")
+    except (OSError, ValueError, ZeroDivisionError):
+        return float("inf")
+
+
+class HwDecode(NamedTuple):
+    """#122: the GPU decodes, the CPU still makes the 64x36 grey frames from what it hands back (``_args``)."""
+    encoder: str  # gpu.CUDA (NVDEC) or gpu.VAAPI (Intel)
+    input: tuple[str, ...]  # gpu.cuda_input() / gpu.vaapi_input(node)
+    download: str  # the surfaces' format: p010le for 10-bit pictures, nv12 otherwise
+
+
+def _args(path: Path, start: float, step: int = STEP, dense: bool = False, threads: int = THREADS,
+          hw: HwDecode | None = None) -> list[str]:
     pick = f"fps=fps=1/{step}:start_time=0:round=up"  # the last decoded frame at or before each sample time
     # Dense: every reference frame (100 s of 1080p HEVC took 7 s under nice), not only keyframes (~10 s apart in x265).
     skip = ["-skip_frame", "noref", "-skip_loop_filter", "all"] if dense else ["-skip_frame", "nokey"]
+    # #122: with ``hw`` only the picked frames leave the GPU (hwdownload after ``fps``): 98 of a 4K dense pass's ~800.
+    download = f"hwdownload,format={hw.download}," if hw else ""
     return [
-        shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "2",
-        *skip, "-ss", f"{start:.3f}", "-protocol_whitelist", "file", "-i", str(path),
+        shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", str(threads),
+        *(hw.input if hw else ()), *skip, "-ss", f"{start:.3f}", "-protocol_whitelist", "file", "-i", str(path),
         "-map", "0:v:0", "-an", "-sn", "-dn",
-        "-vf", f"{pick},scale={WIDTH}:{HEIGHT}:flags=area:out_range=full,format=gray", "-f", "rawvideo", "-",
+        "-vf", f"{pick},{download}scale={WIDTH}:{HEIGHT}:flags=area:out_range=full,format=gray", "-f", "rawvideo", "-",
     ]
 
 
-def _frames(path: Path, start: float, step: int, dense: bool, prefix: tuple[str, ...]) -> list[bytes]:
-    proc = subprocess.run([*prefix, *_args(path, start, step, dense)], capture_output=True,  # noqa: S603
-                          timeout=TIMEOUT, check=True)
+def _split(out: bytes) -> list[bytes]:
     size = WIDTH * HEIGHT
-    return [proc.stdout[i:i + size] for i in range(0, len(proc.stdout) - size + 1, size)]
+    return [out[i:i + size] for i in range(0, len(out) - size + 1, size)]
+
+
+def _read(args: list[str], prefix: tuple[str, ...], timeout: float) -> list[bytes]:
+    proc = subprocess.run([*prefix, *args], capture_output=True, timeout=timeout, check=True)  # noqa: S603
+    return _split(proc.stdout)
+
+
+def _gpu_resting() -> bool:
+    """A GPU pass failed or hung within GPU_REST: scans stay on the CPU until then."""
+    return time.monotonic() < _gpu_rest_until
+
+
+def _viewer_on_gpu() -> bool:
+    """A viewer's stream holds a GPU session (``gpu.claim``/``gpu.hold``; a scan never takes one)."""
+    return bool(gpu.status()["active"])
+
+
+def _read_gpu(args: list[str], prefix: tuple[str, ...], timeout: float) -> list[bytes] | None:
+    """``_read`` on the GPU that steps aside: when a viewer's stream starts on the GPU, this ffmpeg is stopped within
+    YIELD_POLL and None comes back (lead, #122: a viewer always wins; a scan and 2 films on the chip were never
+    measured). ``communicate`` keeps collecting output across its time-outs, so nothing is lost while it watches."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen([*prefix, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:  # noqa: S603
+        while True:
+            try:
+                out, err = proc.communicate(timeout=YIELD_POLL)
+                break
+            except subprocess.TimeoutExpired:
+                yielded = _viewer_on_gpu()
+                if yielded or time.monotonic() >= deadline:
+                    proc.kill()
+                    proc.communicate()
+                    if yielded:
+                        return None
+                    raise subprocess.TimeoutExpired(args, timeout) from None
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args, out, err)
+    return _split(out)
+
+
+def _frames(path: Path, start: float, step: int, dense: bool, prefix: tuple[str, ...],
+            hw: HwDecode | None = None) -> list[bytes]:
+    """One pass's frames. #122: on the GPU when ``hw`` is given, the GPU is not resting and no viewer's stream is on
+    it. A viewer who starts meanwhile stops the GPU run (``_read_gpu``); that, any GPU error, no frames from it, or
+    GPU_TIMEOUT gone, and the CPU reads the pass again at the caller's low priority (``prefix``), in the time that is
+    left of the same TIMEOUT. A GPU failure (not a yield) rests the GPU for scans for GPU_REST, this scan's next
+    pass included."""
+    global _gpu_rest_until
+    began = time.monotonic()
+    if hw is not None and not _gpu_resting() and not _viewer_on_gpu():
+        error = "no frames"
+        try:
+            frames = _read_gpu(_args(path, start, step, dense, THREADS, hw), prefix, min(GPU_TIMEOUT, TIMEOUT))
+            if frames:
+                return frames
+            if frames is None:
+                error = ""
+                log.info("credits scan gave the gpu to a viewer; using the cpu", extra={"encoder": hw.encoder})
+        except subprocess.CalledProcessError as exc:
+            error = (exc.stderr or b"").decode(errors="replace")[-300:]
+        except (OSError, subprocess.SubprocessError) as exc:
+            error = exc.__class__.__name__
+        if error:
+            _gpu_rest_until = time.monotonic() + GPU_REST
+            log.info("credits gpu decode failed; using the cpu", extra={"encoder": hw.encoder, "error": error,
+                                                                         "rest_seconds": GPU_REST})
+    left = TIMEOUT - (time.monotonic() - began)
+    if left <= 0:
+        raise subprocess.TimeoutExpired("ffmpeg", TIMEOUT)
+    return _read(_args(path, start, step, dense, _threads()), prefix, left)
 
 
 def _fine_print(frame: bytes) -> bool:
@@ -316,18 +423,20 @@ def _longest_break(flags: list[bool], first: float, duration: float, step: float
     return max(longest, run + max(0.0, duration - (first + len(flags) * step)))
 
 
-def detect_ending(path: Path, duration: float, prefix: tuple[str, ...] = ()) -> tuple[float | None, bool]:
+def detect_ending(path: Path, duration: float, prefix: tuple[str, ...] = (),
+                  hw: HwDecode | None = None) -> tuple[float | None, bool]:
     """(start, final): where the credits start and whether nothing but credits follows them (day 51). Blocking;
-    raises on an ffmpeg failure or timeout: that is not a verdict."""
+    raises on an ffmpeg failure or timeout: that is not a verdict. ``hw``: decode on the GPU (#122, ``_decoder``)."""
     kf_first = max(0.0, duration - TAIL)
-    kf_frames = _frames(path, kf_first, STEP, False, prefix)
+    on_gpu = {"hw": hw} if hw else {}  # test fakes of ``_frames`` take no ``hw``
+    kf_frames = _frames(path, kf_first, STEP, False, prefix, **on_gpu)
     kf_flags = [is_credits_frame(f) for f in kf_frames]
     start = find_start(kf_flags, kf_first, duration)
     if start is not None:
         final = _longest_break(kf_flags, kf_first, duration, STEP, start) <= FINAL_BREAK
         return _before_roll(kf_frames, kf_flags, kf_first, start, duration), final
     first = max(0.0, duration - DENSE)
-    frames = _frames(path, first, DENSE_STEP, True, prefix)
+    frames = _frames(path, first, DENSE_STEP, True, prefix, **on_gpu)
     flags = [is_credits_frame(f) for f in frames]
     start = find_start(flags, first, duration, DENSE_STEP)
     if start is not None:
@@ -414,12 +523,32 @@ def _store(db: Any, path: Path, stamp: tuple[int, float], start: float | None, f
                      (key, json.dumps({"start": start, "final": final}), time.time()))
 
 
+def _decoder(video: dict[str, Any] | None) -> HwDecode | None:
+    """#122 part 2: the GPU decodes a credits scan when the last detection says it decodes this ``video``, no viewer's
+    stream has a GPU session (``status()["active"]``: a scan never queues next to a stream) and no GPU pass failed
+    within GPU_REST. It takes no slot (``gpu.claim``): a viewer who starts during a scan finds every session free for
+    them, and the scan steps off the chip (``_read_gpu``). None: the CPU decodes, as before. Full-range (yuvj) video
+    stays on the CPU: none of the measured files was yuvj, so its range through ``hwdownload`` is unproven.
+
+    Same verdicts either way, checked on 12 files (docs/CREDITS.md "#122 part 2"): the hardware decoders give the
+    spec's pictures, and the 64x36 grey frames are still made by the CPU's own scale after ``hwdownload``."""
+    found = gpu.current()  # no detection started here: gpu.start() runs at app start (transcode)
+    pix_fmt = str((video or {}).get("pix_fmt") or "")
+    if not gpu.can_decode(found, video) or gpu.status()["active"] or _gpu_resting() or pix_fmt.startswith("yuvj"):
+        return None
+    intel = found.vendor == gpu.INTEL
+    encoder = gpu.VAAPI if intel else gpu.CUDA
+    return HwDecode(encoder, tuple(gpu.vaapi_input(found.node or None) if intel else gpu.cuda_input()),
+                    "p010le" if "10" in pix_fmt else "nv12")
+
+
 async def credits_verdict(db: Any, path: Path, duration: float, stamp: tuple[int, float],
-                          prefix: tuple[str, ...] = ()) -> tuple[float | None, bool]:
+                          prefix: tuple[str, ...] = (),
+                          video: dict[str, Any] | None = None) -> tuple[float | None, bool]:
     """(start, final), cached. A start an older rule found is read again here, on play only, one file at a time:
     1-5 s for most files, up to about 2 minutes for a card ending on a busy host. Until then, or when that read
     fails, the answer is (start, False): no countdown over what may be a scene. None when the file has no black
-    closing credits or could not be read."""
+    closing credits or could not be read. ``video`` (the probe's stream: codec, pix_fmt) lets the GPU decode (#122)."""
     key = _key(path, stamp)
     if key in _memory and _memory[key][1] is not None:
         return _memory[key][0], bool(_memory[key][1])
@@ -433,22 +562,27 @@ async def credits_verdict(db: Any, path: Path, duration: float, stamp: tuple[int
         if known and final is not None:
             return start, final
         old = start
+        hw = _decoder(video)
+        began = time.monotonic()
         try:
-            start, final = await jobs.run(detect_ending, path, duration, prefix)
+            # Test fakes take (path, duration, prefix): ``hw`` only goes in when there is one.
+            detect = functools.partial(detect_ending, hw=hw) if hw else detect_ending
+            start, final = await jobs.run(detect, path, duration, prefix)
         except (OSError, subprocess.SubprocessError) as exc:
             log.warning("credits detection failed", extra={"path": path.name, "error": exc.__class__.__name__})
             return old, False
+        took = round(time.monotonic() - began, 1)
     if start is None and old is not None:
         start, final = old, False  # an older rule's start with no run to the end now: keep it for the watched mark
     await asyncio.to_thread(_store, db, path, stamp, start, final)
     log.info("credits detected" if start is not None else "no black credits found",
              extra={"path": path.name, "before_end": round(duration - start, 1) if start is not None else None,
-                    "final": final})
+                    "final": final, "seconds": took, "decoder": hw.encoder if hw else gpu.CPU})
     return start, final
 
 
 async def credits_start(db: Any, path: Path, duration: float, stamp: tuple[int, float],
-                        prefix: tuple[str, ...] = ()) -> float | None:
+                        prefix: tuple[str, ...] = (), video: dict[str, Any] | None = None) -> float | None:
     """Where the credits start (cached), or None when the file has no black closing credits or could not
     be read. One file is sampled at a time."""
-    return (await credits_verdict(db, path, duration, stamp, prefix))[0]
+    return (await credits_verdict(db, path, duration, stamp, prefix, video))[0]

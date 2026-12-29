@@ -1151,7 +1151,7 @@ async def _next_episode(state: StateDep, row: dict[str, object], named: dict[str
             answered = False
     if not torrents and username and not state.auth.is_admin(username):
         after = await _reachable_first(state, username, after)
-    after = await _healthy_first(state, after)
+    after = await _healthy_first(state, after, username)
     uncertain: set[str] = set()
     paths = {str(r["rel_path"]) for r, _s, _e in after}
     done = await finished_files(state, torrents, paths, uncertain) if torrents else set()
@@ -1222,10 +1222,11 @@ async def _reachable_first(state: StateDep, username: str, after: list[tuple[dic
 
 
 async def _healthy_first(state: StateDep, after: list[tuple[dict[str, Any], int, list[int]]],
-                         ) -> list[tuple[dict[str, Any], int, list[int]]]:
+                         username: str | None = None) -> list[tuple[dict[str, Any], int, list[int]]]:
     """Bugfinder #156 (docs/LIBRARY-HEALTH.md "Healthy copies first"): among the copies of one episode, those whose
-    check found them bad come last when a healthy copy of the same title may take their place (``watch.behind``), for
-    every account. Read only when an episode has several copies; a busy database keeps the order (logged)."""
+    check found them bad, or this account passed over (Switch copy), come last when a healthy copy of the same title may
+    take their place (``watch.behind``). Read only when an episode has several copies; a busy database keeps the order
+    (logged)."""
     from app.watch import bad_copies, behind
 
     episodes = [(s, e[0]) for _r, s, e in after]
@@ -1234,7 +1235,8 @@ async def _healthy_first(state: StateDep, after: list[tuple[dict[str, Any], int,
 
     def read() -> set[int]:
         with state.db.connect() as conn:
-            return behind([r for r, _s, _e in after], bad_copies(conn, [int(r["id"]) for r, _s, _e in after]))
+            ids = [int(r["id"]) for r, _s, _e in after]
+            return behind([r for r, _s, _e in after], bad_copies(conn, ids, username))
 
     try:
         bad = await asyncio.to_thread(read)
@@ -2040,7 +2042,8 @@ async def end_credits(media_id: int, state: StateDep, _: SessionDep) -> dict[str
     duration = transcode._float(info.get("duration"))
     if duration is None:
         return {"start": None}
-    start, final = await credits.credits_verdict(state.db, path, duration, stamp, health._low_priority())
+    start, final = await credits.credits_verdict(state.db, path, duration, stamp, health._low_priority(),
+                                                 video=info.get("video"))
     if start is not None:
         if final:
             return {"start": start, "duration": duration}
@@ -2190,6 +2193,8 @@ async def stream(
 
 
 DIAGNOSTICS_PER_MINUTE = 30
+# #352: a lock-screen Play whose film stopped again or never moved (remote_play's ``reason``) is a fault.
+REMOTE_PLAY_FAULTS = ("paused again", "no sound")
 
 
 def diagnostics_limiter(state: Any) -> RateLimiter:
@@ -2231,9 +2236,16 @@ class PlaybackDiagnostic(BaseModel):
     # #276 (docs/IOS-PLAYBACK.md "Stored read deadline (12-27)"), a fault: store_slow, a read of a fragment in the
     # device's store that missed its deadline (``code`` the feed's count of them, ``waited_ms`` the wait); the NAS
     # served it.
+    # #352 (docs/IOS-PLAYBACK.md "#352: Play from the lock screen after the small window closed"): pause, a pause out
+    # of sight, in the small window or after a lock-screen Play (``paused_by``; ``trigger`` hidden, pip or visible;
+    # ``code`` the element's readyState; ``reason`` the seconds buffered ahead and, for the page's own, the caller),
+    # logged only; woke, the page's JS came back after a sleep (``waited_ms`` its length), logged only; remote_play,
+    # a Play from the lock screen, Control Centre or a headset (``resume_ms`` to moving, ``waited_ms`` moving to a
+    # pause again, ``woke_ms`` the sleep the press ended, ``paused_by`` that pause's), a fault when it stopped again
+    # or never moved (``reason`` "paused again" or "no sound").
     event: Literal["start", "no_audio", "audio_gap", "recovered", "still_no_audio", "greedy_failed", "damaged",
                    "copy_refused", "native_failed", "seek_stuck", "left_reload", "pip", "quality", "resume",
-                   "autoplay_refused", "play_stuck", "store_slow"]
+                   "autoplay_refused", "play_stuck", "store_slow", "pause", "woke", "remote_play"]
     # Every text field is bounded (pentest PT-8: 64 KiB ``mode``/``engine`` values rolled the container's logs).
     mode: str = Field("", max_length=32)
     native: bool = False
@@ -2387,7 +2399,8 @@ async def playback_diagnostic(media_id: int, report: PlaybackDiagnostic, request
     fields["agent"] = fields["agent"][:160]
     # Day 7: a reload after leaving the app and Picture in Picture's own steps are no fault; a refused PiP is.
     # Day 9: a quality step is no fault either; a low that wasn't played is.
-    quiet = (report.event in ("start", "left_reload", "resume")
+    quiet = (report.event in ("start", "left_reload", "resume", "pause", "woke")
+             or (report.event == "remote_play" and report.reason not in REMOTE_PLAY_FAULTS)
              or (report.event == "pip" and report.pip != "refused")
              or (report.event == "quality" and report.quality != "low_failed"))
     level = logging.INFO if quiet else logging.WARNING
@@ -2684,6 +2697,8 @@ async def playback_info(media_id: int, request: Request, state: StateDep, sessio
     try:
         answer = await _playback_info(media_id=media_id, request=request, state=state, session=session, hevc=hevc,
                                       play=play)
+        if channel is True:
+            answer["opening"] = await asyncio.to_thread(_opening, state, media_id, answer.get("duration"))
         failed = False
         return answer
     except QbitUnavailable as exc:
@@ -2699,6 +2714,16 @@ async def playback_info(media_id: int, request: Request, state: StateDep, sessio
             channels.refused(session.username, session.digest, media_id)
 
 
+def _opening(state: StateDep, media_id: int, duration: object) -> float:
+    """Batch 8 (docs/CHANNELS.md "A black opening"): where a channel's title shows its first real picture, in seconds
+    (0 when it opens on a picture, or when unsure), from the sample sizes the file's own index already lists
+    (``vod.opening``); no picture is read for it."""
+    if not isinstance(duration, int | float) or duration <= 0:
+        return 0.0
+    path, _row = _resolve(state, media_id)
+    return vod.opening(path, float(duration))
+
+
 async def _playback_info(media_id: int, request: Request, state: StateDep, session: SessionDep,
                          hevc: bool = False, play: bool = False) -> dict[str, object]:
     """How the browser should play this file: directly, or converted on the fly by ffmpeg. The administrator's answer
@@ -2707,8 +2732,8 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
     field is nobody else's business and is left out."""
     path, row = await asyncio.to_thread(_resolve, state, media_id, scan=True)
     _step("resolve")
-    scan_status = row.pop("scan_status")
-    scanned = health.scan_cant_start(scan_status, row.pop("scan_result"))  # type: ignore[arg-type]
+    scan_status, scan_result = row.pop("scan_status"), row.pop("scan_result")
+    scanned = health.scan_cant_start(scan_status, scan_result)  # type: ignore[arg-type]
     mime = str(row["mime"])
     if not transcode.available():
         if mime in NEVER_DIRECT:  # the #543 review's nit 4: "direct" would hand the browser bytes it can't play
@@ -2783,8 +2808,10 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
         # player fetches a fresh copy (freshCopy), as the title sheet's Play does. Review: never a player's report
         # (wont_start's, kept 90 days) nor a later bad spot. Before the probe, so a look (play=False: Android's
         # prefetch, warm-ups) stores no plan and writes nothing. A copy still downloading never gets here (pf).
+        why = health.scan_why(scan_status, scan_result)  # type: ignore[arg-type]  # #156 1b-ii, as below
         return {"mode": "unreadable", "reason": f"This copy can’t be played.{UNPLAYABLE_KNOWN}",
-                "still_downloading": False, "duration": None, "audio": [], "video": None, "convertible": False}
+                "still_downloading": False, "duration": None, "audio": [], "video": None, "convertible": False,
+                **({"why": why} if why else {})}
     try:
         info = await transcode.probe(path, mime, hevc=hevc, source=source, key=key,
                                      stamp=(int(row["size"]), float(row["mtime"])), db=state.db,
@@ -2797,7 +2824,7 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
         if row["kind"] != "video":
             return {"mode": "direct", "reason": str(exc), "duration": None, "audio": [], "video": None,
                     "convertible": False}
-        info = {"video": None}
+        info = {"video": None, "why": "wrong_colours" if str(exc) == transcode.WRONG_COLOURS else None}
         if exc.transient:  # no proof the copy is bad (a timeout, an I/O error): try again; never marked, never fetched
             return {"mode": "unreadable", "still_downloading": None, "duration": None, "audio": [], "video": None,
                     "convertible": False,
@@ -2830,8 +2857,11 @@ async def _playback_info(media_id: int, request: Request, state: StateDep, sessi
         reason = ("This file isn’t playable yet. It may still be downloading." if still
                   else f"This copy can’t be played.{UNPLAYABLE_LISTED if listed else ''}" if still is False
                   else "This copy can’t be played right now. If it is still downloading, try again in a moment.")
+        # #156 1b-ii: why this copy can't play, when it is the picture itself (Dolby Vision only): the player offers
+        # Switch copy or Get another copy without such copies, instead of fetching by itself. Additive.
+        why = {"why": info["why"]} if info.get("why") and still is False else {}
         return {"mode": "unreadable", "reason": reason, "still_downloading": still,
-                "duration": None, "audio": [], "video": None, "convertible": False}
+                "duration": None, "audio": [], "video": None, "convertible": False, **why}
     result = {k: v for k, v in info.items() if k not in ("copy_video", transcode.APPLE_REFUSED)} | {"convertible": True}
     # Day 16 (U16-2, docs/STREAMING.md "Day 16: streaming"): the most bit/s each quality carries for this film, its
     # source-capped picture included, so a player's slow-link maths needn't assume the ceilings. Additive.
@@ -3154,6 +3184,9 @@ async def hls_session(
                                                  "resume encoder at the asked fragment without START_BACK pre-encode"),
     channel: bool = Query(False, description="Bugfinder #257: a TV channel's play (docs/CHANNELS.md): never written "
                                              "as a place, and never stops another screen's stream"),
+    ahead: bool = Query(False, description="Batch 8 (docs/CHANNELS.md): with channel, the channel's next title, "
+                                           "started before the current one ends; refused rather than stopping any "
+                                           "stream, this screen's own included"),
 ) -> dict[str, str | float]:
     """Start an HLS conversion session beginning ``start`` seconds in; returns its playlist URL.
 
@@ -3185,13 +3218,17 @@ async def hls_session(
              **({"fast_start": True} if fast_start else {}),
              **({"exact_start": True} if exact_start else {}),
              **({"channel": True} if channel else {})}
+    ahead = ahead is True and channel is True  # called directly (tests), an unset Query is truthy
+    if ahead:
+        asked["ahead"] = True
     seen: dict[str, Any] = {}
     steps = _Steps(ACCESS_ASKED.get())
     steps.mark("access")
     token, failed = START_STEPS.set(steps), True
     _channel_mark(session, media_id, channel, True)
     try:
-        with channels.starting_channel() if channel else contextlib.nullcontext():
+        with channels.starting_channel() if channel else contextlib.nullcontext(), \
+                channels.ahead_channel() if ahead else contextlib.nullcontext():
             answer = await _hls_start(media_id, request, state, session, start, audio, force, hevc, native_vod,
                                       quality, only_low, seen, warm, all_audio, fast_start, exact_start)
         failed = False
@@ -3206,6 +3243,8 @@ async def hls_session(
     _log_hls_ask(media_id, request, state, asked, answer, seen)
     if channel and isinstance(answer.get("session"), str):
         channels.started(str(answer["session"]))
+        if ahead:
+            channels.ahead_started(str(answer["session"]))
         channels.played(session.username, session.digest, media_id)
     elif channel:  # N4: an answer that started nothing (an ``only_low`` refusal)
         channels.refused(session.username, session.digest, media_id)
@@ -3314,6 +3353,9 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
     if force:
         info = info | transcode.FORCED
     native = native_vod and source is None
+    if channels.ahead() and (not native or quality != "auto"):
+        # Batch 8: a channel's next title is prepared ahead only on native VOD, whose start stops nothing it refuses
+        raise HTTPException(status.HTTP_409_CONFLICT, "This title isn't prepared ahead; it starts when it's on")
     # #256: ``720`` and ``1080`` (``stepped``) are asked, refused and played as ``low`` is, each by its own numbers.
     stepped = quality != "auto"
     if not info["copy_video"] or stepped:
@@ -3347,15 +3389,20 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
     if native:
         # The playback token ends with the sign-in that asked for it (security, round-2 audit: it lived 6 h on).
         owner = _signin(request, state)
-        if vod.revoke not in state.auth.revoke_listeners:
-            state.auth.revoke_listeners.append(vod.revoke)
+        _listen(state)
+        # PR A (F3): a link born on the plain-HTTP home door (PT-65) opens only there
+        lan = bool(getattr(session, "lan_http", False)) or lan_http(request, state.settings)
         async def native_start(info: dict[str, Any]) -> vod.VodSession:
             movie = await vod.start(path, info, start, audio, state.settings.hls_cache_dir,
                                     (int(row["size"]), float(row["mtime"])), owner=owner, media_id=media_id,
                                     account=session.username, warm=warm, all_audio=all_audio,
                                     **({"client_id": client_id} if client_id else {}),
                                     **({"number": number} if number else {}),
-                                    **({"exact_start": True} if exact_start else {}))
+                                    **({"exact_start": True} if exact_start else {}),
+                                    **({"lan": True} if lan else {}),
+                                    # 12-28 (#1211): only Apple's player goes three back at a resume (vod.START_BACK)
+                                    **({"apple": True} if transcode.apple_client(request.headers.get("user-agent"))
+                                       else {}))
             movie.budget = _start_budget(state, session.username)  # day 14 (PT-43): its runs use the account's starts
             return movie
 
@@ -3380,7 +3427,8 @@ async def _hls_start(media_id: int, request: Request, state: StateDep, session: 
         seen.update(mode="native", copy_video=bool(movie.info["copy_video"]), begins=movie.start,
                     gpu_held=movie.id in transcode._gpu_holds)  # day 13: its encoder starts at the first fragment
         return {"session": movie.id, "playlist": movie.playlist, "start": 0.0,
-                "timeline": "vod", "duration": movie.boundaries[-1]} | got | (
+                "timeline": "vod", "duration": movie.boundaries[-1],
+                "conversion": await vod.conversion(movie)} | got | (  # #334: the iPhone store's name
             {"audio_tracks": "all"} if movie.all_audio else {}) | await _replaced_note(state, movie.replaced)
 
     async def begin(info: dict[str, Any]) -> transcode.HlsSession:
@@ -3678,6 +3726,48 @@ HLS_AUTH_TTL = 30.0
 _hls_authorized: dict[str, tuple[float, str, str, bool, int, int]] = {}
 
 
+def end_forbidden(state: Any, username: str) -> int:
+    """PR A (F2): a new ratings level for this person ends every film of theirs it no longer allows, live or parked,
+    native or converted: its link and its sign-in's stream. Checked as a start checks it (``within_level``); a title
+    that can't be told is refused (fail closed). Called from the administrator's plain-``def`` route, in a worker
+    thread: the title is named on the loop. How many ended."""
+    import anyio.from_thread
+
+    films = [(s.id, s.media_id, True) for s in vod.of_account(username)]
+    films += [(s.id, s.media_id, False) for s in list(transcode._hls.values()) if s.account == username]
+    if not films or not ratings.restricted(state, username):
+        return 0
+    ended: list[tuple[str, bool]] = []
+    for session_id, media_id, native in films:
+        try:
+            row = _media_row_or_none(state, int(media_id)) if media_id is not None else None
+            named = anyio.from_thread.run(display.describe, state, row) if row is not None else {}
+            keep = row is not None and ratings.allowed(state, username, named.get("title_id"))
+        except Exception:  # noqa: BLE001 - fail closed: a film whose title can't be named now is not this level's
+            log.warning("ratings change: a film's title could not be read; it ends", exc_info=True)
+            keep = False
+        if not keep:
+            ended.append((session_id, native))
+    vod.end({sid for sid, native in ended if native})
+    for sid, native in ended:
+        if not native:
+            anyio.from_thread.run(transcode.stop_hls, sid)
+    if ended:
+        log.info("ratings change ended films above the new level", extra={"sessions": len(ended)})
+    return len(ended)
+
+
+def _listen(state: StateDep) -> None:
+    """A film's link ends with its sign-in: one that ended (revoke_listeners), one parked by a switch of account
+    (park_listeners, PR A F8: decided 12-28, always), and every film of an account deleted, disabled, given a new
+    password or signed out everywhere (account_listeners, PR A F1)."""
+    auth = state.auth
+    for listeners, listener in ((auth.revoke_listeners, vod.revoke), (auth.park_listeners, vod.revoke),
+                                (getattr(auth, "account_listeners", None), vod.revoke_account)):
+        if listeners is not None and listener not in listeners:
+            listeners.append(listener)
+
+
 def _hls_forget(digests: set[str] | None) -> None:
     """These sign-ins ended (AuthService.revoke_listeners); ``None``: every one."""
     if digests is None:
@@ -3694,12 +3784,15 @@ def _hls_access(session_id: str, request: Request, state: StateDep) -> str:
     # AirPlay receivers do not share Safari's login cookie. A short-lived bearer
     # grants read access only to this VOD session; it grants no account/API access.
     movie = vod.get(session_id) or vod.parked(session_id)  # day 9: a parked one's token too (hls_file revives it)
-    if movie is not None and movie.authorized(request.query_params.get("playback_token", "")):
-        return ""
-    token, bearer = session_token(request, state.settings)
     # Day 20 review (docs/SECURITY.md "Day 20: review fixes"): which door it came in by is part of the key. Keyed by the
     # token alone, a LAN-only session (PT-65) that opened /hls on the LAN port was taken through HTTPS for HLS_AUTH_TTL.
     lan = lan_http(request, state.settings)
+    # PR A (docs/notes/security/link-ends.md): one token (F5), and a home-door link only on that door (F3). The site
+    # guard reads the token the same way (middleware._plays_with_token), so it never admits what this then refuses.
+    played = vod.one_token(request.query_params.getlist("playback_token"))
+    if movie is not None and played and movie.opens(played, lan=lan):
+        return ""
+    token, bearer = session_token(request, state.settings)
     key = hashlib.sha256(f"{int(bearer)}:{int(lan)}:{token}".encode()).hexdigest() if token else ""
     now = time.monotonic()
     miss = (0.0, "", "", False, -1, 0)
@@ -3811,8 +3904,10 @@ def _revived(session_id: str, request: Request, account: str) -> vod.VodSession 
     event loop for every cookie request to a parked session, so a disk stall froze every stream."""
     if vod.parked(session_id) is None:
         return None
-    token = request.query_params.get("playback_token", "")
-    return vod.revive(session_id, token=token, account="" if token else account)
+    # PR A: by its token only when ``_hls_access`` let the request in by it (account ""): it checked that there is one
+    # token and its door (F3, F5). A request let in by its sign-in revives its own account's only.
+    token = "" if account else vod.one_token(request.query_params.getlist("playback_token"))
+    return vod.revive(session_id, token=token, account=account)
 
 
 def warm_probe(request: Request) -> bool:
@@ -3895,6 +3990,10 @@ async def hls_file(session_id: str, name: str, request: Request, state: StateDep
                                 headers=headers)
             probe = warm_probe(request) or safari_probe(request)
             content = await vod.file(movie, name, ahead=request.headers.get("x-clearstream-ahead") == "1", probe=probe)
+            # PR A (F9): its link ended while this one was made. Only ``_end_now`` sets 0.0; round 2 (desk blocker):
+            # never ``expires`` passing (start + 6 h, a paused player keeps the film on) nor ``closed`` alone (a park).
+            if movie.expires == 0.0:
+                raise transcode.HlsSessionNotFound(session_id)
             headers["Accept-Ranges"] = "bytes"
             try:
                 byte_range = parse_range(request.headers.get("range"), len(content))

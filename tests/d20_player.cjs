@@ -15,6 +15,10 @@
 //     or new session at 15 s, and the words go when it plays on by itself
 // Review fixes: E4 also checks the stage's classes (no spinner once paused); E6 Apple's own player when the NAS stops
 // answering at the limit reconnects (a page only hidden doesn't); E7 55-60 s reads "about 1 min"
+// #309 (a real iPhone press: "Still downloading · you can watch up to 0:17" as the picture came read as a 17-second
+// preview): the limit line shows only when the limit matters. E8 the download running ahead of the film from its
+// first seconds: no line; E9 the film far behind a slower download: no line until it is within 30 s; E10 near a
+// download that outruns the film: no line (a seek past it still says why: E2)
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const harness = require('./player_harness.js');
@@ -251,4 +255,37 @@ test('E7. the estimate rounds the same way everywhere: 55-60 s is "about 1 min",
   assert.ok(w.notes.some((n) => /^Waiting for the download · playing on in about/.test(n)), JSON.stringify(w.notes));
   assert.ok(!w.notes.some((n) => /about 60 s/.test(n)), JSON.stringify(w.notes));
   assert.ok(w.notes.includes('Waiting for the download · playing on in about 1 min'), JSON.stringify(w.notes));
+});
+
+// ---------- #309: the limit line only when the limit matters
+
+const LIMIT = /you can watch up to/;
+
+test('E8. (#309) the download running ahead of the film from its first seconds (0:17 in as the picture comes, 1.5x): no "you can watch up to" at any moment (before: from the first frame, read as a preview)', async () => {
+  const w = await world({ position: 0, edge: 17, rate: 1.5 });
+  assert.doesNotMatch(w.t.note() || '', LIMIT, 'not as the picture comes');
+  await w.run(60000);
+  assert.ok(!w.notes.some((n) => LIMIT.test(n || '')), JSON.stringify(w.notes));
+  assert.equal(w.v().paused, false, 'it plays on');
+});
+
+test('E9. (#309) the film far behind a download slower than it: no line while far; once within 30 s, "Still downloading · you can watch up to …"', async () => {
+  const w = await world({ position: 20, edge: 134, rate: 0.6 }); // 114 s ahead, closing at 0.4 s/s
+  await w.run(60000);
+  assert.ok(!w.notes.some((n) => LIMIT.test(n || '')), `far: no line (${JSON.stringify(w.notes)})`);
+  const near = await world({ position: 100, edge: 134, rate: 0.6 }); // 34 s ahead: within 30 s after ~10 s
+  await near.run(20000); // the download's rate is known after two refreshes
+  assert.match(near.t.note() || '', /^Still downloading · you can watch up to \d+:\d\d$/, JSON.stringify(near.notes));
+});
+
+test('E10. (#309) near the limit of a download that outruns the film: no line (it never gets there); a seek past it still says why', async () => {
+  const w = await world({ position: 100, edge: 115, rate: 1.3 }); // 15 s ahead, growing
+  await w.run(40000);
+  assert.ok(!w.notes.some((n) => LIMIT.test(n || '')), JSON.stringify(w.notes));
+  await seekTo(w.t, 260);
+  await w.t.answer();
+  await w.list();
+  w.v().readyState = 4;
+  await w.t.plays(0);
+  assert.match(w.t.note() || '', /^Not downloaded that far yet · you can watch up to /, 'the seek past says why');
 });

@@ -35,7 +35,7 @@ def test_signing_out_ends_the_playback_token(mkv_client, monkeypatch):  # noqa: 
     assert client.post("/api/auth/logout").status_code == 204
     client.cookies.clear()
     assert client.get(receiver_url).status_code == 401, "before: the token kept working for 6 h"
-    assert vod.get(body["session"]).authorized(vod.get(body["session"]).token) is False
+    assert vod.get(body["session"]) is None, "PR A F9: the film itself is gone, not just its token"
 
 
 def test_other_sign_ins_keep_their_tokens(mkv_client, monkeypatch):  # noqa: F811 - pytest fixture

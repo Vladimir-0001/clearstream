@@ -66,6 +66,8 @@ function spread({ w, h, lum }, x0, x1, y0, y1, band = 12) {
 async function home(viewport, mobile, extra = {}) {
   const b = await launch({ answers: { ...ANSWERS, ...extra }, viewport, mobile });
   await b.open('#/home');
+  // Capture the page after the cold-launch canvas and boot screen have left.
+  await b.waitFor(() => !document.querySelector('#boot, body > canvas[aria-hidden="true"]'), { what: 'launch overlay gone' });
   await b.waitFor(() => document.querySelector('.hero-art.is-loaded'), { what: 'the hero with its art' });
   await b.waitFor(() => !document.getAnimations().some((a) => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity), { what: 'settled' });
   return b;

@@ -36,6 +36,20 @@ body[data-auth="out"] #main {
     border-color var(--base) var(--ease);
 }
 
+/* #335 part 2 (docs/UI.md): an account switch waiting on the server. A thin bar under the top bar moves, the boot bar's
+   look; it starts after 300 ms, so a quick switch shows nothing extra. Reduced motion: it pulses in place (below).
+   The piece slides inside the column (not overflow:hidden on the bar, which would cut off the search suggestions). */
+.is-switching-account .appbar-inner::after {
+  content:"";
+  position:absolute;
+  inset:auto 0 -1px 0;
+  height:2px;
+  background:var(--brand-gradient) no-repeat;
+  background-size:40% 100%;
+  animation:switch-slide 1.1s var(--ease) 300ms infinite backwards;
+  pointer-events:none;
+}
+
 /* Day 31: app.js sets .is-scrolled once content is under the bar; at 0.96 scrolled buttons ghosted through. */
 .appbar.is-scrolled {
   background-color:rgb(10 10 12);
@@ -1883,6 +1897,44 @@ dialog::backdrop {
   cursor:progress;
 }
 
+/* #335 part 2 PR B (docs/UI.md "#335 part 2"): a button waiting on the server (app.js waitOn, settings.js) only greyed
+   out and looked dead for seconds. It stays in its place and size, and from 300 ms (a quick answer shows nothing) a line
+   moves along its foot; a round icon button, a select (its chevron is a background) and a picture pick pulse instead.
+   Only while disabled: re-enabled, it is an ordinary button again, so every caller's own `disabled = false` ends it. */
+.is-waiting:is(.btn, .menu-item):disabled,
+.sub-look.is-waiting {
+  opacity:.8;
+  cursor:progress;
+  background-image:linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size:40% 2px;
+  background-repeat:no-repeat;
+  background-position:-70% 100%;
+  animation:wait-line 1.2s linear 300ms infinite;
+}
+
+.is-waiting:is(.icon-btn, .card-remove, .card-more, select):disabled {
+  opacity:1;
+  cursor:progress;
+}
+
+.is-waiting:is(.icon-btn, .card-remove, .card-more):disabled .icon,
+select.is-waiting:disabled,
+.is-waiting:is(.avatar-swatch, .avatar-faces button) {
+  animation:wait-pulse .8s ease-in-out 300ms infinite alternate;
+}
+
+@keyframes wait-line {
+  to {
+    background-position:170% 100%;
+  }
+}
+
+@keyframes wait-pulse {
+  to {
+    opacity:.45;
+  }
+}
+
 .season-completion.is-checking::before {
   content:"";
   display:inline-block;
@@ -2410,17 +2462,10 @@ dialog::backdrop {
   font-size:0;
 }
 
-/* The desk's review: a press in progress says so ("Starting…", "Still working…", "Waiting for your answer"). */
-.episode .btn-sm[aria-busy="true"] {
-  width:auto;
-  padding-inline:12px;
-  gap:6px;
-  font-size:inherit;
-}
-
-.episode .btn.btn-sm[aria-busy="true"] > span {
-  display:inline;
-}
+/* #335 part 2 (docs/UI.md): a press in progress keeps the ▶'s size and place; its circle turns where the triangle was
+   (.btn-spinner, slower under reduced motion). Its words ("Starting…") are hidden: shown, they grew the button under
+   the finger and, on a phone, dropped it to a row of its own. A screen reader hears its aria-label and that it is busy
+   (aria-busy); the label wins over the words, so "Starting…" was never read out. */
 
 /* Recovery actions need words; an unlabelled refresh/search icon is not a choice. */
 .episode-actions .btn-sm {
@@ -3569,11 +3614,16 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
   max-width:max-content;
 }
 
+/* The word is also the Picture details button: its tap area reaches 12px above and below the letters (44px tall at
+   every width, PR 309), and is never under 44px wide for a short word ("Bad"). */
 .quality-word {
   flex:none;
-  margin:-10px -4px;
-  padding:10px 4px;
+  box-sizing:border-box;
+  min-width:44px;
+  margin:-12px -4px;
+  padding:12px 4px;
   border:0;
+  text-align:left;
   background:none;
   color:rgb(255 255 255 / 0.72);
   font-family:var(--font);
@@ -3590,6 +3640,14 @@ html.in-app :is(input, textarea, select, [contenteditable="true"]) {
 
 .quality-word.is-top {
   color:#7dd3fc;
+}
+
+/* PR 309: on the smallest phones the episode line wins over the word. "S1 E5 · Pilot • Flawless" needs about 150px and
+   the heading had 136 at 320, so the name read "S1 E5 · …". The head's right edge matches its left (8px) and the word
+   is a step smaller than the episode line, like a tag. */
+@media (max-width: 360px) {
+  .player-head { padding-right:max(8px, env(safe-area-inset-right)); }
+  .quality-word { font-size:0.8125rem; }
 }
 
 .quality-word[hidden] {
@@ -4781,6 +4839,25 @@ html:not([data-sub$=none]) video::-webkit-media-text-track-display {
     transform:none;
     animation:still-pulse 1.6s ease-in-out infinite alternate !important;
   }
+
+  .is-switching-account .appbar-inner::after {
+    background-size:100% 100%;
+    animation:still-pulse 1.6s ease-in-out 300ms infinite alternate backwards !important;
+  }
+
+  .is-waiting:is(.btn, .menu-item):disabled,
+  .sub-look.is-waiting {
+    background-size:100% 2px;
+    background-position:0 100%;
+    animation:wait-pulse 1.6s ease-in-out 300ms infinite alternate !important;
+  }
+
+  .is-waiting:is(.icon-btn, .card-remove, .card-more):disabled .icon,
+  select.is-waiting:disabled,
+  .is-waiting:is(.avatar-swatch, .avatar-faces button) {
+    animation-duration:1.6s !important;
+    animation-iteration-count:infinite !important;
+  }
 }
 
 @keyframes still-pulse {
@@ -4970,6 +5047,24 @@ html:not([data-sub$=none]) video::-webkit-media-text-track-display {
 
 .player:has(.player-options .player-action.is-on[aria-label^="Subtitles"]):has(.player-stage.is-loading:not(.is-switching)):has(.player-note:not(:empty, .is-steady)) .player-stage > :is(.player-upnext, .player-skipintro) {
   visibility:hidden;
+}
+
+/* "Switch copy" / "Use again" (docs/LIBRARY-HEALTH.md "Switch copy"): one quiet text button inside the note. */
+.player-note-action {
+  margin:-4px 0;
+  padding:4px 10px;
+  border:0;
+  border-radius:999px;
+  background:rgb(255 255 255 / 0.14);
+  color:#fff;
+  font:inherit;
+  font-weight:600;
+  white-space:nowrap;
+}
+
+.player-note-action:hover,
+.player-note-action:focus-visible {
+  background:rgb(255 255 255 / 0.24);
 }
 
 .player-note-dismiss {
@@ -5522,6 +5617,15 @@ dialog .toasts[popover]:not(:popover-open) {
   border-radius:inherit;
   background:var(--brand-gradient);
   animation:boot-slide 1.1s var(--ease) 400ms infinite backwards;
+}
+
+@keyframes switch-slide {
+  from {
+    background-position:-67% 0;
+  }
+  to {
+    background-position:167% 0;
+  }
 }
 
 @keyframes boot-slide {
@@ -6247,7 +6351,7 @@ dialog .toasts[popover]:not(:popover-open) {
   .episode-thumb { grid-row:auto; }
   .episode-overview { grid-column:1/-1; font-size:var(--fs-sm); }
 
-  .episode > :is(.episode-actions, [aria-busy="true"]) { grid-column:1/-1; justify-self:end; }
+  .episode > .episode-actions { grid-column:1/-1; justify-self:end; }
 
   .page-header .stats,
   .page-header > .btn {

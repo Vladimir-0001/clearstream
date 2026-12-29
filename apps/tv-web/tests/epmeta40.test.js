@@ -161,7 +161,7 @@ test('M1. A season partly here: every episode its picture (or the placeholder) a
     assert.ok(e3.pic.startsWith('/api/entertainment/art?u=') && e3.pic.includes(STILL(1, 3)),
       `S1 E3's picture is the catalog's still, asked of this server: ${e3.pic}`);
     assert.ok(e3.text.includes(OVERVIEW(1, 3)), `S1 E3: its synopsis (${JSON.stringify(e3.text)})`);
-    assert.ok(e3.text.includes('Not downloaded'), 'S1 E3 still says it is not here');
+    assert.ok(e3.text.includes('Get & play'), 'S1 E3 still says it is not here, by what OK does (#309)');
     const e4 = find(list, '4. Shore 4');
     assert.equal(e4.pic, null, 'S1 E4 has no still of its own: no picture asked for it');
     assert.ok(e4.placeholder, 'S1 E4, no still in the catalog: the placeholder, not a bare box');

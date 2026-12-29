@@ -72,7 +72,7 @@ screen('An exact local result survives a catalog correction and gets a named cov
 
 screen('Desktop episodes without stills keep the number and availability together', 1280, 800, async b => {
   await b.open('#/title/series/tt0000042');
-  await b.waitFor(() => document.querySelector('.episode-placeholder')?.textContent === 'Not downloaded');
+  await b.waitFor(() => document.querySelector('.episode-placeholder')?.textContent === 'Get & play'); // #309: what its ▶ does
   const gap = await b.evaluate(() => {
     const box = s => document.querySelector('.episode ' + s).getBoundingClientRect();
     return box('.episode-text').left - box('.episode-index').right;
@@ -408,15 +408,17 @@ screen('A long fallback title wraps beneath its poster', 390, 844, async b => {
   assert.ok(r[0].includes('Long Way') && r[1] && r[2], JSON.stringify(r));
 });
 
-screen('Phone show keeps its explanation near Auto-get and space for episode names', 390, 844, async b => {
+// #309 (fewer words): the Auto-get explanation no longer stands under the buttons; its tap explains it.
+screen('Phone show has no standing Auto-get line and keeps space for episode names', 390, 844, async b => {
   await b.open('#/title/series/tt0000042');
   await b.waitFor(() => document.querySelector('.episode-thumb'));
   const r = await b.evaluate(() => {
     const rect = s => document.querySelector(s).getBoundingClientRect();
-    return [rect('.title-headline .play-hint + .play-hint').top - rect('.media-caps').bottom,
+    const lines = [...document.querySelectorAll('.title-headline .play-hint')].filter(n => !n.hidden && n.textContent.trim());
+    return [lines.filter(n => /Auto-get|new episodes/i.test(n.textContent)).length,
       rect('.episode-text').width, rect('.episode-thumb').width];
   });
-  assert.ok(r[0] <= 36 && r[1] >= 184 && r[2] >= 80, JSON.stringify(r));
+  assert.ok(r[0] === 0 && r[1] >= 184 && r[2] >= 80, JSON.stringify(r));
 }, { '/api/entertainment/availability/series/tt0000042': { partial: false, downloads: [],
   local: [{ media, season: 1, episodes: [1], position: 124, duration: 180, played_at: 1796680000 }],
   episodes: [{ ...show.episodes[0], status: 'ready', media_ids: [42] }],

@@ -21,7 +21,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from app import jobs, moved, titlepick
@@ -209,12 +209,16 @@ def classify(path: Path) -> tuple[str, str] | None:
     return None
 
 
+def extra_name(relative: PurePath) -> bool:
+    """Shared by the library and Play Now before a download exists on disk."""
+    return (any(re.sub(r"[._-]+", " ", f).strip().casefold() in EXTRAS_DIRS for f in relative.parts[:-1])
+            or bool(EXTRAS_FILE.search(relative.stem.strip())))
+
+
 def is_extra(path: Path, root: Path) -> bool:
     """Return whether the video is a sample, bonus feature or promo."""
-    folders = path.relative_to(root).parts[:-1] if path.is_relative_to(root) else path.parts[:-1]
-    if any(re.sub(r"[._-]+", " ", f).strip().casefold() in EXTRAS_DIRS for f in folders):
-        return True
-    return bool(EXTRAS_FILE.search(path.stem.strip())) or is_promo(path)
+    relative = path.relative_to(root) if path.is_relative_to(root) else path
+    return extra_name(relative) or is_promo(path)
 
 
 def pretty_title(path: Path) -> str:

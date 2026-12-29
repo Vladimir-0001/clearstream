@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from app import cinema, diskguard, family, grab, health, race, titlepick
+from app import cinema, diskguard, fakes, family, grab, health, indexfiles, race, titlepick
 from app.attribution import RETIRED_PREFIX
 from app.entertainment import EntertainmentCatalog, Title
 from app.indexer import FAILED_RECHECK, pending_prunes, set_aside_download
@@ -457,6 +457,9 @@ class Search:
         self.entries: dict[str, Entry] = {}
         self.queries: list[dict[str, Any]] = []
         self.errors: list[dict[str, str]] = []
+        # #378 part 2: matched copies the local index's file list refused, by reason (fakes.PROGRAM_FILE,
+        # fakes.ARCHIVE_ONLY): never listed, counted for the snapshot's ending
+        self.unsafe: dict[str, int] = {}
         self.pending: dict[str, str] = {}  # source key -> name, until that source has answered everything
         self.sources = 0
         self.started = time.time()
@@ -561,6 +564,9 @@ class Search:
         """Ask the local index alone; start the public sources only when its answer is thin, failed, or slower than
         its budget (and someone, not a prefetch, is waiting). Slow is not lost: its answer still lands later."""
         provider = local.provider
+        # #1284 r3 (desk N1): the local index is a source asked, before the source list is in (``_discover`` counts it
+        # too, and more): an answer that offers copies never says "sources: 0", so no "No sources are connected yet."
+        self.sources = max(self.sources, 1)
         self.pending = {local.key: local.name}
         job = asyncio.create_task(self._query_source(local))
         budget = 0.0 if provider.down() else provider.budget  # an outage is not waited on at all
@@ -821,6 +827,10 @@ class Search:
         # one matching it is mislabelled): not a choice, not Get & play's pick, not a "Different titles" example.
         kept = [(r, url) for r, url in found if not (r.adult or family.adult_name(r.title))]
         family.counted("release lookup", len(found) - len(kept), source=provider.id)
+        # #378 part 2 (docs/notes/get-and-play/real-copy.md): a copy whose list in the local index holds a program or
+        # packs the film in an archive is never listed (bounded: indexfiles.WAIT; unknown = as before)
+        lists = await indexfiles.lookup(indexfiles.local_index(self.finder.registry),
+                                        (info_hash(r.magnet_url) for r, _url in kept))
         await self.judged.wait()
         for result, url in kept:
             key = f"{source.key}:{result.id}"
@@ -831,6 +841,9 @@ class Search:
             verdict = match_release(_named(result, provider), self.target, imdb_id=result.imdb_id)
             if isinstance(verdict, Match):
                 if not (url or result.torrent_url or result.magnet_url):
+                    continue
+                if why := indexfiles.unsafe(lists.get(info_hash(result.magnet_url) or "")):
+                    self.unsafe[why] = self.unsafe.get(why, 0) + 1
                     continue
                 if url and isinstance(provider, CatalogProvider):
                     # Tokenize once, only for verified matches, so rejects never evict valid download tokens.
@@ -884,6 +897,10 @@ class Search:
                 # Dropped on the stand-in, a match now: tokenized as _collect does, or left out without a link.
                 if not (entry.url or result.torrent_url or result.magnet_url):
                     entries[key] = entry  # nothing to take: it stays a "Different titles" example, as it was
+                    continue
+                # #378 part 2: the list _collect read for it (this member's, no new ask): never listed if unsafe
+                if why := indexfiles.unsafe(indexfiles.kept(info_hash(result.magnet_url) or "", self.account)[1]):
+                    self.unsafe[why] = self.unsafe.get(why, 0) + 1
                     continue
                 if entry.url and isinstance(provider, CatalogProvider):
                     result = result.model_copy(update={"torrent_url": provider.register_download(entry.url)})
@@ -946,6 +963,12 @@ class Search:
         # stood in for it; members would read it as "some sources didn't answer".
         stood_in = self.public in {"searching", "done", "cut"}
         errors = [e for e in self.errors if not (stood_in and e["provider"] == self.local_name)]
+        # #378 part 2: every switched-on source was asked and answered. Not while one is out, failed (even the local
+        # index the public sources stood in for), was cut, or was not asked: left for a later lookup ("deferred"), or
+        # skipped because the local answer looked enough (the lead, #1284 r2: its copies may all be fakes at the add).
+        answered = (bool(self.sources) and self.done.is_set() and not self.pending and not self.errors
+                    and self.public in {None, "done"})
+        cinema_note = cinema.note(choices)
         return {
             "title": {"id": title.id, "kind": title.kind, "title": title.title, "year": title.year},
             "target": {
@@ -962,6 +985,7 @@ class Search:
             "seen": len(entries),
             "excluded": excluded,
             "examples": examples,
+            "unsafe": dict(self.unsafe),  # #378 part 2: matched copies refused for a named safety reason
             "queries": list(self.queries),
             "errors": errors,
             "searched_at": self.finished or self.started,
@@ -979,7 +1003,9 @@ class Search:
                      "cut": "available"}.get(self.public or ""),
             "confident": confident(choices),
             "local": self.local_state,
-            "cinema": cinema.note(choices),  # {"title", "note", "anyway"} while the film is still only in cinemas
+            "cinema": cinema_note,  # {"title", "note", "anyway"} while the film is still only in cinemas
+            "answered": answered,
+            "ending": search_ending(answered, bool(choices or packs), cinema_note, excluded.get("ambiguous", 0)),
         }
 
 
@@ -1404,7 +1430,9 @@ def local_matches(db: Any, title: Title, target: Target, username: str, *,
         # fetches a fresh one instead of opening it. Spots as this account's Library health shows them.
         broken = health.wont_start(conn, [row["id"] for row, _ in matched], username)
         # healthy copies first (bugfinder #156); a left-out unfinished copy is a bad one (its read failed)
-        bad = bad_copies(conn, [row["id"] for row, _ in matched]) | gone
+        bad = bad_copies(conn, [row["id"] for row, _ in matched], username) | gone
+        unused = unused_copies(conn, [row["id"] for row, _ in matched])
+        passed = passed_copies(conn, [row["id"] for row, _ in matched], username)
         pending = pending_prunes(conn) if roots and matched else set()
         chosen = kept_copies(conn) if len(matched) > 1 else set()
     found = []
@@ -1422,6 +1450,8 @@ def local_matches(db: Any, title: Title, target: Target, username: str, *,
                 **_played(row),
                 "root_index": row["root_index"],
                 **({"unplayable": True} if row["id"] in broken else {}),
+                **({"unused": True} if row["id"] in unused else {}),  # the administrator's mark (Use again)
+                **({"passed": True} if row["id"] in passed else {}),  # this account switched away (its Use again)
             }
         )
     found = healthy_first(found, bad)
@@ -2662,6 +2692,40 @@ STAGES = {
 
 
 WRONG_COLOURS_LABEL = "This copy’s colours would look wrong"  # day 45: wait.dead "wrong_colours"
+FAKE_LABEL = "That copy was a fake"  # #997: wait.dead "fake" (app/fakes.py)
+# #378 part 2 (docs/notes/get-and-play/real-copy.md): wait.dead "too_short". The 12-28 still-frame copy was a
+# 33-minute clip for a two-hour film. A real copy is the film's length give or take its credits and cuts.
+SHORT_LABEL = "That copy is much shorter than the film"
+TOO_SHORT_SHARE = 0.6  # shorter than this share of the catalog's runtime...
+TOO_SHORT_GAP = 20 * 60  # ...and at least this many seconds short
+
+
+# #378 part 2: a dead copy that is a named safety refusal rather than a broken download: not the film (fake: a program
+# file, a film only in an archive, a listed decoy), or far too short to be it. ``wait.not_real`` says so, and when
+# every copy a press tried ended so, Play says "No real copy yet." (app.js pressPlay), as it does for the add's 409.
+NOT_REAL = frozenset({"fake", "too_short"})
+# ``Search.snapshot()["ending"]``: the one reason a lookup with nothing to offer ends with, decided here once.
+NO_REAL_COPY = "no_real_copy"
+
+
+def search_ending(answered: bool, offered: bool, cinema_note: Any, unsure: int = 0) -> str | None:
+    """#378 part 2 (docs/notes/get-and-play/real-copy.md "Endings"): "No real copy yet." only with proof. Every
+    switched-on source answered (``answered``: at least one source, none failed, cut or still out) and nothing is
+    offered: no copy at all, or every copy was hidden for a named safety reason (``Search.unsafe``). Copies set aside
+    as unsure (``unsure``: the "ambiguous" ones, which may be this film) are no proof either. Otherwise None: the
+    client keeps that ending's own words."""
+    if not answered or offered or cinema_note or unsure:
+        return None
+    return NO_REAL_COPY
+
+
+def too_short(seconds: float | None, minutes: float | None) -> bool:
+    """#378 part 2: is a film's file (``seconds`` long, from its own probe) far shorter than the catalog's runtime?
+    Never without both numbers."""
+    if not seconds or not minutes:
+        return False
+    runtime = minutes * 60
+    return seconds < runtime * TOO_SHORT_SHARE and seconds < runtime - TOO_SHORT_GAP
 
 
 def wait_facts(raw: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -2962,6 +3026,10 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
     # Day 29 P0 round 2: "1h 50min" is 110, not 1. Day 30: an implausible one ("1 min") is none: the file's own probed
     # rate then decides alone (``_film_rate``), as before its probe nothing does
     minutes = runtime_minutes(title.runtime, "movie" if title.kind == "movie" else "episode") or 0
+    # #997: a listed fake is never offered (nor its file picked: ``partial`` would set the decoy's priorities)
+    unfinished_hashes = {d["hash"] for d in downloads if d["phase"] not in {"ready", "finishing"}}
+    listed_fakes = set(await asyncio.to_thread(fakes.listed, state.db, unfinished_hashes | asked))
+    playable = [(index, raw) for index, raw in playable if downloads[index]["hash"] not in listed_fakes]
     streams = await asyncio.gather(*(stream_option(index, raw) for index, raw in playable))
     rates = await asyncio.gather(*(_film_rate(state, raw, stream) for (_, raw), stream in zip(playable, streams,
                                                                                                strict=True)))
@@ -2974,6 +3042,14 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             downloads[index].update(phase="error", label=WRONG_COLOURS_LABEL)
             downloads[index]["wait"]["dead"] = "wrong_colours"
             continue
+        if (title.kind == "movie" and stream and rate and downloads[index]["hash"] in unfinished_hashes
+                and too_short(stream["media"]["size"] / rate, minutes)):
+            # #378 part 2: its own probe says the film is far shorter than the catalog's runtime (a clip, a still
+            # frame, one disc of two): dead before its first picture, so Play swaps to its next copy at once
+            downloads[index].update(phase="error", label=SHORT_LABEL, stream=None)
+            if downloads[index].get("wait") is not None:
+                downloads[index]["wait"].update(dead="too_short", not_real=True)
+            continue
         if stream and (rate or minutes):
             # Downloading slower than the film plays means pauses to buffer: say so before Play. Day 21: by the file's
             # own probed rate (``_film_rate``); the catalog's runtime only until the file is probed. The runtime made
@@ -2981,6 +3057,14 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
             bitrate = bitrates[downloads[index]["hash"]] = rate or stream["media"]["size"] / (minutes * 60)
             stream["smooth"] = int(raw.get("dlspeed", 0) or 0) >= bitrate * partial.SPEED_MARGIN
         downloads[index]["stream"] = stream
+    # #997 (docs/notes/get-and-play/997-fakes.md): an unfinished copy the fake rule listed is dead the way wrong colours
+    # are: no stream, so no Play and the race never picks it (``race.judge`` skips errors); Play's wait swaps to its
+    # next copy at once (app.js pressPlay) and the TV reads ``fakes`` below. Finished copies are library files: kept.
+    for d in downloads:
+        if d["hash"] in listed_fakes and d["hash"] in unfinished_hashes:
+            d.update(phase="error", label=FAKE_LABEL, stream=None)
+            if d.get("wait") is not None:
+                d["wait"].update(dead="fake", not_real=True)
     ahead = await asyncio.to_thread(ready_ahead(state).ahead_states)
     kept = await asyncio.to_thread(kept_hashes, state.db, {d["hash"] for d in downloads if d["added_by"] == username})
     for d in downloads:
@@ -3044,6 +3128,8 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         hand_media(state, username, (m["id"] for d in downloads if (s := d.get("stream"))
                                      for m in [s.get("media"), *(e.get("media") for e in s.get("episodes") or [])]
                                      if m))
+    # P0 #167: the caller's own copies listed as fakes (the sweep may have removed them): the TV moves on at once.
+    listed = sorted(listed_fakes & asked)
     return {
         "local": local,
         **({"unfinished": unfinished} if unfinished else {}),
@@ -3052,6 +3138,7 @@ async def availability(state: Any, title: Title, hashes: set[str], username: str
         "network": await network_facts(state, downloads, admin),
         "indexing": indexing,
         "checked_at": time.time(),
+        **({"fakes": listed} if listed else {}),
     }
 
 
@@ -3119,6 +3206,7 @@ def answer_version(result: dict[str, Any]) -> str:
               for d in sorted(result["downloads"], key=lambda d: str(d["hash"]))),
         result.get("downloads_error"), bool(result.get("indexing")),
         (net.get("status"), net.get("reachable"), net.get("dht_nodes") == 0) if net else None,
+        tuple(result.get("fakes") or ()),  # P0 #167: a held Play wait returns as soon as its copy is listed a fake
     )
     return hashlib.sha1(repr(seen).encode(), usedforsecurity=False).hexdigest()[:16]
 
@@ -3758,19 +3846,29 @@ def carry_place(position: float, source: float | None, target: float | None) -> 
     return max(0.0, position - CARRY_EARLY)
 
 
-def bad_copies(conn: sqlite3.Connection, ids: Collection[int]) -> set[int]:
-    """Of these library files, those whose current check found them bad or unreadable. Never fails a read."""
+def bad_copies(conn: sqlite3.Connection, ids: Collection[int], username: str | None = None) -> set[int]:
+    """Of these library files, those whose current check found them bad or unreadable, an administrator marked not to
+    use (``unused_copies``), or ``username`` switched away from (``passed_copies``). Read BAD_CHUNK ids at a time
+    (three binds each: SQLite's variable limit). Never fails a read."""
     wanted = sorted({int(i) for i in ids})
-    if not wanted:
-        return set()
-    marks = ",".join("?" * len(wanted))
+    found: set[int] = set()
     try:
-        return {int(r[0]) for r in conn.execute(
-            f"SELECT m.id FROM media m JOIN media_health h ON h.media_id = m.id AND {health._CURRENT} "  # noqa: S608
-            f"WHERE m.id IN ({marks}) AND h.status IN ('bad', 'unreadable')", wanted)}
+        for at in range(0, len(wanted), BAD_CHUNK):
+            part = wanted[at:at + BAD_CHUNK]
+            marks = ",".join("?" * len(part))
+            found.update(int(r[0]) for r in conn.execute(
+                f"SELECT m.id FROM media m JOIN media_health h ON h.media_id = m.id AND {health._CURRENT} "  # noqa: S608
+                f"WHERE m.id IN ({marks}) AND h.status IN ('bad', 'unreadable') "
+                f"UNION SELECT m.id FROM media m JOIN unused_copies u ON {_UNUSED} WHERE m.id IN ({marks}) "
+                f"UNION SELECT m.id FROM media m JOIN user_tracks t ON {_PASSED} WHERE t.username = ? "
+                f"AND m.id IN ({marks})", [*part, *part, username or "", *part]))
     except sqlite3.Error as exc:
         log.warning("healthy copies first: checks unreadable", extra={"error": repr(exc)[:200]})
         return set()
+    return found
+
+
+BAD_CHUNK = 300  # bad_copies binds 3 per id + 1: under the 999 of an old SQLite build
 
 
 def copy_length(conn: sqlite3.Connection, media_id: int) -> float | None:
@@ -3784,11 +3882,66 @@ def copy_length(conn: sqlite3.Connection, media_id: int) -> float | None:
     return float(row[0]) if row and row[0] else None
 
 
-def _bad_ones(conn: sqlite3.Connection) -> list[tuple[int, CopyOf | None]]:
-    """Every library video whose current check found it bad (a few in a library), with which title it is."""
+def _bad_ones(conn: sqlite3.Connection, username: str | None = None) -> list[tuple[int, CopyOf | None]]:
+    """Every library video ``bad_copies`` would name (a few in a library), with which title it is."""
     return [(int(r["id"]), copy_of(r)) for r in conn.execute(
         f"SELECT m.id, m.rel_path, m.root_index FROM media m JOIN media_health h ON h.media_id = m.id AND "  # noqa: S608
-        f"{health._CURRENT} WHERE m.kind = 'video' AND h.status IN ('bad', 'unreadable')")]
+        f"{health._CURRENT} WHERE m.kind = 'video' AND h.status IN ('bad', 'unreadable') "
+        f"UNION SELECT m.id, m.rel_path, m.root_index FROM media m JOIN unused_copies u ON {_UNUSED} "
+        "WHERE m.kind = 'video' "
+        f"UNION SELECT m.id, m.rel_path, m.root_index FROM media m JOIN user_tracks t ON {_PASSED} "
+        "WHERE m.kind = 'video' AND t.username = ?", (username or "",))]
+
+
+# Switch copy remembers (docs/LIBRARY-HEALTH.md "Switch copy", a copy that plays wrong kept coming back): a check can
+# come out ok on a copy that still plays wrong (Dolby Vision without an HDR10 base: wrong colours). Whoever switches
+# away from it passes it over from then on (``user_tracks.copy_passed``, theirs only, that file only; "Use again" on
+# the title page or in the player clears it), and an administrator can mark it not to use for the household
+# (``unused_copies``, while the file is unchanged). Both count as a bad copy above, so every screen this section orders
+# passes it over while a healthy copy of it is here; a lone one still plays.
+_UNUSED = "u.media_id = m.id AND u.rel_path = m.rel_path AND u.size = m.size AND u.mtime = m.mtime"
+# set only with copy_kept NULL (playback.keep_copy); a file replaced at the same path since (the indexer keeps the row,
+# a newer mtime) is not the copy passed over
+_PASSED = "t.media_id = m.id AND t.copy_passed IS NOT NULL AND t.copy_passed >= m.mtime"
+
+
+def mark_unused(db: Any, media_id: int) -> bool | None:
+    """Stop the household using this library video. None when no such file, False when it isn't a video. Blocking."""
+    with db.connect() as conn:
+        row = conn.execute("SELECT rel_path, size, mtime, kind FROM media WHERE id=?", (media_id,)).fetchone()
+        if row is None or row[3] != "video":
+            return None if row is None else False
+        conn.execute("INSERT INTO unused_copies(media_id, rel_path, size, mtime, at) VALUES (?,?,?,?,?) "
+                     "ON CONFLICT(media_id) DO UPDATE SET rel_path=excluded.rel_path, size=excluded.size, "
+                     "mtime=excluded.mtime, at=excluded.at", (media_id, row[0], row[1], row[2], time.time()))
+    return True
+
+
+def unmark_unused(db: Any, media_id: int) -> bool:
+    """"Use again" for the household. True when there was a mark. Blocking."""
+    with db.connect() as conn:
+        return conn.execute("DELETE FROM unused_copies WHERE media_id=?", (media_id,)).rowcount > 0
+
+
+def unused_copies(conn: sqlite3.Connection, ids: Collection[int]) -> set[int]:
+    """Of these library files, those an administrator marked not to use (the file unchanged)."""
+    wanted = sorted({int(i) for i in ids})
+    if not wanted:
+        return set()
+    marks = ",".join("?" * len(wanted))
+    return {int(r[0]) for r in conn.execute(
+        f"SELECT m.id FROM media m JOIN unused_copies u ON {_UNUSED} WHERE m.id IN ({marks})", wanted)}  # noqa: S608
+
+
+def passed_copies(conn: sqlite3.Connection, ids: Collection[int], username: str) -> set[int]:
+    """Of these library files, those this account switched away from (the file unchanged since): its "Use again"."""
+    wanted = sorted({int(i) for i in ids})
+    if not wanted:
+        return set()
+    marks = ",".join("?" * len(wanted))
+    return {int(r[0]) for r in conn.execute(
+        f"SELECT m.id FROM media m JOIN user_tracks t ON {_PASSED} WHERE t.username = ? "  # noqa: S608
+        f"AND m.id IN ({marks})", [username, *wanted])}
 
 
 def carried_point(conn: sqlite3.Connection, username: str, media_id: int) -> tuple[float, float, float] | None:
@@ -3796,7 +3949,7 @@ def carried_point(conn: sqlite3.Connection, username: str, media_id: int) -> tup
     way to it (``same_title``, ``may_swap``), carried (``carry_place``), as (position, duration, updated_at). None
     otherwise; never fails a resume."""
     try:
-        bad = _bad_ones(conn)
+        bad = _bad_ones(conn, username)
         if not bad:
             return None  # the common case: one cheap read
         row = conn.execute("SELECT id, rel_path, root_index, kind FROM media WHERE id=?", (media_id,)).fetchone()
@@ -3829,8 +3982,10 @@ def _title_rows(conn: sqlite3.Connection, here: Any, mine: CopyOf) -> list[Any]:
         where.append("rel_path LIKE ?")
         args.append(f"%{mine.catalog}%")
         try:
-            picked = [int(r[0]) for r in conn.execute("SELECT media_id FROM title_pick WHERE title_id=?",
-                                                       (mine.catalog,))]
+            # Audit #1: a picked file deleted since leaves its pick (media_id NULL, ON DELETE SET NULL): skipped, was
+            # int(None), a TypeError past ``except sqlite3.Error`` that failed Continue watching with a 500
+            picked = [int(r[0]) for r in conn.execute("SELECT media_id FROM title_pick WHERE title_id=? "
+                                                       "AND media_id IS NOT NULL", (mine.catalog,))]
         except sqlite3.Error:
             picked = []  # a tree without title picks
         if picked:
@@ -3848,7 +4003,7 @@ def healthier_copies(conn: sqlite3.Connection, username: str,
     that title (``_title_rows``). A bad copy without one is left out (it stays listed, and plays)."""
     out: dict[int, tuple[Any, float, float]] = {}
     try:
-        bad = bad_copies(conn, ids)
+        bad = bad_copies(conn, ids, username)
         for media_id in sorted(bad):
             here = conn.execute("SELECT * FROM media WHERE id=? AND kind='video'", (media_id,)).fetchone()
             if here is None or (mine := copy_of(here)) is None:
@@ -3859,7 +4014,7 @@ def healthier_copies(conn: sqlite3.Connection, username: str,
                 continue
             point = conn.execute("SELECT position, duration FROM user_playback WHERE username=? AND media_id=?",
                                  (username, media_id)).fetchone()
-            fine = set(map(int, (r["id"] for r in healthy))) - bad_copies(conn, [r["id"] for r in healthy])
+            fine = {int(r["id"]) for r in healthy} - bad_copies(conn, [r["id"] for r in healthy], username)
             for other in healthy:
                 if int(other["id"]) not in fine:
                     continue
@@ -3902,6 +4057,73 @@ def healthy_first(items: list[dict[str, Any]], bad: Collection[int], *, drop: bo
                 m.update(position=at, duration=m["duration"] or newest["duration"],
                          played_at=newest["played_at"], hidden=newest.get("hidden", False), carried_place=True)
     return [m for m in items if id(m) not in gone]
+
+
+
+SHORT_SHARE = 0.90  # a complete copy this much shorter than the film's catalog runtime and its other copy: cut short
+
+
+def switch_copies(conn: sqlite3.Connection, username: str, media_id: int,
+                  position: float) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Switch copy (bugfinder #156 1b, docs/LIBRARY-HEALTH.md "Switch copy"): the other library copies of this file's
+    title it may change to (``same_title``, ``may_swap``: never another sound language) whose check found them
+    healthy, biggest first, each with ``position`` carried (``carry_place``; another cut, more than CARRY_SPREAD apart,
+    has none and is left out), and what is known here: its own length, its check's sound and length issues, whether
+    this account chose to keep this copy (``copy_kept``). The caller drops copies still downloading. Blocking."""
+    known: dict[str, Any] = {"length": None, "no_sound": False, "truncated": False, "kept": False, "others": []}
+    here = conn.execute("SELECT * FROM media WHERE id=? AND kind='video'", (media_id,)).fetchone()
+    if here is None or (mine := copy_of(here)) is None:
+        return [], known
+    near = [(r, c) for r in _title_rows(conn, here, mine) if (c := copy_of(r)) is not None]
+    rows = [r for r, c in near if same_title(mine, c)]
+    # An episode whose name has no year (bugfinder #156, #177): the same show, season and episode by name alone is
+    # offered too, but only while no second show of that name is here (another year or catalog id). Offered only:
+    # nothing switches by itself on a name (healthier_copies and the list keep same_title).
+    loose = {int(r["id"]) for r, c in near if not same_title(mine, c) and _same_show_by_name(mine, c, near)}
+    rows += [r for r, _c in near if int(r["id"]) in loose]
+    swappable = [r for r in rows if may_swap(mine, copy_of(r))]  # type: ignore[arg-type]
+    bad = bad_copies(conn, [media_id, *(int(r["id"]) for r in rows)], username)
+    length = copy_length(conn, media_id)
+    issues = conn.execute("SELECT json_extract(h.result, '$.issues') FROM media m JOIN media_health h "  # noqa: S608
+                          f"ON h.media_id = m.id AND {health._CURRENT} WHERE m.id=?", (media_id,)).fetchone()
+    codes = {str(i.get("code")) for i in json.loads(issues[0] or "[]")} if issues and issues[0] else set()
+    kept = conn.execute("SELECT copy_kept FROM user_tracks WHERE username=? AND media_id=?",
+                        (username, media_id)).fetchone()
+    known.update(length=length, no_sound="no_audio" in codes, truncated="truncated" in codes,
+                 kept=bool(kept and kept[0]), others=[copy_length(conn, int(r["id"])) for r in rows])
+    copies = []
+    for row in swappable:
+        if int(row["id"]) in bad:
+            continue
+        other = copy_length(conn, int(row["id"]))
+        # another cut (carry_place's None) is no target, at the start too (carry_place answers 0 for any start)
+        at = carry_place(position, length, other) if carry_place(1.0, length, other) is not None else None
+        longer = at is None and bool(other and length and other > length)
+        if longer and known["truncated"]:
+            at = max(0.0, position - CARRY_EARLY)  # the same film run longer: this copy stops early, not another cut
+        entry = {"media": dict(row), "position": at if at is not None else max(0.0, position - CARRY_EARLY),
+                 "duration": other, "name_only": int(row["id"]) in loose}
+        if at is not None:
+            copies.append(entry)
+        elif longer:
+            # Audit #6: "cut short" (the caller's catalog runtime test) needs another copy over 1/SHORT_SHARE as long,
+            # past CARRY_SPREAD, so such a copy was always left out here. Kept aside: offered once the caller finds
+            # this copy cut short, the place a few seconds early as for a truncated file.
+            known.setdefault("longer", []).append(entry)
+    return copies, known
+
+
+def _same_show_by_name(mine: CopyOf, other: CopyOf, near: list[tuple[Any, CopyOf]]) -> bool:
+    """``other`` is this episode by its show's name alone (switch_copies' offer, never a switch by itself): both
+    episodes, the same name, season, episodes and edition words, no two different years or catalog ids between
+    them, and among the library's shows of that name (``near``) at most one year and one catalog id."""
+    if mine.kind != "series" or (mine.name, mine.season, mine.episodes, mine.editions) != (
+            other.name, other.season, other.episodes, other.editions) or other.kind != "series":
+        return False
+    shows = [c for _r, c in near if c.kind == "series" and c.name == mine.name] + [mine]
+    years = {c.year for c in shows if c.year}
+    catalogs = {c.catalog for c in shows if c.catalog}
+    return len(years) <= 1 and len(catalogs) <= 1
 
 
 __all__ =["ReleaseFinder", "availability", "local_matches", "torznab_queries"]
